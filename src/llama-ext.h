@@ -220,6 +220,19 @@ LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
 LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
+// the layer inputs of each ubatch's last n_tail rows only, the host buffers holding the batch's last n_tail rows
+// (0: every row). For a DFlash draft whose attention is a sliding window of n_tail positions: it reads only those
+LLAMA_API void    llama_set_embeddings_layer_inp_tail(struct llama_context * ctx, uint32_t n_tail);
+// the batch row of the host layer-input buffers' row 0 (0 without a tail)
+LLAMA_API int32_t llama_get_embeddings_layer_inp_first(struct llama_context * ctx);
+// the next decode of ctx (a DFlash draft's batch of target features) reads them on the device from tgt's last decode:
+// batch row i takes tgt's batch row row0 + i of each layer of layer_ids, concatenated. False when tgt's last decode did
+// not leave those rows on the device: the batch's own rows are used then
+LLAMA_API bool    llama_set_dflash_feat_from(struct llama_context * ctx, struct llama_context * tgt, const int32_t * layer_ids,
+                                             uint32_t n_layers, int32_t row0, int32_t n_rows);
+// the window of a model whose every layer attends over a standard sliding window, 0 otherwise
+LLAMA_API int32_t llama_model_swa_window_all(const struct llama_model * model);
+
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 //

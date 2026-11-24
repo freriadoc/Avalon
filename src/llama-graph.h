@@ -154,6 +154,11 @@ public:
     bool path_embd  = false;
     bool path_mixed = false;
 
+    // a DFlash draft's target features copied on the device from the target's layer inputs (cparams.dflash_src,
+    // llama_set_dflash_feat_from): one input a layer, on the GPU, instead of embd
+    const llama_dflash_feat_src * dflash_src = nullptr;
+    std::vector<ggml_tensor *>    dflash_feats;
+
     const int64_t n_embd = 0;
 };
 

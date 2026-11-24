@@ -648,7 +648,15 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
     for (int il = il0; il < il1; ++il) {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
-            res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+            // with a tail (a DFlash draft over a sliding window), the ubatch's last rows only: the others are neither
+            // computed nor kept (5 layers x 2560 floats a token: 1.6 GiB at -ub 32768, alive to the graph's end)
+            ggml_tensor * src = res_hc;
+            const int64_t tail = cparams.embeddings_layer_inp_tail;
+            if (tail > 0 && tail < res_hc->ne[2]) {
+                src = ggml_view_3d(ctx0, res_hc, res_hc->ne[0], res_hc->ne[1], tail, res_hc->nb[1], res_hc->nb[2],
+                        (res_hc->ne[2] - tail)*res_hc->nb[2]);
+            }
+            res->t_layer_inp[il] = hc_stream_mean(ctx0, src);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
         }

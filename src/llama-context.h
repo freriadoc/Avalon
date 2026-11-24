@@ -90,6 +90,7 @@ struct llama_context {
     float * get_embeddings_nextn_ith(int32_t i);
 
     float * get_embeddings_layer_inp(uint32_t lid);
+    int32_t get_embeddings_layer_inp_first() const { return (int32_t) embd_layer_inp_first; }
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -125,6 +126,9 @@ struct llama_context {
     bool mtp_h_rows_record(ggml_backend_t backend, ggml_backend_event_t ev);
     bool share_moe_cache(llama_context & owner);                                            // llama_share_moe_cache
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp_tail(uint32_t n_tail);                                    // llama_set_embeddings_layer_inp_tail
+    bool set_dflash_feat_from(llama_context & tgt, const int32_t * layer_ids, uint32_t n_layers, int64_t row0,
+                              int64_t n_rows);                                              // llama_set_dflash_feat_from
     void set_nextn_layer_offset(int32_t offset);
     bool set_mtp_h_from(llama_context & tgt, const float * row_first);                    // llama_set_mtp_h_from
     void set_mtp_h_window(int64_t row_base) { mtp_h_src.row_base = row_base; }             // llama_set_mtp_h_window
@@ -270,7 +274,8 @@ private:
 
     // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
     // from backend into host-side embd_layer_inp buffers
-    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+    bool extract_layer_inputs(const llm_graph_result * res, const llama_ubatch & ubatch, size_t token_offset,
+                              size_t n_tokens, size_t n_tokens_all);
 
     //
     // graph
@@ -426,6 +431,19 @@ private:
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
+    // with cparams.embeddings_layer_inp_tail: the batch row of the host buffers' row 0 (they hold the batch's last rows)
+    int64_t embd_layer_inp_first = 0;
+    // the layer inputs of the last decode left on the device (one ubatch holding the whole batch, in order), for a DFlash
+    // draft (llama_set_dflash_feat_from); their row 0 is batch row layer_inp_dev_row0. Valid until the next decode
+    std::vector<const ggml_tensor *> layer_inp_dev;
+    ggml_backend_t layer_inp_dev_backend = nullptr;
+    int64_t        layer_inp_dev_row0    = 0;
+    int64_t        layer_inp_dev_rows    = 0;
+    // this context's DFlash feature input read from another's device rows (cparams.dflash_src points here)
+    llama_dflash_feat_src dflash_src;
+    llama_context *       dflash_tgt = nullptr;      // the context those rows belong to
+    ggml_backend_event_t  dflash_ev  = nullptr;      // recorded on this context's stream after its copies of them
+    ggml_backend_event_t  dflash_wait_ev = nullptr;  // (the target) a draft's event to wait for before the next decode
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
 
     struct sampling_info {

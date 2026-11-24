@@ -26,6 +26,18 @@ struct llama_mtp_h_src {
     int64_t       row_base = 0;          // the target's row of batch row 0 (llama_set_mtp_h_window: the batch is a tail)
 };
 
+// the DFlash draft's target features copied on the device from the target's last decode (llama_set_dflash_feat_from)
+// instead of passing through the batch: batch row i takes row row_base + i of each target layer input, the layers
+// concatenated in order. Serves the next decode only
+struct llama_dflash_feat_src {
+    const ggml_tensor * src[8] = {};
+    int      n_src    = 0;
+    int64_t  n_rows   = 0;            // rows of each src
+    int64_t  row_base = 0;            // src row of batch row 0
+    int64_t  row0     = 0;            // batch row of the ubatch whose inputs are being set
+    ggml_backend_t backend_dst = nullptr;
+};
+
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
@@ -82,6 +94,9 @@ struct llama_cparams {
     bool training;           // set by llama_opt_init()
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    // the layer inputs of each ubatch's last n rows only, and the host buffers hold the batch's last n rows (0: every
+    // row; llama_set_embeddings_layer_inp_tail, a DFlash draft whose attention is a sliding window of n positions)
+    uint32_t embeddings_layer_inp_tail = 0;
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;
@@ -93,6 +108,7 @@ struct llama_cparams {
     llama_context * ctx_other;
 
     llama_mtp_h_src * mtp_h_src = nullptr; // the context's own, stable across the copies of these parameters
+    llama_dflash_feat_src * dflash_src = nullptr; // the context's own too (llama_set_dflash_feat_from)
 
     // a stage of a prefill pipeline over several devices: layers [stage_il0, stage_il1) only. A stage before the last
     // writes its layers' output (qwen4exp: the hc-wide residual) into stage_out; a stage after the first reads its input

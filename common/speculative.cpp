@@ -980,11 +980,138 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 };
 
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
+// The variable draft length of the MTP draft (common_speculative_impl_draft_mtp, its comment says how and why) for a
+// draft that computes its whole block in one pass (DFlash2): the block is paid for, only each token's verification is at
+// stake. Draft j is kept while c_j >= R * dT_j, dT_j = s (G[j+1] - G[j]) + c m, c_j the product of the chances up to j
+// (the selector's probability at its choice, binned as the MTP's, scaled by the request's obs / exp), R the request's
+// tokens per ms; s and c by recursive least squares on (G[k], e) -> the step's duration, as the MTP's
+struct draft_len_rule {
+    static constexpr int KMAX = 16;
+    static constexpr int WIN  = 16;
+    double T[KMAX + 1];
+    double scale = 1.0, cexp = 0.057;
+    double P[2][2] = { { 5e-5, 0.0 }, { 0.0, 5e-7 } };
+    uint64_t ce0 = 0, cl0 = 0;
+    struct state {
+        double c = 1.0, s = 1.0, R = 0.1;
+        std::vector<float> ch;
+        double obs = 0.0, exp = 0.0, tok = 0.0, ms = 0.0, m = 30.0;
+        double win[WIN][6] = {};
+        int    win_n = 0, win_h = 0;
+        int64_t t_prev = 0;
+    };
+    std::vector<state> st;
+
+    void init(int n_seq) {
+        st.assign(n_seq, state{});
+        static const double G0[] = { 12.70, 14.79, 16.88, 19.11, 21.58 };
+        for (int k = 0; k <= KMAX; ++k) {
+            T[k] = k <= 4 ? G0[k] : G0[4] + 2.5*(k - 4);
+        }
+    }
+    static float chance(float p) {
+        static const float edge[] = { 0.3f,  0.5f,  0.7f,  0.8f,  0.9f,  0.95f, 0.99f };
+        static const float rate[] = { 0.27f, 0.33f, 0.41f, 0.51f, 0.69f, 0.73f, 0.79f, 0.96f };
+        int b = 0;
+        while (b < 7 && p >= edge[b]) {
+            ++b;
+        }
+        return rate[b];
+    }
+    void begin(int seq) {
+        auto & a = st[seq];
+        a.c = 1.0;
+        a.ch.clear();
+        a.s = a.exp >= 0.5 ? std::min(1.5, std::max(0.5, a.obs / a.exp)) : 1.0;
+        a.R = a.ms > 0.0 ? a.tok / a.ms : 0.1;
+    }
+    // draft j (0-based) of probability p: kept or not (the first always)
+    bool keep(int seq, int j, float p) {
+        auto & a = st[seq];
+        const float  q  = chance(p);
+        const double c  = a.c * std::min(1.0, a.s*q);
+        const int    jj = std::min(j, KMAX - 2);
+        const double verify_ms = std::max(0.1, scale*(T[jj + 1] - T[jj]) + cexp*a.m);
+        if (j > 0 && c < a.R*verify_ms) {
+            return false;
+        }
+        a.c = c;
+        a.ch.push_back(q);
+        return true;
+    }
+    void no_draft(int seq) {
+        st[seq].ch.clear();
+        st[seq].t_prev = 0;
+    }
+    void accept(int seq, int n_accepted) {
+        auto & a = st[seq];
+        const int k = (int) a.ch.size();
+        if (k == 0) {
+            a.t_prev = 0;
+            return;
+        }
+        double c = 1.0, e = 0.0;
+        for (float q : a.ch) {
+            c *= q;
+            e += c;
+        }
+        const int64_t t_now = ggml_time_us();
+        const double dt = a.t_prev > 0 ? (t_now - a.t_prev) / 1000.0 : 0.0;
+        uint64_t cr = 0, cev = 0, cl = 0;
+        const bool has_cpu = llama_moe_cpu_counts(&cr, &cev, &cl);
+        const double e_cpu = has_cpu ? (double) (cev - ce0) : 0.0;
+        const double l = has_cpu ? (double) (cl - cl0) : 0.0;
+        ce0 = cev; cl0 = cl;
+        double w_tok = 0.0, w_ms = 0.0, w_l = 0.0, w_k = 0.0;
+        if (dt > 0.0) {
+            const int    kk   = std::min(k, KMAX);
+            const double x[2] = { T[kk], e_cpu };
+            const double pred = scale*x[0] + cexp*x[1];
+            const double obs  = std::min(1.5*pred, std::max(0.67*pred, dt));
+            const double lambda = 0.995;
+            const double Px[2]  = { P[0][0]*x[0] + P[0][1]*x[1], P[1][0]*x[0] + P[1][1]*x[1] };
+            const double den    = lambda + x[0]*Px[0] + x[1]*Px[1];
+            const double K[2]   = { Px[0]/den, Px[1]/den };
+            const double err    = obs - pred;
+            scale = std::min(1.5,   std::max(0.67, scale + K[0]*err));
+            cexp  = std::min(0.150, std::max(0.020, cexp + K[1]*err));
+            for (int i = 0; i < 2; ++i) {
+                for (int j = 0; j < 2; ++j) {
+                    P[i][j] = (P[i][j] - K[i]*Px[j]) / lambda;
+                }
+            }
+            w_tok = n_accepted + 1; w_ms = obs;
+            if (has_cpu) {
+                w_l = l; w_k = k;
+            }
+        }
+        double * w = a.win[a.win_h];
+        w[0] = n_accepted; w[1] = e; w[2] = w_tok; w[3] = w_ms; w[4] = w_l; w[5] = w_k;
+        a.win_h = (a.win_h + 1) % WIN;
+        a.win_n = std::min(a.win_n + 1, WIN);
+        double sum[6] = {};
+        for (int i = 0; i < a.win_n; ++i) {
+            for (int f = 0; f < 6; ++f) {
+                sum[f] += a.win[i][f];
+            }
+        }
+        a.obs = sum[0]; a.exp = sum[1]; a.tok = sum[2]; a.ms = sum[3];
+        if (sum[5] > 0.0) {
+            a.m = sum[4] / sum[5];
+        }
+        a.t_prev = t_now;
+        a.ch.clear();
+    }
+};
+
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
 
     common_batch batch;        // noise tokens
     common_batch batch_inject; // target features for KV cache injection
+    // LLAMA_DFLASH_ADAPT=0: the whole block always (n_max drafts); otherwise the MTP's variable length (draft_len_rule)
+    bool           adapt_on = false;
+    draft_len_rule adapt;
 
     std::vector<float> features_buf; // [n_chunk, n_embd_enc] gathered target features
 
@@ -1082,6 +1209,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         this->n_max = this->params.n_max;
 
+        {
+            const char * ad = getenv("LLAMA_DFLASH_ADAPT");
+            adapt_on = (!ad || atoi(ad) != 0) && this->params.n_max >= 2;
+            if (adapt_on) {
+                adapt.init(n_seq);
+                LOG_INF("%s: - variable draft length (the MTP's rule), up to %d drafts\n", __func__, this->params.n_max);
+            }
+        }
+
         batch        = common_batch(ctx_dft);
         batch_inject = common_batch(ctx_dft);
 
@@ -1116,6 +1252,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // turn on extraction of the target layers' input embeddings
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
+        }
+        // a draft whose every layer attends over a sliding window of W positions reads the features of the last W
+        // positions only: the target extracts and sends just those (a prompt's other rows were 51 KB a token device ->
+        // host -> device, and 1.6 GiB of the target's compute buffer at -ub 32768); LLAMA_DFLASH_TAIL=0 sends them all
+        {
+            static const bool tail_on = !(getenv("LLAMA_DFLASH_TAIL") && atoi(getenv("LLAMA_DFLASH_TAIL")) == 0);
+            const int32_t window = llama_model_swa_window_all(model_dft);
+            if (tail_on && window > 0) {
+                llama_set_embeddings_layer_inp_tail(ctx_tgt, (uint32_t) window);
+                LOG_INF("%s: - the target's features of the last %d positions only (the draft's sliding window)\n",
+                        __func__, window);
+            }
         }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
@@ -1190,9 +1338,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+        // the target's host buffers hold the batch's rows from row_first on (its tail, the draft's sliding window)
+        const int32_t row_first = llama_get_embeddings_layer_inp_first(ctx_tgt);
+        // LLAMA_DFLASH_DEV=0: the features through the host even when the target left them on the device
+        static const bool dev_on = !(getenv("LLAMA_DFLASH_DEV") && atoi(getenv("LLAMA_DFLASH_DEV")) == 0);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
+                continue;
+            }
+            // the rows before the tail are not held: outside the draft's window at the end of the batch
+            i_batch_beg[seq_id] = std::max(i_batch_beg[seq_id], row_first);
+            if (i_batch_beg[seq_id] > i_batch_end[seq_id]) {
                 continue;
             }
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
@@ -1207,17 +1364,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
+                // the target's rows still on its device (a verification, a prompt of one ubatch): the draft's decode
+                // copies them there (llama_set_dflash_feat_from), the batch's rows are placeholders
+                const bool dev = dev_on && llama_set_dflash_feat_from(ctx_dft, ctx_tgt, target_layer_ids,
+                        target_layer_ids_n, i_batch_beg[seq_id] + offset, n_chunk);
+                features_buf.resize((size_t) n_chunk * n_embd_enc);
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
-                features_buf.resize((size_t) n_chunk * n_embd_enc);
-                for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                for (uint32_t k = 0; !dev && k < target_layer_ids_n; ++k) {
                     const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
                     if (!layer) {
                         GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
                     }
                     for (int32_t i = 0; i < n_chunk; ++i) {
                         float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
+                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i - row_first) * n_embd_tgt;
                         std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
                     }
                 }
@@ -1298,6 +1459,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const float * lattice = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
+                if (adapt_on) {
+                    adapt.begin(seq_id);
+                }
                 int32_t predecessor = 0;
                 for (int32_t i = 1; i < n_block_tokens; ++i) {
                     const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -1305,7 +1469,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     predecessor = (int32_t) std::distance(scores,
                             std::max_element(scores, scores + selector_top_k));
-                    if (params.p_min > 0.0f) {
+                    if (params.p_min > 0.0f || adapt_on) {
                         // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
                         float sum = 0.0f;
                         for (int32_t k = 0; k < selector_top_k; ++k) {
@@ -1314,12 +1478,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         if (1.0f / sum < params.p_min) {
                             break;
                         }
+                        if (adapt_on && !adapt.keep(seq_id, (int) result.size(), 1.0f / sum)) {
+                            break;
+                        }
                     }
                     result.push_back((llama_token) row[predecessor]);
                 }
 
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
+                }
+                if (adapt_on && result.empty()) {
+                    adapt.no_draft(seq_id);
                 }
                 continue;
             }
@@ -1383,8 +1553,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (adapt_on && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            if (is_other) {
+                adapt.no_draft(seq_id);
+            } else {
+                adapt.accept(seq_id, n_accepted);
+            }
+        }
     }
 };
 

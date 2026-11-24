@@ -70,13 +70,35 @@ static bool can_reuse_kq_mask(
 // impl
 
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
-    if (ubatch->token && path_tok) {
+    // an input built outside build_inp_embd (the DFlash and Eagle3 drafts, ...) has no path flag: its token rows are
+    // set as before e6022ec18 (they were left unset, the DFlash draft read garbage token ids)
+    const bool flagged = path_tok || path_embd || path_mixed;
+    if (ubatch->token && tokens && (path_tok || !flagged)) {
         const int64_t n_tokens = ubatch->n_tokens;
 
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
     }
 
-    if (ubatch->embd && embd && !ubatch->is_mixed()) {
+    if (!dflash_feats.empty()) {
+        // rows [row0, row0 + n) of the batch: the target's rows row_base + row0 + i, on the draft's stream (behind its
+        // previous pass, which may still read the memory this pass gives to the inputs; the target synchronized in
+        // llama_set_dflash_feat_from)
+        GGML_ASSERT(dflash_src && dflash_src->n_src == (int) dflash_feats.size());
+        const int64_t n_tokens = ubatch->n_tokens;
+        const int64_t r0       = dflash_src->row_base + dflash_src->row0;
+        GGML_ASSERT(r0 >= 0 && r0 + n_tokens <= dflash_src->n_rows);
+        for (size_t k = 0; k < dflash_feats.size(); ++k) {
+            ggml_tensor s = *dflash_src->src[k];
+            ggml_tensor d = *dflash_feats[k];
+            GGML_ASSERT(s.ne[0] == d.ne[0] && s.type == d.type && ggml_is_contiguous(&s) && d.ne[1] == n_tokens);
+            const size_t row = s.nb[1];
+            s.data  = (char *) s.data + r0*row;
+            s.ne[1] = n_tokens;
+            s.nb[2] = s.nb[3] = d.nb[2] = d.nb[3] = n_tokens*row;
+            s.view_src = d.view_src = nullptr;
+            ggml_backend_tensor_copy_async(dflash_src->backend_dst, dflash_src->backend_dst, &s, &d);
+        }
+    } else if (ubatch->embd && embd && !ubatch->is_mixed()) {
         GGML_ASSERT(n_embd == embd->ne[0]);
 
         const int64_t n_tokens = ubatch->n_tokens;
@@ -130,15 +152,22 @@ static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
-    res &= path_tok   == (params.ubatch.token && !params.ubatch.is_mixed());
-    res &= path_embd  == (params.ubatch.embd  && !params.ubatch.is_mixed());
-    res &= path_mixed == params.ubatch.is_mixed();
+    // the paths of build_inp_embd; an input built elsewhere has none (its shapes are checked below)
+    if (path_tok || path_embd || path_mixed) {
+        res &= path_tok   == (params.ubatch.token && !params.ubatch.is_mixed());
+        res &= path_embd  == (params.ubatch.embd  && !params.ubatch.is_mixed());
+        res &= path_mixed == params.ubatch.is_mixed();
+    }
 
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
-    res &= (!params.ubatch.embd)  || (embd   &&   embd->ne[1] == params.ubatch.n_tokens);
+    res &= (!params.ubatch.embd)  || (embd ? embd->ne[1] == params.ubatch.n_tokens : !dflash_feats.empty());
     res &= (!mixed_tokens) || mixed_tokens->ne[0] == llm_graph_n_tok_rows(params.ubatch);
     res &= (!mixed_embd)   || mixed_embd->ne[1]   == params.ubatch.n_tokens;
     res &= (!scale_rows) || scale_rows->ne[1] == params.ubatch.n_tokens;
+    // a graph with the device feature inputs only for a device source, and the reverse
+    const bool dev = params.cparams.dflash_src && params.cparams.dflash_src->n_src > 0;
+    res &= dflash_feats.empty() == !dev;
+    res &= dflash_feats.empty() || dflash_feats[0]->ne[1] == params.ubatch.n_tokens;
 
     return res;
 }

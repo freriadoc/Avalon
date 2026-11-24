@@ -606,10 +606,24 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     if (ubatch.embd) {
         auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
 
-        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
-        ggml_set_input(inp->embd);
-
-        ggml_tensor * inp_target = inp->embd;
+        ggml_tensor * inp_target = nullptr;
+        const llama_dflash_feat_src * fsrc = cparams.dflash_src;
+        if (fsrc && fsrc->n_src > 0 && fsrc->n_src * fsrc->src[0]->ne[0] == n_embd_inp) {
+            // the target's layer inputs copied on the device (llama_set_dflash_feat_from), concatenated here: the
+            // verification's rows do not go device -> host -> device
+            inp->dflash_src = fsrc;
+            for (int k = 0; k < fsrc->n_src; ++k) {
+                ggml_tensor * f = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, fsrc->src[k]->ne[0], n_tokens);
+                ggml_set_input(f);
+                cb(f, "dflash_feat_dev", -1);
+                inp->dflash_feats.push_back(f);
+                inp_target = inp_target ? ggml_concat(ctx0, inp_target, f, 0) : f;
+            }
+        } else {
+            inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
+            ggml_set_input(inp->embd);
+            inp_target = inp->embd;
+        }
         cb(inp_target, "inp_target_features", -1);
 
         res->add_input(std::move(inp));
