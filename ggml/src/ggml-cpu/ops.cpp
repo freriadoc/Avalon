@@ -10198,6 +10198,62 @@ void ggml_compute_forward_ssm_conv(
     }
 }
 
+// ggml_compute_forward_ssm_conv_dil
+
+// out[c, t, s] = sum_k w[k, c] * x[t + k*dilation, c, s], the products added in the order of k, each rounded
+#if !defined(__clang__) && defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+void ggml_compute_forward_ssm_conv_dil(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const ggml_tensor * src0 = dst->src[0]; // {(d_conv - 1)*dilation + n_t, d_inner, n_s}
+    const ggml_tensor * src1 = dst->src[1]; // {d_conv, d_inner}
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t nc  = src1->ne[0];
+    const int64_t nr  = src0->ne[1];
+    const int64_t n_t =  dst->ne[1];
+    const int64_t n_s =  dst->ne[2];
+    const int64_t dil = ggml_get_op_params_i32(dst, 0);
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32);
+    GGML_ASSERT( dst->ne[0] == nr);
+    GGML_ASSERT(src0->nb[0] == sizeof(float));
+    GGML_ASSERT(src1->nb[0] == sizeof(float));
+    GGML_ASSERT( dst->nb[0] == sizeof(float));
+
+    // tokens per thread: each writes whole rows of the output
+    const int64_t dt  = (n_t + nth - 1)/nth;
+    const int64_t it0 = dt*ith;
+    const int64_t it1 = MIN(it0 + dt, n_t);
+
+    for (int64_t i3 = 0; i3 < n_s; ++i3) {
+        for (int64_t i2 = it0; i2 < it1; ++i2) {
+            float * y = (float *) ((char *) dst->data + i2*dst->nb[1] + i3*dst->nb[2]);
+            for (int64_t i1 = 0; i1 < nr; ++i1) {
+                const float * x = (const float *) ((const char *) src0->data + i2*src0->nb[0] + i1*src0->nb[1] + i3*src0->nb[2]);
+                const float * w = (const float *) ((const char *) src1->data + i1*src1->nb[1]);
+                float sumf = x[0]*w[0];
+                for (int64_t k = 1; k < nc; ++k) {
+                    const float p = x[k*dil]*w[k];
+                    sumf = sumf + p;
+                }
+                y[i1] = sumf;
+            }
+        }
+    }
+}
+#if !defined(__clang__) && defined(__GNUC__)
+#pragma GCC pop_options
+#endif
+
 // ggml_compute_forward_ssm_scan
 
 static void ggml_compute_forward_ssm_scan_f32(

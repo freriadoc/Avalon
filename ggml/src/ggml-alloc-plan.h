@@ -39,6 +39,7 @@ static uint64_t ggml_alloc_plan_rank(const struct ggml_alloc_plan_block * x, int
 struct ggml_alloc_plan_sort {
     const struct ggml_alloc_plan_block * blocks;
     int64_t life_cap;
+    int     tie;   // blocks of the same rank and size: 0 the longer-lived, then the earlier; 1 the earlier; 2 the later
 };
 
 static int ggml_alloc_plan_cmp_size(const void * a, const void * b, void * sort_v) {
@@ -51,6 +52,12 @@ static int ggml_alloc_plan_cmp_size(const void * a, const void * b, void * sort_
     }
     if (x->size != y->size) {
         return x->size > y->size ? -1 : 1;
+    }
+    if (sort->tie == 1) {
+        return x->t0 < y->t0 ? -1 : (x->t0 > y->t0 ? 1 : 0);
+    }
+    if (sort->tie == 2) {
+        return x->t0 > y->t0 ? -1 : (x->t0 < y->t0 ? 1 : 0);
     }
     // equal sizes: the longer-lived first, then the earlier
     const int64_t lx = x->t1 - x->t0, ly = y->t1 - y->t0;
@@ -75,8 +82,8 @@ static size_t ggml_alloc_plan_chunk_fit(size_t a, size_t size, size_t cap) {
 }
 
 // a merge sort of the block indices keeps this header free of qsort_r, which differs between platforms
-static void ggml_alloc_plan_sort_order(int * order, int n, const struct ggml_alloc_plan_block * blocks, int64_t life_cap) {
-    struct ggml_alloc_plan_sort sort = { blocks, life_cap };
+static void ggml_alloc_plan_sort_order(int * order, int n, const struct ggml_alloc_plan_block * blocks, int64_t life_cap, int tie) {
+    struct ggml_alloc_plan_sort sort = { blocks, life_cap, tie };
     if (n < 2) {
         return;
     }
@@ -150,9 +157,9 @@ static int ggml_alloc_plan_push_sorted(struct ggml_alloc_plan_bucket * bk, int i
 // Places the n blocks; chunk_cap is raised to the largest block when one exceeds it. Fills chunk_sizes[0..n_chunks)
 // (each the end of its highest block) and returns n_chunks, or -1 when more than max_chunks would be needed or on an
 // allocation failure (the caller keeps its own placement).
-// life_cap: the order of placement, see ggml_alloc_plan_rank
+// life_cap, tie: the order of placement, see ggml_alloc_plan_rank and ggml_alloc_plan_sort
 static int ggml_alloc_plan_order(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
-        int64_t life_cap) {
+        int64_t life_cap, int tie) {
     size_t cap = chunk_cap;
     int64_t tmax = 1;
     for (int i = 0; i < n; i++) {
@@ -184,7 +191,7 @@ static int ggml_alloc_plan_order(struct ggml_alloc_plan_block * blocks, int n, s
             order[i] = i;
             stamp[i] = -1;
         }
-        ggml_alloc_plan_sort_order(order, n, blocks, life_cap);
+        ggml_alloc_plan_sort_order(order, n, blocks, life_cap, tie);
         for (int c = 0; c < max_chunks; c++) {
             chunk_sizes[c] = 0;
         }
@@ -301,7 +308,18 @@ static int ggml_alloc_plan_order(struct ggml_alloc_plan_block * blocks, int n, s
 // plan is made once per graph shape (ggml-alloc keeps it), ~30 ms per order on that graph.
 // 8 first: it reaches live_max on qwen4exp's prompt graphs, whose plan is made again for the first prompt of each depth
 // (10 ms instead of 20 with the size alone tried before it)
-static const int64_t ggml_alloc_plan_life_caps[] = { 8, 0, 32, 4, 16, 64, 24, 256 };
+// Second, when the first does not reach live_max: the life capped at 64 events with the blocks of a same rank placed from the
+// earliest born (qwen4exp's prompt graph has dozens of 40 KiB-a-token blocks of one rank, and their order decides): once
+// the PLE's convolution is one node and the gated delta net's conv window is no longer allocated, that graph's live
+// maximum goes from 7 029 to 6 697 MiB at 32768 tokens and the 8 orders above all stay at 7 029 or more; this one
+// 6 752 (5 058 for 5 017 live at 24576, 3 369 for 3 342 at 16384, 1 962 for 1 946 at 9536, 844 for 837 at 4096).
+// Third: the life capped at 24 events, from the latest born: with the prompt MoE block's gate, up and SwiGLU outputs not
+// allocated either (its rows as FP16), 6 390 MiB live at 32768 tokens, every order above gives 6 590 and this one 6 390
+// (1 857 for 1 915 at 9536).
+// Within 1 % of live_max from the second on, the other orders are not tried (~35 ms each on that graph, 340 ms for the
+// ten: the plan is made again for the first prompt of each depth)
+static const int64_t ggml_alloc_plan_life_caps[] = { 8, 64, 24, 0, 32, 4, 16, 64, 24, 256 };
+static const int     ggml_alloc_plan_ties[]      = { 0, 1,  2,  0, 0,  0, 0,  0,  0,  0   };
 
 static int ggml_alloc_plan(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
         size_t live_max) {
@@ -310,12 +328,12 @@ static int ggml_alloc_plan(struct ggml_alloc_plan_block * blocks, int n, size_t 
     size_t * best_sizes = (size_t *) malloc((size_t) (max_chunks > 0 ? max_chunks : 1) * sizeof(size_t));
     if (!best || !best_sizes) {
         free(best); free(best_sizes);
-        return ggml_alloc_plan_order(blocks, n, chunk_cap, chunk_sizes, max_chunks, 0);
+        return ggml_alloc_plan_order(blocks, n, chunk_cap, chunk_sizes, max_chunks, 0, 0);
     }
     int    best_chunks = -1;
     size_t best_total  = 0;
     for (int o = 0; o < n_orders; o++) {
-        const int n_chunks = ggml_alloc_plan_order(blocks, n, chunk_cap, chunk_sizes, max_chunks, ggml_alloc_plan_life_caps[o]);
+        const int n_chunks = ggml_alloc_plan_order(blocks, n, chunk_cap, chunk_sizes, max_chunks, ggml_alloc_plan_life_caps[o], ggml_alloc_plan_ties[o]);
         if (n_chunks < 0) {
             continue;
         }
@@ -333,7 +351,7 @@ static int ggml_alloc_plan(struct ggml_alloc_plan_block * blocks, int n, size_t 
                 best_sizes[c] = chunk_sizes[c];
             }
         }
-        if (best_total <= live_max) {
+        if (best_total <= live_max || (o >= 1 && best_chunks >= 0 && best_total <= live_max + live_max / 100)) {
             break;
         }
     }
@@ -370,7 +388,7 @@ static int ggml_alloc_plan_ref(struct ggml_alloc_plan_block * blocks, int n, siz
     for (int i = 0; i < n; i++) {
         order[i] = i;
     }
-    ggml_alloc_plan_sort_order(order, n, blocks, 0);
+    ggml_alloc_plan_sort_order(order, n, blocks, 0, 0);
     int n_chunks = 0;
     for (int c = 0; c < max_chunks; c++) {
         chunk_sizes[c] = 0;

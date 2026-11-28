@@ -1625,6 +1625,10 @@ struct ggml_backend_cuda_context {
     // (gated delta net, cached ssm_conv: ggml_cuda_gdn_state_gather_of), the pooled keys of the lightning indexer
     // (ggml_cuda_gathered_rows_of); reset at the start of every graph
     std::unordered_set<const ggml_tensor *> gdn_gathers;
+    // GGML_TENSOR_FLAG_ELIDED nodes that had to be computed after all (their fusion refused at run time): device memory
+    // of their own until the end of the graph, the data pointers (theirs and their views') to put back
+    struct elided_rescue { void * mem; std::vector<std::pair<ggml_tensor *, void *>> saved; };
+    std::vector<elided_rescue> elided_rescues;
     // nodes another kernel computes (the shared expert's gate, in the hosted MoE block's merge): skipped
     std::unordered_set<const ggml_tensor *> absorbed;
 

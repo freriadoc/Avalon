@@ -605,6 +605,8 @@ extern "C" {
 
         GGML_OP_GLU,
 
+        GGML_OP_SSM_CONV_DIL,
+
         GGML_OP_COUNT,
     };
 
@@ -669,6 +671,8 @@ extern "C" {
         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
+        GGML_TENSOR_FLAG_ELIDED  = 64, // ...is never written by its backend, which computes its readers from its sources
+                                       //    (set by the backend's graph_optimize): its buffer type allocates a stub
     };
 
     enum ggml_tri_type {
@@ -2577,6 +2581,17 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
+
+    // a depthwise causal convolution dilated by `dilation`, in one node:
+    //   out[c, t, s] = sum_k w[k, c] * sx[t + k*dilation, c, s]
+    // sx: [(d_conv - 1)*dilation + n_t, d_inner, n_s] (the tokens on ne[0], the history first), c: [d_conv, d_inner],
+    // both F32; result: [d_inner, n_t, n_s]. The products are added in the order of k, each rounded (no fused
+    // multiply-add): the bits of the same sum written as shifted copies, products and adds
+    GGML_API struct ggml_tensor * ggml_ssm_conv_dil(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * sx,
+            struct ggml_tensor  * c,
+            int                   dilation);
 
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,

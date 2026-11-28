@@ -92,7 +92,7 @@ static void analyse(const struct sec * s, const double * caps, int ncaps, int to
         for (int i = 0; i < s->n; i++) { pb[i].size = s->b[i].size; pb[i].t0 = s->b[i].t0; pb[i].t1 = s->b[i].t1; pb[i].chunk = 0; pb[i].offset = 0; }
         size_t cs[64] = {0};
         const size_t cap = caps[c] > 0 ? (size_t) (caps[c] * M) : (SIZE_MAX / 4);
-        const int nc = ggml_alloc_plan(pb, s->n, cap, cs, 64);
+        const int nc = ggml_alloc_plan(pb, s->n, cap, cs, 64, 0);
         size_t tot = 0;
         if (caps[c] > 0) printf("   cap %6.0f MiB: ", caps[c]); else printf("   cap    inf MiB: ");
         for (int k = 0; k < nc; k++) { tot += cs[k]; printf("%s%.0f", k ? " + " : "", cs[k] / M); }

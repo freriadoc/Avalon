@@ -1048,7 +1048,7 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
         if (!memo_hit) {
             // GGML_ALLOC_PLAN_BY_SIZE=1: the largest block first only, not the best of ggml_alloc_plan's orders
             n_chunks = getenv("GGML_ALLOC_PLAN_BY_SIZE")
-                ? ggml_alloc_plan_order(blocks, n, alloc->max_chunk_size, chunk_sizes, GGML_VBUFFER_MAX_CHUNKS, 0)
+                ? ggml_alloc_plan_order(blocks, n, alloc->max_chunk_size, chunk_sizes, GGML_VBUFFER_MAX_CHUNKS, 0, 0)
                 : ggml_alloc_plan(blocks, n, alloc->max_chunk_size, chunk_sizes, GGML_VBUFFER_MAX_CHUNKS, alloc->live_max);
             struct ggml_alloc_plan_memo * pm = &galloc->plan_memo[galloc->plan_memo_next];
             galloc->plan_memo_next = (galloc->plan_memo_next + 1) % 8;

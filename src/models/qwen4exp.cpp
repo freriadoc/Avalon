@@ -2389,8 +2389,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
             hist, hc_dim, il);
 
+    // one node (ggml_ssm_conv_dil: the same products added in the same order, the same bits) instead of the shifted
+    // copies below, each of the batch's size: the copies, their products and the running sum made this layer the peak
+    // of a prompt's compute buffer (docs: 2 x 40 KiB a token less alive here). LLAMA_PLE_CONV_NODE=0: the copies
+    static const bool conv_node = !getenv("LLAMA_PLE_CONV_NODE") || atoi(getenv("LLAMA_PLE_CONV_NODE")) != 0;
     ggml_tensor * conv_out = nullptr;
-    for (int64_t k = 0; k < kern; ++k) {
+    if (conv_node && hc_dim % 128 == 0 && kern <= 8 && hist <= 96) {
+        ggml_tensor * wconv = model.layers[il].ple_conv1d;   // [kern, hc_dim]
+        if (wconv->type != GGML_TYPE_F32) {
+            wconv = ggml_cast(ctx0, wconv, GGML_TYPE_F32);
+        }
+        conv_out = ggml_ssm_conv_dil(ctx0, padded, wconv, (int) dil);   // [hc_dim, n_seq_tokens, n_seqs]
+    }
+    for (int64_t k = 0; k < kern && !(conv_node && hc_dim % 128 == 0 && kern <= 8 && hist <= 96); ++k) {
         // tap k reads (kern-1-k)*dilation positions back
         const int64_t start = hist - (kern - 1 - k) * dil;
 

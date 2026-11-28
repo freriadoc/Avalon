@@ -4,6 +4,10 @@
 
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node = nullptr, ggml_tensor * silu_dst = nullptr);
 
+// GGML_OP_SSM_CONV_DIL: d_inner a multiple of 128, d_conv up to 8, a window of (d_conv - 1)*dilation of 96 columns at most
+bool ggml_cuda_ssm_conv_dil_supported(const ggml_tensor * dst);
+void ggml_cuda_op_ssm_conv_dil(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 #define GGML_CUDA_SSM_CONV_CACHED_MAX_T     16
 #define GGML_CUDA_SSM_CONV_CACHED_MAX_SLOTS 8   // n_rs_seq + 1: up to 7 drafts (4: the fused conv refused past 3)
 

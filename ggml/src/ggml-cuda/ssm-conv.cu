@@ -208,6 +208,80 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
     }
 }
 
+// GGML_OP_SSM_CONV_DIL: out[c, t, s] = sum_k w[k, c] * x[t + k*dil, c, s]. A block: 128 channels, 32 tokens of a sequence;
+// their window of the input ((d_conv - 1)*dil + 32 columns of 128 channels) staged in shared memory, then a thread per
+// channel. The products are added in the order of k, each rounded (no fused multiply-add: ggml.h)
+static __global__ void k_ssm_conv_dil_f32(const float * __restrict__ src0, const float * __restrict__ src1, float * __restrict__ dst,
+        const int64_t src0_nb1, const int64_t src0_nb2, const int64_t src1_nb1, const int64_t dst_nb1, const int64_t dst_nb2,
+        const int n_t, const int d_conv, const int dil) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    constexpr int C = 128, T = 32;
+    const int tid = threadIdx.x;
+    const int t0  = blockIdx.z*T;
+    const int nt  = min(T, n_t - t0);
+    const int nw  = (d_conv - 1)*dil + nt;   // the window's columns
+    const float * x = (const float *) ((const char *) src0 + blockIdx.x*src0_nb2 + (int64_t) blockIdx.y*C*src0_nb1) + t0;
+    const float * w = (const float *) ((const char *) src1 + ((int64_t) blockIdx.y*C + tid)*src1_nb1);
+    float *       y = (float *) ((char *) dst + blockIdx.x*dst_nb2 + t0*dst_nb1) + (int64_t) blockIdx.y*C;
+    const int64_t sx = src0_nb1 / sizeof(float), sy = dst_nb1 / sizeof(float);
+
+    extern __shared__ float smem[];
+    // the channels' columns are contiguous in the input: thread j reads elements j, j + 128, ... of the [C][nw] window
+    for (int i = tid; i < C*nw; i += C) {
+        const int c = i / nw, col = i - c*nw;
+        smem[i] = x[c*sx + col];
+    }
+    __syncthreads();
+
+    float wk[8];
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        wk[k] = k < d_conv ? w[k] : 0.0f;
+    }
+    const float * s = smem + tid*nw;
+    for (int i = 0; i < nt; i++) {
+#if defined(__clang__)
+        float sumf = s[i]*wk[0];
+        for (int k = 1; k < d_conv; k++) {
+            const float p = s[i + k*dil]*wk[k];
+            sumf = sumf + p;
+        }
+#else
+        float sumf = __fmul_rn(s[i], wk[0]);
+        for (int k = 1; k < d_conv; k++) {
+            sumf = __fadd_rn(sumf, __fmul_rn(s[i + k*dil], wk[k]));
+        }
+#endif
+        y[i*sy + tid] = sumf;
+    }
+}
+
+bool ggml_cuda_ssm_conv_dil_supported(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0], * src1 = dst->src[1];
+    const int64_t d_conv = src1->ne[0], dil = ggml_get_op_params_i32(dst, 0);
+    return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src0->ne[1] % 128 == 0 && d_conv >= 1 && d_conv <= 8 && (d_conv - 1)*dil <= 96 && dst->ne[1] <= INT32_MAX;
+}
+
+void ggml_cuda_op_ssm_conv_dil(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0], * src1 = dst->src[1];
+    const int64_t d_conv = src1->ne[0], nr = src0->ne[1], n_t = dst->ne[1], n_s = dst->ne[2];
+    const int     dil    = ggml_get_op_params_i32(dst, 0);
+    GGML_ASSERT(ggml_cuda_ssm_conv_dil_supported(dst));
+    GGML_ASSERT(dst->ne[0] == nr && src0->ne[0] == (d_conv - 1)*dil + n_t);
+    GGML_ASSERT(src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
+    if (n_t <= 0 || n_s <= 0) {
+        return;
+    }
+    const dim3   blocks((unsigned) n_s, (unsigned) (nr / 128), (unsigned) ((n_t + 31) / 32));
+    const size_t smem = 128*((d_conv - 1)*dil + 32)*sizeof(float);
+    k_ssm_conv_dil_f32<<<blocks, 128, smem, ctx.stream()>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data,
+        (int64_t) src0->nb[1], (int64_t) src0->nb[2], (int64_t) src1->nb[1], (int64_t) dst->nb[1], (int64_t) dst->nb[2], (int) n_t, (int) d_conv, dil);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // ssm_conv with the conv state in a recurrent cache (qwen-style linear attention): the state's d_conv - 1
 // columns are read from the cache row ids[seq] (or from a gathered copy, state_row = its row), the new
 // tokens from x (strided), the convolution (+ silu) written to dst, and the new tail of the window

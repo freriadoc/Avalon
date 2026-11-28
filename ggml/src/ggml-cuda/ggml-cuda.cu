@@ -1297,6 +1297,11 @@ static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_ty
 static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
 
+    // a node its fusion never writes (ggml_backend_cuda_graph_optimize): a stub; computed after all, it takes memory of
+    // its own (ggml_cuda_elided_rescue)
+    if (tensor->flags & GGML_TENSOR_FLAG_ELIDED) {
+        return 256;
+    }
     size_t size = tensor->op == GGML_OP_FLASH_ATTN_EXT
         ? ggml_cuda_flash_attn_ext_get_alloc_size(buft_ctx->device, tensor)
         : ggml_nbytes(tensor);
@@ -3390,6 +3395,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_SSM_CONV:
             ggml_cuda_op_ssm_conv(ctx, dst);
             break;
+        case GGML_OP_SSM_CONV_DIL:
+            ggml_cuda_op_ssm_conv_dil(ctx, dst);
+            break;
         case GGML_OP_SSM_SCAN:
             ggml_cuda_op_ssm_scan(ctx, dst);
             break;
@@ -4434,8 +4442,9 @@ static int ggml_cuda_match_conv_l2_norm(const ggml_cgraph * cgraph, int last, co
 
 // root_absorbed: the state's GET_ROWS is left to the kernel (ggml_cuda_conv_absorbs_gather), which then reads the
 // cache rows and never the gathered copy: that copy's memory, dead once the window is built, may hold the output
+// layout_only (graph_optimize: no memory placed yet): the nodes and their shapes, not the memory checks
 static bool ggml_cuda_match_conv_cached(const ggml_cgraph * cgraph, int ci, ggml_cuda_conv_cached_match & m,
-        bool root_absorbed) {
+        bool root_absorbed, bool layout_only = false) {
     const ggml_tensor * cc = cgraph->nodes[ci];
     if (cc->op != GGML_OP_CONCAT || cc->type != GGML_TYPE_F32 || ggml_get_op_params_i32(cc, 0) != 0) {
         return false;
@@ -4515,6 +4524,11 @@ static bool ggml_cuda_match_conv_cached(const ggml_cgraph * cgraph, int ci, ggml
     }
     if (!ggml_can_fuse_subgraph_ext(cgraph, nodes, n_nodes, ops, outs, n_outs)) {
         return false;
+    }
+    if (layout_only) {
+        m.root = root;
+        m.x    = x;
+        return true;
     }
     // the output overlaps nothing the kernel reads
     const auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
@@ -7525,7 +7539,63 @@ static void ggml_cuda_depchain_report(const ggml_cgraph * cgraph, const std::vec
     }
 }
 
+// A GGML_TENSOR_FLAG_ELIDED node computed after all (its fusion refused at run time, or the fusions off): device memory of
+// its own until the end of the graph (ggml_cuda_elided_release), for it and for its views among the nodes that follow.
+// Outside the compute buffer the cache lends: a path that must not be the usual one (said once)
+bool ggml_cuda_elided_rescued(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node) {
+    for (const auto & r : cuda_ctx->elided_rescues) {
+        if (!r.saved.empty() && r.saved[0].first == node) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ggml_cuda_elided_rescue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * node = cgraph->nodes[i];
+    if (ggml_cuda_elided_rescued(cuda_ctx, node)) {
+        return;
+    }
+    ggml_backend_cuda_context::elided_rescue r;
+    ggml_cuda_set_device(cuda_ctx->device);
+    CUDA_CHECK(cudaMalloc(&r.mem, ggml_nbytes(node)));
+    r.saved.push_back({ node, node->data });
+    node->data = r.mem;
+    for (int k = i + 1; k < cgraph->n_nodes; k++) {
+        ggml_tensor * v = cgraph->nodes[k];
+        if (v->view_src == node) {
+            r.saved.push_back({ v, v->data });
+            v->data = (char *) r.mem + v->view_offs;
+        }
+    }
+    cuda_ctx->elided_rescues.push_back(std::move(r));
+    static bool said = false;
+    if (!said) {
+        said = true;
+        GGML_LOG_WARN("%s: %s (%s, %.1f MiB) is computed after all: device memory outside the compute buffer\n", __func__,
+            node->name, ggml_op_name(node->op), ggml_nbytes(node) / 1048576.0);
+    }
+}
+
+static void ggml_cuda_elided_release(ggml_backend_cuda_context * cuda_ctx) {
+    if (cuda_ctx->elided_rescues.empty()) {
+        return;
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (auto & r : cuda_ctx->elided_rescues) {
+        for (auto & s : r.saved) {
+            s.first->data = s.second;
+        }
+        CUDA_CHECK(cudaFree(r.mem));
+    }
+    cuda_ctx->elided_rescues.clear();
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+    struct elided_guard {
+        ggml_backend_cuda_context * c;
+        ~elided_guard() { ggml_cuda_elided_release(c); }
+    } elided_guard_ { cuda_ctx };
     bool graph_evaluated_or_captured = false;
     cuda_ctx->split_wait_captured = false;
 
@@ -7977,6 +8047,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         ggml_cuda_f16_image_written(*cuda_ctx, img_mm, img);
                         imaged = true;
                     }
+                }
+                if ((node->flags & GGML_TENSOR_FLAG_ELIDED) && !ggml_cuda_elided_rescued(cuda_ctx, node)) {
+                    ggml_cuda_elided_rescue(cuda_ctx, cgraph, i);
                 }
                 bool ok = imaged || ggml_cuda_compute_forward(*cuda_ctx, node);
                 written(i, i);
@@ -8681,6 +8754,24 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     // ids and the activation quantized once for gate and up, ~270 MiB at 9 536 tokens), gate and up are read by every
     // group until the last down product. The allocator sees them dead once the swiglu has read them: they live until
     // the down now (else the block took pool memory, which ggml-cuda's pool keeps, out of the cache)
+    // the conv state's window of a prompt batch (CONCAT of the state and the new tokens, 40 KiB a token for the gated
+    // delta net of qwen4exp): the cached conv reads its sources, never it (ggml_cuda_match_conv_cached). Not allocated
+    // (GGML_TENSOR_FLAG_ELIDED): it was the peak of a prompt's compute buffer once the PLE's convolution was one node.
+    // GGML_CUDA_CONV_WINDOW_ELIDE=0: allocated as before
+    {
+        static const bool elide = !getenv("GGML_CUDA_CONV_WINDOW_ELIDE") || atoi(getenv("GGML_CUDA_CONV_WINDOW_ELIDE")) != 0;
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            ggml_tensor * cc = cgraph->nodes[i];
+            if (cc->op != GGML_OP_CONCAT) {
+                continue;
+            }
+            ggml_cuda_conv_cached_match m;
+            const bool take = elide && !ggml_cuda_fusion_disabled() && !(cc->flags & GGML_TENSOR_FLAG_OUTPUT) && cc->src[1] &&
+                cc->src[1]->ne[0] > GGML_CUDA_SSM_CONV_CACHED_MAX_T && ggml_cuda_match_conv_cached(cgraph, i, m, true, true);
+            cc->flags = take ? cc->flags | GGML_TENSOR_FLAG_ELIDED : cc->flags & ~GGML_TENSOR_FLAG_ELIDED;
+        }
+    }
+
     static const bool moe_by_groups = (getenv("GGML_CUDA_MOE_RING_PREFILL") && atoi(getenv("GGML_CUDA_MOE_RING_PREFILL")) > 0) ||
                                       (getenv("GGML_CUDA_MOE_GROUPED") && atoi(getenv("GGML_CUDA_MOE_GROUPED")) > 0);
     if (moe_by_groups) {
@@ -9611,6 +9702,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             // assumes d_inner % threads == 0
             return op->src[0]->ne[1] % 128 == 0;
         }
+        case GGML_OP_SSM_CONV_DIL:
+            return ggml_cuda_ssm_conv_dil_supported(op);
         case GGML_OP_CONT:
             return true;
         case GGML_OP_DIAG_MASK_INF:
