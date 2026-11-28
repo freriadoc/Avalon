@@ -41,6 +41,7 @@ static __global__ void k_mmq_tile_prefix_groups(const int32_t * __restrict__ bou
 #include "mmid.cuh"
 #include "unary.cuh"
 #include "moe-cache.cuh"
+#include "moe-f16.cuh"
 #include "ggml-backend-impl.h"
 
 #include <cstdint>
@@ -225,6 +226,8 @@ static mmq_scratch_layout mmq_scratch_get_layout(const ggml_tensor * dst, int cc
 
 bool ggml_cuda_moe_f16_applies(int cc, const ggml_tensor * wg, const ggml_tensor * wd);
 size_t ggml_cuda_moe_f16_bytes(int64_t n_tok, int64_t rows, int64_t n_expert);
+void ggml_cuda_elided_rescue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);   // ggml-cuda.cu
+bool ggml_cuda_elided_rescued(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node);
 void ggml_cuda_moe_f16_combine(float * const * pieces, const int64_t * piece_rows, const float * w, int64_t n_tok, int n_used, int64_t n,
         float * out, int64_t out_stride, cudaStream_t stream);
 
@@ -236,8 +239,9 @@ static bool ggml_cuda_moe_down_rows_on() {
 
 // the bytes of a summed down's separate rows, 0 when the block does not take them: the down of a gate / up / SwiGLU
 // block of a prompt batch on the FP16 kernels
-static size_t ggml_cuda_moe_down_rows_bytes(const ggml_tensor * down, int cc) {
-    if (!ggml_cuda_moe_down_rows_on() || down->op != GGML_OP_MUL_MAT_ID || !ggml_mul_mat_id_is_sum(down)) {
+// rows_off: the same block whether its rows are computed apart or not (GGML_CUDA_MOE_DOWN_ROWS=0)
+static size_t ggml_cuda_moe_down_rows_bytes(const ggml_tensor * down, int cc, bool rows_off = false) {
+    if ((!rows_off && !ggml_cuda_moe_down_rows_on()) || down->op != GGML_OP_MUL_MAT_ID || !ggml_mul_mat_id_is_sum(down)) {
         return 0;
     }
     const ggml_tensor * glu = down->src[1];
@@ -254,6 +258,15 @@ static size_t ggml_cuda_moe_down_rows_bytes(const ggml_tensor * down, int cc) {
     return (size_t) ids->ne[0]*ids->ne[1]*down->src[0]->ne[1]*sizeof(float);
 }
 
+// GGML_CUDA_MOE_OUT_ELIDE (0: off): the gate, up and SwiGLU outputs of such a block, which the FP16 kernels never write,
+// are not allocated (GGML_TENSOR_FLAG_ELIDED, set by graph_optimize) when the rows do not need their memory: as FP16
+// (GGML_CUDA_MOE_DOWN_ROWS16=1), held by gate's scratch and down's alone, or not computed apart at all
+// (GGML_CUDA_MOE_DOWN_ROWS=0: added in place, atomic)
+bool ggml_cuda_moe_block_outputs_elided(const ggml_tensor * down, int cc) {
+    static const bool on = !getenv("GGML_CUDA_MOE_OUT_ELIDE") || atoi(getenv("GGML_CUDA_MOE_OUT_ELIDE")) != 0;
+    return on && (ggml_cuda_moe_f16_rows16() || !ggml_cuda_moe_down_rows_on()) && ggml_cuda_moe_down_rows_bytes(down, cc, true) > 0;
+}
+
 // what gate's scratch must hold for them, 0 when `down` is not such a down of `gate`'s block: the FP16 kernels' buffers
 // in the place of gate's quantized activation, then the rows that the gate, up and SwiGLU outputs (never written by
 // those kernels) and down's own scratch (not used by them either) do not hold. In gate's scratch and not in a larger
@@ -267,10 +280,11 @@ size_t ggml_cuda_moe_down_rows_gate_scratch(const ggml_tensor * gate, const ggml
         return 0;
     }
     const ggml_tensor * glu = down->src[1];
-    const size_t  row   = (size_t) down->src[0]->ne[1]*sizeof(float);
-    const int64_t rows  = (int64_t) (rows_bytes / row);
+    const size_t  row   = (size_t) down->src[0]->ne[1]*(ggml_cuda_moe_f16_rows16() ? sizeof(float)/2 : sizeof(float));
+    const int64_t rows  = (int64_t) (rows_bytes / ((size_t) down->src[0]->ne[1]*sizeof(float)));
     const int64_t n_tok = down->src[2]->ne[1];
-    const int64_t held  = (int64_t) (ggml_nbytes(glu->src[0]) / row) + (int64_t) (ggml_nbytes(glu->src[1]) / row) + (int64_t) (ggml_nbytes(glu) / row) +
+    const int64_t held  = (ggml_cuda_moe_block_outputs_elided(down, cc) ? 0 :
+        (int64_t) (ggml_nbytes(glu->src[0]) / row) + (int64_t) (ggml_nbytes(glu->src[1]) / row) + (int64_t) (ggml_nbytes(glu) / row)) +
         (int64_t) (mmq_scratch_get_layout(down, cc).size / row);
     return mmq_scratch_get_layout(gate, cc).src1_q8_1 + 64 + ggml_cuda_moe_f16_bytes(n_tok, rows, gate->src[0]->ne[2]) + 64 +
         (size_t) std::max<int64_t>(rows - held, 0)*row;
@@ -994,7 +1008,13 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
     // by groups, gate, up and the swiglu stay live until the last group's down: the allocator, which sees them dead
     // once the swiglu (down) has read them, may have placed a later output over them. The swiglu over its inputs is
     // fine (row by row); anything else over them: the ungrouped way
-    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+    // gate, up and the SwiGLU not allocated (GGML_TENSOR_FLAG_ELIDED: the FP16 kernels never write them): no memory to
+    // check; should the block run on MMQ after all, they take memory of their own first (ggml_cuda_elided_rescue)
+    bool elided = (gate->flags & GGML_TENSOR_FLAG_ELIDED) && !ggml_cuda_elided_rescued(&ctx, gate);
+    auto overlap = [&](const ggml_tensor * a, const ggml_tensor * b) {
+        if (elided && (a == gate || a == up || a == glu || b == gate || b == up || b == glu)) {
+            return false;
+        }
         const char * a0 = (const char *) a->data, * b0 = (const char *) b->data;
         return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
     };
@@ -1043,6 +1063,9 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
     auto over = [&](const char * p, size_t n) {
         for (const ggml_tensor * t : { (const ggml_tensor *) gate, (const ggml_tensor *) up, (const ggml_tensor *) glu,
                                        (const ggml_tensor *) down, x, ids }) {
+            if (elided && (t == gate || t == up || t == glu)) {
+                continue;
+            }
             const char * t0 = (const char *) t->data;
             if (t0 < p + n && p < t0 + ggml_nbytes(t)) {
                 return true;
@@ -1101,6 +1124,13 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
         }
     }
     char * f16_buf = f16 ? (char *) (((uintptr_t) q8_gu.get() + 63) & ~(uintptr_t) 63) : nullptr;
+    if (elided && !f16) {
+        // MMQ after all: it writes the three outputs
+        for (int k = 0; k < 3; k++) {
+            ggml_cuda_elided_rescue(&ctx, const_cast<ggml_cgraph *>(cgraph), i + k);
+        }
+        elided = false;
+    }
     {
         static int f16_said = 0;
         if (getenv("GGML_CUDA_MOE_F16_LOG") && f16_said < 60) {
@@ -1193,7 +1223,7 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
     int64_t drows_n[5] = { 0, 0, 0, 0, 0 };
     bool drows_cap = false;
     if (f16 && dsum && ggml_cuda_moe_down_rows_bytes(down, cc) > 0) {
-        const size_t row = (size_t) down->ne[0]*sizeof(float);
+        const size_t row = (size_t) down->ne[0]*(ggml_cuda_moe_f16_rows16() ? sizeof(float)/2 : sizeof(float));
         struct piece { char * p; size_t n; };
         std::vector<piece> pc;
         const auto add = [&](char * p, size_t n) {
@@ -1202,9 +1232,11 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
                 pc.push_back({ q, (n - (size_t) (q - p)) / row * row });
             }
         };
-        add((char *) gate->data, ggml_nbytes(gate));
-        add((char *) up->data,   ggml_nbytes(up));
-        add((char *) glu->data,  ggml_nbytes(glu));
+        if (!elided) {
+            add((char *) gate->data, ggml_nbytes(gate));
+            add((char *) up->data,   ggml_nbytes(up));
+            add((char *) glu->data,  ggml_nbytes(glu));
+        }
         if (sd_t && sd_t->data && (!sg_t || sd_t->data != sg_t->data)) {
             add((char *) sd_t->data, ggml_nbytes(sd_t));
         }
@@ -1213,11 +1245,14 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
             add(tail, (size_t) ((char *) sg_t->data + ggml_nbytes(sg_t) - tail));
         }
         int64_t held = 0;
-        bool ok = pc.size() == 5;
+        bool ok = !pc.empty() && pc.size() <= 5;
+        while (ok && pc.size() < 5) {
+            pc.push_back({ pc[0].p, 0 });   // no rows: never addressed
+        }
         for (size_t a = 0; a < pc.size() && ok; a++) {
             held += (int64_t) (pc[a].n / row);
             for (size_t b = a + 1; b < pc.size(); b++) {
-                ok = ok && !(pc[a].p < pc[b].p + pc[b].n && pc[b].p < pc[a].p + pc[a].n);
+                ok = ok && (pc[a].n == 0 || pc[b].n == 0 || !(pc[a].p < pc[b].p + pc[b].n && pc[b].p < pc[a].p + pc[a].n));
             }
             for (const ggml_tensor * t : { (const ggml_tensor *) down, x, ids, (const ggml_tensor *) wr }) {
                 const char * t0 = (const char *) t->data;

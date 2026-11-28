@@ -18,6 +18,7 @@
 // MMQ: ~19.3 ms and its SwiGLU and quantization), down 6.2 - 6.5 ms (MMQ ~9.1); at 32768 tokens 53 - 54 TFLOPS.
 
 #include "common.cuh"
+#include "moe-f16.cuh"
 
 #include <cstdlib>
 #include <mutex>
@@ -198,6 +199,7 @@ struct exp_args {
     float * out;              // down summed: [n_tok] rows
     float * outp[5];          // down, not summed: its rows at ids; piece i holds the rows from out_row0[i] on
     int out_row0[5];
+    bool rows16;              // down, not summed: its rows as FP16
     int64_t out_stride;       // floats between two rows
     const float * sum_w;      // summed: the routing weight of each (token, slot)
     const moe_f16_tile * tiles; int n_tiles;
@@ -357,9 +359,16 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k
                             for (int i = 0; i < 8; i++) unsafeAtomicAdd(d + 2*i, wgt*acc[mt][nt][i]);
                         } else {
                             const int pc = (idx >= a.out_row0[1]) + (idx >= a.out_row0[2]) + (idx >= a.out_row0[3]) + (idx >= a.out_row0[4]);
-                            float * d = a.outp[pc] + (int64_t) (idx - a.out_row0[pc])*a.out_stride + fb*128 + 32*wm + 16*mt + hi;
+                            const int64_t at = (int64_t) (idx - a.out_row0[pc])*a.out_stride + fb*128 + 32*wm + 16*mt + hi;
+                            if (a.rows16) {
+                                _Float16 * d = (_Float16 *) a.outp[pc] + at;
 #pragma unroll
-                            for (int i = 0; i < 8; i++) d[2*i] = acc[mt][nt][i];
+                                for (int i = 0; i < 8; i++) d[2*i] = (_Float16) fminf(fmaxf(acc[mt][nt][i], -65504.0f), 65504.0f);
+                            } else {
+                                float * d = a.outp[pc] + at;
+#pragma unroll
+                                for (int i = 0; i < 8; i++) d[2*i] = acc[mt][nt][i];
+                            }
                         }
                     }
                 }
@@ -431,7 +440,38 @@ static __global__ void k_moe_f16_combine(const moe_f16_pieces D, const float * _
         o[0] = s.x; o[1] = s.y; o[2] = s.z; o[3] = s.w;
     }
 }
+
+// the same from FP16 rows
+static __global__ void k_moe_f16_combine16(const moe_f16_pieces D, const float * __restrict__ w, float * __restrict__ out,
+        const int64_t out_stride, const int n_used, const int n) {
+    const int t = blockIdx.x;
+    float wk[16];
+    const uint64_t * rk[16];
+#pragma unroll
+    for (int k = 0; k < 16; k++) {
+        const int r  = t*n_used + min(k, n_used - 1);
+        const int pc = (r >= D.row0[1]) + (r >= D.row0[2]) + (r >= D.row0[3]) + (r >= D.row0[4]);
+        wk[k] = k < n_used ? w[t*n_used + k] : 0.0f;
+        rk[k] = (const uint64_t *) ((const _Float16 *) D.p[pc] + (int64_t) (r - D.row0[pc])*n);
+    }
+    for (int c = threadIdx.x; c < n/4; c += blockDim.x) {
+        float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int k = 0; k < n_used; k++) {
+            struct h4 { _Float16 x, y, z, w; };
+            const h4 v = __builtin_bit_cast(h4, rk[k][c]);
+            s.x += wk[k]*(float) v.x; s.y += wk[k]*(float) v.y; s.z += wk[k]*(float) v.z; s.w += wk[k]*(float) v.w;
+        }
+        float * o = out + t*out_stride + 4*c;
+        o[0] = s.x; o[1] = s.y; o[2] = s.z; o[3] = s.w;
+    }
+}
+
 #endif // defined(MOE_F16_HIP)
+
+bool ggml_cuda_moe_f16_rows16() {
+    static const bool on = !getenv("GGML_CUDA_MOE_DOWN_ROWS16") || atoi(getenv("GGML_CUDA_MOE_DOWN_ROWS16")) != 0;
+    return on;
+}
 
 // down's separate rows [n_tok n_used][n] in 5 pieces of memory (16-byte aligned, piece_rows[i] rows in pieces[i], in
 // order) into out[n_tok] rows of out_stride floats, weighted by w
@@ -448,7 +488,11 @@ void ggml_cuda_moe_f16_combine(float * const * pieces, const int64_t * piece_row
         row0 += piece_rows[i];
     }
     GGML_ASSERT(row0 >= n_tok*n_used);
-    k_moe_f16_combine<<<(unsigned) n_tok, 256, 0, stream>>>(D, w, out, out_stride, n_used, (int) n);
+    if (ggml_cuda_moe_f16_rows16()) {
+        k_moe_f16_combine16<<<(unsigned) n_tok, 256, 0, stream>>>(D, w, out, out_stride, n_used, (int) n);
+    } else {
+        k_moe_f16_combine<<<(unsigned) n_tok, 256, 0, stream>>>(D, w, out, out_stride, n_used, (int) n);
+    }
     CUDA_CHECK(cudaGetLastError());
 #else
     GGML_UNUSED_VARS(pieces, piece_rows, w, n_tok, n_used, n, out, out_stride, stream);
@@ -558,6 +602,7 @@ void ggml_cuda_moe_f16_group(char * buf, const int64_t n_tok, const int64_t rows
     }
     a.xw0 = xe + 2*n_expert; a.xw1 = nullptr; a.row_bytes = (int) row_d; a.X = h16; a.out16 = nullptr;
     a.out = down; a.out_stride = down_stride; a.sum_w = sum_w;
+    a.rows16 = down_pieces && ggml_cuda_moe_f16_rows16();
     int64_t row0 = 0;
     for (int i = 0; i < 5; i++) {
         a.outp[i]     = down_pieces ? down_pieces[i] : down;

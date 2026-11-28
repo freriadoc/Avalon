@@ -8288,6 +8288,7 @@ static size_t ggml_cuda_mul_mat_scratch_size(const ggml_tensor * dst, int device
 // one scratch, filled by the first: as long as no node in between writes over that activation. The sharing continues
 // into a graph that continues the previous one (params->continues: the scheduler's next split on this backend).
 size_t ggml_cuda_moe_down_rows_gate_scratch(const ggml_tensor * gate, const ggml_tensor * down, int cc);   // mmq.cu
+bool ggml_cuda_moe_block_outputs_elided(const ggml_tensor * down, int cc);                                 // mmq.cu
 
 static void ggml_cuda_add_mmq_scratch(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
         ggml_backend_graph_optimize_params * params) {
@@ -8785,6 +8786,25 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             for (ggml_tensor * t : { gate->src[GGML_SCHED_SCRATCH_SRC], up->src[GGML_SCHED_SCRATCH_SRC], gate, up }) {
                 if (t) {
                     params->add_alloc_dep(params->user_data, t, down);
+                }
+            }
+            // the three outputs the FP16 kernels never write: not allocated, when the block is their only reader
+            // (ggml_cuda_moe_block_outputs_elided)
+            {
+                bool only = !((gate->flags | up->flags | glu->flags) & GGML_TENSOR_FLAG_OUTPUT) &&
+                    ggml_cuda_moe_block_outputs_elided(down, ggml_cuda_info().devices[cuda_ctx->device].cc);
+                for (int k = 0; k < cgraph->n_nodes && only; k++) {
+                    const ggml_tensor * n = cgraph->nodes[k];
+                    if (n == up || n == glu || n == down) {
+                        continue;
+                    }
+                    only = n->view_src != gate && n->view_src != up && n->view_src != glu;
+                    for (int s = 0; s < GGML_MAX_SRC && only; s++) {
+                        only = n->src[s] != gate && n->src[s] != up && n->src[s] != glu;
+                    }
+                }
+                for (ggml_tensor * t : { gate, up, glu }) {
+                    t->flags = only ? t->flags | GGML_TENSOR_FLAG_ELIDED : t->flags & ~GGML_TENSOR_FLAG_ELIDED;
                 }
             }
             i += 3;
