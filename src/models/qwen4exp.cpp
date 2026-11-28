@@ -2360,6 +2360,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     ggml_tensor * gate = ggml_sigmoid(ctx0, ggml_mul(ctx0, ggml_sgn(ctx0, s), mag));
     cb(gate, "ple_gate", il);
 
+    // the gate is queued here, before the value is broadcast: the walk of the graph would otherwise place the broadcast
+    // (40 KiB a token) first, alive for nothing while the key and the query are (the peak of a prompt's compute buffer
+    // once its MoE block's is lower). LLAMA_PLE_GATE_FIRST=0: the walk's order
+    static const bool gate_first = !getenv("LLAMA_PLE_GATE_FIRST") || atoi(getenv("LLAMA_PLE_GATE_FIRST")) != 0;
+    if (gate_first) {
+        ggml_build_forward_expand(gf, gate);
+    }
+
     // [n_embd, 1, T] value broadcast across the hc streams, scaled by the gate
     ggml_tensor * v3 = ggml_reshape_3d(ctx0, value, n_embd, 1, n_tokens);
     v3 = ggml_repeat_4d(ctx0, v3, n_embd, hc, n_tokens, 1);
