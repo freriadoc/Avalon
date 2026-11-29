@@ -35,7 +35,7 @@ static __device__ __forceinline__ float qsa_dec_load(const char * row, const int
 
 struct qsa_dec_args {
     const float * idx_q; const char * idx_k; const int32_t * members; const int32_t * tail; const int32_t * cell_pos;
-    const int32_t * tok_pos; const int32_t * meta; const char * k; const char * v;
+    const int32_t * tok_pos; const int32_t * tok_rank; const int32_t * meta; const char * k; const char * v;
     float idx_scale;
     int idx_dim, n_idx_h, kpool, n_pool, n_top, n_tail, n_cells, n_t, n_kvh, D, n_sel;
     int idx_type, k_type, v_type;
@@ -68,8 +68,9 @@ static __global__ void k_qsa_dec_score(const qsa_dec_args a) {
     if (p >= max(n_real, a.n_top) || p >= a.n_pool) {
         return;
     }
+    const int32_t pool_base = a.meta[0] < 0 ? 0 : a.meta[0];
     float * dst = a.score + (size_t) t*a.n_pool;
-    if (p >= n_real || a.meta[0] + (p + 1)*a.kpool - 1 > a.tok_pos[t]) {
+    if (p >= n_real || pool_base + (p + 1)*a.kpool - 1 > a.tok_rank[t]) {
         if (lane == 0) {
             dst[p] = -INFINITY;
         }
@@ -147,8 +148,9 @@ static __global__ void k_qsa_dec_score_q8(const qsa_dec_args a) {
             kv[2*j + 1] = d * (float) (int8_t) (w >> 8);
         }
     }
+    const int32_t pool_base = a.meta[0] < 0 ? 0 : a.meta[0];
     for (int t = 0; t < a.n_t; ++t) {
-        const bool vis = live && a.meta[0] + (p + 1)*a.kpool - 1 <= a.tok_pos[t];
+        const bool vis = live && pool_base + (p + 1)*a.kpool - 1 <= a.tok_rank[t];
         float sc = 0.0f;
         if (vis && !all) {
             for (int h = 0; h < a.n_idx_h; ++h) {
@@ -179,7 +181,8 @@ static __device__ __forceinline__ int32_t qsa_dec_cell(const qsa_dec_args & a, c
     int32_t c;
     if (j < n_pooled) {
         const int p = a.top[(size_t) t*a.n_top + j / a.kpool];
-        if (p < 0 || p >= n_real || a.meta[0] + (p + 1)*a.kpool - 1 > a.tok_pos[t]) {
+        const int32_t pool_base = a.meta[0] < 0 ? 0 : a.meta[0];
+        if (p < 0 || p >= n_real || pool_base + (p + 1)*a.kpool - 1 > a.tok_rank[t]) {
             return -1;
         }
         c = a.members[(size_t) p*a.kpool + j % a.kpool];
@@ -300,7 +303,9 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 
     qsa_dec_args a = {};
     a.idx_q = (const float *) idx_q->data; a.idx_k = (const char *) idx_k->data; a.members = (const int32_t *) members->data;
-    a.tail = (const int32_t *) tail->data; a.cell_pos = (const int32_t *) cell_pos->data; a.tok_pos = (const int32_t *) tok_pos->data;
+    a.tail = (const int32_t *) tail->data; a.cell_pos = (const int32_t *) cell_pos->data;
+    a.tok_pos = (const int32_t *) tok_pos->data;
+    a.tok_rank = tok_pos->ne[1] >= 2 ? (const int32_t *) ((const char *) tok_pos->data + tok_pos->nb[1]) : a.tok_pos;
     a.meta = (const int32_t *) meta->data; a.k = (const char *) k->data; a.v = (const char *) v->data;
     a.idx_scale = ggml_get_op_params_f32(dst, 1);
     a.idx_dim = (int) idx_q->ne[0]; a.n_idx_h = (int) idx_q->ne[1]; a.kpool = (int) members->ne[0]; a.n_pool = (int) members->ne[1];

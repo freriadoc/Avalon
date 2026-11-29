@@ -421,6 +421,9 @@ struct llama_memory_hybrid_idx::kpool_layout {
         // Where the pool scan stopped, so an append resumes instead of starting over.
         size_t j_next = 0;
 
+        // Length of the longest prefix [0, n_identity) where cells[j].second == j (order-mode device layout).
+        size_t n_identity = 0;
+
         // Whether any cell also carries another sequence, which rules out caching this sequence's pooled keys.
         bool shared = false;
     };
@@ -533,10 +536,16 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         if (!kept || sq.cells.size() != sp.size()) {
             sq.cells.assign(sp.begin(), sp.end());
             sq.pools.clear();
-            sq.j_next  = 0;
-            sq.shared  = false;
-            sq.pos_min = sp.empty() ? 0 : sp.begin()->first;
-            n_kept     = 0;
+            sq.j_next     = 0;
+            sq.n_identity = 0;
+            sq.shared     = false;
+            sq.pos_min    = sp.empty() ? 0 : sp.begin()->first;
+            n_kept        = 0;
+        } else {
+            sq.n_identity = std::min(sq.n_identity, n_kept);
+        }
+        while (sq.n_identity < sq.cells.size() && sq.cells[sq.n_identity].second == sq.n_identity) {
+            ++sq.n_identity;
         }
 
         // sharing starts with a seq_cp; it ends with an edit, or a seq_rm/state_drop/state_read that frees the
@@ -889,7 +898,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         ggml_tensor * gather_mask, bool gather, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos,
         ggml_tensor * pool_end_t, ggml_tensor * cell_pos_t, ggml_tensor * tok_pos_t, ggml_tensor * tok_rank_t,
-        ggml_tensor * layout_meta, bool store_only) const {
+        ggml_tensor * layout_meta, bool store_only, ggml_tensor * tok_pos_rank_t) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     // the pool tables built on the device (kpool_layout_on_device): only their metadata is filled here
     const bool on_device = layout_meta != nullptr;
@@ -1124,7 +1133,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         GGML_ASSERT(ggml_backend_buffer_is_host(layout_meta->buffer) && ggml_nelements(layout_meta) == 4);
         const llama_seq_id s0 = ubatch->seq_id[0][0];
         int32_t * meta = (int32_t *) layout_meta->data;
-        meta[0] = (int32_t) lay.seqs[s0].pos_min;
+        meta[0] = by_order ? -1 : (int32_t) lay.seqs[s0].pos_min;
         meta[1] = (int32_t) n_pool_real;
         meta[2] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
         meta[3] = sentinel;
@@ -1188,6 +1197,14 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         for (uint32_t i = 0; i < n_tokens; ++i) {
             tp[i] = (int32_t) ubatch->pos[i];
             tr[i] = by_order ? (int32_t) rank[i] : (int32_t) ubatch->pos[i];
+        }
+        if (tok_pos_rank_t != nullptr) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(tok_pos_rank_t->buffer));
+            GGML_ASSERT(tok_pos_rank_t->ne[0] == (int64_t) n_tokens && tok_pos_rank_t->ne[1] == 2 && ggml_is_contiguous(tok_pos_rank_t));
+            int32_t * tpr_pos  = (int32_t *) tok_pos_rank_t->data;
+            int32_t * tpr_rank = (int32_t *) ((char *) tok_pos_rank_t->data + tok_pos_rank_t->nb[1]);
+            memcpy(tpr_pos,  tp, (size_t) n_tokens * sizeof(int32_t));
+            memcpy(tpr_rank, tr, (size_t) n_tokens * sizeof(int32_t));
         }
         const auto & cells = mem->get_mem_idx()->get_cells(s0);
         int32_t * cp = (int32_t *) cell_pos_t->data;
@@ -1255,9 +1272,29 @@ bool llama_memory_hybrid_idx_context::kpool_fixed(const llama_ubatch & ubatch) c
     // reads max(live, k) columns, the dead ones score -inf and are masked), which is the same attention
     static const bool fixed_short = !getenv("LLAMA_QSA_FIXED_SHORT") || atoi(getenv("LLAMA_QSA_FIXED_SHORT")) != 0;
     const uint32_t kpool = mem->get_kpool();
-    return enabled && ubatch.n_tokens <= LLAMA_GRAPH_SMALL_MAX_TOKENS && get_cell_pos_dev() != nullptr &&
-           kpool > 0 && (fixed_short || kpool_cur().n_pool_real > mem->get_indexer_top_k() / kpool) &&
-           kpool_layout_on_device(ubatch);
+    if (!enabled || ubatch.n_tokens > LLAMA_GRAPH_SMALL_MAX_TOKENS || get_cell_pos_dev() == nullptr ||
+        kpool == 0 || !kpool_layout_on_device(ubatch)) {
+        return false;
+    }
+    if (kpool_cur().n_pool_real > mem->get_indexer_top_k() / kpool) {
+        return true;
+    }
+    if (!fixed_short) {
+        return false;
+    }
+    // under the top-k threshold the non-fixed graph uses plain causal attention (cell_pos <= tok_pos):
+    // when several cells of this ubatch share a position (M-RoPE images), a query must also see the later
+    // cells at that position, which pool_end <= tok_rank + backward tail would exclude
+    if (mem->get_kpool_by_order() && ubatch.n_tokens > 1) {
+        const auto & sq = mem->kpool_layout_get().seqs[ubatch.seq_id[0][0]];
+        const size_t tail_start = sq.cells.size() - ubatch.n_tokens;
+        for (size_t r = tail_start; r + 1 < sq.cells.size(); ++r) {
+            if (sq.cells[r].first >= sq.cells[r + 1].first) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_fixed() const {
@@ -1282,10 +1319,37 @@ bool llama_memory_hybrid_idx_context::kpool_layout_on_device(const llama_ubatch 
     if (sq.shared || sq.pos_min != sp.begin()->first || lay.n_pool_real != n) {
         return false;
     }
-    // in order mode (the MTP draft's) a pool is kpool consecutive cells in sequence order and pool_end a rank: with
-    // contiguous positions from 0 the rank is the position, so the same blocks and ends (checked below)
-    if (mem->get_kpool_by_order() && sq.pos_min != 0) {
-        return false;
+    // in order mode (qwen4exp target and MTP draft) a pool is kpool consecutive cells in sequence order and
+    // pool_end a rank: the device builds the identity layout whenever cells[r].second == r for every cell of the
+    // sequence (covers M-RoPE repeated positions and draft position gaps without filling them, and falls back to
+    // the host on fragmentation), provided the ubatch occupies the trailing cells so its new pools form a suffix
+    if (mem->get_kpool_by_order()) {
+        if (sq.cells.size() != sp.size() || sq.n_identity != sq.cells.size()) {
+            return false;
+        }
+        if (n != sq.cells.size() / kpool || (n > 0 && sq.pools.back() != (n - 1)*kpool)) {
+            return false;
+        }
+        if (ubatch.n_tokens > sq.cells.size() || i_cur >= sinfos_kpool.size()) {
+            return false;
+        }
+        const auto & sinfo = sinfos_kpool[i_cur];
+        const size_t n_tps = sinfo.size();
+        if (n_tps == 0 || sinfo.idxs.size()*n_tps != ubatch.n_tokens) {
+            return false;
+        }
+        const size_t tail_start = sq.cells.size() - ubatch.n_tokens;
+        for (const auto & row : sinfo.idxs) {
+            if (row.size() != n_tps) {
+                return false;
+            }
+            for (const uint32_t c : row) {
+                if (c < tail_start || c >= sq.cells.size()) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
     // aligned blocks one after the other from the first cell (each pool's members consecutive positions): then
     // positions [pos_min, pos_min + n*kpool) have one cell each, and every one of them is in a pool

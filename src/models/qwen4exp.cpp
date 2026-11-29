@@ -983,7 +983,8 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, false, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos, pool_end, cell_pos, tok_pos, tok_rank, layout_meta, store_only);
+                              ubatch, new_pool_pos, pool_end, cell_pos, tok_pos, tok_rank, layout_meta, store_only,
+                              tok_pos_rank);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -1004,11 +1005,12 @@ public:
             return res;
         }
 
-        res &= fixed == mctx->kpool_fixed(params.ubatch);
+        res &= fixed == (params.cparams.flash_attn && mctx->kpool_fixed(params.ubatch));
         if (fixed) {
             // every size is the cache's, the live counts are read on the device (layout_meta)
             res &= k_idxs->ne[0]    == params.ubatch.n_tokens;
             res &= tok_pos->ne[0]   == params.ubatch.n_tokens;
+            res &= tok_pos_rank != nullptr && tok_pos_rank->ne[0] == params.ubatch.n_tokens;
             res &= tail_idxs->ne[1] == params.ubatch.n_tokens;
             res &= n_new            == mctx->get_n_kpool_new();
             res &= cache_safe       == mctx->get_kpool_cache_safe();
@@ -1047,6 +1049,7 @@ public:
     ggml_tensor * cell_pos = nullptr; // I32 [n_kv]     position of each cell of the sequence, -1 otherwise
     ggml_tensor * tok_pos  = nullptr; // I32 [n_tokens] position of each token
     ggml_tensor * tok_rank = nullptr; // I32 [n_tokens] what pool_end is compared with (rank or position)
+    ggml_tensor * tok_pos_rank = nullptr; // I32 [n_tokens, 2] row 0 = tok_pos, row 1 = tok_rank (ggml_qsa_decode)
     // pool_cells, pool_idxs and pool_end built on the device from cell_pos (kpool_layout_on_device): then not inputs
     ggml_tensor * layout_meta = nullptr; // I32 [4]
 
@@ -1068,7 +1071,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     GGML_ASSERT(mctx_idx != nullptr);
 
     const uint32_t kpool  = hparams.indexer_kpool;
-    const bool     fixed  = !store_only && mctx_hyb->kpool_fixed(ubatch);
+    const bool     fixed  = !store_only && cparams.flash_attn && mctx_hyb->kpool_fixed(ubatch);
     const uint32_t n_pool = fixed ? mctx_hyb->get_n_kpool_fixed() : mctx_hyb->get_n_kpool();
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
@@ -1106,6 +1109,10 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         inp->tok_rank = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
         ggml_set_input(inp->tok_pos);
         ggml_set_input(inp->tok_rank);
+        if (fixed) {
+            inp->tok_pos_rank = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tokens, 2);
+            ggml_set_input(inp->tok_pos_rank);
+        }
     } else {
         inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
         ggml_set_input(inp->pool_mask);
@@ -1133,7 +1140,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     }
 
     // set_input fills them all, so keep them allocated even when no op reads them
-    for (ggml_tensor * t : { inp->pool_cells, inp->pool_idxs, inp->pool_mask, inp->tail_idxs, inp->pool_end, inp->cell_pos, inp->tok_pos, inp->tok_rank, inp->layout_meta }) {
+    for (ggml_tensor * t : { inp->pool_cells, inp->pool_idxs, inp->pool_mask, inp->tail_idxs, inp->pool_end, inp->cell_pos, inp->tok_pos, inp->tok_rank, inp->tok_pos_rank, inp->layout_meta }) {
         if (t) {
             ggml_build_forward_expand(gf, t);
         }
@@ -1357,7 +1364,7 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
         res_d.members   = inp_kpool->pool_idxs;
         res_d.tail      = inp_kpool->tail_idxs;
         res_d.cell_pos  = inp_kpool->cell_pos;
-        res_d.tok_pos   = inp_kpool->tok_pos;
+        res_d.tok_pos   = inp_kpool->tok_pos_rank;
         res_d.meta      = inp_kpool->layout_meta;
         res_d.n_top     = (int32_t) n_top_pool;
         return res_d;

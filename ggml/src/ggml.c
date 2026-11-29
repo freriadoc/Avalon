@@ -6581,7 +6581,8 @@ struct ggml_tensor * ggml_qsa_decode(
     GGML_ASSERT(members->type == GGML_TYPE_I32 && ggml_is_contiguous(members) && members->ne[2] == 1);
     GGML_ASSERT(tail->type == GGML_TYPE_I32 && tail->ne[1] == n_t);
     GGML_ASSERT(cell_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(cell_pos) && ggml_nelements(cell_pos) >= k->ne[2]);
-    GGML_ASSERT(tok_pos->type == GGML_TYPE_I32 && ggml_nelements(tok_pos) == n_t && ggml_is_contiguous(tok_pos));
+    GGML_ASSERT(tok_pos->type == GGML_TYPE_I32 && tok_pos->ne[0] == n_t && (tok_pos->ne[1] == 1 || tok_pos->ne[1] == 2) &&
+                tok_pos->ne[2] == 1 && tok_pos->ne[3] == 1 && ggml_is_contiguous(tok_pos));
     GGML_ASSERT(meta->type == GGML_TYPE_I32 && ggml_nelements(meta) >= 2);
     GGML_ASSERT(k->ne[0] == q->ne[0] && v->ne[0] == q->ne[0] && k->ne[1] == v->ne[1] && k->ne[2] == v->ne[2]);
     GGML_ASSERT(q->ne[1] % k->ne[1] == 0);
