@@ -233,7 +233,8 @@ public:
                          ggml_tensor * gather_mask, bool gather, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
                          ggml_tensor * pool_end = nullptr, ggml_tensor * cell_pos = nullptr, ggml_tensor * tok_pos = nullptr,
-                         ggml_tensor * tok_rank = nullptr, ggml_tensor * layout_meta = nullptr, bool store_only = false) const;
+                         ggml_tensor * tok_rank = nullptr, ggml_tensor * layout_meta = nullptr, bool store_only = false,
+                         ggml_tensor * tok_pos_rank = nullptr) const;
 
     // masks from positions are possible: one KV stream, one sequence in the ubatch. pool_end and tok_rank
     // then carry the order in which pools become visible (the rank of the pool's last member and of the
@@ -241,9 +242,11 @@ public:
     bool kpool_pos_mode(const llama_ubatch & ubatch) const;
 
     // the pool tables (pool_cells, pool_idxs, pool_end) can be built on the device from cell_pos (ggml_qsa_pool_layout):
-    // positions mode (in order mode, positions from 0), a single sequence in the cache with contiguous positions, its pools the aligned
-    // blocks from its first position, and the ubatch ending it (the pools it renews are the last ones). set_input_kpool
-    // then fills layout_meta (I32 [4]: first position, complete pools, padded rep, padded member) instead of them.
+    // positions mode, a single sequence in the cache, and the ubatch ending it (the pools it renews are the last ones):
+    // in order mode, cells sit at their rank (cells[r].second == r, covering M-RoPE repeated positions and position gaps,
+    // falling back to the host on fragmentation) with layout_meta[0] = -1; otherwise contiguous positions with aligned
+    // blocks from pos_min. set_input_kpool then fills layout_meta (I32 [4]: first position or -1, complete pools, padded
+    // rep, padded member) instead of the tables.
     // LLAMA_QSA_DEVICE_LAYOUT=0: always on the host
     bool kpool_layout_on_device(const llama_ubatch & ubatch) const;
 

@@ -49,15 +49,24 @@ static __global__ void k_qsa_pool_layout(const int32_t * __restrict__ cell_pos, 
         int32_t * __restrict__ out, const int64_t n_kv, const int64_t n_pool, const int32_t kpool) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int32_t pos_min = meta[0], n_real = meta[1];
+    const bool by_order = pos_min < 0;
     if constexpr (mode == GGML_QSA_SELECT_POOL_END) {
         if (i < n_pool) {
-            out[i] = i < n_real ? pos_min + (int32_t) i*kpool + kpool - 1 : -1;
+            const int32_t base = by_order ? 0 : pos_min;
+            out[i] = i < n_real ? base + (int32_t) i*kpool + kpool - 1 : -1;
         }
         return;
     }
     constexpr bool members = mode == GGML_QSA_SELECT_POOL_MEMBERS;
     const int64_t n_out  = members ? n_pool*kpool : n_pool;
     const int64_t n_live = members ? (int64_t) n_real*kpool : n_real;
+    if (by_order) {
+        if (i < n_out) {
+            out[i] = i < n_live ? (members ? (int32_t) i : (int32_t) (i*kpool + kpool - 1))
+                                : (members ? meta[3] : meta[2]);
+        }
+        return;
+    }
     if (i >= n_live && i < n_out) {
         out[i] = members ? meta[3] : meta[2];
     }

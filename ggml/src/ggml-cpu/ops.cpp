@@ -12838,18 +12838,26 @@ static void ggml_compute_forward_qsa_pool_layout(ggml_tensor * dst) {
     const int64_t n_kv   = dst->src[2]->ne[0];
     const int64_t n_pool = mode == GGML_QSA_SELECT_POOL_MEMBERS ? dst->ne[1] : dst->ne[0];
     const int32_t pos_min = meta[0], n_real = meta[1], pad_rep = meta[2], pad_member = meta[3];
+    const bool by_order = pos_min < 0;
     int32_t * out = (int32_t *) dst->data;
     if (mode == GGML_QSA_SELECT_POOL_END) {
+        const int32_t base = by_order ? 0 : pos_min;
         for (int64_t i = 0; i < n_pool; i++) {
-            out[i] = i < n_real ? pos_min + (int32_t) i*kpool + kpool - 1 : -1;
+            out[i] = i < n_real ? base + (int32_t) i*kpool + kpool - 1 : -1;
         }
         return;
     }
     const bool members = mode == GGML_QSA_SELECT_POOL_MEMBERS;
     const int64_t n_out  = members ? n_pool*kpool : n_pool;
-    const int64_t n_live = members ? (int64_t) n_real*kpool : n_real;
+    const int64_t n_live = std::min<int64_t>(n_out, std::max<int64_t>(0, members ? (int64_t) n_real*kpool : n_real));
     for (int64_t i = n_live; i < n_out; i++) {
         out[i] = members ? pad_member : pad_rep;
+    }
+    if (by_order) {
+        for (int64_t i = 0; i < n_live; i++) {
+            out[i] = members ? (int32_t) i : (int32_t) (i*kpool + kpool - 1);
+        }
+        return;
     }
     for (int64_t c = 0; c < n_kv; c++) {
         const int64_t d = (int64_t) cell_pos[c] - pos_min;
@@ -12973,9 +12981,13 @@ void ggml_compute_forward_qsa_decode(const ggml_compute_params * params, ggml_te
     const int64_t gqa = n_head / n_head_kv;
     const int32_t * mem = (const int32_t *) members->data;
     const int32_t * cp  = (const int32_t *) cell_pos->data;
+    const int32_t * tp_data = (const int32_t *) tok_pos->data;
+    const int32_t * tr_data = tok_pos->ne[1] >= 2
+        ? (const int32_t *) ((const char *) tok_pos->data + tok_pos->nb[1])
+        : tp_data;
     const int32_t * mt  = (const int32_t *) meta->data;
-    const int32_t pos_min = mt[0];
-    const int64_t n_real  = std::min<int64_t>(n_pool, std::max(mt[1], 0));
+    const int32_t pool_base = mt[0] < 0 ? 0 : mt[0];
+    const int64_t n_real    = std::min<int64_t>(n_pool, std::max(mt[1], 0));
 
     ggml_to_float_t const idx_to_f = ggml_get_type_traits(idx_k->type)->to_float;
     ggml_to_float_t const k_to_f   = ggml_get_type_traits(k->type)->to_float;
@@ -12985,10 +12997,11 @@ void ggml_compute_forward_qsa_decode(const ggml_compute_params * params, ggml_te
     std::vector<float> s, acc;
 
     for (int64_t t = 0; t < n_t; ++t) {
-        const int32_t tp = ((const int32_t *) tok_pos->data)[t];
+        const int32_t tp = tp_data[t];
+        const int32_t tr = tr_data[t];
         pools.clear();
         for (int64_t p = 0; p < n_real; ++p) {
-            if (pos_min + (p + 1)*kpool - 1 > tp) {
+            if (pool_base + (p + 1)*kpool - 1 > tr) {
                 continue;
             }
             const int32_t rep = mem[p*kpool + kpool - 1];

@@ -2813,10 +2813,11 @@ extern "C" {
 
     // The QSA attention of a few queries (generation) in one op, every size the cache's and the live counts read from meta
     // (ggml_qsa_pool_layout's, on the device): a graph captured once serves every context length. For each query t:
-    //   the indexer's score of every live pool p < meta[1] visible to it (its last position meta[0] + (p+1)*kpool - 1 <=
-    //   tok_pos[t]): sum over the indexer's heads h of idx_scale * relu(idx_q[:, h, t] . idx_k[:, members[kpool-1, p]]);
-    //   its n_top best pools (all of them when there are no more), their members and the tail's cells (tail[:, t], -1 for
-    //   none), the cells visible to it (0 <= cell_pos[c] <= tok_pos[t]); then softmax(q . k * scale) . v over those cells,
+    //   the indexer's score of every live pool p < meta[1] visible to it (its last position/rank
+    //   (meta[0] < 0 ? 0 : meta[0]) + (p+1)*kpool - 1 <= tok_rank[t]): sum over the indexer's heads h of
+    //   idx_scale * relu(idx_q[:, h, t] . idx_k[:, members[kpool-1, p]]); its n_top best pools (all of them when there are
+    //   no more), their members and the tail's cells (tail[:, t], -1 for none), the cells visible to it
+    //   (0 <= cell_pos[c] <= tok_pos[t]); then softmax(q . k * scale) . v over those cells,
     //   head h of q against head h / (n_head / n_head_kv) of k and v.
     //   q            F32 [head_dim, n_head, n_t]
     //   idx_q        F32 [idx_dim, n_idx_head, n_t]
@@ -2824,8 +2825,8 @@ extern "C" {
     //   members      I32 [kpool, n_pool]  (GGML_QSA_SELECT_POOL_MEMBERS)
     //   tail         I32 [n_tail, n_t]
     //   cell_pos     I32 [n_cells]
-    //   tok_pos      I32 [n_t]
-    //   meta         I32 [4]  first position, complete pools (as ggml_qsa_pool_layout's)
+    //   tok_pos      I32 [n_t] (tok_rank == tok_pos) or I32 [n_t, 2] (row 0 = tok_pos, row 1 = tok_rank)
+    //   meta         I32 [4]  first position (or < 0 for order mode), complete pools (as ggml_qsa_pool_layout's)
     //   k, v         [head_dim, n_head_kv, n_cells] (F16, Q8_0, Q4_0)
     // result: F32 [head_dim, n_head, 1, n_t] (flash attention's layout)
     GGML_API struct ggml_tensor * ggml_qsa_decode(
@@ -2863,13 +2864,16 @@ extern "C" {
     // the QSA indexer and selection read, built on the device instead of on the host every graph)
     //
     // cell_pos: I32 [n_kv]  position of each cell, -1 for a cell of no position (empty, or of another sequence)
-    // meta:     I32 [4]     pos_min (the sequence's first position), n_real (complete blocks: positions
-    //                       [pos_min, pos_min + n_real*kpool) have one cell each), pad_rep, pad_member
+    // meta:     I32 [4]     pos_min (the sequence's first position, or < 0 for order mode where cell i sits at rank i
+    //                       independent of cell_pos, e.g. M-RoPE repeated positions or position gaps), n_real (complete
+    //                       blocks: positions [pos_min, pos_min + n_real*kpool) or ranks [0, n_real*kpool) have one cell
+    //                       each), pad_rep, pad_member
     //
-    // block i < n_real holds positions pos_min + i*kpool + k, k < kpool; blocks n_real .. n_pool - 1 are padding
+    // block i < n_real holds positions pos_min + i*kpool + k (or cells i*kpool + k when meta[0] < 0), k < kpool;
+    // blocks n_real .. n_pool - 1 are padding
     // mode POOL_MEMBERS: result I32 [kpool, n_pool], the cell of each member, pad_member for a padded block
     // mode POOL_REP:     result I32 [n_pool], the last member's cell, pad_rep for a padded block
-    // mode POOL_END:     result I32 [n_pool], the last member's position, -1 for a padded block
+    // mode POOL_END:     result I32 [n_pool], the last member's position (or rank when meta[0] < 0), -1 for a padded block
     GGML_API struct ggml_tensor * ggml_qsa_pool_layout(
             struct ggml_context    * ctx,
             struct ggml_tensor     * cell_pos,

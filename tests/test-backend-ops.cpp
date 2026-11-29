@@ -6186,13 +6186,16 @@ struct test_qsa_select_tiles : public test_case {
 struct test_qsa_decode : public test_case {
     const int64_t   n_cells, n_real, n_top, n_t;
     const ggml_type type_idx, type_K, type_V;
+    const int       pos_pattern; // 0: contiguous 1D tok_pos; 1: M-RoPE repeats (pos < rank); 2: draft gaps (pos > rank)
 
-    std::string vars() override { return VARS_TO_STR7(n_cells, n_real, n_top, n_t, type_idx, type_K, type_V); }
+    std::string vars() override { return VARS_TO_STR8(n_cells, n_real, n_top, n_t, type_idx, type_K, type_V, pos_pattern); }
     double max_nmse_err() override { return 5e-4; }
 
     test_qsa_decode(int64_t n_cells = 2048, int64_t n_real = 40, int64_t n_top = 64, int64_t n_t = 2,
-            ggml_type type_idx = GGML_TYPE_F32, ggml_type type_K = GGML_TYPE_Q8_0, ggml_type type_V = GGML_TYPE_Q4_0)
-        : n_cells(n_cells), n_real(n_real), n_top(n_top), n_t(n_t), type_idx(type_idx), type_K(type_K), type_V(type_V) {}
+            ggml_type type_idx = GGML_TYPE_F32, ggml_type type_K = GGML_TYPE_Q8_0, ggml_type type_V = GGML_TYPE_Q4_0,
+            int pos_pattern = 0)
+        : n_cells(n_cells), n_real(n_real), n_top(n_top), n_t(n_t),
+          type_idx(type_idx), type_K(type_K), type_V(type_V), pos_pattern(pos_pattern) {}
 
     static constexpr int64_t kpool = 4, D = 256, n_head = 24, n_kvh = 2, idx_dim = 128, n_idx_h = 4, n_tail = 256;
 
@@ -6204,7 +6207,9 @@ struct test_qsa_decode : public test_case {
         ggml_tensor * members = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool);
         ggml_tensor * tail    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tail, n_t);
         ggml_tensor * cpos    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_cells);
-        ggml_tensor * tpos    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_t);
+        ggml_tensor * tpos    = pos_pattern == 0
+            ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_t)
+            : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_t, 2);
         ggml_tensor * meta    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
         ggml_tensor * k       = ggml_new_tensor_3d(ctx, type_K, D, n_kvh, n_cells);
         ggml_tensor * v       = ggml_new_tensor_3d(ctx, type_V, D, n_kvh, n_cells);
@@ -6215,9 +6220,17 @@ struct test_qsa_decode : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        const int64_t n_tail_cells = 2;   // the incomplete pool
-        const int64_t n_used = n_real*kpool + n_tail_cells + n_t;
+        // pos_pattern == 2 with n_real > 0 places the last n_t queries across the last pool boundary so
+        // earlier queries have tok_rank < n_real*kpool - 1 < tok_pos (tests tok_rank vs tok_pos separation)
+        const bool gap_boundary = pos_pattern == 2 && n_real > 0;
+        const int64_t n_tail_cells = gap_boundary ? 0 : 2;
+        const int64_t n_used = gap_boundary ? n_real*kpool : n_real*kpool + n_tail_cells + n_t;
         GGML_ASSERT(n_used <= n_cells);
+        const auto cell_pos_of = [&](int64_t i) -> int32_t {
+            if (pos_pattern == 1) { return (int32_t) (i / 3); }
+            if (pos_pattern == 2) { return (int32_t) (i + (i >= 4 ? 1000 : 0)); }
+            return (int32_t) i;
+        };
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             std::vector<int32_t> iv;
             if (strcmp(t->name, "members") == 0) {
@@ -6228,22 +6241,43 @@ struct test_qsa_decode : public test_case {
             } else if (strcmp(t->name, "tail") == 0) {
                 iv.assign(ggml_nelements(t), -1);
                 for (int64_t q = 0; q < n_t; q++) {
-                    for (int64_t i = 0; i < n_tail_cells + n_t; i++) {
-                        iv[q*n_tail + i] = (int32_t) (n_real*kpool + i);
+                    if (gap_boundary) {
+                        const int64_t r = n_used - n_t + q;
+                        const int64_t n_qt = (r + 1) % kpool;
+                        for (int64_t i = 0; i < n_qt; i++) {
+                            iv[q*n_tail + i] = (int32_t) (r - i);
+                        }
+                        // also include a future cell to exercise cell_pos <= tok_pos filtering
+                        if (r + 1 < n_used) {
+                            iv[q*n_tail + n_qt] = (int32_t) (n_used - 1);
+                        }
+                    } else {
+                        for (int64_t i = 0; i < n_tail_cells + n_t; i++) {
+                            iv[q*n_tail + i] = (int32_t) (n_real*kpool + i);
+                        }
                     }
                 }
             } else if (strcmp(t->name, "cell_pos") == 0) {
                 iv.resize(n_cells);
                 for (int64_t i = 0; i < n_cells; i++) {
-                    iv[i] = i < n_used ? (int32_t) i : -1;
+                    iv[i] = i < n_used ? cell_pos_of(i) : -1;
                 }
             } else if (strcmp(t->name, "tok_pos") == 0) {
-                iv.resize(n_t);
-                for (int64_t q = 0; q < n_t; q++) {
-                    iv[q] = (int32_t) (n_used - n_t + q);
+                if (pos_pattern == 0) {
+                    iv.resize(n_t);
+                    for (int64_t q = 0; q < n_t; q++) {
+                        iv[q] = (int32_t) (n_used - n_t + q);
+                    }
+                } else {
+                    iv.resize(2*n_t);
+                    for (int64_t q = 0; q < n_t; q++) {
+                        const int64_t r = n_used - n_t + q;
+                        iv[q]       = cell_pos_of(r);
+                        iv[n_t + q] = (int32_t) r;
+                    }
                 }
             } else if (strcmp(t->name, "meta") == 0) {
-                iv = { 0, (int32_t) n_real, 0, 0 };
+                iv = { pos_pattern == 0 ? 0 : -1, (int32_t) n_real, 0, 0 };
             } else if (strcmp(t->name, "idx_q") == 0 || strcmp(t->name, "idx_k") == 0) {
                 init_tensor_uniform(t, 0.0f, 1.0f);   // positive scores: no ties at 0 after the relu
                 continue;
@@ -6256,20 +6290,300 @@ struct test_qsa_decode : public test_case {
     }
 };
 
+// Direct operator-level visibility equivalence between ggml_qsa_decode (fixed device path)
+// and the fallback chain (ggml_lightning_indexer + ggml_top_k + ggml_qsa_select + ggml_flash_attn_ext)
+// with a binding top-k, distinct pool scores, zero attention Q/K and one-hot V indicators.
+// variant 0: M-RoPE repeated positions (pos < rank: 4 pools, scores 1/4/2/9, pos 8 on ranks 8..15)
+// variant 1: draft position gaps (pos > rank: same scores, pos = r + 1000 from rank 8 + future tail cell)
+// variant 2: mixed M-RoPE repeats across a pool boundary + gap + incomplete trailing pool (n_real = 5, 22 live cells)
+struct test_qsa_decode_equiv : public test_case {
+    const int variant;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "QSA_DECODE_EQUIV"; }
+    std::string vars() override { return VARS_TO_STR1(variant); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    explicit test_qsa_decode_equiv(int variant = 0) : variant(variant) {}
+
+    static constexpr int64_t kpool = 4, D = 256, n_head = 2, n_kvh = 1, idx_dim = 128, n_idx_h = 4;
+    static constexpr int64_t n_cells = 32, n_pool = 8, n_top = 2, n_t = 4, n_tail = 248, n_sel = n_top*kpool + n_tail;
+
+    int64_t n_real_val() const { return variant == 2 ? 5 : 4; }
+    int64_t n_used_val() const { return variant == 2 ? 22 : 16; }
+
+    int32_t cell_pos_of(int64_t r) const {
+        if (variant == 0) {
+            return r < 8 ? (int32_t) r : 8;
+        }
+        if (variant == 1) {
+            return r < 8 ? (int32_t) r : (int32_t) (r + 1000);
+        }
+        if (r < 4)  { return (int32_t) r; }
+        if (r < 10) { return 4; }
+        return (int32_t) (r + 1000);
+    }
+
+    float pool_score_of(int64_t p) const {
+        static constexpr float s01[4] = { 1.0f, 4.0f, 2.0f, 9.0f };
+        static constexpr float s2[5]  = { 1.0f, 5.0f, 3.0f, 7.0f, 11.0f };
+        return variant == 2 ? s2[p] : s01[p];
+    }
+
+    std::vector<int32_t> tail_cells_for(int64_t q) const {
+        const int64_t n_used = n_used_val();
+        const int64_t r = n_used - n_t + q;
+        const int64_t n_qt = (r + 1) % kpool;
+        std::vector<int32_t> out;
+        for (int64_t i = 0; i < n_qt; ++i) {
+            out.push_back((int32_t) (r - i));
+        }
+        // in gap variants, also add the final future cell to exercise cell_pos <= tok_pos filtering in the tail
+        if (variant != 0 && r + 1 < n_used) {
+            out.push_back((int32_t) (n_used - 1));
+        }
+        return out;
+    }
+
+    std::vector<bool> expected_vis_for(int64_t q) const {
+        const int64_t n_real = n_real_val();
+        const int64_t n_used = n_used_val();
+        const int64_t r = n_used - n_t + q;
+        const int32_t tp = cell_pos_of(r);
+        std::vector<int64_t> pools;
+        for (int64_t p = 0; p < n_real; ++p) {
+            if ((p + 1)*kpool - 1 <= r) {
+                pools.push_back(p);
+            }
+        }
+        if ((int64_t) pools.size() > n_top) {
+            std::partial_sort(pools.begin(), pools.begin() + n_top, pools.end(), [&](int64_t a, int64_t b) {
+                return pool_score_of(a) > pool_score_of(b);
+            });
+            pools.resize(n_top);
+        }
+        std::vector<bool> vis(D, false);
+        const auto add = [&](int32_t c) {
+            if (c >= 0 && c < n_used && cell_pos_of(c) <= tp) {
+                vis[c] = true;
+            }
+        };
+        for (int64_t p : pools) {
+            for (int64_t k = 0; k < kpool; ++k) {
+                add((int32_t) (p*kpool + k));
+            }
+        }
+        for (int32_t c : tail_cells_for(q)) {
+            add(c);
+        }
+        return vis;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q              = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n_head, n_t);
+        ggml_tensor * idx_q          = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, idx_dim, n_idx_h, n_t);
+        ggml_tensor * idx_k          = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, idx_dim, n_cells);
+        ggml_tensor * tail           = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tail, n_t);
+        ggml_tensor * cell_pos       = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_cells);
+        ggml_tensor * tok_pos        = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_t);
+        ggml_tensor * tok_rank       = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_t);
+        ggml_tensor * tok_pos_rank   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_t, 2);
+        ggml_tensor * meta           = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
+        ggml_tensor * k              = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, n_kvh, n_cells);
+        ggml_tensor * v              = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, n_kvh, n_cells);
+        ggml_tensor * pool_idxs_host = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool);
+        ggml_tensor * pool_rep_host  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        ggml_tensor * pool_end_host  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        ggml_tensor * weights        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_idx_h, n_t);
+        ggml_set_name(q, "q"); ggml_set_name(idx_q, "idx_q"); ggml_set_name(idx_k, "idx_k");
+        ggml_set_name(tail, "tail"); ggml_set_name(cell_pos, "cell_pos");
+        ggml_set_name(tok_pos, "tok_pos"); ggml_set_name(tok_rank, "tok_rank"); ggml_set_name(tok_pos_rank, "tok_pos_rank");
+        ggml_set_name(meta, "meta"); ggml_set_name(k, "k"); ggml_set_name(v, "v");
+        ggml_set_name(pool_idxs_host, "pool_idxs_host"); ggml_set_name(pool_rep_host, "pool_rep_host");
+        ggml_set_name(pool_end_host, "pool_end_host"); ggml_set_name(weights, "weights");
+
+        const float scale     = 1.0f / sqrtf((float) D);
+        const float idx_scale = 1.0f / sqrtf((float) idx_dim);
+
+        // 1) Fixed device chain: ggml_qsa_pool_layout + ggml_qsa_decode
+        ggml_tensor * members = ggml_qsa_pool_layout(ctx, cell_pos, meta, (int32_t) kpool, n_pool, GGML_QSA_SELECT_POOL_MEMBERS);
+        ggml_tensor * out_dec = ggml_qsa_decode(ctx, q, idx_q, idx_k, members, tail, cell_pos, tok_pos_rank, meta, k, v,
+                                                scale, idx_scale, (int32_t) n_top);
+
+        // 2) Fallback chain (as in qwen4exp.cpp build_qsa_sel + build_attn_qsa with LLAMA_QSA_DEVICE_LAYOUT=0)
+        ggml_tensor * pooled    = ggml_reshape_3d(ctx, ggml_get_rows(ctx, idx_k, pool_rep_host), idx_dim, 1, n_pool);
+        ggml_tensor * pool_mask = ggml_qsa_select(ctx, nullptr, nullptr, pool_end_host, tok_rank, (int32_t) kpool, GGML_QSA_SELECT_CAUSAL);
+        ggml_tensor * score     = ggml_lightning_indexer(ctx, idx_q, pooled, weights, pool_mask);
+        ggml_tensor * top_k     = ggml_top_k(ctx, score, n_top);
+        ggml_tensor * sel       = ggml_get_rows(ctx, pool_idxs_host, ggml_reshape_1d(ctx, top_k, n_top*n_t));
+        sel = ggml_reshape_2d(ctx, sel, kpool*n_top, n_t);
+        sel = ggml_concat(ctx, sel, tail, 0);
+        ggml_tensor * top_score = ggml_get_rows(ctx, ggml_reshape_3d(ctx, score, 1, n_pool, n_t), top_k);
+        top_score = ggml_reshape_2d(ctx, top_score, n_top, n_t);
+        ggml_tensor * rows      = ggml_qsa_select(ctx, sel, top_score, cell_pos, tok_pos, (int32_t) kpool, GGML_QSA_SELECT_ROWS);
+        ggml_tensor * mask_sel  = ggml_qsa_select(ctx, sel, top_score, cell_pos, tok_pos, (int32_t) kpool, GGML_QSA_SELECT_MASK);
+
+        ggml_tensor * rows_1d = ggml_reshape_1d(ctx, rows, n_sel*n_t);
+        ggml_tensor * k_sel   = ggml_cast(ctx, ggml_get_rows(ctx, ggml_view_2d(ctx, k, D*n_kvh, n_cells, k->nb[2], 0), rows_1d), GGML_TYPE_F16);
+        ggml_tensor * v_sel   = ggml_cast(ctx, ggml_get_rows(ctx, ggml_view_2d(ctx, v, D*n_kvh, n_cells, v->nb[2], 0), rows_1d), GGML_TYPE_F16);
+        k_sel = ggml_permute(ctx, ggml_reshape_4d(ctx, k_sel, D, n_kvh, n_sel, n_t), 0, 2, 1, 3);
+        v_sel = ggml_permute(ctx, ggml_reshape_4d(ctx, v_sel, D, n_kvh, n_sel, n_t), 0, 2, 1, 3);
+        ggml_tensor * q_fa    = ggml_permute(ctx, ggml_reshape_4d(ctx, q, D, n_head, 1, n_t), 0, 2, 1, 3);
+        ggml_tensor * mask_fa = ggml_reshape_4d(ctx, mask_sel, n_sel, 1, 1, n_t);
+        ggml_tensor * out_fb  = ggml_flash_attn_ext(ctx, q_fa, k_sel, v_sel, mask_fa, scale, 0.0f, 0.0f);
+        ggml_prec_set_acc(out_fb, GGML_PREC_F32);
+
+        return ggml_concat(ctx, out_dec, out_fb, 2); // [D, n_head, 2, n_t]
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const int64_t n_real = n_real_val();
+        const int64_t n_used = n_used_val();
+        const float   idx_scale = 1.0f / sqrtf((float) idx_dim);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (strcmp(t->name, "q") == 0) {
+                std::vector<float> v(ggml_nelements(t), 0.0f);
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "k") == 0) {
+                std::vector<ggml_fp16_t> v(ggml_nelements(t), ggml_fp32_to_fp16(0.0f));
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "v") == 0) {
+                std::vector<ggml_fp16_t> v(ggml_nelements(t), ggml_fp32_to_fp16(0.0f));
+                for (int64_t c = 0; c < n_cells; ++c) {
+                    for (int64_t h = 0; h < n_kvh; ++h) {
+                        v[(c*n_kvh + h)*D + c] = ggml_fp32_to_fp16(1.0f);
+                    }
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "idx_q") == 0) {
+                std::vector<float> v(ggml_nelements(t), 0.0f);
+                for (int64_t q = 0; q < n_t; ++q) {
+                    v[(q*n_idx_h + 0)*idx_dim + 0] = 1.0f;
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "idx_k") == 0) {
+                std::vector<float> v(ggml_nelements(t), 0.0f);
+                for (int64_t p = 0; p < n_real; ++p) {
+                    const int64_t rep = p*kpool + kpool - 1;
+                    v[rep*idx_dim + 0] = pool_score_of(p) / idx_scale;
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "weights") == 0) {
+                std::vector<float> v(ggml_nelements(t), idx_scale);
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "tail") == 0) {
+                std::vector<int32_t> iv(ggml_nelements(t), -1);
+                for (int64_t q = 0; q < n_t; ++q) {
+                    const auto tc = tail_cells_for(q);
+                    for (size_t i = 0; i < tc.size(); ++i) {
+                        iv[q*n_tail + i] = tc[i];
+                    }
+                }
+                ggml_backend_tensor_set(t, iv.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "cell_pos") == 0) {
+                std::vector<int32_t> iv(n_cells, -1);
+                for (int64_t i = 0; i < n_used; ++i) {
+                    iv[i] = cell_pos_of(i);
+                }
+                ggml_backend_tensor_set(t, iv.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "tok_pos") == 0) {
+                std::vector<int32_t> iv(n_t);
+                for (int64_t q = 0; q < n_t; ++q) {
+                    iv[q] = cell_pos_of(n_used - n_t + q);
+                }
+                ggml_backend_tensor_set(t, iv.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "tok_rank") == 0) {
+                std::vector<int32_t> iv(n_t);
+                for (int64_t q = 0; q < n_t; ++q) {
+                    iv[q] = (int32_t) (n_used - n_t + q);
+                }
+                ggml_backend_tensor_set(t, iv.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "tok_pos_rank") == 0) {
+                std::vector<int32_t> iv(2*n_t);
+                for (int64_t q = 0; q < n_t; ++q) {
+                    const int64_t r = n_used - n_t + q;
+                    iv[q]       = cell_pos_of(r);
+                    iv[n_t + q] = (int32_t) r;
+                }
+                ggml_backend_tensor_set(t, iv.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "meta") == 0) {
+                const int32_t iv[4] = { -1, (int32_t) n_real, 0, (int32_t) n_cells };
+                ggml_backend_tensor_set(t, iv, 0, sizeof(iv));
+            } else if (strcmp(t->name, "pool_idxs_host") == 0) {
+                std::vector<int32_t> iv(kpool*n_pool, (int32_t) n_cells);
+                for (int64_t i = 0; i < n_real*kpool; ++i) {
+                    iv[i] = (int32_t) i;
+                }
+                ggml_backend_tensor_set(t, iv.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "pool_rep_host") == 0) {
+                std::vector<int32_t> iv(n_pool, 0);
+                for (int64_t p = 0; p < n_real; ++p) {
+                    iv[p] = (int32_t) (p*kpool + kpool - 1);
+                }
+                ggml_backend_tensor_set(t, iv.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "pool_end_host") == 0) {
+                std::vector<int32_t> iv(n_pool, -1);
+                for (int64_t p = 0; p < n_real; ++p) {
+                    iv[p] = (int32_t) ((p + 1)*kpool - 1);
+                }
+                ggml_backend_tensor_set(t, iv.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double e = nmse(a, b, n);
+        if (n != (size_t) (D * n_head * 2 * n_t)) {
+            return e;
+        }
+        auto check_side = [&](const float * f) -> bool {
+            for (int64_t q = 0; q < n_t; ++q) {
+                const auto vis = expected_vis_for(q);
+                int cnt = 0;
+                for (bool v : vis) { cnt += v; }
+                const float exp_nz = cnt > 0 ? 1.0f / (float) cnt : 0.0f;
+                for (int64_t h = 0; h < n_head; ++h) {
+                    for (int64_t d = 0; d < D; ++d) {
+                        const float v_dec = f[((q*2 + 0)*n_head + h)*D + d];
+                        const float v_fb  = f[((q*2 + 1)*n_head + h)*D + d];
+                        const float exp_v = vis[d] ? exp_nz : 0.0f;
+                        if (fabsf(v_dec - v_fb) > 1e-3f || fabsf(v_dec - exp_v) > 1e-3f || fabsf(v_fb - exp_v) > 1e-3f) {
+                            printf(" [QSA_DECODE_EQUIV mismatch var=%d q=%" PRId64 " h=%" PRId64 " c=%" PRId64 ": dec=%.6f fb=%.6f exp=%.6f] ",
+                                   variant, q, h, d, v_dec, v_fb, exp_v);
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+        if (!check_side(a) || !check_side(b)) {
+            return 1.0;
+        }
+        return e;
+    }
+};
+
 struct test_qsa_pool_layout : public test_case {
     const int64_t n_kv;
     const int64_t kpool;
     const int64_t n_seq;
     const int64_t n_pool;
     const int     mode;
+    const bool    by_order;
 
     std::string vars() override {
-        return VARS_TO_STR5(n_kv, kpool, n_seq, n_pool, mode);
+        return VARS_TO_STR6(n_kv, kpool, n_seq, n_pool, mode, by_order);
     }
 
     test_qsa_pool_layout(int64_t n_kv = 256, int64_t kpool = 4, int64_t n_seq = 201, int64_t n_pool = 64,
-            int mode = GGML_QSA_SELECT_POOL_MEMBERS)
-        : n_kv(n_kv), kpool(kpool), n_seq(n_seq), n_pool(n_pool), mode(mode) {}
+            int mode = GGML_QSA_SELECT_POOL_MEMBERS, bool by_order = false)
+        : n_kv(n_kv), kpool(kpool), n_seq(n_seq), n_pool(n_pool), mode(mode), by_order(by_order) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * cell_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv);
@@ -6284,16 +6598,23 @@ struct test_qsa_pool_layout : public test_case {
         const int32_t pos_min = 37;
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "cell_pos") == 0) {
-                std::vector<int32_t> perm(n_kv);
-                std::iota(perm.begin(), perm.end(), 0);
-                std::shuffle(perm.begin(), perm.end(), rng);
                 std::vector<int32_t> v(n_kv, -1);
-                for (int64_t k = 0; k < n_seq; k++) {
-                    v[perm[k]] = pos_min + (int32_t) k;
+                if (by_order) {
+                    // repeated M-RoPE positions followed by a position gap: order mode ignores cell_pos
+                    for (int64_t k = 0; k < n_seq; k++) {
+                        v[k] = k < n_seq / 3 ? (int32_t) (k / 7) : (int32_t) (k + 1000);
+                    }
+                } else {
+                    std::vector<int32_t> perm(n_kv);
+                    std::iota(perm.begin(), perm.end(), 0);
+                    std::shuffle(perm.begin(), perm.end(), rng);
+                    for (int64_t k = 0; k < n_seq; k++) {
+                        v[perm[k]] = pos_min + (int32_t) k;
+                    }
                 }
                 ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
             } else if (strcmp(t->name, "meta") == 0) {
-                const int32_t v[4] = { pos_min, (int32_t) (n_seq / kpool), (int32_t) (n_kv - 3), (int32_t) n_kv };
+                const int32_t v[4] = { by_order ? -1 : pos_min, (int32_t) (n_seq / kpool), (int32_t) (n_kv - 3), (int32_t) n_kv };
                 ggml_backend_tensor_set(t, v, 0, sizeof(v));
             } else {
                 init_tensor_uniform(t);
@@ -13736,6 +14057,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_qsa_decode(2048, 300, 64, 2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_qsa_decode(2048, 300, 64, 2, GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    for (int pos_pattern : { 1, 2 }) {
+        for (int64_t n_real : { 0, 40, 300 }) {
+            test_cases.emplace_back(new test_qsa_decode(2048, n_real, 64, 4, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, pos_pattern));
+        }
+        test_cases.emplace_back(new test_qsa_decode(2048,  40, 64, 4, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, pos_pattern));
+        test_cases.emplace_back(new test_qsa_decode(2048, 300, 64, 4, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, pos_pattern));
+    }
+    for (int variant : { 0, 1, 2 }) {
+        test_cases.emplace_back(new test_qsa_decode_equiv(variant));
+    }
     test_cases.emplace_back(new test_qsa_select_tiles(4096,  64,  4, 37, 16, true, true));
     test_cases.emplace_back(new test_qsa_select_tiles(65536, 512, 4, 64, 16, true, true));
     test_cases.emplace_back(new test_qsa_select_tiles(65536, 512, 4, 67, 16, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
@@ -14028,9 +14359,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     test_cases.emplace_back(new test_gdn_gates(48, 1));
     for (int m : { GGML_QSA_SELECT_POOL_MEMBERS, GGML_QSA_SELECT_POOL_REP, GGML_QSA_SELECT_POOL_END }) {
-        test_cases.emplace_back(new test_qsa_pool_layout(256,    4, 201,    64, m));
-        test_cases.emplace_back(new test_qsa_pool_layout(262144, 4, 250003, 65536, m));
-        test_cases.emplace_back(new test_qsa_pool_layout(1024,   4, 2,      8, m));   // no complete block
+        for (bool by_order : { false, true }) {
+            test_cases.emplace_back(new test_qsa_pool_layout(256,    4, 201,    64, m, by_order));
+            test_cases.emplace_back(new test_qsa_pool_layout(262144, 4, 250003, 65536, m, by_order));
+            test_cases.emplace_back(new test_qsa_pool_layout(1024,   4, 2,      8, m, by_order));   // no complete block
+        }
     }
     for (int m : { GGML_QSA_SELECT_ROWS, GGML_QSA_SELECT_MASK, GGML_QSA_SELECT_DENSE, GGML_QSA_SELECT_CAUSAL }) {
         for (bool by_pos : { false, true }) {
