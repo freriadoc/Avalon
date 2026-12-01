@@ -1854,6 +1854,10 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
     const void * gate = nullptr;
     const void * gate_bias = nullptr;
+    // the biases' column stride in floats: 0 for one row added to every column (a bias), the row of each column for an ADD
+    // of the result's shape (a residual: one row a token)
+    uint32_t     x_bias_stride_col    = 0;
+    uint32_t     gate_bias_stride_col = 0;
     const void * x_scale = nullptr;
     const void * gate_scale = nullptr;
     ggml_glu_op glu_op;

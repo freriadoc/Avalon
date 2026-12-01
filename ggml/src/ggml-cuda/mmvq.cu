@@ -728,19 +728,19 @@ static __global__ void mul_mat_vec_q(
         const uint32_t channel_bias = ids ? channel_x : channel_dst;
         if (threadIdx.x < rows_per_cuda_block && threadIdx.y == 0 &&
             (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
-            // one bias row for every column (the columns are tokens of the same matrix)
+            // a bias: one row for every column (stride 0); an ADD of the result's shape (a residual): each column's row
             if (use_bias) {
                 x_bias = x_bias + sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row0;
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    x_biases[j] = x_bias[threadIdx.x];
+                    x_biases[j] = x_bias[j * fusion.x_bias_stride_col + threadIdx.x];
                 }
             }
             if (use_gate_bias) {
                 gate_bias = gate_bias + sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row0;
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    gate_biases[j] = gate_bias[threadIdx.x];
+                    gate_biases[j] = gate_bias[j * fusion.gate_bias_stride_col + threadIdx.x];
                 }
             }
             if constexpr (type == GGML_TYPE_NVFP4) {
@@ -3128,6 +3128,11 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(fusion->x_bias->ne[0] == dst->ne[0]);
             GGML_ASSERT(!ids || fusion->x_bias->ne[1] == src0->ne[2]);
             fusion_local.x_bias = fusion->x_bias->data;
+            // an ADD of the result's shape (the fused ADD of ggml_cuda_graph_evaluate, a residual): one row a column
+            if (!ids && fusion->x_bias->ne[1] > 1) {
+                GGML_ASSERT(fusion->x_bias->ne[1] == dst->ne[1] && fusion->x_bias->nb[0] == sizeof(float));
+                fusion_local.x_bias_stride_col = fusion->x_bias->nb[1] / sizeof(float);
+            }
         }
         if (fusion->gate) {
             GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_stride(fusion->gate, src0));
@@ -3138,6 +3143,10 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(fusion->gate_bias->ne[0] == dst->ne[0]);
             GGML_ASSERT(!ids || fusion->gate_bias->ne[1] == src0->ne[2]);
             fusion_local.gate_bias = fusion->gate_bias->data;
+            if (!ids && fusion->gate_bias->ne[1] > 1) {
+                GGML_ASSERT(fusion->gate_bias->ne[1] == dst->ne[1] && fusion->gate_bias->nb[0] == sizeof(float));
+                fusion_local.gate_bias_stride_col = fusion->gate_bias->nb[1] / sizeof(float);
+            }
         }
         if (fusion->x_scale) {
             GGML_ASSERT(fusion->x_scale->type == GGML_TYPE_F32);
