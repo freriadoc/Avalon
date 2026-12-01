@@ -8196,11 +8196,20 @@ static __device__ __forceinline__ void moe_hosted_pause() {
 // sources not read) whose kernel waits for the host's count of written batches and copies the rows into its output. The
 // writer is a task the graph's user registers before the compute (ggml_cuda_host_rows_task); the first wait for the GPU after
 // the launch runs it (moe_host_rows_run), before serving any mailbox.
-#define HOST_ROWS_NODE "ple_host_wait"
-#define HOST_ROWS_CAP  (1u << 20)
-static void * g_rows_h = nullptr;                // mapped host buffer, HOST_ROWS_CAP bytes
+// Batch n's rows go to slot n % HOST_ROWS_SLOTS of the mapped buffer, and its kernel (the n-th, counted on the GPU: a
+// captured graph cannot be given the batch's number) reads that slot. One buffer for all was overwritten when the host ran
+// a batch ahead of the GPU (the next batch's task before this batch's kernel, which then found its count reached and copied
+// the next batch's rows: Avalon#50, KLD 0.15 to 0.6 at 1 to 6 tokens a pass). The task writes into a staging buffer (the
+// pointer the graph's builder got), copied to the batch's slot once the kernel that read the slot before it is done.
+#define HOST_ROWS_NODE  "ple_host_wait"
+#define HOST_ROWS_SLOTS 16u
+#define HOST_ROWS_SLOT  (128u << 10)           // a slot: up to 12 tokens of qwen4exp's 10 KiB of PLE rows
+#define HOST_ROWS_CAP   (HOST_ROWS_SLOTS * HOST_ROWS_SLOT)
+static void * g_rows_h = nullptr;                // mapped host buffer, HOST_ROWS_SLOTS slots
 static void * g_rows_m = nullptr;                // its device address
-static volatile uint32_t * g_rows_flag_h = nullptr;   // batches written by the host (mapped)
+static std::vector<char> g_rows_stage;           // the task's rows (the builder's pointer), HOST_ROWS_SLOT bytes
+static size_t g_rows_bytes = 0;                  // the most a builder asked for (copied to the slot)
+static volatile uint32_t * g_rows_flag_h = nullptr;   // [0] batches written by the host, [16] batches read by the GPU (mapped)
 static uint32_t * g_rows_flag_m = nullptr;
 static uint32_t * g_rows_ticket = nullptr;       // batches read by the GPU: in the memory of the GPU that runs the node
 static int g_rows_ticket_device = -1;            // that GPU (allocated at the node's first launch)
@@ -8218,12 +8227,12 @@ void * ggml_cuda_host_rows_buffer(size_t bytes) {
     constexpr bool on_default = false;
 #endif
     static const bool on = getenv("GGML_CUDA_HOST_ROWS") ? atoi(getenv("GGML_CUDA_HOST_ROWS")) != 0 : on_default;
-    if (!on || bytes > HOST_ROWS_CAP) {
+    if (!on || bytes > HOST_ROWS_SLOT) {
         return nullptr;
     }
     if (!g_rows_h) {
         void * flag = nullptr;
-        if (!moe_hosted_host_alloc(&g_rows_h, HOST_ROWS_CAP) || !moe_hosted_host_alloc(&flag, 64)) {
+        if (!moe_hosted_host_alloc(&g_rows_h, HOST_ROWS_CAP) || !moe_hosted_host_alloc(&flag, 128)) {
             (void) cudaGetLastError();
             g_rows_h = nullptr;
             return nullptr;
@@ -8235,8 +8244,10 @@ void * ggml_cuda_host_rows_buffer(size_t bytes) {
             g_rows_h = nullptr;
             return nullptr;
         }
+        g_rows_stage.resize(HOST_ROWS_SLOT);
     }
-    return g_rows_h;
+    g_rows_bytes = std::max(g_rows_bytes, bytes);
+    return g_rows_stage.data();
 }
 
 void ggml_cuda_host_rows_task(void (*fn)(void *), void * user) {
@@ -8251,6 +8262,13 @@ static void moe_host_rows_run() {
         return;
     }
     fn(g_rows_user);
+    // the batch's slot, once the kernel of the batch HOST_ROWS_SLOTS before it has read it (the host is at most a batch or
+    // two ahead: never waited for in practice)
+    const uint32_t seq = g_rows_count + 1;
+    while ((int32_t) (g_rows_flag_h[16] - (seq - HOST_ROWS_SLOTS)) < 0) {
+        std::this_thread::yield();
+    }
+    memcpy((char *) g_rows_h + (size_t) (seq % HOST_ROWS_SLOTS) * HOST_ROWS_SLOT, g_rows_stage.data(), g_rows_bytes);
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #if defined(__x86_64__)
     __builtin_ia32_sfence();
@@ -8258,24 +8276,27 @@ static void moe_host_rows_run() {
     *g_rows_flag_h = ++g_rows_count;
 }
 
-// one block: the count waited for, the rows copied (volatile: the mapped memory changes between replays), the ticket moved
-static __global__ void k_host_rows_wait(const volatile uint32_t * flag, uint32_t * ticket, const volatile uint64_t * src,
-                                        uint64_t * dst, int n) {
+// one block: the count waited for, the batch's slot copied (volatile: the mapped memory changes between replays), the
+// ticket moved and the slot given back (flag[16])
+static __global__ void k_host_rows_wait(volatile uint32_t * flag, uint32_t * ticket, const char * slots, uint64_t * dst, int n) {
     __shared__ uint32_t want;
     if (threadIdx.x == 0) {
         want = ticket[0] + 1;
-        while ((int32_t) (*flag - want) < 0) {
+        while ((int32_t) (flag[0] - want) < 0) {
             moe_hosted_pause();
         }
         __threadfence_system();
     }
     __syncthreads();
+    const volatile uint64_t * src = (const volatile uint64_t *) (slots + (size_t) (want % HOST_ROWS_SLOTS) * HOST_ROWS_SLOT);
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         dst[i] = src[i];
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         ticket[0] = want;
+        __threadfence_system();
+        flag[16] = want;
     }
 }
 
@@ -8284,7 +8305,7 @@ bool ggml_cuda_host_rows_node(ggml_backend_cuda_context & ctx, ggml_tensor * nod
         return false;
     }
     const size_t bytes = ggml_nbytes(node);
-    GGML_ASSERT(g_rows_h && bytes <= HOST_ROWS_CAP && bytes % sizeof(uint64_t) == 0 && ggml_is_contiguous(node));
+    GGML_ASSERT(g_rows_h && bytes <= g_rows_bytes && bytes % sizeof(uint64_t) == 0 && ggml_is_contiguous(node));
     // launched now rather than recorded into a graph (a first run, the warm-up): the host writes the rows first, the wait
     // for the GPU that would run the task may come after a synchronization inside this graph's evaluation (CUDA: its
     // blocks launched outside a capture are served by the server thread)
@@ -8311,7 +8332,7 @@ bool ggml_cuda_host_rows_node(ggml_backend_cuda_context & ctx, ggml_tensor * nod
         moe_host_rows_run();
     }
     (void) cudaGetLastError();
-    k_host_rows_wait<<<1, 1024, 0, ctx.stream()>>>(g_rows_flag_m, g_rows_ticket, (const volatile uint64_t *) g_rows_m,
+    k_host_rows_wait<<<1, 1024, 0, ctx.stream()>>>(g_rows_flag_m, g_rows_ticket, (const char *) g_rows_m,
                                                    (uint64_t *) node->data, (int) (bytes / sizeof(uint64_t)));
     CUDA_CHECK(cudaGetLastError());
     return true;
