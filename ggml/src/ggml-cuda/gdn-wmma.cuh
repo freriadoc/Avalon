@@ -18,6 +18,11 @@ struct ggml_cuda_gdn_wmma_args {
     int64_t sq1, sq2, sv1, sv2, sb1, sb2;
     const int32_t * state_ids;   // the state read in the cache: row state_ids[0] of state_row_stride floats
     int64_t         state_row_stride;
+    // v is a conv output with a row tail (GGML_TENSOR_FLAG_ROW_TAIL): token t's row is ggml_cuda_ssm_conv_out_row(t,
+    // v_tail_T), v_tail_T the batch's tokens; 0: row t
+    int64_t         v_tail_T;
+    int64_t         v_tail_ck;   // the conv's chunks, tokens (ggml_cuda_ssm_conv_long_t)
+    const float *   v_tail;      // v's row v_tail_T (the rows past the batch's are in a block apart)
 };
 
 // the scratch the chunked kernels need for a prompt batch of T tokens (T and P of every chunk and value head)

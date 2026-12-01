@@ -2104,7 +2104,17 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             } break;
         case GGML_OP_GET_ROWS:
             {
+                // GGML_CPU_GET_ROWS_TIME=1 (diagnostic): the time of a large gather
+                static int get_rows_time = -1;
+                if (get_rows_time < 0) {
+                    get_rows_time = getenv("GGML_CPU_GET_ROWS_TIME") != NULL;
+                }
+                const int64_t t0 = get_rows_time && ggml_nbytes(tensor) >= (1 << 20) ? ggml_time_us() : 0;
                 ggml_compute_forward_get_rows(params, tensor);
+                if (t0) {
+                    fprintf(stderr, "GET_ROWS_TIME %s %s %lld x %lld: %.1f ms (thread %d of %d)\n", ggml_type_name(tensor->type), tensor->name,
+                            (long long) tensor->ne[0], (long long) tensor->ne[1], (ggml_time_us() - t0) / 1e3, params->ith, params->nth);
+                }
             } break;
         case GGML_OP_GET_ROWS_BACK:
             {
@@ -2256,6 +2266,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_SSM_CONV_DIL:
             {
                 ggml_compute_forward_ssm_conv_dil(params, tensor);
+            } break;
+        case GGML_OP_PLE_MIX:
+            {
+                ggml_compute_forward_ple_mix(params, tensor);
             } break;
         case GGML_OP_SSM_SCAN:
             {
@@ -2593,7 +2607,20 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 // FIXME: get_rows can use additional threads, but the cost of launching additional threads
                 // decreases performance with GPU offloading
                 //n_tasks = n_threads;
+                // a large gather (a prompt batch's rows: 60 MiB of a 36 GiB table at 32768 tokens) is split between the
+                // threads (ggml_compute_forward_get_rows partitions the rows by thread). It was, by accident, whenever
+                // the graph held another node with several tasks, and ran on one thread when the gathers were the CPU's
+                // only nodes (165 ms instead of ~55 for that table). GGML_CPU_GET_ROWS_TASKS=0: one task
                 n_tasks = 1;
+                {
+                    static int get_rows_tasks = -1;
+                    if (get_rows_tasks < 0) {
+                        get_rows_tasks = !getenv("GGML_CPU_GET_ROWS_TASKS") || atoi(getenv("GGML_CPU_GET_ROWS_TASKS")) != 0;
+                    }
+                    if (get_rows_tasks && ggml_nbytes(node) >= ((size_t) 4 << 20)) {
+                        n_tasks = n_threads;
+                    }
+                }
             } break;
         case GGML_OP_SCALE:
         case GGML_OP_SET:
@@ -2653,6 +2680,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_FLASH_ATTN_BACK:
         case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_CONV_DIL:
+        case GGML_OP_PLE_MIX:
         case GGML_OP_SSM_SCAN:
         case GGML_OP_LIGHTNING_INDEXER:
             {
@@ -4729,6 +4757,11 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
     double ph_t[6];
     static double ph_sum[5]; static long ph_n = 0;
     ph_t[0] = phases ? omp_get_wtime() : 0;
+    // DIAGNOSTIC GGML_CPU_MOE_CALL_STATS=N: the parallel region's time per call by distinct experts (1, 2, 3, 4+) and by
+    // whether their rows are even (every expert the same number of rows) or not, printed every N calls
+    static int call_stats = -1;
+    if (call_stats < 0) call_stats = getenv("GGML_CPU_MOE_CALL_STATS") ? atoi(getenv("GGML_CPU_MOE_CALL_STATS")) : 0;
+    const int64_t cs_t0 = call_stats > 0 ? ggml_time_us() : 0;
     #pragma omp parallel num_threads(n_threads)
     {
         if (phases && omp_get_thread_num() == 0) ph_t[1] = omp_get_wtime();

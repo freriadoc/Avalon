@@ -1116,9 +1116,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 
     "SSM_CONV_DIL",
+    "PLE_MIX",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1236,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 
     "ssm_conv_dil(x)",
+    "ple_mix(x)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3890,6 +3892,24 @@ static struct ggml_tensor * ggml_view_impl(
     return result;
 }
 
+// ggml_view_bcast_3d
+
+struct ggml_tensor * ggml_view_bcast_3d(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int64_t               ne1) {
+    GGML_ASSERT(ggml_is_matrix(a) && ggml_is_contiguous(a) && ne1 >= 1);
+    const int64_t ne[3] = { a->ne[0], 1, a->ne[1] };
+    struct ggml_tensor * result = ggml_view_impl(ctx, a, 3, ne, 0);
+
+    result->ne[1] = ne1;
+    result->nb[1] = 0;
+    result->nb[2] = a->nb[1];
+    result->nb[3] = result->nb[2]*result->ne[2];
+
+    return result;
+}
+
 // ggml_view_1d
 
 struct ggml_tensor * ggml_view_1d(
@@ -5837,6 +5857,51 @@ struct ggml_tensor * ggml_ssm_conv_dil(
     result->op     = GGML_OP_SSM_CONV_DIL;
     result->src[0] = sx;
     result->src[1] = c;
+
+    return result;
+}
+
+// ggml_ple_mix
+
+struct ggml_tensor * ggml_ple_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * hidden,
+        struct ggml_tensor  * value,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * norm_w,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * conv_w,
+        int                   dilation,
+        float                 eps) {
+    const int64_t n_embd = hidden->ne[0];
+    const int64_t hc     = hidden->ne[1];
+    const int64_t n_t    = hidden->ne[2];
+    const int64_t d_conv = conv_w->ne[0];
+
+    GGML_ASSERT(dilation >= 1 && d_conv >= 1);
+    GGML_ASSERT(hidden->type == GGML_TYPE_F32 && value->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 &&
+                norm_w->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32 && conv_w->type == GGML_TYPE_F32);
+    GGML_ASSERT(hidden->ne[3] == 1);
+    GGML_ASSERT(value->ne[0] == n_embd && value->ne[1] == n_t && value->ne[2] == 1);
+    GGML_ASSERT(gate->ne[0] == 1 && gate->ne[1] == hc && gate->ne[2] == n_t);
+    GGML_ASSERT(norm_w->ne[0] == n_embd && norm_w->ne[1] == hc);
+    GGML_ASSERT(state->ne[0] == (d_conv - 1)*dilation && state->ne[1] == n_embd*hc && state->ne[2] == 1);
+    GGML_ASSERT(conv_w->ne[1] == n_embd*hc);
+    GGML_ASSERT(ggml_is_contiguous(hidden) && ggml_is_contiguous(value) && ggml_is_contiguous(gate) &&
+                ggml_is_contiguous(norm_w) && ggml_is_contiguous(state) && ggml_is_contiguous(conv_w));
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_t);
+
+    ggml_set_op_params_i32(result, 0, dilation);
+    ggml_set_op_params_f32(result, 1, eps);
+
+    result->op     = GGML_OP_PLE_MIX;
+    result->src[0] = hidden;
+    result->src[1] = value;
+    result->src[2] = gate;
+    result->src[3] = norm_w;
+    result->src[4] = state;
+    result->src[5] = conv_w;
 
     return result;
 }

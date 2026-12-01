@@ -606,6 +606,7 @@ extern "C" {
         GGML_OP_GLU,
 
         GGML_OP_SSM_CONV_DIL,
+        GGML_OP_PLE_MIX,
 
         GGML_OP_COUNT,
     };
@@ -671,6 +672,12 @@ extern "C" {
         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
+        GGML_TENSOR_FLAG_ROW_TAIL = 256, // ...has some of its rows after its own bytes, where its backend writes and reads them: its
+                                        //    buffer type allocates that room too (set by the backend's graph_optimize)
+        GGML_TENSOR_FLAG_ALIAS   = 128, // ...takes the memory of the tensor in its source GGML_SCHED_ALIAS_SRC, which it does not read
+                                       //    as an input (set by the backend's graph_optimize, see ggml-backend-impl.h)
+        GGML_TENSOR_FLAG_HALF    = 512, // ...is written by its backend at half its precision, in the first half of its bytes: its
+                                        //    buffer type allocates that half only (set by the backend's graph_optimize)
         GGML_TENSOR_FLAG_ELIDED  = 64, // ...is never written by its backend, which computes its readers from its sources
                                        //    (set by the backend's graph_optimize): its buffer type allocates a stub
     };
@@ -1746,6 +1753,14 @@ extern "C" {
             size_t                nb3,
             size_t                offset);
 
+    // a: [ne0, ne2], contiguous. A view [ne0, ne1, ne2] whose ne1 rows of a slice are the same row of a (nb[1] = 0): what
+    // ggml_repeat_4d(reshape_3d(a, ne0, 1, ne2), ne0, ne1, ne2, 1) holds, without writing it. Not contiguous: for the
+    // ops that read their source by its strides
+    GGML_API struct ggml_tensor * ggml_view_bcast_3d(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int64_t               ne1);
+
     GGML_API struct ggml_tensor * ggml_permute(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -2592,6 +2607,27 @@ extern "C" {
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c,
             int                   dilation);
+
+    // the end of a per-layer token embedding's mix (qwen4exp's PLE) in one node, for one sequence:
+    //   gated[e, h, t] = value[e, t] * gate[0, h, t]
+    //   normed         = rms_norm(gated over e, eps) * norm_w[e, h]
+    //   conv[e, h, t]  = sum_k conv_w[k, c] * concat(state[., c], normed[c, .])[t + k*dilation],  c = e + h*n_embd
+    //   result         = hidden + (gated + silu(conv))
+    // hidden: [n_embd, hc, n_t], value: [n_embd, n_t], gate: [1, hc, n_t], norm_w: [n_embd, hc],
+    // state: [(d_conv - 1)*dilation, n_embd*hc] (the history before the batch), conv_w: [d_conv, n_embd*hc], all F32.
+    // Neither gated, normed nor the convolution's window and output are written: 4 tensors of hidden's size less
+    // alive. The operations and their order are those of the separate nodes (products added in the order of k, each
+    // rounded). The result may take hidden's memory.
+    GGML_API struct ggml_tensor * ggml_ple_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * hidden,
+            struct ggml_tensor  * value,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * norm_w,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * conv_w,
+            int                   dilation,
+            float                 eps);
 
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,

@@ -13,6 +13,7 @@
 // The structure, the int8-to-FP16 conversion by byte permutes, Q2_0's and the codebook formats' fast decode are
 // Strata-rdna3's native_h11p_kernel (src/prefill/moe_fused_iq.cu, MIT, nicejunjie and the Strata contributors), itself
 // after gufo's RoutedF16GEMMKernel (MIT, the gufo contributors). IQ3_K and IQ3_KS are decoded as MMQ's load tiles do.
+// IQ4_XS is IQ4_NL's decode with the 6-bit scale of each 32 values (a block of 256: 8 units).
 //
 // RX 7900 XT, 512 experts, 10 a token, 9536 tokens (standalone bench): gate/up + SwiGLU 12.5 - 13.6 ms (46 - 50 TFLOPS;
 // MMQ: ~19.3 ms and its SwiGLU and quantization), down 6.2 - 6.5 ms (MMQ ~9.1); at 32768 tokens 53 - 54 TFLOPS.
@@ -26,10 +27,10 @@
 
 struct moe_f16_tile { int e, row0, n; };   // up to 128 routed rows of expert e, from row0
 
-static constexpr int T_IQ4_NL = GGML_TYPE_IQ4_NL, T_IQ2_S = GGML_TYPE_IQ2_S, T_Q2_0 = GGML_TYPE_Q2_0, T_IQ3_K = GGML_TYPE_IQ3_K, T_IQ3_KS = GGML_TYPE_IQ3_KS;
-static __host__ __device__ constexpr int block_bytes(int t) { return t == T_IQ2_S ? 82 : t == T_IQ3_K ? 110 : t == T_IQ3_KS ? 104 : 18; }
+static constexpr int T_IQ4_NL = GGML_TYPE_IQ4_NL, T_IQ2_S = GGML_TYPE_IQ2_S, T_Q2_0 = GGML_TYPE_Q2_0, T_IQ3_K = GGML_TYPE_IQ3_K, T_IQ3_KS = GGML_TYPE_IQ3_KS, T_IQ4_XS = GGML_TYPE_IQ4_XS;
+static __host__ __device__ constexpr int block_bytes(int t) { return t == T_IQ2_S ? 82 : t == T_IQ3_K ? 110 : t == T_IQ3_KS ? 104 : t == T_IQ4_XS ? 136 : 18; }
 static __host__ __device__ constexpr int block_vals(int t)  { return t == T_IQ4_NL ? 32 : t == T_Q2_0 ? 64 : 256; }
-static __host__ __device__ constexpr int raw_words(int t)   { return t == T_IQ4_NL ? 5 : t == T_IQ3_K || t == T_IQ3_KS ? 10 : 3; }
+static __host__ __device__ constexpr int raw_words(int t)   { return t == T_IQ4_NL || t == T_IQ4_XS ? 5 : t == T_IQ3_K || t == T_IQ3_KS ? 10 : 3; }
 
 // the host pass sees the kernels too; only the RDNA3 device pass has the FP16 WMMA
 #if defined(GGML_USE_HIP)
@@ -91,6 +92,13 @@ template <int WT> static __device__ __forceinline__ void load_unit(const uint8_t
 #pragma unroll
         for (int k = 0; k < 4; k++) raw[k] = ld32(bp + 2 + 4*k);
         raw[4] = ld16(bp);
+    } else if constexpr (WT == T_IQ4_XS) {   // IQ4_NL's values, 8 units a block of 256 with a 6-bit scale each
+        const uint8_t * bp = wrow + (s >> 2)*136;
+        const int ib = 2*(s & 3) + uj;
+#pragma unroll
+        for (int k = 0; k < 4; k++) raw[k] = ld32(bp + 8 + 16*ib + 4*k);
+        const uint32_t ls = (((uint32_t) bp[4 + ib/2] >> (4*(ib % 2))) & 15) | (((ld16(bp + 2) >> (2*ib)) & 3) << 4);
+        raw[4] = ld16(bp) | (ls << 16);
     } else if constexpr (WT == T_Q2_0) {
         const uint8_t * bp = wrow + s*18;
         raw[0] = ld32(bp + 2 + 8*uj); raw[1] = ld32(bp + 6 + 8*uj); raw[2] = ld16(bp);
@@ -129,8 +137,11 @@ template <int WT> static __device__ __forceinline__ void load_unit(const uint8_t
 // the unit as 32 FP16 with their scale, into 4 x 16 bytes of LDS
 template <int WT> static __device__ __forceinline__ void put_unit(const uint32_t (& raw)[raw_words(WT)], u4 * wdst, const uint8_t * sgrid, const u2 * ssign) {
     uint32_t hw[16];
-    if constexpr (WT == T_IQ4_NL) {
-        const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) raw[4]);
+    if constexpr (WT == T_IQ4_NL || WT == T_IQ4_XS) {
+        _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) raw[4]);
+        if constexpr (WT == T_IQ4_XS) {
+            d = (_Float16) ((float) d*(float) ((int) (raw[4] >> 16) - 32));
+        }
         const h2 sc = {d, d};
 #pragma unroll
         for (int k = 0; k < 4; k++) {
@@ -468,6 +479,112 @@ static __global__ void k_moe_f16_combine16(const moe_f16_pieces D, const float *
 
 #endif // defined(MOE_F16_HIP)
 
+#if defined(MOE_F16_HIP)
+// down's rows of one pass (the rows lo .. hi - 1 of the order by expert, row r at r - lo in the pieces), weighted and
+// summed into the tokens' rows: written by the first pass, added by the next ones. inv: the row of each (token, slot).
+// A token's rows are summed in the order of its slots within a pass, the passes in their order
+template <bool H16>
+static __global__ void k_moe_f16_combine_part(const moe_f16_pieces D, const float * __restrict__ w, const int32_t * __restrict__ inv,
+        const int lo, const int hi, const bool first, float * __restrict__ out, const int64_t out_stride, const int n_used, const int n) {
+    const int t = blockIdx.x;
+    float wk[16];
+    const char * rk[16];
+    int m = 0;
+    for (int k = 0; k < n_used; k++) {
+        const int r = inv[t*n_used + k];
+        if (r >= lo && r < hi) {
+            const int rr = r - lo;
+            const int pc = (rr >= D.row0[1]) + (rr >= D.row0[2]) + (rr >= D.row0[3]) + (rr >= D.row0[4]);
+            wk[m] = w[t*n_used + k];
+            rk[m] = (const char *) D.p[pc] + (int64_t) (rr - D.row0[pc])*n*(H16 ? 2 : 4);
+            m++;
+        }
+    }
+    for (int c = threadIdx.x; c < n/4; c += blockDim.x) {
+        float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int k = 0; k < m; k++) {
+            if constexpr (H16) {
+                struct h4 { _Float16 x, y, z, w; };
+                const h4 v = __builtin_bit_cast(h4, ((const uint64_t *) rk[k])[c]);
+                s.x += wk[k]*(float) v.x; s.y += wk[k]*(float) v.y; s.z += wk[k]*(float) v.z; s.w += wk[k]*(float) v.w;
+            } else {
+                const float4 v = ((const float4 *) rk[k])[c];
+                s.x += wk[k]*v.x; s.y += wk[k]*v.y; s.z += wk[k]*v.z; s.w += wk[k]*v.w;
+            }
+        }
+        float * o = out + t*out_stride + 4*c;
+        if (first) {
+            o[0] = s.x; o[1] = s.y; o[2] = s.z; o[3] = s.w;
+        } else {
+            o[0] += s.x; o[1] += s.y; o[2] += s.z; o[3] += s.w;
+        }
+    }
+}
+
+// each row's index in its pass: r - the last start at or before r
+struct moe_f16_pass_starts {
+    int n;
+    int start[16];
+};
+static __global__ void k_moe_f16_pass_rows(int32_t * __restrict__ idx, const int rows, const moe_f16_pass_starts P) {
+    for (int r = blockIdx.x*blockDim.x + threadIdx.x; r < rows; r += gridDim.x*blockDim.x) {
+        int base = 0;
+        for (int i = 1; i < P.n; i++) {
+            base = r >= P.start[i] ? P.start[i] : base;
+        }
+        idx[r] = r - base;
+    }
+}
+#endif // defined(MOE_F16_HIP)
+
+// GGML_CUDA_MOE_DOWN_PASSES=N (2): down's separate rows are combined in N passes over the experts, each expert launched
+// once: the block holds the rows of a pass (1 / N of them and a group's margin) and not all of them. 1: one pass
+int ggml_cuda_moe_f16_down_passes() {
+    static const int n = getenv("GGML_CUDA_MOE_DOWN_PASSES") ? std::min(std::max(atoi(getenv("GGML_CUDA_MOE_DOWN_PASSES")), 1), 16) : 2;
+    return n;
+}
+
+void ggml_cuda_moe_f16_pass_rows(int32_t * idx, const int64_t rows, const int32_t * starts, const int n_starts, cudaStream_t stream) {
+#if defined(MOE_F16_HIP)
+    GGML_ASSERT(n_starts >= 1 && n_starts <= 16 && rows <= INT32_MAX);
+    moe_f16_pass_starts P = {};
+    P.n = n_starts;
+    for (int i = 0; i < n_starts; i++) {
+        P.start[i] = starts[i];
+    }
+    k_moe_f16_pass_rows<<<(unsigned) std::min<int64_t>((rows + 255)/256, 1024), 256, 0, stream>>>(idx, (int) rows, P);
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(idx, rows, starts, n_starts, stream);
+#endif // defined(MOE_F16_HIP)
+}
+
+// the rows lo .. hi - 1 (by expert) of down, held from row 0 of the pieces, into out: written (first) or added
+void ggml_cuda_moe_f16_combine_part(float * const * pieces, const int64_t * piece_rows, const float * w, const int32_t * inv, const int64_t lo,
+        const int64_t hi, const bool first, const int64_t n_tok, const int n_used, const int64_t n, float * out, const int64_t out_stride,
+        cudaStream_t stream) {
+#if defined(MOE_F16_HIP)
+    GGML_ASSERT(n_used >= 1 && n_used <= 16 && n % 4 == 0 && n_tok*n_used <= INT32_MAX);
+    moe_f16_pieces D;
+    int64_t row0 = 0;
+    for (int i = 0; i < 5; i++) {
+        GGML_ASSERT((uintptr_t) pieces[i] % 16 == 0);
+        D.p[i]    = pieces[i];
+        D.row0[i] = (int) std::min<int64_t>(row0, INT32_MAX);
+        row0 += piece_rows[i];
+    }
+    GGML_ASSERT(row0 >= hi - lo);
+    if (ggml_cuda_moe_f16_rows16()) {
+        k_moe_f16_combine_part<true><<<(unsigned) n_tok, 256, 0, stream>>>(D, w, inv, (int) lo, (int) hi, first, out, out_stride, n_used, (int) n);
+    } else {
+        k_moe_f16_combine_part<false><<<(unsigned) n_tok, 256, 0, stream>>>(D, w, inv, (int) lo, (int) hi, first, out, out_stride, n_used, (int) n);
+    }
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(pieces, piece_rows, w, inv, lo, hi, first, n_tok, n_used, n, out, out_stride, stream);
+#endif // defined(MOE_F16_HIP)
+}
+
 bool ggml_cuda_moe_f16_rows16() {
     static const bool on = !getenv("GGML_CUDA_MOE_DOWN_ROWS16") || atoi(getenv("GGML_CUDA_MOE_DOWN_ROWS16")) != 0;
     return on;
@@ -504,12 +621,14 @@ void ggml_cuda_moe_f16_combine(float * const * pieces, const int64_t * piece_row
 bool ggml_cuda_moe_f16_applies(const int cc, const ggml_tensor * wg, const ggml_tensor * wd) {
 #if defined(MOE_F16_HIP)
     static const bool on = !getenv("GGML_CUDA_MOE_F16") || atoi(getenv("GGML_CUDA_MOE_F16")) != 0;
-    const auto gu_ok = [](ggml_type t) { return t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_K || t == GGML_TYPE_IQ3_KS || t == GGML_TYPE_IQ4_NL; };
+    const auto gu_ok = [](ggml_type t) { return t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_K || t == GGML_TYPE_IQ3_KS || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS; };
     const auto d_ok  = [](ggml_type t) { return t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_Q2_0; };
     // DIAGNOSTIC GGML_CUDA_MOE_F16_ONLY_GU=T / _ONLY_D=T: only the layers whose gate/up (down) is of ggml type T
     static const int only_gu = getenv("GGML_CUDA_MOE_F16_ONLY_GU") ? atoi(getenv("GGML_CUDA_MOE_F16_ONLY_GU")) : -1;
     static const int only_d  = getenv("GGML_CUDA_MOE_F16_ONLY_D")  ? atoi(getenv("GGML_CUDA_MOE_F16_ONLY_D"))  : -1;
-    if ((only_gu >= 0 && (int) wg->type != only_gu) || (only_d >= 0 && (int) wd->type != only_d)) {
+    // DIAGNOSTIC GGML_CUDA_MOE_F16_NO_GU=T: not the layers whose gate/up is of ggml type T
+    static const int no_gu = getenv("GGML_CUDA_MOE_F16_NO_GU") ? atoi(getenv("GGML_CUDA_MOE_F16_NO_GU")) : -1;
+    if ((only_gu >= 0 && (int) wg->type != only_gu) || (only_d >= 0 && (int) wd->type != only_d) || (int) wg->type == no_gu) {
         return false;
     }
     return on && GGML_CUDA_CC_IS_RDNA3(cc) && gu_ok(wg->type) && d_ok(wd->type) &&
@@ -522,9 +641,18 @@ bool ggml_cuda_moe_f16_applies(const int cc, const ggml_tensor * wg, const ggml_
 #endif // defined(MOE_F16_HIP)
 }
 
-// the bytes its buffers take: the activation [n_tok][2560] and H [rows][640] as FP16, the tiles, a tail
+// the rows of H the buffers hold: H is written by a group's gate / up launch and read by its down launch, so the rows
+// of one launch are enough, an eighth of them all and never less than one expert's (n_tok at most); a larger group is
+// launched by parts (ggml_cuda_moe_f16_group's h_row0). GGML_CUDA_MOE_F16_H_GROUP=0: all the rows
+int64_t ggml_cuda_moe_f16_h_rows(const int64_t n_tok, const int64_t rows) {
+    static const bool on = !getenv("GGML_CUDA_MOE_F16_H_GROUP") || atoi(getenv("GGML_CUDA_MOE_F16_H_GROUP")) != 0;
+    return on ? std::min(rows, std::max(rows/8 + 1, n_tok)) : rows;
+}
+
+// the bytes its buffers take: the activation [n_tok][2560] and H [ggml_cuda_moe_f16_h_rows][640] as FP16, the tiles, a tail
 size_t ggml_cuda_moe_f16_bytes(const int64_t n_tok, const int64_t rows, const int64_t n_expert) {
-    return (size_t) n_tok*2560*2 + (size_t) rows*640*2 + (size_t) (rows/128 + n_expert + 1)*sizeof(moe_f16_tile) + 256;
+    return (size_t) n_tok*2560*2 + (size_t) ggml_cuda_moe_f16_h_rows(n_tok, rows)*640*2 +
+        (size_t) (rows/128 + n_expert + 1)*sizeof(moe_f16_tile) + 256;
 }
 
 // the layer's tiles from the rows' bounds by expert (tile_first: n_expert + 1), and the activation as FP16.
@@ -542,7 +670,7 @@ void ggml_cuda_moe_f16_begin(char * buf, const float * x, const int64_t x_stride
         }
     }
     tile_first[n_expert] = (int32_t) tiles.size();
-    char * tl = buf + (size_t) n_tok*2560*2 + (size_t) rows*640*2;
+    char * tl = buf + (size_t) n_tok*2560*2 + (size_t) ggml_cuda_moe_f16_h_rows(n_tok, rows)*640*2;
     if (!tiles.empty()) {
         CUDA_CHECK(cudaMemcpyAsync(tl, tiles.data(), tiles.size()*sizeof(moe_f16_tile), cudaMemcpyHostToDevice, stream));
     }
@@ -578,17 +706,21 @@ const uint8_t * ggml_cuda_moe_f16_iq2s_grid(cudaStream_t stream) {
 // xe: each expert's gate, up and down rows (3 x n_expert addresses, on the device); ids: each row's token*n_used + slot;
 // sum_w: ggml_mul_mat_id_sum's weights (down then holds a row per token, zeroed before the first group), else nullptr;
 // down_pieces: down's rows, not summed, in 5 pieces of memory of down_piece_rows[i] rows, else in down
+// down_piece_ids: each row's index in the pieces (the passes), else ids
+// h_row0: the first row H holds for this launch (its rows up to e1's end: ggml_cuda_moe_f16_h_rows at most)
 void ggml_cuda_moe_f16_group(char * buf, const int64_t n_tok, const int64_t rows, const int64_t n_expert, const std::vector<int32_t> & tile_first,
         const int64_t e0, const int64_t e1, const ggml_type type_gu, const ggml_type type_d, const uint64_t * xe, const size_t row_gu,
         const size_t row_d, const int32_t * ids, const int n_used, float * down, const int64_t down_stride, const float * sum_w,
-        cudaStream_t stream, float * const * down_pieces, const int64_t * down_piece_rows) {
+        cudaStream_t stream, float * const * down_pieces, const int64_t * down_piece_rows, const int32_t * down_piece_ids, const int64_t h_row0) {
 #if defined(MOE_F16_HIP)
     const int n_tiles = tile_first[e1] - tile_first[e0];
     if (n_tiles <= 0) {
         return;
     }
-    _Float16 * x16 = (_Float16 *) buf, * h16 = x16 + (size_t) n_tok*2560;
-    const moe_f16_tile * tiles = (const moe_f16_tile *) (buf + (size_t) n_tok*2560*2 + (size_t) rows*640*2) + tile_first[e0];
+    // H holds the rows from h_row0 on (the first row of e0 or before): the kernels address it by the row
+    _Float16 * x16 = (_Float16 *) buf;
+    _Float16 * h16 = (_Float16 *) ((uintptr_t) (x16 + (size_t) n_tok*2560) - (uintptr_t) h_row0*640*sizeof(_Float16));
+    const moe_f16_tile * tiles = (const moe_f16_tile *) (buf + (size_t) n_tok*2560*2 + (size_t) ggml_cuda_moe_f16_h_rows(n_tok, rows)*640*2) + tile_first[e0];
     exp_args a = {};
     a.ids = ids; a.n_used = n_used; a.tiles = tiles; a.n_tiles = n_tiles;
     a.grid16 = type_gu == GGML_TYPE_IQ2_S ? ggml_cuda_moe_f16_iq2s_grid(stream) : nullptr;
@@ -598,11 +730,15 @@ void ggml_cuda_moe_f16_group(char * buf, const int64_t n_tok, const int64_t rows
         case GGML_TYPE_IQ3_K:  launch<T_IQ3_K,  true, false>(a, n_tiles*10, stream); break;
         case GGML_TYPE_IQ3_KS: launch<T_IQ3_KS, true, false>(a, n_tiles*10, stream); break;
         case GGML_TYPE_IQ4_NL: launch<T_IQ4_NL, true, false>(a, n_tiles*10, stream); break;
+        case GGML_TYPE_IQ4_XS: launch<T_IQ4_XS, true, false>(a, n_tiles*10, stream); break;
         default: GGML_ABORT("fatal error");
     }
     a.xw0 = xe + 2*n_expert; a.xw1 = nullptr; a.row_bytes = (int) row_d; a.X = h16; a.out16 = nullptr;
     a.out = down; a.out_stride = down_stride; a.sum_w = sum_w;
     a.rows16 = down_pieces && ggml_cuda_moe_f16_rows16();
+    if (down_pieces && down_piece_ids) {
+        a.ids = down_piece_ids;   // the passes: a row goes to its index in its pass
+    }
     int64_t row0 = 0;
     for (int i = 0; i < 5; i++) {
         a.outp[i]     = down_pieces ? down_pieces[i] : down;
@@ -617,6 +753,6 @@ void ggml_cuda_moe_f16_group(char * buf, const int64_t n_tok, const int64_t rows
         GGML_ABORT("fatal error");
     }
 #else
-    GGML_UNUSED_VARS(buf, n_tok, rows, n_expert, tile_first, e0, e1, type_gu, type_d, xe, row_gu, row_d, ids, n_used, down, down_stride, sum_w, stream, down_pieces, down_piece_rows);
+    GGML_UNUSED_VARS(buf, n_tok, rows, n_expert, tile_first, e0, e1, type_gu, type_d, xe, row_gu, row_d, ids, n_used, down, down_stride, sum_w, stream, down_pieces, down_piece_rows, down_piece_ids, h_row0);
 #endif // defined(MOE_F16_HIP)
 }

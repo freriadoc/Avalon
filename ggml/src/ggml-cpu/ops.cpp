@@ -10254,6 +10254,101 @@ void ggml_compute_forward_ssm_conv_dil(
 #pragma GCC pop_options
 #endif
 
+// ggml_compute_forward_ple_mix
+
+// ggml.h: result = hidden + (value*gate + silu(conv(concat(state, rms_norm(value*gate)*norm_w)))), the operations of the
+// separate nodes in their order (ggml_compute_forward_rms_norm_f32, mul, ssm_conv_dil, silu, add); dst may be hidden
+#if !defined(__clang__) && defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+void ggml_compute_forward_ple_mix(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const ggml_tensor * hidden = dst->src[0]; // {n_embd, hc, n_t}
+    const ggml_tensor * value  = dst->src[1]; // {n_embd, n_t}
+    const ggml_tensor * gate   = dst->src[2]; // {1, hc, n_t}
+    const ggml_tensor * norm_w = dst->src[3]; // {n_embd, hc}
+    const ggml_tensor * state  = dst->src[4]; // {(d_conv - 1)*dilation, n_embd*hc}
+    const ggml_tensor * conv_w = dst->src[5]; // {d_conv, n_embd*hc}
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t n_embd = dst->ne[0];
+    const int64_t hc     = dst->ne[1];
+    const int64_t n_t    = dst->ne[2];
+    const int64_t nc     = conv_w->ne[0];
+    const int64_t dil    = ggml_get_op_params_i32(dst, 0);
+    const float   eps    = ggml_get_op_params_f32(dst, 1);
+    const int64_t hist   = (nc - 1)*dil;
+
+    GGML_ASSERT(nc <= 16);
+
+    const float * hd = (const float *) hidden->data;
+    const float * vd = (const float *) value->data;
+    const float * gd = (const float *) gate->data;
+    const float * nw = (const float *) norm_w->data;
+    const float * sd = (const float *) state->data;
+    const float * cw = (const float *) conv_w->data;
+    float *       yd = (float *) dst->data;
+
+    // tokens per thread: each writes whole rows of the output
+    const int64_t dt  = (n_t + nth - 1)/nth;
+    const int64_t it0 = dt*ith;
+    const int64_t it1 = MIN(it0 + dt, n_t);
+
+    // the norm's scale of a token's stream, as ggml_compute_forward_rms_norm_f32
+    const auto scale_of = [&](int64_t h, int64_t t) {
+        const float g = gd[t*hc + h];
+        ggml_float sum = 0.0;
+        for (int64_t e = 0; e < n_embd; e++) {
+            const float x = vd[t*n_embd + e]*g;
+            sum += (ggml_float) (x*x);
+        }
+        const float mean = sum/n_embd;
+        return 1.0f/sqrtf(mean + eps);
+    };
+
+    std::vector<float> scales(nc);
+    for (int64_t t = it0; t < it1; t++) {
+        for (int64_t h = 0; h < hc; h++) {
+            for (int64_t k = 0; k < nc; k++) {
+                const int64_t tt = t + k*dil - hist;
+                scales[k] = tt >= 0 ? scale_of(h, tt) : 0.0f;
+            }
+            for (int64_t e = 0; e < n_embd; e++) {
+                const int64_t c = e + h*n_embd;
+                const float * w = cw + c*nc;
+                float sumf = 0.0f;
+                for (int64_t k = 0; k < nc; k++) {
+                    const int64_t tt = t + k*dil - hist;
+                    float x;
+                    if (tt < 0) {
+                        x = sd[c*hist + (hist + tt)];
+                    } else {
+                        const float gated = vd[tt*n_embd + e]*gd[tt*hc + h];
+                        x = gated*scales[k];
+                        x = x*nw[c];
+                    }
+                    const float p = x*w[k];
+                    sumf = k == 0 ? p : sumf + p;
+                }
+                const float y     = sumf/(1.0f + expf(-sumf));
+                const float gated = vd[t*n_embd + e]*gd[t*hc + h];
+                const float tmp   = gated + y;
+                yd[(t*hc + h)*n_embd + e] = hd[(t*hc + h)*n_embd + e] + tmp;
+            }
+        }
+    }
+}
+#if !defined(__clang__) && defined(__GNUC__)
+#pragma GCC pop_options
+#endif
+
 // ggml_compute_forward_ssm_scan
 
 static void ggml_compute_forward_ssm_scan_f32(

@@ -424,23 +424,36 @@ static bool fwht_set_rows_match(const ggml_cgraph * cgraph, int i, int * sr_idx)
         sr->ne[0] == src->ne[0] && sr->nb[1] % ggml_type_size(sr->type) == 0;
 }
 
-int ggml_cuda_try_fuse_fwht_set_rows(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+// by the graph alone (no address): the rotation at node i goes to its SET_ROWS (node *sr_idx) in one kernel, which never
+// writes the rotation
+static bool fwht_set_rows_fusable(const ggml_cgraph * cgraph, int i, int * sr_idx) {
     static const bool disabled = getenv("GGML_CUDA_DISABLE_FWHT_SET_ROWS") != nullptr;
     int k;
     if (disabled || !fwht_set_rows_match(cgraph, i, &k)) {
-        return 0;
+        return false;
     }
     int nodes[8];
     ggml_op ops[8];
     int n = 0;
     if (k - i + 1 > 8) {
-        return 0;
+        return false;
     }
     for (int j = i; j <= k; j++) {
         nodes[n] = j;
         ops[n++] = cgraph->nodes[j]->op;
     }
-    if (!ggml_can_fuse_subgraph_ext(cgraph, nodes, n, ops, &k, 1)) {
+    *sr_idx = k;
+    return ggml_can_fuse_subgraph_ext(cgraph, nodes, n, ops, &k, 1) && ggml_is_contiguous(cgraph->nodes[i]->src[1]);
+}
+
+bool ggml_cuda_fwht_set_rows_planned(const ggml_cgraph * cgraph, int i) {
+    int k;
+    return cgraph->nodes[i]->op == GGML_OP_MUL_MAT && fwht_set_rows_fusable(cgraph, i, &k);
+}
+
+int ggml_cuda_try_fuse_fwht_set_rows(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    int k;
+    if (!fwht_set_rows_fusable(cgraph, i, &k)) {
         return 0;
     }
     const ggml_tensor * mm   = cgraph->nodes[i];

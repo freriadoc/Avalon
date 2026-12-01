@@ -28,6 +28,7 @@ bool ggml_op_can_inplace(enum ggml_op op) {
         case GGML_OP_DIAG_MASK_ZERO:
         case GGML_OP_DIAG_MASK_INF:
         case GGML_OP_ADD:
+        case GGML_OP_PLE_MIX:   // over its first source only (the same layout): a token's row is read before it is written
         case GGML_OP_ADD_ID:
         case GGML_OP_ADD1:
         case GGML_OP_SUB:
@@ -544,6 +545,7 @@ struct ggml_gallocr {
         size_t cap;
         int n;
         struct ggml_alloc_plan_block * blocks; // sizes, lifetimes and the result
+        int * order;                           // the order that placed them (order[0] < 0: not known)
         int n_chunks;
         size_t chunk_sizes[GGML_VBUFFER_MAX_CHUNKS];
     } plan_memo[8];
@@ -603,6 +605,7 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc->plan_defer);
     for (int m = 0; m < 8; m++) {
         free(galloc->plan_memo[m].blocks);
+        free(galloc->plan_memo[m].order);
     }
 
     for (int i = 0; i < galloc->n_buffers; i++) {
@@ -693,6 +696,31 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
         hn->allocated = true;
         assert(hn->addr.offset == 0);
 
+        // the memory of the tensor its backend named (GGML_TENSOR_FLAG_ALIAS), when this node is its last reader
+        if ((node->flags & GGML_TENSOR_FLAG_ALIAS) && node->src[GGML_SCHED_ALIAS_SRC] != NULL) {
+            struct ggml_tensor * parent = node->src[GGML_SCHED_ALIAS_SRC];
+            struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
+            // its last reader: this node alone, or through its first source when that is a view of the whole tensor that
+            // nothing else reads (a reshape between a product and its norm)
+            int n_views_own = 0;
+            if (node->src[0] != NULL && node->src[0]->view_src == parent && node->src[0]->view_offs == 0) {
+                struct hash_node * v_hn = ggml_gallocr_hash_get(galloc, node->src[0]);
+                n_views_own = v_hn->n_children == 1 && v_hn->n_views == 0 ? 1 : 0;
+            }
+            if (ggml_gallocr_is_own(galloc, parent) && !ggml_impl_is_view(parent) && !(parent->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                    p_hn->n_children == 1 && p_hn->n_views == n_views_own && p_hn->buffer_id == buffer_id &&
+                    ggml_backend_buft_get_alloc_size(galloc->bufts[p_hn->buffer_id], parent) >=
+                    ggml_backend_buft_get_alloc_size(galloc->bufts[buffer_id], node)) {
+                AT_PRINTF("alias: %s takes the memory of %s\n", node->name, parent->name);
+                hn->buffer_id = p_hn->buffer_id;
+                hn->addr = p_hn->addr;
+                hn->block = p_hn->block;
+                p_hn->allocated = false; // avoid freeing the parent
+                ggml_gallocr_free_extra_space(galloc, node, parent);
+                return;
+            }
+        }
+
         // try to reuse a parent's buffer (inplace)
         if (ggml_op_can_inplace(node->op)) {
             for (int i = 0; i < GGML_MAX_SRC; i++) {
@@ -716,6 +744,20 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                 if (!ggml_are_same_layout(node, parent)) {
                     AT_PRINTF("not reusing parent %s for %s as layouts are different\n", parent->name, node->name);
                     continue;
+                }
+
+                // a node written at half its precision does not read its parent value by value where it writes
+                if ((node->flags & GGML_TENSOR_FLAG_HALF) && !(parent->flags & GGML_TENSOR_FLAG_HALF)) {
+                    continue;
+                }
+
+                // a parent its buffer type allocates smaller than this node (a stub, half its bytes)
+                {
+                    struct hash_node * ps_hn = ggml_gallocr_hash_get(galloc, parent);
+                    if (ggml_backend_buft_get_alloc_size(galloc->bufts[ps_hn->buffer_id], parent) <
+                            ggml_backend_buft_get_alloc_size(galloc->bufts[buffer_id], node)) {
+                        continue;
+                    }
                 }
 
                 struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
@@ -1045,17 +1087,58 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
             }
         }
         const bool memo_hit = n_chunks != -2;
+        int * order = (int *) malloc((n > 0 ? n : 1)*sizeof(int));
+        if (order) {
+            order[0] = -1;
+        }
+        // the same topology with larger blocks (the next batch of a prompt: the blocks that follow the depth of the KV
+        // grow, the plan was made again for each batch, ~70 ms of 6.6 s at 22 260 tokens): the order of that plan places
+        // this graph in one pass, kept when it is in one chunk within 1 % of the live maximum (the bound at which
+        // ggml_alloc_plan stops trying orders). GGML_ALLOC_PLAN_REORDER=0: planned again
+        bool reordered = false;
+        if (!memo_hit && order && !getenv("GGML_ALLOC_PLAN_BY_SIZE") && !(getenv("GGML_ALLOC_PLAN_REORDER") && atoi(getenv("GGML_ALLOC_PLAN_REORDER")) == 0)) {
+            for (int q = 0; q < 8 && !reordered; q++) {
+                // the latest plans first
+                const struct ggml_alloc_plan_memo * pm = &galloc->plan_memo[(galloc->plan_memo_next + 7 - q) % 8];
+                if (pm->blocks == NULL || pm->order == NULL || pm->order[0] < 0 || pm->alloc != (const void *) alloc ||
+                        pm->cap != alloc->max_chunk_size || pm->n != n) {
+                    continue;
+                }
+                bool same = true;
+                for (int k = 0; k < n && same; k++) {
+                    same = pm->blocks[k].t0 == blocks[k].t0 && pm->blocks[k].t1 == blocks[k].t1;
+                }
+                if (!same) {
+                    continue;
+                }
+                memcpy(order, pm->order, n*sizeof(int));
+                const int nc = ggml_alloc_plan_place(blocks, n, alloc->max_chunk_size, chunk_sizes, GGML_VBUFFER_MAX_CHUNKS, 0, 0, order, 1, 0);
+                if (nc == 1 && chunk_sizes[0] <= alloc->live_max + alloc->live_max / 100) {
+                    n_chunks  = nc;
+                    reordered = true;
+                }
+                break;   // one pass at most: the full plan otherwise
+            }
+        }
         if (!memo_hit) {
             // GGML_ALLOC_PLAN_BY_SIZE=1: the largest block first only, not the best of ggml_alloc_plan's orders
-            n_chunks = getenv("GGML_ALLOC_PLAN_BY_SIZE")
-                ? ggml_alloc_plan_order(blocks, n, alloc->max_chunk_size, chunk_sizes, GGML_VBUFFER_MAX_CHUNKS, 0, 0)
-                : ggml_alloc_plan(blocks, n, alloc->max_chunk_size, chunk_sizes, GGML_VBUFFER_MAX_CHUNKS, alloc->live_max);
+            if (!reordered) {
+                if (order) {
+                    order[0] = -1;
+                }
+                n_chunks = getenv("GGML_ALLOC_PLAN_BY_SIZE")
+                    ? ggml_alloc_plan_order(blocks, n, alloc->max_chunk_size, chunk_sizes, GGML_VBUFFER_MAX_CHUNKS, 0, 0)
+                    : ggml_alloc_plan_ex(blocks, n, alloc->max_chunk_size, chunk_sizes, GGML_VBUFFER_MAX_CHUNKS, alloc->live_max, order);
+            }
             struct ggml_alloc_plan_memo * pm = &galloc->plan_memo[galloc->plan_memo_next];
             galloc->plan_memo_next = (galloc->plan_memo_next + 1) % 8;
             struct ggml_alloc_plan_block * copy = (struct ggml_alloc_plan_block *) realloc(pm->blocks, n*sizeof(struct ggml_alloc_plan_block));
             if (copy) {
                 memcpy(copy, blocks, n*sizeof(struct ggml_alloc_plan_block));
                 pm->blocks = copy;
+                free(pm->order);
+                pm->order = order;
+                order = NULL;
                 pm->alloc = alloc;
                 pm->cap = alloc->max_chunk_size;
                 pm->n = n;
@@ -1101,11 +1184,12 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
             if (getenv("GGML_ALLOC_TRACE_BUFS")) {
                 GGML_LOG_INFO("alloc plan: %s %d blocks: %.0f MiB placed in %d chunks, walk order %.0f MiB, live max %.0f MiB, %.2f ms%s\n",
                         ggml_backend_buft_name(galloc->bufts[i]), n, plan_total/1048576.0, n_chunks, walk_total/1048576.0, live_max/1048576.0, plan_ms,
-                        memo_hit ? " (reused)" : "");
+                        memo_hit ? " (reused)" : reordered ? " (the order of an earlier plan)" : "");
             }
         }
         free(blocks);
         free(index);
+        free(order);
     }
 }
 
@@ -1294,6 +1378,15 @@ static bool ggml_gallocr_reserve_n_impl(
                 }
             }
 #endif
+            {   // DIAGNOSTIC GGML_ALLOC_GEN_LOG=1: every reallocation (the kept plans of this allocator are lost)
+                static int gen_log = -1;
+                if (gen_log < 0) gen_log = getenv("GGML_ALLOC_GEN_LOG") != NULL;
+                if (gen_log) {
+                    GGML_LOG_INFO("alloc gen: %p buffer %d (%s) reallocated, %.2f -> %.2f MiB%s, generation %llu\n", (void *) galloc, i,
+                            ggml_backend_buft_name(galloc->bufts[i]), (galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0) / 1048576.0,
+                            new_size / 1048576.0, shrinking ? " (shrink)" : "", (unsigned long long) galloc->generation + 1);
+                }
+            }
             galloc->generation++;
             ggml_vbuffer_free(galloc->buffers[i]);
             if (no_alloc) {
@@ -1370,6 +1463,9 @@ void ggml_gallocr_release_borrowed(ggml_gallocr_t galloc) {
     }
     if (any) {
         galloc->generation++;
+        if (getenv("GGML_ALLOC_GEN_LOG")) {
+            GGML_LOG_INFO("alloc gen: %p borrowed buffers released, generation %llu\n", (void *) galloc, (unsigned long long) galloc->generation);
+        }
     }
 }
 

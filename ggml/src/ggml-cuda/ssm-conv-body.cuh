@@ -15,7 +15,11 @@ struct ssm_conv_cached_args {
     ggml_cuda_ssm_conv_slots slots;
     float * qk_out; int64_t n_qk; float qk_eps, qk_scale;
     bool qk_dst_unused;   // with qk_out: nothing reads dst's first n_qk channels, they are not written (long kernel)
+    bool qk_inplace;      // long kernel, row_tail: the norm goes to dst's first n_qk channels, at the token's output row
     int n_s;   // sequences (the grid's y)
+    // long kernel: token t's row is ggml_cuda_ssm_conv_out_row(t, n_t), in dst when it is one of the batch's n_t rows
+    // (dst may then be x), else in row_tail (row n_t at its start); null: row t of dst
+    float * row_tail;
 };
 
 // block (bx, s) of 128 threads, tid < 128

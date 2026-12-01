@@ -1,3 +1,4 @@
+#include <chrono>
 #include "cpy.cuh"
 #include "dequantize.cuh"
 #include "cpy-utils.cuh"
@@ -553,8 +554,23 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         ggml_cpy_f32_q5_1_cuda
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_Q5_1 && src1->type == GGML_TYPE_F32) {
+        // GGML_CUDA_CPY_Q51_TIME=1 (diagnostic, synchronizes): the time waited before a large conversion and its own
+        static const bool q51_time = getenv("GGML_CUDA_CPY_Q51_TIME") != nullptr;
+        const bool timed = q51_time && ne >= (1 << 20);
+        std::chrono::steady_clock::time_point t0, t1;
+        if (timed) {
+            t0 = std::chrono::steady_clock::now();
+            CUDA_CHECK(cudaStreamSynchronize(main_stream));
+            t1 = std::chrono::steady_clock::now();
+        }
         ggml_cpy_q5_1_f32_cuda
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+        if (timed) {
+            CUDA_CHECK(cudaStreamSynchronize(main_stream));
+            const auto t2 = std::chrono::steady_clock::now();
+            fprintf(stderr, "CPY_Q51_TIME %lld values: waited %.1f ms for the stream, conversion %.2f ms\n", (long long) ne,
+                    std::chrono::duration<double, std::milli>(t1 - t0).count(), std::chrono::duration<double, std::milli>(t2 - t1).count());
+        }
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F16) {
         if (can_be_transposed) {
             ggml_cpy_scalar_cuda<half, half, true>

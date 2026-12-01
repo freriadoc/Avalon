@@ -998,6 +998,13 @@ size_t ggml_cuda_top_k_scratch_size(const ggml_tensor * dst) {
     const int nrows = (int) ggml_nrows(src0);
 #if !defined(GGML_USE_MUSA)
     if (ncols > 1024) {
+        // a batch of rows goes to the row kernels (top_k_radix_cuda: top_k_reg_cuda, top_k_radix_row), which keep
+        // their state in registers and shared memory: no states, no histograms. The block was reserved and never
+        // written (GGML_CUDA_BLOCK_AUDIT, 30 Nov.): 29, 58 then 116 MiB for the three batches of 22 260 tokens of a
+        // prompt, growing with the depth of the KV
+        if (top_k_row_min_rows() > 0 && nrows >= top_k_row_min_rows()) {
+            return 0;
+        }
         return top_k_radix_scratch_bytes(ncols, nrows);
     }
 #endif // !defined(GGML_USE_MUSA)

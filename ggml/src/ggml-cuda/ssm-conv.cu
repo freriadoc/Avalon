@@ -1,3 +1,4 @@
+#include <chrono>
 #include "common.cuh"
 #include "ssm-conv.cuh"
 #include "unary.cuh"
@@ -282,6 +283,124 @@ void ggml_cuda_op_ssm_conv_dil(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     CUDA_CHECK(cudaGetLastError());
 }
 
+// GGML_OP_PLE_MIX, first kernel: the scale of the norm of value*gate, a block a token, its streams one after the other:
+// rms_norm_f32<1024, 1, true>'s sum of a row of n_embd values (4 a thread, the same reduction), so the same bits
+static __global__ void k_ple_mix_scale_f32(const float * __restrict__ value, const float * __restrict__ gate, float * __restrict__ scale,
+        const int n_embd, const int hc, const float eps) {
+    const int     tid = threadIdx.x;
+    const int64_t t   = blockIdx.x;
+    const int     n4  = n_embd / 4;
+    __shared__ float s_sum[32];
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (tid < n4) {
+        v = ((const float4 *) (value + t*n_embd))[tid];
+    }
+    for (int h = 0; h < hc; h++) {
+        const float g = gate[t*hc + h];
+        float tmp = 0.0f;
+        if (tid < n4) {
+            const float4 xs = make_float4(v.x*g, v.y*g, v.z*g, v.w*g);
+            tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+        }
+        tmp = block_reduce<block_reduce_method::SUM, 1024>(tmp, s_sum);
+        if (tid == 0) {
+            scale[t*hc + h] = rsqrtf(tmp / n_embd + eps);
+        }
+        __syncthreads();   // s_sum is reused by the next stream
+    }
+}
+
+// GGML_OP_PLE_MIX, second kernel. A block: 128 channels of a stream, 32 tokens; a thread a channel: its window of the
+// convolution's input ((d_conv - 1)*dil + 32 columns: the state's before the batch, else (scale*(value*gate))*norm_w,
+// what the norm's kernel writes) computed into shared memory, then the convolution (products added in the order of k,
+// each rounded), its SiLU, and hidden + (value*gate + that) written over hidden's place or elsewhere
+static __global__ void k_ple_mix_f32(const float * hidden, const float * __restrict__ value, const float * __restrict__ gate,
+        const float * __restrict__ norm_w, const float * __restrict__ state, const float * __restrict__ conv_w,
+        const float * __restrict__ scale, float * dst, const int n_embd, const int hc, const int n_t, const int d_conv, const int dil) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    constexpr int T = 32;
+    const int tid  = threadIdx.x;
+    const int c    = blockIdx.x*128 + tid;   // e + h*n_embd
+    const int h    = c / n_embd, e = c - h*n_embd;
+    const int t0   = blockIdx.y*T;
+    const int nt   = min(T, n_t - t0);
+    const int hist = (d_conv - 1)*dil;
+    const int nw   = hist + nt;
+
+    extern __shared__ float smem[];
+    float * s = smem + tid*(hist + T);
+    const float w_n = norm_w[c];
+    for (int col = 0; col < nw; col++) {
+        const int64_t tt = (int64_t) t0 - hist + col;
+        float x;
+        if (tt < 0) {
+            x = state[(int64_t) c*hist + (hist + tt)];
+        } else {
+            const float gated = value[tt*n_embd + e]*gate[tt*hc + h];
+            x = scale[tt*hc + h]*gated;
+            x = x*w_n;
+        }
+        s[col] = x;
+    }
+
+    float wk[8];
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        wk[k] = k < d_conv ? conv_w[(int64_t) c*d_conv + k] : 0.0f;
+    }
+    for (int i = 0; i < nt; i++) {
+        float sumf = s[i]*wk[0];
+        for (int k = 1; k < d_conv; k++) {
+            const float p = s[i + k*dil]*wk[k];
+            sumf = sumf + p;
+        }
+        const float   y     = ggml_cuda_op_silu_single(sumf);
+        const int64_t t     = t0 + i;
+        const float   gated = value[t*n_embd + e]*gate[t*hc + h];
+        const float   tmp   = gated + y;
+        const int64_t o     = (t*hc + h)*n_embd + e;
+        dst[o] = hidden[o] + tmp;
+    }
+}
+
+bool ggml_cuda_ple_mix_supported(const ggml_tensor * dst) {
+    const int64_t n_embd = dst->ne[0], hc = dst->ne[1];
+    const ggml_tensor * conv_w = dst->src[5];
+    const int64_t d_conv = conv_w->ne[0], dil = ggml_get_op_params_i32(dst, 0);
+    for (int i = 0; i < 6; i++) {
+        if (dst->src[i] == nullptr || dst->src[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst->src[i])) {
+            return false;
+        }
+    }
+    return dst->type == GGML_TYPE_F32 && n_embd % 128 == 0 && n_embd > 2048 && n_embd <= 4096 && hc >= 1 && hc <= 8 &&
+        d_conv >= 1 && d_conv <= 8 && (d_conv - 1)*dil <= 96 && dst->ne[2] <= INT32_MAX && dst->ne[3] == 1;
+}
+
+void ggml_cuda_op_ple_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * hidden = dst->src[0], * value = dst->src[1], * gate = dst->src[2], * norm_w = dst->src[3],
+                      * state  = dst->src[4], * conv_w = dst->src[5];
+    const int64_t n_embd = dst->ne[0], hc = dst->ne[1], n_t = dst->ne[2], d_conv = conv_w->ne[0];
+    const int     dil    = ggml_get_op_params_i32(dst, 0);
+    const float   eps    = ggml_get_op_params_f32(dst, 1);
+    GGML_ASSERT(ggml_cuda_ple_mix_supported(dst));
+    GGML_ASSERT(state->ne[0] == (d_conv - 1)*dil && state->ne[1] == n_embd*hc);
+    GGML_ASSERT(((uintptr_t) value->data & 15) == 0);
+    if (n_t <= 0) {
+        return;
+    }
+    ggml_cuda_pool_alloc<float> scale(ctx.pool(), (size_t) n_t*hc);
+    k_ple_mix_scale_f32<<<dim3((unsigned) n_t), 1024, 0, ctx.stream()>>>((const float *) value->data, (const float *) gate->data, scale.get(),
+        (int) n_embd, (int) hc, eps);
+    const dim3   blocks((unsigned) (n_embd*hc / 128), (unsigned) ((n_t + 31) / 32));
+    const size_t smem = 128*((d_conv - 1)*dil + 32)*sizeof(float);
+    k_ple_mix_f32<<<blocks, 128, smem, ctx.stream()>>>((const float *) hidden->data, (const float *) value->data, (const float *) gate->data,
+        (const float *) norm_w->data, (const float *) state->data, (const float *) conv_w->data, scale.get(), (float *) dst->data,
+        (int) n_embd, (int) hc, (int) n_t, (int) d_conv, dil);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // ssm_conv with the conv state in a recurrent cache (qwen-style linear attention): the state's d_conv - 1
 // columns are read from the cache row ids[seq] (or from a gathered copy, state_row = its row), the new
 // tokens from x (strided), the convolution (+ silu) written to dst, and the new tail of the window
@@ -296,8 +415,18 @@ static __global__ void ssm_conv_cached_f32(const ssm_conv_cached_args a) {
 // a prompt's batch: ssm_conv_cached_body over chunks of max_t tokens (the grid's z), a thread per channel; the window
 // before a chunk read from x (the state for the first), the slots written by the first chunk's threads after their
 // read of the state (from the state and x: x is not the output here). One sequence.
-template <int d_conv, int max_t>
+// lds_kb > 0 (GGML_CUDA_SSM_CONV_LDS_KB, a trial): that much shared memory a block, which it does not need, so that fewer
+// blocks run at once
+template <int d_conv, int max_t, int lds_kb = 0>
 static __global__ void ssm_conv_cached_long_f32(const ssm_conv_cached_args a) {
+    if (lds_kb > 0) {
+        __shared__ float occ_pad[lds_kb > 0 ? lds_kb * 256 : 1];
+        occ_pad[threadIdx.x] = (float) threadIdx.x;
+        __syncthreads();
+        if (occ_pad[(threadIdx.x + 1) & 127] < -1.0f) {
+            return;
+        }
+    }
     const float * state = a.state; const int32_t * ids = a.ids;
     const char * x = a.x; const int64_t x_nb0 = a.x_nb0, x_nb1 = a.x_nb1;
     const float * w = a.w; float * dst = a.dst;
@@ -305,7 +434,7 @@ static __global__ void ssm_conv_cached_long_f32(const ssm_conv_cached_args a) {
     const int tid = threadIdx.x;
     const int64_t c  = (int64_t) blockIdx.x * 128 + tid;
     const int64_t t0 = (int64_t) blockIdx.z * max_t;
-    const bool qk = a.qk_out != nullptr && (int64_t) blockIdx.x * 128 < a.n_qk;
+    const bool qk = (a.qk_out != nullptr || a.qk_inplace) && (int64_t) blockIdx.x * 128 < a.n_qk;
     if (c >= n_ch) {
         return;
     }
@@ -335,12 +464,18 @@ static __global__ void ssm_conv_cached_long_f32(const ssm_conv_cached_args a) {
         sumf += 0.0f;   // the bias term of ssm_conv_f32, absent here: same rounding
         const float y = a.apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
         if (!(qk && a.qk_dst_unused)) {
-            dst[(t0 + t) * n_ch + c] = y;
+            const int64_t row = a.row_tail ? ggml_cuda_ssm_conv_out_row(t0 + t, n_t, max_t) : t0 + t;
+            (row < n_t ? dst + row * n_ch : a.row_tail + (row - n_t) * n_ch)[c] = y;
         }
         if (qk) {
             float sq = block_reduce<block_reduce_method::SUM, 128>(y * y, qk_sum);
             const float scale = rsqrtf(sq / 128 + a.qk_eps);
-            a.qk_out[(t0 + t) * a.n_qk + c] = a.qk_scale * (scale * y);
+            if (a.qk_inplace) {
+                const int64_t row = ggml_cuda_ssm_conv_out_row(t0 + t, n_t, max_t);
+                (row < n_t ? dst + row * n_ch : a.row_tail + (row - n_t) * n_ch)[c] = a.qk_scale * (scale * y);
+            } else {
+                a.qk_out[(t0 + t) * a.n_qk + c] = a.qk_scale * (scale * y);
+            }
             __syncthreads();   // qk_sum is reused by the next token
         }
     }
@@ -358,10 +493,41 @@ static __global__ void ssm_conv_cached_long_f32(const ssm_conv_cached_args a) {
     }
 }
 
+// the norm of q and k the long kernel left in the rows after the batch's (qk_inplace), moved to their tokens' rows
+// once the convolution has read every input: q and k are then read as rows of dst
+static __global__ void k_conv_qk_untail(float * dst, const float * row_tail, const int64_t n_ch, const int64_t n_t, const int ck,
+        const int n_qk) {
+    const int64_t r      = blockIdx.x;                    // a row of the tail
+    const int64_t chunks = (n_t + ck - 1) / ck;
+    int64_t t;
+    if (r < 3 * chunks) {
+        t = (r / 3) * ck + (ck - 3) + r % 3;
+        if (t >= n_t - 16) {
+            return;                                        // those tokens' rows are the last 16
+        }
+    } else {
+        t = n_t - 16 + (r - 3 * chunks);
+        if (t < 0 || t >= n_t) {
+            return;
+        }
+    }
+    for (int c = threadIdx.x; c < n_qk; c += blockDim.x) {
+        dst[t * n_ch + c] = row_tail[r * n_ch + c];
+    }
+}
+
+int ggml_cuda_ssm_conv_long_t() {
+    static const int ck = [] {
+        const int v = getenv("GGML_CUDA_SSM_CONV_LONG_T") ? atoi(getenv("GGML_CUDA_SSM_CONV_LONG_T")) : 16;
+        return v == 24 || v == 32 || v == 64 ? v : 16;
+    }();
+    return ck;
+}
+
 void ggml_cuda_op_ssm_conv_cached(ggml_backend_cuda_context & ctx, const float * state, const int32_t * ids, int64_t state_row,
         const ggml_tensor * x, const ggml_tensor * w, float * dst, int64_t n_ch, int64_t n_t, int64_t n_s, bool apply_silu,
         const ggml_cuda_ssm_conv_slots & slots, float * qk_out, int64_t n_qk, float qk_eps, float qk_scale,
-        bool qk_dst_unused) {
+        bool qk_dst_unused, float * row_tail, bool qk_inplace) {
     GGML_ASSERT(w->ne[0] == 4 && (n_t <= GGML_CUDA_SSM_CONV_CACHED_MAX_T || n_s == 1));
     const int threads = 128;
     GGML_ASSERT(qk_out == nullptr || (n_qk % threads == 0 && n_qk <= n_ch));
@@ -371,12 +537,63 @@ void ggml_cuda_op_ssm_conv_cached(ggml_backend_cuda_context & ctx, const float *
     a.x = (const char *) x->data; a.x_nb0 = x->nb[0]; a.x_nb1 = x->nb[1]; a.x_nb2 = x->nb[2];
     a.w = (const float *) w->data; a.w_nb1 = w->nb[1]; a.dst = dst; a.n_ch = n_ch; a.n_t = n_t; a.apply_silu = apply_silu;
     a.slots = slots; a.qk_out = qk_out; a.n_qk = n_qk; a.qk_eps = qk_eps; a.qk_scale = qk_scale; a.n_s = (int) n_s;
-    a.qk_dst_unused = qk_out != nullptr && qk_dst_unused;
+    a.qk_dst_unused = (qk_out != nullptr || qk_inplace) && qk_dst_unused;
+    a.row_tail = row_tail;
+    a.qk_inplace = qk_inplace;
+    GGML_ASSERT(!qk_inplace || (row_tail != nullptr && qk_out == nullptr && qk_dst_unused && n_qk % threads == 0 && n_qk <= n_ch));
+    GGML_ASSERT(row_tail == nullptr || n_t > GGML_CUDA_SSM_CONV_CACHED_MAX_T);
     if (n_t > GGML_CUDA_SSM_CONV_CACHED_MAX_T) {
-        const dim3 grid_long((n_ch + threads - 1) / threads, 1,
-                             (n_t + GGML_CUDA_SSM_CONV_CACHED_MAX_T - 1) / GGML_CUDA_SSM_CONV_CACHED_MAX_T);
         ggml_cuda_mk_direct(ctx.mk, ctx.stream());
-        ssm_conv_cached_long_f32<4, GGML_CUDA_SSM_CONV_CACHED_MAX_T><<<grid_long, threads, 0, ctx.stream()>>>(a);
+        const int ck = ggml_cuda_ssm_conv_long_t();
+        const dim3 grid_long((n_ch + threads - 1) / threads, 1, (n_t + ck - 1) / ck);
+        {   // GGML_CUDA_SSM_CONV_REGS=1: the kernel's registers at this chunk size, once
+            static bool said = false;
+            if (!said && getenv("GGML_CUDA_SSM_CONV_REGS")) {
+                said = true;
+#ifdef GGML_USE_HIP
+                hipFuncAttributes fa{};
+                const void * f = ck == 24 ? (const void *) ssm_conv_cached_long_f32<4, 24> : ck == 64 ? (const void *) ssm_conv_cached_long_f32<4, 64> : ck == 32 ? (const void *) ssm_conv_cached_long_f32<4, 32>
+                                                                                                    : (const void *) ssm_conv_cached_long_f32<4, 16>;
+                (void) hipFuncGetAttributes(&fa, f);
+                GGML_LOG_INFO("ssm_conv_cached_long_f32, chunks of %d tokens: %d registers, %d B of shared memory, %d B of private (stack) memory\n",
+                    ck, fa.numRegs, (int) fa.sharedSizeBytes, (int) fa.localSizeBytes);
+#endif
+            }
+        }
+        static const int  lds_kb = getenv("GGML_CUDA_SSM_CONV_LDS_KB") ? atoi(getenv("GGML_CUDA_SSM_CONV_LDS_KB")) : 0;
+        // GGML_CUDA_SSM_CONV_TIME=1 (diagnostic, synchronizes; with GGML_CUDA_DISABLE_GRAPHS=1): the kernel's time
+        static const bool timed  = getenv("GGML_CUDA_SSM_CONV_TIME") != nullptr;
+        std::chrono::steady_clock::time_point t_start;
+        if (timed) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            t_start = std::chrono::steady_clock::now();
+        }
+        switch (ck) {
+            case 64: ssm_conv_cached_long_f32<4, 64><<<grid_long, threads, 0, ctx.stream()>>>(a); break;
+            case 32: ssm_conv_cached_long_f32<4, 32><<<grid_long, threads, 0, ctx.stream()>>>(a); break;
+            case 24: ssm_conv_cached_long_f32<4, 24><<<grid_long, threads, 0, ctx.stream()>>>(a); break;
+            default:
+                if (lds_kb == 16) {
+                    ssm_conv_cached_long_f32<4, 16, 16><<<grid_long, threads, 0, ctx.stream()>>>(a);
+                } else if (lds_kb == 12) {
+                    ssm_conv_cached_long_f32<4, 16, 12><<<grid_long, threads, 0, ctx.stream()>>>(a);
+                } else {
+                    ssm_conv_cached_long_f32<4, 16><<<grid_long, threads, 0, ctx.stream()>>>(a);
+                }
+                break;
+        }
+        if (qk_inplace) {
+            k_conv_qk_untail<<<(unsigned) ggml_cuda_ssm_conv_tail_rows(n_t, ck), 256, 0, ctx.stream()>>>(dst, row_tail, n_ch, n_t, ck, (int) n_qk);
+        }
+        if (timed) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            static double sum = 0.0; static int n = 0;
+            sum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count() * 32768.0 / (double) n_t;
+            if (++n % 36 == 0) {
+                GGML_LOG_INFO("SSM_CONV_TIME lds %d KiB, %lld tokens: %.3f ms a launch of 32768 tokens (mean of 36)\n", lds_kb, (long long) n_t, sum / 36);
+                sum = 0.0;
+            }
+        }
         return;
     }
     if (ctx.mk && ggml_cuda_mk_add_ssm_conv(ctx.mk, a)) {   // the multi-task kernel takes it (mk.cuh)

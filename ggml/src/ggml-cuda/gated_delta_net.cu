@@ -1,4 +1,5 @@
 #include "gated_delta_net.cuh"
+#include "ssm-conv.cuh"
 #include "ggml-cuda/common.cuh"
 
 #include "gdn-body.cuh"
@@ -76,6 +77,8 @@ static void launch_gated_delta_net(
     }
 }
 
+bool ggml_cuda_elided_rescued(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node);   // ggml-cuda.cu
+
 static void ggml_cuda_op_gated_delta_net_impl(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
     ggml_tensor * src_q     = dst->src[0];
@@ -107,6 +110,19 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
     const float * q_d = (const float *) src_q->data;
     const float * k_d = (const float *) src_k->data;
+    // q and k left by the convolution in the first channels of its output (ggml_cuda_op_ssm_conv_cached, qk_inplace):
+    // a row of the output per token, the heads where the norm's own tensor would have them
+    const ggml_tensor * qk_in = nullptr;
+    if (src_q->view_src != nullptr && src_q->view_src == src_k->view_src) {
+        const auto it = ctx.conv_qk_inplace.find(src_q->view_src);
+        if (it != ctx.conv_qk_inplace.end()) {
+            qk_in = it->second;
+            q_d = (const float *) qk_in->data + src_q->view_offs / sizeof(float);
+            k_d = (const float *) qk_in->data + src_k->view_offs / sizeof(float);
+        }
+    }
+    GGML_ASSERT((qk_in != nullptr || src_q->view_src == nullptr || !(src_q->view_src->flags & GGML_TENSOR_FLAG_ELIDED) ||
+                 ggml_cuda_elided_rescued(&ctx, src_q->view_src)) && "q and k not written: the convolution did not leave them in its output");
     const float * v_d = (const float *) src_v->data;
     const float * g_d = (const float *) src_g->data;
     const float * b_d = (const float *) src_beta->data;
@@ -134,7 +150,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
     // strides in floats (beta strides used for both g and beta offset computation)
     const int64_t sq1 = nbq1 / sizeof(float);
-    const int64_t sq2 = nbq2 / sizeof(float);
+    const int64_t sq2 = qk_in != nullptr ? qk_in->ne[0] : nbq2 / sizeof(float);
     const int64_t sq3 = nbq3 / sizeof(float);
     const int64_t sv1 = nbv1 / sizeof(float);
     const int64_t sv2 = nbv2 / sizeof(float);
@@ -160,6 +176,9 @@ static void ggml_cuda_op_gated_delta_net_impl(
     }
 
     const bool wmma = ggml_cuda_gdn_wmma_usable(dst);
+    // v as a conv output with a row tail (graph_optimize gives one only to a batch the chunked kernels take)
+    const bool v_tail = dst->src[2]->view_src != nullptr && (dst->src[2]->view_src->flags & GGML_TENSOR_FLAG_ROW_TAIL) != 0;
+    GGML_ASSERT((!v_tail || wmma) && "a conv output with a row tail read by a kernel that does not know it");
 
     gdn_replay_args rp = { nullptr, nullptr, 0, 0, neqk1 };
     if (const ggml_tensor * stash = dst->src[6]) {
@@ -204,6 +223,21 @@ static void ggml_cuda_op_gated_delta_net_impl(
         const size_t        need      = ggml_cuda_gdn_wmma_scratch_size(n_tokens);
         ggml_cuda_pool_alloc<char> pool_scratch(ctx.pool());
         wa.scratch = scratch_t && ggml_nbytes(scratch_t) >= need ? scratch_t->data : (void *) pool_scratch.alloc(need);
+#ifdef GGML_USE_HIP
+        wa.v_tail_T  = v_tail ? n_tokens : 0;
+        wa.v_tail_ck = ggml_cuda_ssm_conv_long_t();
+        wa.v_tail    = nullptr;
+        if (v_tail) {   // the rows past the batch's: the scratch of the conv's window (graph_optimize), at v's channels
+            const ggml_tensor * out  = dst->src[2]->view_src;
+            const ggml_tensor * ssm  = out->op == GGML_OP_SSM_CONV ? out : out->src[0];
+            GGML_ASSERT(ssm != nullptr && ssm->op == GGML_OP_SSM_CONV && ssm->src[0] != nullptr);
+            const ggml_tensor * tail = ssm->src[0]->src[GGML_SCHED_SCRATCH_SRC];
+            GGML_ASSERT(tail != nullptr && tail->data != nullptr && sv2 == out->ne[0]);
+            wa.v_tail = (const float *) tail->data + (v_d - (const float *) out->data);
+        }
+#else
+        GGML_ASSERT(!v_tail);
+#endif
         ggml_cuda_gdn_wmma_launch(wa, stream);
         return;
     }

@@ -14,6 +14,7 @@
 // read). GGML_CUDA_HC_UPMIX_NT=256: the kernel above.
 
 #include "common.cuh"
+#include "ggml-backend-impl.h"
 
 #include <cstdlib>
 
@@ -467,12 +468,15 @@ void ggml_cuda_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
     // and which lives until the mix that reads it
     const auto disjoint = [](const ggml_tensor * x, const ggml_tensor * y) {
         const char * x0 = (const char *) x->data, * y0 = (const char *) y->data;
-        return !(x0 < y0 + ggml_nbytes(y) && y0 < x0 + ggml_nbytes(x));
+        return !(x0 < y0 + ggml_cuda_nbytes_own(y) && y0 < x0 + ggml_cuda_nbytes_own(x));
     };
-    if (nt == 512 && K == 320 && n_embd % 16 == 0 && ggml_nbytes(mm) >= (size_t) T*K*sizeof(_Float16) && (uintptr_t) mm->data % 16 == 0 &&
-            disjoint(mm, pre) && disjoint(mm, lo) && disjoint(mm, xn) && (!res || disjoint(mm, res))) {
-        a.lo16 = (const _Float16 *) mm->data;
-        k_hc_lo_f16<<<(unsigned) T, 160, 0, stream>>>(a.lo, a.lo_tok, (_Float16 *) mm->data, (int) K);
+    // (a product not allocated, GGML_TENSOR_FLAG_ELIDED: in its scratch)
+    const ggml_tensor * lo16_t = (mm->flags & GGML_TENSOR_FLAG_ELIDED) ? mm->src[GGML_SCHED_SCRATCH_SRC] : mm;
+    if (nt == 512 && K == 320 && n_embd % 16 == 0 && lo16_t && lo16_t->data && ggml_nbytes(lo16_t) >= (size_t) T*K*sizeof(_Float16) &&
+            (uintptr_t) lo16_t->data % 16 == 0 &&
+            disjoint(lo16_t, pre) && disjoint(lo16_t, lo) && disjoint(lo16_t, xn) && (!res || disjoint(lo16_t, res))) {
+        a.lo16 = (const _Float16 *) lo16_t->data;
+        k_hc_lo_f16<<<(unsigned) T, 160, 0, stream>>>(a.lo, a.lo_tok, (_Float16 *) lo16_t->data, (int) K);
         const dim3 grid((unsigned) (n_embd/16), (unsigned) ((T + 255)/256));
         if (!a.lazy) {
             k_hc_upmix2<512, 0><<<grid, 512, 0, stream>>>(a);
@@ -504,13 +508,14 @@ void ggml_cuda_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
     // reads it; from the pool when that memory is not usable
     const auto disjoint = [](const ggml_tensor * x, const ggml_tensor * y) {
         const char * x0 = (const char *) x->data, * y0 = (const char *) y->data;
-        return !(x0 < y0 + ggml_nbytes(y) && y0 < x0 + ggml_nbytes(x));
+        return !(x0 < y0 + ggml_cuda_nbytes_own(y) && y0 < x0 + ggml_cuda_nbytes_own(x));
     };
     ggml_cuda_pool_alloc<half> lo16_own(ctx.pool());
     half * lo16;
-    if (ggml_nbytes(mm) >= (size_t) T*K*sizeof(half) && (uintptr_t) mm->data % 4 == 0 &&
-            disjoint(mm, pre) && disjoint(mm, lo) && disjoint(mm, xn) && (!res || disjoint(mm, res))) {
-        lo16 = (half *) mm->data;
+    const ggml_tensor * lo16_t = (mm->flags & GGML_TENSOR_FLAG_ELIDED) ? mm->src[GGML_SCHED_SCRATCH_SRC] : mm;
+    if (lo16_t && lo16_t->data && ggml_nbytes(lo16_t) >= (size_t) T*K*sizeof(half) && (uintptr_t) lo16_t->data % 4 == 0 &&
+            disjoint(lo16_t, pre) && disjoint(lo16_t, lo) && disjoint(lo16_t, xn) && (!res || disjoint(lo16_t, res))) {
+        lo16 = (half *) lo16_t->data;
     } else {
         lo16 = lo16_own.alloc((size_t) T*K);
     }

@@ -1503,6 +1503,22 @@ struct ggml_cuda_stream_context {
 
 #define GGML_CUDA_MMQ_SCRATCH_KEY 12
 
+// the bytes of a tensor's own memory: the first half of them for one reserved so (GGML_TENSOR_FLAG_HALF)
+// (the normalized streams of a hyper-connection read, RMS_NORM and the MUL in its place: the norm's scale of each
+// (token, stream) before them, as ggml_cuda_hc_down16 lays them out)
+static inline size_t ggml_cuda_half_bytes(const ggml_tensor * t) {
+    const size_t scales = t->op == GGML_OP_RMS_NORM || t->op == GGML_OP_MUL ? GGML_PAD((size_t) t->ne[1]*t->ne[2]*sizeof(float), 64) : 0;
+    return GGML_PAD(scales + ggml_nbytes(t) / 2, 256);
+}
+static inline size_t ggml_cuda_nbytes_own(const ggml_tensor * t) {
+    const ggml_tensor * r = t->view_src ? t->view_src : t;
+    if (!(r->flags & GGML_TENSOR_FLAG_HALF)) {
+        return ggml_nbytes(t);
+    }
+    const size_t own = ggml_cuda_half_bytes(r);
+    return t->view_offs >= own ? 0 : std::min(ggml_nbytes(t), own - t->view_offs);
+}
+
 // capacity of the q8_1 reuse buffer (ggml_cuda_q8_1_reuse): larger activations are quantized elsewhere
 #define GGML_CUDA_Q8_1_REUSE_BYTES (1u << 20)
 
@@ -1625,6 +1641,9 @@ struct ggml_backend_cuda_context {
     // (gated delta net, cached ssm_conv: ggml_cuda_gdn_state_gather_of), the pooled keys of the lightning indexer
     // (ggml_cuda_gathered_rows_of); reset at the start of every graph
     std::unordered_set<const ggml_tensor *> gdn_gathers;
+    // the l2 norm of q and k (its SCALE node, GGML_TENSOR_FLAG_ELIDED) that a prompt batch's convolution wrote in the
+    // q and k channels of its own output (the tensor): the gated delta net reads them there
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> conv_qk_inplace;
     // GGML_TENSOR_FLAG_ELIDED nodes that had to be computed after all (their fusion refused at run time): device memory
     // of their own until the end of the graph, the data pointers (theirs and their views') to put back
     struct elided_rescue { void * mem; std::vector<std::pair<ggml_tensor *, void *>> saved; };

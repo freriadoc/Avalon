@@ -131,6 +131,12 @@ extern "C" {
 
     #define GGML_SCHED_SCRATCH_SRC (GGML_MAX_SRC - 1)
 
+    // A node flagged GGML_TENSOR_FLAG_ALIAS by its backend's graph_optimize holds in this source (free for its op) a
+    // tensor of the same graph and buffer whose memory it takes when it is that tensor's last reader, as an in-place
+    // op takes a parent's: the backend computes the node from that tensor's memory, exactly where its output goes
+    // (ggml-alloc; the output is elsewhere when the tensor has another reader left, is a view or an output)
+    #define GGML_SCHED_ALIAS_SRC   (GGML_MAX_SRC - 2)
+
     struct ggml_backend_i {
         const char * (*get_name)(ggml_backend_t backend);
 

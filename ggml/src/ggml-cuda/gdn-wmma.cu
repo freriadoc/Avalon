@@ -1,4 +1,5 @@
 #include "gdn-wmma.cuh"
+#include "ssm-conv.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include <mma.h>
@@ -170,6 +171,14 @@ struct gw_chunk {
     float g, b;
     unsigned tp;
 };
+// token t's row of v
+static __device__ __forceinline__ const float * gw_v_row(const ggml_cuda_gdn_wmma_args & a, const int64_t t) {
+    if (a.v_tail_T <= 0) {
+        return a.v + t * a.sv2;
+    }
+    const int64_t row = ggml_cuda_ssm_conv_out_row(t, a.v_tail_T, a.v_tail_ck);
+    return row < a.v_tail_T ? a.v + row * a.sv2 : a.v_tail + (row - a.v_tail_T) * a.sv2;
+}
 static __device__ __forceinline__ void gw_load(gw_chunk & in, const ggml_cuda_gdn_wmma_args & a, const unsigned * __restrict__ tp,
                                                int64_t t0, int vh, int qh) {
     const int t = threadIdx.x >> 4, r = (threadIdx.x & 15) * 8;
@@ -177,7 +186,7 @@ static __device__ __forceinline__ void gw_load(gw_chunk & in, const ggml_cuda_gd
     in.tp = tp[((t0 / GW_CK) * GW_HV + vh) * (GW_CK * GW_CK) + threadIdx.x];
     const float * kt = a.k + tt * a.sq2 + qh * a.sq1 + r;
     const float * qt = a.q + tt * a.sq2 + qh * a.sq1 + r;
-    const float * vt = a.v + tt * a.sv2 + vh * a.sv1 + r;
+    const float * vt = gw_v_row(a, tt) + vh * a.sv1 + r;
     in.k0 = *reinterpret_cast<const gw_f4 *>(kt);
     in.k1 = *reinterpret_cast<const gw_f4 *>(kt + 4);
     in.q0 = *reinterpret_cast<const gw_f4 *>(qt);
@@ -199,7 +208,7 @@ static __device__ __forceinline__ unsigned gw_touch(const ggml_cuda_gdn_wmma_arg
     }
     const float * p = kind == 0 ? a.k + (t0 + t) * a.sq2 + qh * a.sq1
                     : kind == 1 ? a.q + (t0 + t) * a.sq2 + qh * a.sq1
-                                : a.v + (t0 + t) * a.sv2 + vh * a.sv1;
+                                : gw_v_row(a, t0 + t) + vh * a.sv1;
     return __float_as_uint(p[32 * (part & 3)]);
 }
 

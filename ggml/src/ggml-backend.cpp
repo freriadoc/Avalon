@@ -1706,6 +1706,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         if (src >= (const char *) sched->context_buffer && src < (const char *) sched->context_buffer + sched->context_buffer_size) {
             graph->nodes[i]->src[GGML_SCHED_SCRATCH_SRC] = nullptr;
         }
+        // and the memory a backend made a node take (GGML_SCHED_ALIAS_SRC): decided again by this split's graph_optimize
+        if (graph->nodes[i]->flags & GGML_TENSOR_FLAG_ALIAS) {
+            graph->nodes[i]->src[GGML_SCHED_ALIAS_SRC] = nullptr;
+            graph->nodes[i]->flags &= ~GGML_TENSOR_FLAG_ALIAS;
+        }
     }
 
     graph->uid = ggml_graph_next_uid();

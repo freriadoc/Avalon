@@ -2687,6 +2687,19 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                             int   il);
 
+        // one slice of a prompt batch's tokens through the gated delta net (LLAMA_GDN_SLICES): the slice's tokens (0: the
+        // whole ubatch), whether it is the first (the states come from the cache) and the last (the states go to it), and
+        // the delta rule's state between two slices
+        ggml_tensor * build_layer_attn_linear_part(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * cur,
+                            int   il);
+        int64_t       gdn_nt        = 0;
+        bool          gdn_first     = true;
+        bool          gdn_last      = true;
+        ggml_tensor * gdn_state_in  = nullptr;
+        ggml_tensor * gdn_state_out = nullptr;
+
         ggml_tensor * build_layer_ffn(
                     ggml_tensor * cur,
                             int   il);
@@ -2707,7 +2720,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * x,
                         int64_t   state_cols,
                         int64_t   channels,
-                            int   il);
+                            int   il,
+                           bool   from_slot0 = false);
 
         ggml_tensor * build_inp_ple(
   const llama_memory_hybrid_idx_context * mctx_hyb, bool host = false);

@@ -1,3 +1,4 @@
+#include <vector>
 #include "norm.cuh"
 #include "convert.cuh"
 #include "norm-gate-body.cuh"
@@ -702,6 +703,17 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int mul_nchannels = mul_src->ne[2];
     const int mul_nsamples  = mul_src->ne[3];
 
+    // GGML_CUDA_NORM_ALIAS_CHECK=1 (diagnostic, synchronizes): a result written over its source (GGML_CUDA_NORM_ALIAS)
+    // compared with the same kernel run from a copy of the source into other memory
+    static const bool alias_check = getenv("GGML_CUDA_NORM_ALIAS_CHECK") != nullptr;
+    const bool   aliased = alias_check && (const void *) dst_d == rms_norm_src->data && img.p == nullptr;
+    const size_t nbytes  = ggml_nbytes(rms_norm_src);
+    ggml_cuda_pool_alloc<char> x_copy(ctx.pool()), ref(ctx.pool());
+    if (aliased) {
+        x_copy.alloc(nbytes);
+        ref.alloc(nbytes);
+        CUDA_CHECK(cudaMemcpyAsync(x_copy.get(), rms_norm_src->data, nbytes, cudaMemcpyDeviceToDevice, stream));
+    }
     rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
                           ne00, ne01, ne02, ne03,
                           /*s00*/ s01, s02, s03,
@@ -710,6 +722,22 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                           /*add_s00*/ 0, 0, 0,
                           0, 0, 0, 0,
                           eps, stream, img);
+    if (aliased) {
+        ggml_tensor xs = *rms_norm_src;
+        xs.data = x_copy.get();
+        rms_norm_mul_f32_cuda(&xs, mul_src, nullptr, (float *) ref.get(), ne00, ne01, ne02, ne03, s01, s02, s03, mul_s01, mul_s02, mul_s03,
+                              mul_ncols, mul_nrows, mul_nchannels, mul_nsamples, 0, 0, 0, 0, 0, 0, 0, eps, stream, img);
+        std::vector<uint8_t> a(nbytes), b(nbytes);
+        CUDA_CHECK(cudaMemcpyAsync(a.data(), dst_d, nbytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(b.data(), ref.get(), nbytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        size_t bad = 0;
+        for (size_t k = 0; k + 4 <= nbytes; k += 4) {
+            bad += memcmp(&a[k], &b[k], 4) != 0;
+        }
+        fprintf(stderr, "NORM_ALIAS_CHECK %s over %s (%lld x %lld x %lld): %zu / %zu values differ\n", mul_tensor->name, rms_norm_src->name,
+                (long long) ne00, (long long) ne01, (long long) ne02, bad, nbytes / 4);
+    }
 }
 
 // rms_norm(x) * w and a product of it with few rows (qwen4exp's hyper-connection inject: 10240 x 4, Q8_0), a block per
