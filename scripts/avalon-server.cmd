@@ -27,11 +27,15 @@ set "PATH=%HIP_PATH%bin;%PATH%"
 rem pinning would register the whole ~89 GiB model with the driver: not tested on Windows, risky with less RAM
 if not defined GGML_CUDA_MOE_PIN set "GGML_CUDA_MOE_PIN=0"
 
+rem images: the vision projector when it is there (docs\vision.md), its encoder on the CPU
+set "VISION="
+if exist "%MODEL_DIR%\mmproj-F16.gguf" set "VISION=--mmproj mmproj-F16.gguf --no-mmproj-offload"
+
 cd /d "%MODEL_DIR%"
 "%SERVER%" -m Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf ^
   -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 ^
   -md MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf --spec-type ngram-simple,draft-mtp ^
-  --spec-draft-n-max 2 -ubd 256 -ctkd q8_0 -ctvd q8_0 ^
+  --spec-draft-n-max 2 -ubd 256 -ctkd q8_0 -ctvd q8_0 %VISION% ^
   --host %HOST% --port %PORT% %*
 if errorlevel 1 goto :fail
 exit /b 0

@@ -1,12 +1,15 @@
 # Images (vision)
 
-Qwen3.8-Flash-Next reads images, but the Avalon GGUF has no vision projector. Unsloth's works with Avalon as it is:
+Qwen3.8-Flash-Next reads images, but the Avalon GGUF has no vision projector. Unsloth's works with Avalon as it is.
+
+The installer downloads it next to the model and checks its SHA-256 (`SKIP_VISION=1` leaves it out), and the
+`avalon-server` launcher (and `scripts/avalon-server.cmd` on Windows) loads it when the file is there. By hand:
 
 ```bash
 hf download unsloth/Qwen3.8-Flash-Next-GGUF mmproj-F16.gguf --local-dir Qwen3.8-Flash-Next-Avalon-GGUF
 ```
 
-Add to the `llama-server` command of the [README](../README.md#run):
+then add to the `llama-server` command of the [README](../README.md#run):
 
 ```
 --mmproj mmproj-F16.gguf --no-mmproj-offload
@@ -18,6 +21,10 @@ Add to the `llama-server` command of the [README](../README.md#run):
   read text or describe a picture.
 - Clients must be told that the model takes images. In opencode, for example, set
   `"modalities": {"input": ["text", "image"], "output": ["text"]}` on the model.
+
+Tested on an RX 7900 XT 20 GB (gfx1100), Linux, ROCm 10.2: a test image (a red square, a blue circle, a green
+triangle and the text "AVALON 42") is described exactly, text included, before a 19k-token prompt in the same request;
+generation afterwards runs at 98 - 104 t/s with MTP.
 
 Tested on an RX 6800 XT 16 GB (gfx1030), Linux, ROCm 7.14.1:
 - Load time: 70 s.

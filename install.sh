@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
 # Avalon installer (Linux, ROCm): checks the machine, builds llama-server for the detected GPU, downloads the model with
-# its MTP draft head, verifies every file against its SHA-256 on Hugging Face and installs an `avalon-server` launcher.
+# its MTP draft head and Unsloth's vision projector (images), verifies every file against its SHA-256 on Hugging Face and
+# installs an `avalon-server` launcher.
 #
 #   curl -fsSL https://raw.githubusercontent.com/freriadoc/Avalon/main/install.sh | bash
 #   or, from a clone: ./install.sh
 #
 # Settings (environment): AVALON_DIR (source tree, default ~/Avalon), MODEL_DIR (default
 # ~/Avalon-models/Qwen3.8-Flash-Next-Avalon-GGUF), BIN_DIR (launcher, default ~/.local/bin), AMDGPU_TARGETS (skip the
-# detection), SKIP_MODEL=1 (build only), FORCE=1 (go on past a failed check), JOBS (build jobs, default nproc).
+# detection), SKIP_MODEL=1 (build only), SKIP_VISION=1 (no vision projector: text only), FORCE=1 (go on past a failed
+# check), JOBS (build jobs, default nproc).
 set -euo pipefail
 
 REPO_URL=https://github.com/freriadoc/Avalon
 HF_REPO=freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF
+# the vision projector: the Avalon GGUF has none, Unsloth's works with it as it is (docs/vision.md)
+MMPROJ_REPO=unsloth/Qwen3.8-Flash-Next-GGUF
+MMPROJ=mmproj-F16.gguf
 AVALON_DIR=${AVALON_DIR:-$HOME/Avalon}
 MODEL_DIR=${MODEL_DIR:-$HOME/Avalon-models/Qwen3.8-Flash-Next-Avalon-GGUF}
 BIN_DIR=${BIN_DIR:-$HOME/.local/bin}
@@ -162,6 +167,25 @@ if bad:
     sys.exit(f"{len(bad)} file(s) removed: run the installer again to download them")
 print(f"  {len(files)} files OK")
 EOF
+
+    if [ "${SKIP_VISION:-0}" != 1 ]; then
+        say "Downloading the vision projector (Unsloth's $MMPROJ, 0.9 GB, for images; SKIP_VISION=1 skips it)"
+        "$VENV/bin/hf" download "$MMPROJ_REPO" "$MMPROJ" --local-dir "$MODEL_DIR"
+        "$VENV/bin/python" - "$MMPROJ_REPO" "$MODEL_DIR" "$MMPROJ" <<'EOF'
+import hashlib, json, os, sys, urllib.request
+repo, root, name = sys.argv[1], sys.argv[2], sys.argv[3]
+tree = json.load(urllib.request.urlopen(f"https://huggingface.co/api/models/{repo}/tree/main"))
+oid = next(f["lfs"]["oid"] for f in tree if f["path"] == name)
+h = hashlib.sha256()
+with open(os.path.join(root, name), "rb") as f:
+    while b := f.read(16 << 20):
+        h.update(b)
+if h.hexdigest() != oid:
+    os.remove(os.path.join(root, name))
+    sys.exit(f"{name}: SHA-256 mismatch, removed: run the installer again to download it")
+print(f"  {name} OK")
+EOF
+    fi
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -172,11 +196,14 @@ cat > "$BIN_DIR/avalon-server" <<EOF
 #!/usr/bin/env bash
 # Avalon: Qwen3.8-Flash-Next with MTP, 256k context, OpenAI-compatible API on http://\${HOST:-127.0.0.1}:\${PORT:-8080}
 # Extra arguments go to llama-server (e.g. -c 65536 for a smaller context).
+# Images: the vision projector when it is there, its encoder on the CPU (its VRAM stays with the expert cache)
 cd "$MODEL_DIR"
+VISION=()
+[ -f $MMPROJ ] && VISION=(--mmproj $MMPROJ --no-mmproj-offload)
 exec "$SERVER" -m Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf \\
   -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \\
   -md MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf --spec-type ngram-simple,draft-mtp \\
-  -ubd 256 -ctkd q8_0 -ctvd q8_0 \\
+  -ubd 256 -ctkd q8_0 -ctvd q8_0 "\${VISION[@]}" \\
   --host "\${HOST:-127.0.0.1}" --port "\${PORT:-8080}" "\$@"
 EOF
 chmod +x "$BIN_DIR/avalon-server"
