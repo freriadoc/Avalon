@@ -9523,6 +9523,23 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     }
                 }
             }
+            // rms_norm * w and its product by 4 or 8 Q8_0 rows in one kernel (ggml_cuda_op_rms_norm_mul_inject): the norm's
+            // input lives until the product, never placed under the product's output (the kernel reads it while writing
+            // it; the MTP draft's hc_norm-48 under the walk placement: 141 of 155 refused, 1 Dec.)
+            if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL) {
+                ggml_tensor * rms = cgraph->nodes[i];
+                ggml_tensor * mul = cgraph->nodes[i + 1];
+                int k = i + 2;
+                while (k < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
+                    k++;
+                }
+                ggml_tensor * mm = k < cgraph->n_nodes ? cgraph->nodes[k] : nullptr;
+                if (mm && mm->op == GGML_OP_MUL_MAT && mm->ne[1] > 8 && (mul->src[0] == rms || mul->src[1] == rms) && mm->src[1] &&
+                        ggml_cuda_rms_norm_mul_inject_supported(rms, mul, mm)) {
+                    ggml_tensor * x = rms->src[0];
+                    params->add_alloc_dep(params->user_data, x->view_src ? x->view_src : x, mm);
+                }
+            }
             // rms_norm * w, rope and the rotation of its rows in one kernel: the norm's input lives until the rotation,
             // never placed over it
             if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && i + 3 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_ROPE) {
