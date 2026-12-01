@@ -310,9 +310,14 @@ static int ggml_cuda_parse_id(const char * devName) {
 // Never pinning sends those copies through ROCclr's staging buffer. An explicit GPU_PINNED_MIN_XFER_SIZE is kept.
 __attribute__((constructor)) static void ggml_hip_set_hw_queues() {
     // the shared expert on a second stream (GGML_CUDA_MOE_SHEXP_STREAM) takes the process from 6 to 9 compute queues, and
-    // from 8 MES keeps the GPU busy while idle (MTP: a cap of 4 was not enough): 3 queues then
+    // from 8 MES keeps the GPU busy while idle (MTP: a cap of 4 was not enough): 3 queues then.
+    // 7, not 8: the cap counts the queues of one priority. With MTP the load opens 8 compute queues (7 of them under the
+    // cap, the fill worker's low-priority stream outside it); the prefill ring's copy stream, created at the first long
+    // prompt, opened a 9th and the GPU stayed at 99 % while idle (ROCm 10.2, RX 7900 XT; Avalon#45, #67). Under a cap of 7
+    // it shares a queue: 8 queues, the GPU idle; prefill and generation unchanged (replay 19k, 2 pairs: 20.38 / 20.37
+    // against 20.43 / 20.36 ms a pass)
     const char * sx = getenv("GGML_CUDA_MOE_SHEXP_STREAM");
-    const char * hw_queues = sx && atoi(sx) != 0 ? "3" : "8";
+    const char * hw_queues = sx && atoi(sx) != 0 ? "3" : "7";
 #ifdef _WIN32
     const auto set_default = [](const char * name, const char * value) {
         if (!getenv(name)) {
