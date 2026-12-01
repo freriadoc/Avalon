@@ -1062,19 +1062,44 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
         size_t chunk_sizes[GGML_VBUFFER_MAX_CHUNKS];
         const int64_t t_plan = ggml_time_us();
         int n_chunks = -2;
-        for (int m = 0; m < 8 && n_chunks == -2; m++) {
-            struct ggml_alloc_plan_memo * pm = &galloc->plan_memo[m];
-            if (pm->blocks == NULL || pm->alloc != (const void *) alloc || pm->cap != alloc->max_chunk_size || pm->n != n) {
-                continue;
+        // the same topology (every block born and freed at the same events) with blocks no larger: each fits at its
+        // planned address (a graph of the same shape with fewer KV cells or tokens, the worst case planned at the
+        // reservation); the chunks sized on this graph's blocks. The smallest of the plans that fit, and none when it
+        // is not below the walk's own layout: the walk would then place the graph (1 Dec.: the first batch of 8 348
+        // tokens of a prompt after a warm-up of 9 390 at -ub 9536, the warm-up's addresses 1 702 MiB against the walk's
+        // 1 558, a plan of its own 1 513): it is planned again, from the order of a plan of that topology when it can
+        // (below). GGML_ALLOC_PLAN_MEMO_ANY=1: the first plan that fits, as before
+        {
+            const int memo_any = getenv("GGML_ALLOC_PLAN_MEMO_ANY") ? atoi(getenv("GGML_ALLOC_PLAN_MEMO_ANY")) : 0;
+            int    best_m     = -1;
+            size_t best_total = 0;
+            for (int m = 0; m < 8 && !(memo_any && best_m >= 0); m++) {
+                struct ggml_alloc_plan_memo * pm = &galloc->plan_memo[m];
+                if (pm->blocks == NULL || pm->alloc != (const void *) alloc || pm->cap != alloc->max_chunk_size || pm->n != n) {
+                    continue;
+                }
+                bool fits = true;
+                for (int k = 0; k < n && fits; k++) {
+                    fits = blocks[k].size <= pm->blocks[k].size && pm->blocks[k].t0 == blocks[k].t0 && pm->blocks[k].t1 == blocks[k].t1;
+                }
+                if (!fits) {
+                    continue;
+                }
+                size_t cs[GGML_VBUFFER_MAX_CHUNKS] = {0};
+                for (int k = 0; k < n; k++) {
+                    cs[pm->blocks[k].chunk] = MAX(cs[pm->blocks[k].chunk], pm->blocks[k].offset + blocks[k].size);
+                }
+                size_t total = 0;
+                for (int c = 0; c < pm->n_chunks; c++) {
+                    total += cs[c];
+                }
+                if (best_m < 0 || total < best_total) {
+                    best_m     = m;
+                    best_total = total;
+                }
             }
-            // the same topology (every block born and freed at the same events) with blocks no larger: each fits at its
-            // planned address (a graph of the same shape with fewer KV cells or tokens, the worst case planned at the
-            // reservation); the chunks sized on this graph's blocks
-            bool fits = true;
-            for (int k = 0; k < n && fits; k++) {
-                fits = blocks[k].size <= pm->blocks[k].size && pm->blocks[k].t0 == blocks[k].t0 && pm->blocks[k].t1 == blocks[k].t1;
-            }
-            if (fits) {
+            if (best_m >= 0 && (memo_any || best_total < walk_total)) {
+                const struct ggml_alloc_plan_memo * pm = &galloc->plan_memo[best_m];
                 for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
                     chunk_sizes[c] = 0;
                 }

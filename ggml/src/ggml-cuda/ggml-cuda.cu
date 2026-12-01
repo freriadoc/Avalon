@@ -2799,6 +2799,11 @@ static ggml_cuda_img ggml_cuda_f16_image_target(const ggml_backend_cuda_context 
 // nodes: ggml-alloc makes that scratch live from its own node only, so it may still hold a tensor the fused nodes read or
 // write (the block output and the residual, which die at hc_post, given to the RMS_NORM's scratch): no image then, the
 // products convert their src1 themselves
+// The gate chain the producers start with (SCALE, UNARY, SCALE at first .. first + 2: the gate of hc_post) is computed
+// inside the kernel from the chain's raw input, which stays tested: its three outputs are never read nor written. The
+// walk's placement frees them at hc_post and may give their memory to the products' scratch, born at the RMS_NORM
+// (1 Dec.: node_88 at the scratch's offset in the first batch of 8 348 tokens, -ub 9536, the image refused, the
+// normalized streams reserved at half computed whole outside the buffer, 326 MiB, then out of memory)
 static ggml_cuda_img ggml_cuda_f16_image_if_free(const ggml_cgraph * cgraph, int first, int last, const ggml_cuda_img & img,
         const ggml_tensor * out, const size_t cap = SIZE_MAX) {
     if (!img.p) {
@@ -2815,14 +2820,38 @@ static ggml_cuda_img ggml_cuda_f16_image_if_free(const ggml_cgraph * cgraph, int
         return a0 < b1 && b0 < a1;
     };
     static const bool trace = getenv("GGML_CUDA_F16_IMAGE_TRACE") != nullptr;
+    const bool gate_chain = first + 3 <= last && cgraph->nodes[first]->op == GGML_OP_SCALE && cgraph->nodes[first + 1]->op == GGML_OP_UNARY &&
+        cgraph->nodes[first + 2]->op == GGML_OP_SCALE && cgraph->nodes[first + 3]->op == GGML_OP_DSV4_HC_POST;
     for (int j = first; j <= last; j++) {
         const ggml_tensor * t = cgraph->nodes[j];
         for (int s = -1; s < GGML_SCHED_SCRATCH_SRC; s++) {
             const ggml_tensor * u = s < 0 ? t : t->src[s];
+            if (gate_chain && u && (u == cgraph->nodes[first] || u == cgraph->nodes[first + 1] || u == cgraph->nodes[first + 2])) {
+                continue;
+            }
             if (overlaps(u)) {
                 if (trace) {
                     fprintf(stderr, "F16_IMAGE_TRACE %s: no image, its scratch holds %s (read or written by the fused nodes)\n",
                             out->name, u->name);
+                    fprintf(stderr, "F16_IMAGE_TRACE   image [%p, +%zu) cap %zu kind %d; node %d %s (%s) src %d: %s %s [%p, +%zu) view_src %s flags %d; fused %d..%d:",
+                            img.p, n, cap, img.kind, j, t->name, ggml_op_name(t->op), s, u->name, ggml_op_name(u->op), u->data, ggml_cuda_nbytes_own(u),
+                            u->view_src ? u->view_src->name : "-", (int) u->flags, first, last);
+                    for (int q = first; q <= last; q++) {
+                        fprintf(stderr, " %d:%s(%s)", q, cgraph->nodes[q]->name, ggml_op_name(cgraph->nodes[q]->op));
+                    }
+                    {
+                        const auto off = [](const ggml_tensor * x) -> long long {
+                            if (!x || !x->buffer) return -1;
+                            return (long long) ((const char *) x->data - (const char *) ggml_backend_buffer_get_base(x->buffer));
+                        };
+                        const ggml_tensor * sc = nullptr;
+                        for (int q = first; q <= last && !sc; q++) {
+                            if (cgraph->nodes[q]->src[GGML_SCHED_SCRATCH_SRC] && cgraph->nodes[q]->src[GGML_SCHED_SCRATCH_SRC]->data == img.p) sc = cgraph->nodes[q]->src[GGML_SCHED_SCRATCH_SRC];
+                        }
+                        fprintf(stderr, "\nF16_IMAGE_TRACE   offsets in their buffer: %s %lld (buffer %p), scratch %s %lld (buffer %p, %zu bytes)",
+                            u->name, off(u), (void *) u->buffer, sc ? sc->name : "?", off(sc), sc ? (void *) sc->buffer : nullptr, sc ? ggml_nbytes(sc) : 0);
+                    }
+                    fprintf(stderr, "\n");
                 }
                 return {};
             }
@@ -7992,7 +8021,25 @@ void ggml_cuda_elided_rescue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph *
     }
     ggml_backend_cuda_context::elided_rescue r;
     ggml_cuda_set_device(cuda_ctx->device);
-    CUDA_CHECK(cudaMalloc(&r.mem, ggml_nbytes(node)));
+    // in a graph being captured: memory of the graph's own, kept for its replays (freed with it, it was freed at the end
+    // of the capture and the replays then wrote freed memory: an illegal memory access, 1 Dec., the MTP draft's graph
+    // with GGML_ALLOC_PLAN=0). The same buffers at its next captures (no allocation, which synchronizes, in a capture)
+    if (auto * pool = cuda_ctx->rescue_pool) {
+        const size_t need = ggml_nbytes(node);
+        while (cuda_ctx->rescue_pool_next < pool->size() && (*pool)[cuda_ctx->rescue_pool_next].second < need) {
+            cuda_ctx->rescue_pool_next++;   // too small for this one: left to the graph, freed with it
+        }
+        if (cuda_ctx->rescue_pool_next < pool->size()) {
+            r.mem = (*pool)[cuda_ctx->rescue_pool_next++].first;
+        } else {
+            CUDA_CHECK(cudaMalloc(&r.mem, need));
+            pool->push_back({ r.mem, need });
+            cuda_ctx->rescue_pool_next = pool->size();
+        }
+        r.pooled = true;
+    } else {
+        CUDA_CHECK(cudaMalloc(&r.mem, ggml_nbytes(node)));
+    }
     r.saved.push_back({ node, node->data });
     node->data = r.mem;
     for (int k = i + 1; k < cgraph->n_nodes; k++) {
@@ -8025,12 +8072,18 @@ static void ggml_cuda_elided_release(ggml_backend_cuda_context * cuda_ctx) {
     if (cuda_ctx->elided_rescues.empty()) {
         return;
     }
-    CUDA_CHECK(cudaDeviceSynchronize());
+    bool sync = false;
     for (auto & r : cuda_ctx->elided_rescues) {
         for (auto & s : r.saved) {
             s.first->data = s.second;
         }
-        CUDA_CHECK(cudaFree(r.mem));
+        if (!r.pooled) {
+            if (!sync) {
+                CUDA_CHECK(cudaDeviceSynchronize());
+                sync = true;
+            }
+            CUDA_CHECK(cudaFree(r.mem));
+        }
     }
     cuda_ctx->elided_rescues.clear();
 }
@@ -8038,8 +8091,15 @@ static void ggml_cuda_elided_release(ggml_backend_cuda_context * cuda_ctx) {
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     struct elided_guard {
         ggml_backend_cuda_context * c;
-        ~elided_guard() { ggml_cuda_elided_release(c); }
+        ~elided_guard() { ggml_cuda_elided_release(c); c->rescue_pool = nullptr; }
     } elided_guard_ { cuda_ctx };
+#ifdef USE_CUDA_GRAPH
+    // a capture: the nodes computed outside the compute buffer take the graph's own memory (ggml_cuda_elided_rescue)
+    if (use_cuda_graph && cuda_graph_update_required) {
+        cuda_ctx->rescue_pool      = &cuda_ctx->cuda_graph(graph_key)->rescue_mem;
+        cuda_ctx->rescue_pool_next = 0;
+    }
+#endif // USE_CUDA_GRAPH
     bool graph_evaluated_or_captured = false;
     cuda_ctx->split_wait_captured = false;
 

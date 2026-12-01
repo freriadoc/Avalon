@@ -1325,6 +1325,9 @@ struct ggml_cuda_graph {
         if (graph != nullptr) {
             CUDA_CHECK(cudaGraphDestroy(graph));
         }
+        for (auto & m : rescue_mem) {
+            CUDA_CHECK(cudaFree(m.first));
+        }
     }
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
@@ -1342,6 +1345,9 @@ struct ggml_cuda_graph {
         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
     };
     std::vector<node_properties> node_props;
+    // the device memory of the nodes computed outside the compute buffer while this graph was captured
+    // (ggml_cuda_elided_rescue): its replays write and read it, it lives with the graph and serves its next captures
+    std::vector<std::pair<void *, size_t>> rescue_mem;
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
@@ -1646,8 +1652,11 @@ struct ggml_backend_cuda_context {
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> conv_qk_inplace;
     // GGML_TENSOR_FLAG_ELIDED nodes that had to be computed after all (their fusion refused at run time): device memory
     // of their own until the end of the graph, the data pointers (theirs and their views') to put back
-    struct elided_rescue { void * mem; std::vector<std::pair<ggml_tensor *, void *>> saved; };
+    struct elided_rescue { void * mem; std::vector<std::pair<ggml_tensor *, void *>> saved; bool pooled = false; };
     std::vector<elided_rescue> elided_rescues;
+    // the captured graph's own rescue memory (ggml_cuda_graph::rescue_mem) while it is captured, the next of it to use
+    std::vector<std::pair<void *, size_t>> * rescue_pool = nullptr;
+    size_t rescue_pool_next = 0;
     // nodes another kernel computes (the shared expert's gate, in the hosted MoE block's merge): skipped
     std::unordered_set<const ggml_tensor *> absorbed;
 
