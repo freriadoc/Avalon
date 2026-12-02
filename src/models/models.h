@@ -8,6 +8,7 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <tuple>
 
 class llama_memory_hybrid_idx_context;
 
@@ -2694,6 +2695,18 @@ struct llama_model_qwen4exp : public llama_model_base {
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,
                             int   il);
+        // the views of a host input (the dense KQ mask, the pool mask, the tail) made once per graph and shared by the QSA
+        // layers: the scheduler gives each distinct view of a host input a device copy of its own, allocated from the start
+        // of the graph to its layer (two slots: 12 x 596 + 12 x 257 MiB at 9536 tokens, Avalon#66; one slot: the tail, 337 MiB
+        // at 32768 tokens)
+        std::map<std::tuple<const ggml_tensor *, int64_t, int64_t>, ggml_tensor *> inp_views;
+        ggml_tensor * inp_view(ggml_tensor * t, int64_t t0, int64_t n_t, const std::function<ggml_tensor *()> & make) {
+            ggml_tensor *& v = inp_views[{t, t0, n_t}];
+            if (!v) {
+                v = make();
+            }
+            return v;
+        }
         int64_t       gdn_nt        = 0;
         bool          gdn_first     = true;
         bool          gdn_last      = true;

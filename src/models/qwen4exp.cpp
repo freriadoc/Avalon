@@ -1386,8 +1386,8 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
             ggml_qsa_select(ctx0, nullptr, nullptr, inp_kpool->pool_end,
                     n_t == n_tokens ? inp_kpool->tok_rank : ggml_view_1d(ctx0, inp_kpool->tok_rank, n_t, t0*sizeof(int32_t)),
                     (int32_t) kpool, GGML_QSA_SELECT_CAUSAL) :
-            (n_t == n_tokens ? inp_kpool->pool_mask :
-                ggml_view_2d(ctx0, inp_kpool->pool_mask, n_pool, n_t, inp_kpool->pool_mask->nb[1], t0*inp_kpool->pool_mask->nb[1]));
+            (n_t == n_tokens ? inp_kpool->pool_mask : inp_view(inp_kpool->pool_mask, t0, n_t, [&] {
+                return ggml_view_2d(ctx0, inp_kpool->pool_mask, n_pool, n_t, inp_kpool->pool_mask->nb[1], t0*inp_kpool->pool_mask->nb[1]); }));
         ggml_tensor * score = ggml_lightning_indexer(ctx0, q_t, pooled, weights, pool_mask); // [n_pool, n_t]
         // a backend's indexer may read the pooled keys in their cache rows through pool_cells (ggml-cuda for small
         // batches, ggml_cuda_indexer_absorbs_gather): an extra source keeps the indices alive until it ran
@@ -1406,8 +1406,8 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
             ggml_set_live_count(top_k, inp_kpool->layout_meta, 1);
         }
 
-        ggml_tensor * tail = n_t == n_tokens ? inp_kpool->tail_idxs :
-            ggml_view_2d(ctx0, inp_kpool->tail_idxs, inp_kpool->tail_idxs->ne[0], n_t, inp_kpool->tail_idxs->nb[1], t0*inp_kpool->tail_idxs->nb[1]);
+        ggml_tensor * tail = n_t == n_tokens ? inp_kpool->tail_idxs : inp_view(inp_kpool->tail_idxs, t0, n_t, [&] {
+            return ggml_view_2d(ctx0, inp_kpool->tail_idxs, inp_kpool->tail_idxs->ne[0], n_t, inp_kpool->tail_idxs->nb[1], t0*inp_kpool->tail_idxs->nb[1]); });
         ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
                 ggml_reshape_1d(ctx0, top_k, n_top_pool*n_t)); // [kpool, n_top_pool*n_t]
         sel_idx = ggml_reshape_2d(ctx0, sel_idx, kpool*n_top_pool, n_t);
@@ -1425,8 +1425,10 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
             return { inp_kpool->cell_pos,
                      n_t == n_tokens ? inp_kpool->tok_pos : ggml_view_1d(ctx0, inp_kpool->tok_pos, n_t, t0*sizeof(int32_t)) };
         }
-        ggml_tensor * kq_2d = ggml_reshape_2d(ctx0, kq_mask, kq_mask->ne[0], n_tokens);
-        return { n_t == n_tokens ? kq_2d : ggml_view_2d(ctx0, kq_2d, n_kv, n_t, kq_2d->nb[1], t0*kq_2d->nb[1]), nullptr };
+        ggml_tensor * kq_2d = inp_view(kq_mask, 0, n_tokens, [&] { return ggml_reshape_2d(ctx0, kq_mask, kq_mask->ne[0], n_tokens); });
+        return { n_t == n_tokens ? kq_2d :
+                 inp_view(kq_mask, t0, n_t, [&] { return ggml_view_2d(ctx0, kq_2d, n_kv, n_t, kq_2d->nb[1], t0*kq_2d->nb[1]); }),
+                 nullptr };
     };
 
     // a fixed graph's selection and attention in one op (ggml_qsa_decode; LLAMA_QSA_DECODE=0: the nodes below), every
