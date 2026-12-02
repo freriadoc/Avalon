@@ -5917,6 +5917,10 @@ int32_t llama_output_reserve(llama_context * ctx, int32_t n_outputs) {
     return (int32_t) ctx->reserve_outputs(n_outputs);
 }
 
+void llama_reserve_pending(llama_context * ctx) {
+    ctx->sched_reserve();
+}
+
 bool llama_context::share_moe_cache(llama_context & owner) {
     // a context whose reserve was deferred (to borrow its compute buffers) measures its graphs first, allocating
     // nothing: its kernels' needs (the flash attention's queue scratch) are known when the owner primes the queues and

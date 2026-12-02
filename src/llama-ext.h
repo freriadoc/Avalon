@@ -135,6 +135,10 @@ LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value
 // the HIP runtime synchronize every stream of the device). Returns the outputs reserved, 0 on failure.
 LLAMA_API int32_t llama_output_reserve(struct llama_context * ctx, int32_t n_outputs);
 
+// The reservation of the compute graphs that a setting asked for since the last one (a backend sampler, the nextn
+// outputs), made now instead of at the next decode (a server: when it is loaded, not in its first request)
+LLAMA_API void llama_reserve_pending(struct llama_context * ctx);
+
 // The MoE expert cache of owner shared with ctx (the MTP draft): ctx's MoE blocks whose experts are in host memory are
 // hosted by the GPU, their experts cached in owner's pools, owner's reserve done first if it was deferred. owner must
 // outlive ctx. Returns false if owner has no cache.

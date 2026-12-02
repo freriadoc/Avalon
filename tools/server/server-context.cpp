@@ -1662,6 +1662,13 @@ private:
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
 
+        // the reservation asked for by the slots' sampler and the MTP draft's nextn outputs, made now: the first
+        // request paid it (207 ms at -ub 32768)
+        llama_reserve_pending(ctx_tgt);
+        if (ctx_dft) {
+            llama_reserve_pending(ctx_dft);
+        }
+
         // propagate new defaults back to caller
         params = params_base;
 
