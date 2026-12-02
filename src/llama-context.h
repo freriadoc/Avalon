@@ -555,6 +555,7 @@ private:
     llama_seq_id snap_seq = -1;
     llama_state_seq_flags snap_flags = 0;
     std::vector<seq_snapshot> snaps;
+    std::vector<ggml_backend_buffer_ptr> snap_bufs; // the pinned buffers of the snapshots not requested now
 
     ggml_backend_buffer_ptr capture_buf;   // llama_state_seq_capture: pinned, kept from a capture to the next
     size_t capture_size = 0;

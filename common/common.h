@@ -1318,7 +1318,8 @@ struct common_checkpoint_spare {
     // ~50 ms of page faults do not run beside its steps. A request that comes before it is done waits for it
     void prepare();
 
-    // the buffer of a checkpoint that goes (its pages already there) kept as the spare, if none is there
+    // the buffer of a checkpoint that goes (its pages already there) kept as the spare, if none is there; else freed by a
+    // thread of its own (data left empty)
     void recycle(std::vector<uint8_t> & data);
 
 private:

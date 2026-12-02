@@ -4736,8 +4736,9 @@ private:
 };
 
 void llama_context::set_seq_snapshots(llama_seq_id seq_id, const llama_pos * pos, int32_t n_pos, llama_state_seq_flags flags) {
-    // the pinned buffers are kept for the next requests
-    std::vector<ggml_backend_buffer_ptr> bufs;
+    // the pinned buffers are kept for the next requests, also through a clear (n_pos = 0, after each prompt batch):
+    // allocating one costs ~0.6 ms per MiB (112.6 MiB: 64 - 72 ms per prompt on the main thread, GPU idle)
+    std::vector<ggml_backend_buffer_ptr> & bufs = snap_bufs;
     for (auto & sn : snaps) {
         if (sn.buf) {
             bufs.push_back(std::move(sn.buf));
