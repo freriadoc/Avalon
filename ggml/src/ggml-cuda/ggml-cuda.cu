@@ -1126,11 +1126,51 @@ static cudaError_t ggml_cuda_memcpy_2d_h2d_async(void * dst, size_t dpitch, cons
 #endif
 }
 
+// A source that starts inside host memory registered with the GPU and runs past it: the expert cache registers the
+// model's mapping by whole pages (an expert tensor's range rounded outwards, the arena's too), which takes in the first or
+// last bytes of a neighbour tensor, and ROCm then refuses the copy's size (invalid argument). Seen when --fit leaves such
+// a neighbour on the CPU and the scheduler copies it to the GPU at every graph (two slots: the shared expert's weights of
+// a layer, Avalon#66). Copied through a pinned staging buffer then, a chunk at a time, on the caller's stream, which
+// set_tensor synchronizes anyway.
+static cudaError_t ggml_cuda_h2d_staged(void * dst, const void * src, size_t size, int device, cudaStream_t st) {
+    constexpr size_t chunk = 16u << 20;
+    static std::mutex mu;
+    static void * buf[GGML_CUDA_MAX_DEVICES] = {};   // never freed: at exit, the runtime may be gone first
+    std::lock_guard<std::mutex> lock(mu);
+    if (!buf[device] && cudaMallocHost(&buf[device], chunk) != cudaSuccess) {
+        buf[device] = nullptr;
+        return cudaErrorInvalidValue;
+    }
+    for (size_t off = 0; off < size; off += chunk) {
+        const size_t n = std::min(chunk, size - off);
+        memcpy(buf[device], (const char *) src + off, n);
+        cudaError_t err = cudaMemcpyAsync((char *) dst + off, buf[device], n, cudaMemcpyHostToDevice, st);
+        if (err == cudaSuccess) {
+            err = cudaStreamSynchronize(st);
+        }
+        if (err != cudaSuccess) {
+            return err;
+        }
+    }
+    return cudaSuccess;
+}
+
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     cudaStream_t st = ggml_cuda_once_stream(ctx->device);
-    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, st));
+    cudaError_t err = cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, st);
+    if (err == cudaErrorInvalidValue && size > 0) {
+        (void) cudaGetLastError();
+        static bool said = false;
+        if (!said) {
+            said = true;
+            GGML_LOG_INFO("%s: %s copied through a pinned staging buffer (its host source runs past memory registered with "
+                    "the GPU)\n", __func__, tensor->name);
+        }
+        err = ggml_cuda_h2d_staged((char *) tensor->data + offset, data, size, ctx->device, st);
+    }
+    CUDA_CHECK(err);
     CUDA_CHECK(cudaStreamSynchronize(st));
 }
 
