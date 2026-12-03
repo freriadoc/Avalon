@@ -953,6 +953,25 @@ void ggml_backend_multi_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml
     }
 }
 
+// a node that only keeps t's memory alive until its reader ran: a view of t, as a GGML_OP_NONE node (ggml-alloc does not
+// count it among the views of its base). A tensor that reads its bytes several times (ggml_view_bcast_3d and its copy on
+// another backend: nb[1] = 0) has more elements than bytes, ggml_view_tensor aborts on it: an empty view of its base then
+static struct ggml_tensor * ggml_sched_dep_view(struct ggml_context * ctx, struct ggml_tensor * t) {
+    // the bound ggml_new_tensor_impl checks for ggml_view_tensor(ctx, t)
+    struct ggml_tensor * base = t->view_src ? t->view_src : t;
+    size_t size = ggml_row_size(t->type, t->ne[0]);
+    for (int i = 1; i < GGML_MAX_DIMS; i++) {
+        size *= t->ne[i];
+    }
+    if (size == 0 || size + (t->view_src ? t->view_offs : 0) <= ggml_nbytes(base)) {
+        return ggml_view_tensor(ctx, t);
+    }
+    struct ggml_tensor * dep = ggml_view_1d(ctx, base, 0, 0);
+    dep->op     = GGML_OP_NONE;
+    dep->src[0] = NULL;
+    return dep;
+}
+
 // creates a copy of the tensor with the same memory layout
 static struct ggml_tensor * ggml_dup_tensor_layout(struct ggml_context * ctx, const struct ggml_tensor * tensor) {
     struct ggml_tensor * dup = ggml_dup_tensor(ctx, tensor);
@@ -2194,7 +2213,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             struct ggml_tensor * input_cpy = tensor_id_copy(input_id, split->backend_id, sched->cur_copy);
 
             // add a dependency to the input source so that it is not freed before the copy is done
-            struct ggml_tensor * input_dep = ggml_view_tensor(sched->ctx, input);
+            struct ggml_tensor * input_dep = ggml_sched_dep_view(sched->ctx, input);
             input_dep->src[0] = input;
             sched->node_backend_ids[graph_copy->n_nodes] = sched->hv_tensor_backend_ids[input_id];
             graph_copy->nodes[graph_copy->n_nodes++] = input_dep;
@@ -2218,7 +2237,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             if (it != alloc_deps.end()) {
                 const std::vector<ggml_tensor *> & keep = it->second;
                 for (size_t k = 0; k < keep.size(); k += GGML_MAX_SRC) {
-                    struct ggml_tensor * dep = ggml_view_tensor(sched->ctx, keep[k]);
+                    struct ggml_tensor * dep = ggml_sched_dep_view(sched->ctx, keep[k]);
                     for (size_t s = 0; s < GGML_MAX_SRC && k + s < keep.size(); s++) {
                         dep->src[s] = keep[k + s];
                     }
