@@ -1817,6 +1817,15 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         data_size *= ne[i];
     }
 
+    if (view_src != NULL && data_size != 0 && data_size + view_offs > ggml_nbytes(view_src)) {
+        GGML_LOG_ERROR("%s: view (%s, ne=[%ld, %ld, %ld, %ld]) of '%s' (%s, ne=[%ld, %ld, %ld, %ld]) needs %zu B at offs %zu, base '%s' has %zu B\n",
+                __func__, ggml_type_name(type),
+                (long) ne[0], (long) ne[1], (long) ne[2], (long) ne[3],
+                view_src->name, ggml_type_name(view_src->type),
+                (long) view_src->ne[0], (long) view_src->ne[1], (long) view_src->ne[2], (long) view_src->ne[3],
+                data_size, view_offs,
+                view_src->name, ggml_nbytes(view_src));
+    }
     GGML_ASSERT(view_src == NULL || data_size == 0 || data_size + view_offs <= ggml_nbytes(view_src));
 
     void * data = view_src != NULL ? view_src->data : NULL;

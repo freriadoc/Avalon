@@ -655,10 +655,13 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         // embedding hc times (ggml_view_bcast_3d) instead of the copies, 30 KiB a token alive through the first
         // half-layer (the peak of a prompt's compute buffer once the PLE layer's is lower); its two readers, the norm of
         // the first mix and the first combine, read their source by its strides. LLAMA_HC_INIT_VIEW=0: the copies
+        // a host input (the embeddings of an image chunk) keeps the copies: the scheduler gives that view its own device
+        // copy and its size, hc times the input, does not fit the input it views (ggml.c's view assert)
         static const bool init_view = !getenv("LLAMA_HC_INIT_VIEW") || atoi(getenv("LLAMA_HC_INIT_VIEW")) != 0;
         const bool layer_inp0 = (size_t) il0 < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il0];
         if (init_view && n_tokens > 256 && cparams.fused_dsv4_hc_pre && cparams.fused_dsv4_hc_post && !layer_inp0 &&
-                !hparams.is_ple(il0) && inpL->type == GGML_TYPE_F32 && ggml_is_matrix(inpL) && ggml_is_contiguous(inpL)) {
+                !hparams.is_ple(il0) && inpL->type == GGML_TYPE_F32 && ggml_is_matrix(inpL) && ggml_is_contiguous(inpL) &&
+                inpL->op != GGML_OP_NONE) {
             res_hc = ggml_view_bcast_3d(ctx0, inpL, hc);
         } else {
             res_hc = ggml_repeat_4d(ctx0,
