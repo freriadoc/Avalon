@@ -77,6 +77,7 @@ bool ggml_cuda_qsa_list(int type_k, int type_v, int d_head, int n_head_q, int n_
 static inline bool ggml_type_is_exl3(ggml_type) { return false; }
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -11933,6 +11934,136 @@ struct moe_ring_state {
     uint64_t calls = 0;              // the copies submitted (a run of experts is one)
     double ahead_wait_us = 0.0;
 
+    // the CPU's share of a ring block (GGML_CUDA_MOE_RING_CPU, on by default on HIP; 0 turns it off): the copies wait for
+    // the routing (the bounds read back), the absent experts copied by batches before it (the hottest of the profile
+    // first); the experts of no row are not copied, the lightest absent ones the arena holds are computed on the CPU (as
+    // many as end the block's copies, the GPU's experts and the CPU's work together), the others copied. 4 Dec. 2026
+    // (RX 7900 XT, PCIe 3.0, Ryzen 7 3800XT, 64 GB): a prompt of 2k -39 %, 4k -26 %, 8k -8.4 %, 10k equal; above, +0.2 to
+    // +0.8 %: blocks of more than 10 240 tokens without it (GGML_CUDA_MOE_RING_CPU_TOKENS); 32 and 16 GB equal
+    struct cpu_worker {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::function<void()> job;
+        bool has = false, busy = false, quit = false;
+        int64_t progress = 0;   // the job's rows (by expert) done below this one (set by the job, under mu)
+        void advance_to(int64_t row) {
+            {
+                std::lock_guard<std::mutex> l(mu);
+                progress = row;
+            }
+            cv.notify_all();
+        }
+        void wait_for(int64_t row) {   // the rows below `row` done, or the job over
+            std::unique_lock<std::mutex> l(mu);
+            cv.wait(l, [&] { return !busy || progress >= row; });
+        }
+        void run(std::function<void()> j) {
+            if (!th.joinable()) {
+                th = std::thread([this] {
+                    if (ggml_moe_cache.cpu_team_passive) {
+                        ggml_moe_cache.cpu_team_passive();   // its OpenMP team sleeps between the blocks
+                    }
+                    for (;;) {
+                        std::function<void()> f;
+                        {
+                            std::unique_lock<std::mutex> l(mu);
+                            cv.wait(l, [&] { return has || quit; });
+                            if (!has) {
+                                return;
+                            }
+                            f = std::move(job);
+                            has = false;
+                        }
+                        f();
+                        {
+                            std::lock_guard<std::mutex> l(mu);
+                            busy = false;
+                        }
+                        cv.notify_all();
+                    }
+                });
+            }
+            {
+                std::lock_guard<std::mutex> l(mu);
+                job = std::move(j);
+                has = true;
+                busy = true;
+                progress = 0;
+            }
+            cv.notify_all();
+        }
+        void wait() {
+            std::unique_lock<std::mutex> l(mu);
+            cv.wait(l, [&] { return !busy; });
+        }
+        // a copy stream's host function wakes the host waiting for the job (poke, the early batches pumped)
+        int64_t pokes = 0;
+        int64_t poked() {
+            std::lock_guard<std::mutex> l(mu);
+            return pokes;
+        }
+        bool busy_now() {
+            std::lock_guard<std::mutex> l(mu);
+            return busy;
+        }
+        void wait_or_poke(int64_t seen) {   // the job over, or a poke since `seen`
+            std::unique_lock<std::mutex> l(mu);
+            cv.wait(l, [&] { return !busy || pokes != seen; });
+        }
+        static void poke(void * self) {
+            cpu_worker * w = (cpu_worker *) self;
+            {
+                std::lock_guard<std::mutex> l(w->mu);
+                w->pokes++;
+            }
+            w->cv.notify_all();
+        }
+        ~cpu_worker() {
+            {
+                std::lock_guard<std::mutex> l(mu);
+                quit = true;
+            }
+            cv.notify_all();
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+    };
+    cpu_worker cpu;
+    // mapped host memory: the tokens the CPU's rows read and their activations as q8_0 rows, gathered by the GPU once
+    // the CPU's experts are chosen (q8_ev); the CPU's rows as FP16 and where they go (token x n_used + slot), read by the
+    // GPU before the combine
+    void * h_q8 = nullptr, * h_tok = nullptr, * h_out = nullptr, * h_idx = nullptr;
+    void * d_q8 = nullptr, * d_tok = nullptr, * d_out = nullptr, * d_idx = nullptr;
+    cudaEvent_t q8_ev = nullptr;
+    void * h_flag = nullptr;            // the CPU's rows done below this row (int32, k_moe_ring_cpu_wait reads it)
+    int32_t * d_flag = nullptr;
+    bool cpu_unsettled = false;         // a job merged by the stream whose worker this thread has not waited for yet
+    int64_t cap_rows = 0;
+    bool cpu_off = false;                 // the buffers could not be had: never again
+    int cpu_out_rows = 0;                 // the CPU's rows of the block in progress (written by its worker)
+    // the block's CPU experts in order: their first row (by expert), rows, first row in h_out
+    std::vector<std::array<int32_t, 3>> cpu_list;
+    double cpu_job_us = 0.0;
+    uint64_t cpu_blocks = 0, cpu_experts = 0, cpu_rows = 0, unrouted = 0;
+    double cpu_us = 0.0, cpu_wait_us = 0.0, cpu_est_us = 0.0, copy_est_us = 0.0;
+    // the scale of the CPU's model: measured on the first blocks (job time / the model's, the first block apart: its
+    // OpenMP team starts), then frozen
+    double cpu_scale = 1.0, cpu_model_us = 0.0, cal_job = 0.0, cal_model = 0.0;
+    // the copies before the routing, those of an expert of no row; with GGML_CUDA_MOE_RING_CPU_LOG the time from the block's start to its routing, the blocks whose copy stream was idle
+    uint64_t early = 0, early_unrouted = 0, early_batches = 0, gap_blocks = 0, idle_at_entry = 0, entries_seen = 0;
+    cudaEvent_t early_ev = nullptr;   // the last batch of early copies copied
+    int64_t t_entry = 0, gap_us = 0;
+    int cal_blocks = 0;
+    // the scale of the GPU's model, measured the same way: each group's time (events, read once the next block's routing
+    // is back) against the model of the experts the GPU computed; then frozen, the events gone
+    std::vector<std::array<cudaEvent_t, 2>> gpu_ev;
+    double gpu_scale = 1.0, gpu_model_us = 0.0, gpu_cal_meas = 0.0, gpu_cal_model = 0.0;
+    int gpu_cal_blocks = 0;
+    bool gpu_pending = false, gpu_timed = false;   // a block's times to read; the block in progress records them
+    int64_t cpu_t0 = 0, cpu_t1 = 0;   // DIAGNOSTIC GGML_CUDA_MOE_RING_TIMELINE: the CPU job's start and end (host µs)
+
     // ARENA, the reads ahead (GGML_CUDA_MOE_RING_AHEAD=0 turns them off; moe-ring-ahead.h, tests/ringaheadtest.cpp): a
     // thread reads the experts the coming layers of the graph will copy that neither the cache nor the arena holds, in
     // the order of the layers, into the arena's zone, so that the disk works while the GPU computes and the host queues
@@ -12095,6 +12226,20 @@ static void moe_cache_ring_zone(void * opaque, void * backend, void * base, size
             MOE_CACHE_LOG("[moe-cache] CUDA%d prefill ring: %llu experts copied in %llu copies, %llu read in place (%.1f %% in place)\n",
                     device->physical, (unsigned long long) r.copies, (unsigned long long) r.calls, (unsigned long long) r.in_place,
                     100.0 * r.in_place / std::max<uint64_t>(1, r.copies + r.in_place));
+            if (r.cpu_blocks || r.unrouted) {
+                MOE_CACHE_LOG("[moe-cache] CUDA%d prefill ring: %llu experts of no row not copied; the CPU's share: %llu blocks, "
+                        "%llu experts, %llu rows, %.0f ms of CPU work (%.0f estimated), the GPU's thread waited %.0f ms for it\n",
+                        device->physical, (unsigned long long) r.unrouted, (unsigned long long) r.cpu_blocks,
+                        (unsigned long long) r.cpu_experts, (unsigned long long) r.cpu_rows, r.cpu_us / 1000.0,
+                        r.cpu_est_us / 1000.0, r.cpu_wait_us / 1000.0);
+            }
+            if (r.early || r.gap_blocks) {
+                MOE_CACHE_LOG("[moe-cache] CUDA%d prefill ring: %llu copies before the routing in %llu batches (%llu of an expert of no row); "
+                        "%.2f ms a block from its start to its routing (%llu blocks), the copy stream idle at the start of %llu of %llu\n",
+                        device->physical, (unsigned long long) r.early, (unsigned long long) r.early_batches, (unsigned long long) r.early_unrouted,
+                        r.gap_us / 1000.0 / std::max<uint64_t>(1, r.gap_blocks), (unsigned long long) r.gap_blocks,
+                        (unsigned long long) r.idle_at_entry, (unsigned long long) r.entries_seen);
+            }
             if (!device->arenas.empty()) {
                 MOE_CACHE_LOG("[moe-cache] CUDA%d prefill ring: of the copies, %llu from the arena, %llu read into its zone, "
                         "%llu from the mapping; %llu of the zone's read ahead, the ring waited %.0f ms for them\n",
@@ -12129,6 +12274,94 @@ static void moe_cache_ring_zone(void * opaque, void * backend, void * base, size
             device->physical, bytes >> 20, r.ring.entries(e_hi), e_hi >> 10, r.ring.entries(e_lo), e_lo >> 10);
 }
 
+static constexpr double moe_ring_cpu_expert_us = 31.2, moe_ring_cpu_row_us = 41.7;
+static constexpr int moe_ring_cpu_cal_blocks = 16;
+// the GPU's time of a routed expert of r rows in the FP16 kernels: tile_us per 64 rows, plus expert_us; fitted on 4 608
+// groups of 128 experts (RX 7900 XT, 0.8 - 19k tokens, 3 Dec. 2026; a block's total within -5 .. +2 % on average, 3 - 4 %
+// apart); then its scale measured on the first blocks (moe_ring_state::gpu_scale), frozen
+static constexpr double moe_ring_gpu_tile_us = 9.46, moe_ring_gpu_expert_us = -2.15;
+static double moe_ring_gpu_us(int rows) {
+    return rows > 0 ? moe_ring_gpu_tile_us * ((rows + 63) / 64) + moe_ring_gpu_expert_us : 0.0;
+}
+
+// the ring's CPU share: per token the CPU's rows read (a block each, tok[blockIdx.x]), its activation as q8_0
+// blocks into row blockIdx.x of mapped host memory: the row built in shared memory, then written by 4-byte words
+static __global__ void k_moe_ring_cpu_gather(const float * __restrict__ x, const int64_t x_stride, const int32_t * __restrict__ tok,
+        const int n_embd, block_q8_0 * __restrict__ h_q8) {
+    extern __shared__ uint32_t row_words[];
+    block_q8_0 * row = (block_q8_0 *) row_words;
+    const int t = tok[blockIdx.x], nb = n_embd / QK8_0;
+    const float * xs = x + (int64_t) t*x_stride;
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        float v[QK8_0];
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < QK8_0; j++) {
+            v[j] = xs[b*QK8_0 + j];
+            amax = fmaxf(amax, fabsf(v[j]));
+        }
+        const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        row[b].d = __float2half(d);
+#pragma unroll
+        for (int j = 0; j < QK8_0; j++) {
+            row[b].qs[j] = (int8_t) roundf(v[j]*id);
+        }
+    }
+    __syncthreads();
+    const int nw = nb*(int) sizeof(block_q8_0) / 4;
+    uint32_t * dst = (uint32_t *) (h_q8 + (int64_t) blockIdx.x*nb);
+    for (int w = threadIdx.x; w < nw; w += blockDim.x) {
+        dst[w] = row_words[w];
+    }
+}
+
+void ggml_cuda_moe_f16_rows_in(float * const * pieces, const int64_t * piece_rows, const void * src, const int32_t * idx,
+        int n_rows, int64_t n, cudaStream_t stream);
+
+// the ring's CPU share: the stream, not the host thread, waits for the CPU's rows below `need` (all of them:
+// INT32_MAX), published by its worker in mapped host memory after each call (its rows written first). The thread thus
+// goes on issuing the ring's copies and queueing the groups while the CPU computes
+static __global__ void k_moe_ring_cpu_wait(const volatile int32_t * flag, const int32_t need, unsigned long long * stall) {
+    if (threadIdx.x == 0) {
+        const unsigned long long t0 = stall ? moe_tl_clock() : 0;   // DIAGNOSTIC GGML_CUDA_MOE_RING_CPU_STALL
+        while (*flag < need) {
+            moe_hosted_pause();
+        }
+        if (stall) {   // [0] intermediate passes' ticks, [1] their count, [2] last pass's ticks, [3] its count
+            const int k = need == INT32_MAX ? 2 : 0;
+            stall[k] += moe_tl_clock() - t0;
+            stall[k + 1] += 1;
+        }
+        __threadfence_system();
+    }
+}
+
+
+// FP32 rows into FP16 (clamped as the FP16 kernels store theirs)
+#if defined(__x86_64__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+#include <immintrin.h>
+__attribute__((target("avx,f16c")))
+static void moe_ring_cpu_to_f16(const float * src, uint16_t * dst, int64_t n) {
+    const __m256 lo = _mm256_set1_ps(-65504.0f), hi = _mm256_set1_ps(65504.0f);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(src + i), lo), hi);
+        _mm_storeu_si128((__m128i *) (dst + i), _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT));
+    }
+    for (; i < n; i++) {
+        const float v = std::min(std::max(src[i], -65504.0f), 65504.0f);
+        dst[i] = _cvtss_sh(v, _MM_FROUND_TO_NEAREST_INT);
+    }
+}
+#else
+static void moe_ring_cpu_to_f16(const float * src, uint16_t * dst, int64_t n) {
+    for (int64_t i = 0; i < n; i++) {
+        const __half h = __float2half(std::min(std::max(src[i], -65504.0f), 65504.0f));
+        memcpy(dst + i, &h, sizeof(uint16_t));
+    }
+}
+#endif
+
 bool ggml_cuda_moe_ring_takes(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
     static const bool ring_prefill = getenv("GGML_CUDA_MOE_RING_PREFILL") && atoi(getenv("GGML_CUDA_MOE_RING_PREFILL")) > 0;
     if (!ring_prefill || !moe_cache_ring_usable() || node->op != GGML_OP_MUL_MAT_ID || !node->src[2] || node->src[2]->ne[1] < 128 || !node->src[0]->buffer ||
@@ -12154,6 +12387,36 @@ bool ggml_cuda_moe_ring_takes(ggml_backend_cuda_context & ctx, const ggml_tensor
     return false;
 }
 
+static const bool moe_ring_cpu_log = getenv("GGML_CUDA_MOE_RING_CPU_LOG") && atoi(getenv("GGML_CUDA_MOE_RING_CPU_LOG")) != 0;
+// DIAGNOSTIC GGML_CUDA_MOE_RING_CPU_STALL=1: the stream's time in k_moe_ring_cpu_wait (GPU wall clock), totals printed
+// at each block of layer 47 (the waits of the blocks still queued counted at the next print)
+static const bool moe_ring_cpu_stall = getenv("GGML_CUDA_MOE_RING_CPU_STALL") && atoi(getenv("GGML_CUDA_MOE_RING_CPU_STALL")) != 0;
+
+// the preload ranking (GGML_CUDA_MOE_CACHE_PRELOAD) as a score per (layer, expert): its rank, the hottest highest
+static const std::vector<float> & moe_ring_profile(int64_t n_expert) {
+    static std::vector<float> prof;
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        const char * path = getenv("GGML_CUDA_MOE_CACHE_PRELOAD");
+        std::vector<moe_cache_ranked_expert> rk;
+        uint32_t nl = 0, nx = 0;
+        if (!path || !*path || !moe_cache_ranking_read(path, rk, nl, nx) || (int64_t) nx != n_expert) {
+            return;
+        }
+        int max_layer = -1;
+        for (const auto & e : rk) {
+            max_layer = std::max(max_layer, e.layer);
+        }
+        prof.assign((size_t) (max_layer + 1) * n_expert, 0.0f);
+        for (size_t i = 0; i < rk.size(); i++) {
+            if (rk[i].expert >= 0 && rk[i].expert < n_expert) {
+                prof[(size_t) rk[i].layer * n_expert + rk[i].expert] = (float) (rk.size() - i);
+            }
+        }
+    });
+    return prof;
+}
+
 int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     if (i + 3 >= cgraph->n_nodes || g_session_stack.empty() || !g_session_stack.back().active) {
         return 0;
@@ -12174,6 +12437,28 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     }
     moe_ring_state & r = *device->ring;
     const ggml_tensor * w[3] = { gate->src[0], up->src[0], down->src[0] };
+    // DIAGNOSTIC GGML_CUDA_MOE_RING_GAPS=FILE (4 Dec.): no synchronization within the prompt: each block's GPU entry and
+    // end (events on the compute stream), the host's arrival, its end of settle, its return, and whether the GPU had
+    // already ended the previous block when the host arrived; read once and written at blk.47
+    static const char * gp_path = getenv("GGML_CUDA_MOE_RING_GAPS");
+    struct gp_blk { cudaEvent_t in = nullptr, out = nullptr; int64_t h_in = 0, h_set = 0, h_ret = 0; int idle = -1, cpu = 0; uint64_t early0 = 0, early_set = 0, early = 0, copies0 = 0, copies = 0; };
+    static gp_blk gp[48];
+    int gp_l = -1;
+    if (gp_path && gate->src[2]->ne[1] > 1024 && sscanf(w[0]->name, "blk.%d.", &gp_l) == 1 && gp_l >= 0 && gp_l < 48) {
+        gp_blk & b = gp[gp_l];
+        if (!b.in) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&b.in, 0));
+            CUDA_CHECK(cudaEventCreateWithFlags(&b.out, 0));
+        }
+        b.h_in = ggml_time_us();
+        b.early0 = r.early;
+        b.copies0 = r.copies;
+        b.idle = gp_l > 0 ? (cudaEventQuery(gp[gp_l - 1].out) == cudaSuccess) : -1;
+        (void) cudaGetLastError();
+        CUDA_CHECK(cudaEventRecord(b.in, ctx.stream()));
+    } else {
+        gp_l = -1;
+    }
     const int64_t n_expert = w[0]->ne[2];
     const size_t stride = w[0]->nb[2];
     const char * lo = nullptr;
@@ -12486,14 +12771,37 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         }
         return false;
     };
+    // the CPU's share (moe_ring_state::cpu_worker): the copies planned once the routing is known (hb: the rows' bounds by
+    // expert), without the experts of no row nor those the CPU computes (cpu). Measured on HIP only: off elsewhere unless
+    // GGML_CUDA_MOE_RING_CPU=1. In the blocks of up to GGML_CUDA_MOE_RING_CPU_TOKENS tokens (10 240: the prompts' break-even
+    // here, 4 Dec.); the others as without it (their copies planned at once, no early batches, no hook)
+#if defined(GGML_USE_HIP)
+    static const bool ring_cpu_on = !getenv("GGML_CUDA_MOE_RING_CPU") || atoi(getenv("GGML_CUDA_MOE_RING_CPU")) > 0;
+#else
+    static const bool ring_cpu_on = getenv("GGML_CUDA_MOE_RING_CPU") && atoi(getenv("GGML_CUDA_MOE_RING_CPU")) > 0;
+#endif
+    static const int64_t ring_cpu_tok = getenv("GGML_CUDA_MOE_RING_CPU_TOKENS") ? atoll(getenv("GGML_CUDA_MOE_RING_CPU_TOKENS")) : 10240;
+    const bool ring_cpu = ring_cpu_on && gate->src[2]->ne[1] <= ring_cpu_tok;
+    bool planned = false;
+    std::vector<uint8_t> is_early;   // the experts copied before the routing
+    auto plan_copies = [&](const std::vector<int32_t> * hb_rows, const std::vector<uint8_t> * on_cpu) {
+    planned = true;
+    auto need = [&](const int64_t e) {
+        return !xe[0][e] && (!hb_rows || (*hb_rows)[e + 1] > (*hb_rows)[e]) && !(on_cpu && (*on_cpu)[e]);
+    };
     for (int64_t e = 0; e < n_expert; ) {
         if (xe[0][e]) {
-            r.in_place++;
+            r.in_place += is_early.empty() || !is_early[e];
+            e++;
+            continue;
+        }
+        if (!need(e)) {
+            r.unrouted += hb_rows && (*hb_rows)[e + 1] == (*hb_rows)[e];
             e++;
             continue;
         }
         int64_t n = 1;   // never the layer's last expert, copied by its parts
-        while (runs_on && e + n < n_expert - 1 && (e + n) / G == e / G && !xe[0][e + n] && follows(e + n)) {
+        while (runs_on && e + n < n_expert - 1 && (e + n) / G == e / G && need(e + n) && follows(e + n)) {
             n++;
         }
         if (n > 1 && r.ring.head + (size_t) (n - 1)*stride + eb > r.ring.cap) {
@@ -12515,6 +12823,10 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         }
         by_group[e / G][head_i].wait = wait_run;
         e += n;
+    }
+    };
+    if (!ring_cpu) {
+        plan_copies(nullptr, nullptr);
     }
     // GGML_CUDA_MOE_GROUPED_CHECK computes the block again after its groups, reading the entries: a ring smaller than
     // the block's copies has overwritten its first entries by then (the reference differs, not the block)
@@ -12558,6 +12870,39 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     int64_t next_group_to_close = 0;    // groups below have every copy issued (and their copied event)
     // the copies in order, group by group, as far as their waits are recorded: those that wait for nothing of this
     // block go now (they run during the routing and the previous layers)
+    // a copy's submission: after the done event of the group that read its entries last
+    auto issue = [&](const pend & p) {
+        // one wait per group read, not per copy: the done events are recorded in order on the compute stream, a
+        // later one covers the earlier (ROCm 7.2.4: a wait before every copy cost the copy stream 3.7 %, ringsim)
+        if (p.wait > r.waited) {
+            CUDA_CHECK(cudaStreamWaitEvent(r.copy, r.done[p.wait % moe_ring_state::P], 0));
+            // two streams (GGML_CUDA_MOE_GROUPED_STREAMS=2): a done event covers its stream's groups only, the
+            // previous group's (the other stream) too then
+            if (two_streams && p.wait - 1 > r.waited) {
+                CUDA_CHECK(cudaStreamWaitEvent(r.copy, r.done[(p.wait - 1) % moe_ring_state::P], 0));
+            }
+            r.waited = p.wait;
+        }
+        char * dst = r.base + (size_t) p.off;
+        const size_t bytes = p.e == n_expert - 1 ? span : stride;
+        const char * from = src_row[p.e] ? src_row[p.e] : lo + (size_t) p.e*stride;
+        r.from_mapping += !src_row[p.e] && !device->arenas.empty();
+        GGML_ASSERT(p.run >= 1);
+        const size_t run_bytes = (size_t) (p.run - 1)*stride + bytes;
+#if defined(GGML_USE_HIP)
+        // the mapping is pageable: the runtime stages such a copy on the SDMA ring, whose one
+        // lane it can then hold for good (every later DMA of the device queues behind it)
+        if (src_row[p.e] || !ggml_cuda_host_copy_bounce(dst, 0, from, 0, run_bytes, 1, r.copy))
+#endif
+        {
+            CUDA_CHECK(cudaMemcpyAsync(dst, from, run_bytes, cudaMemcpyHostToDevice, r.copy));
+        }
+        if (bytes < stride) {
+            CUDA_CHECK(cudaMemsetAsync(dst + bytes, 0, stride - bytes, r.copy));
+        }
+        r.copies += p.run;
+        r.calls++;
+    };
     auto advance = [&]() {
         while (next_group_to_close < n_groups) {
             bool all = true;
@@ -12571,36 +12916,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                     all = false;
                     break;
                 }
-                // one wait per group read, not per copy: the done events are recorded in order on the compute stream, a
-                // later one covers the earlier (ROCm 7.2.4: a wait before every copy cost the copy stream 3.7 %, ringsim)
-                if (p.wait > r.waited) {
-                    CUDA_CHECK(cudaStreamWaitEvent(r.copy, r.done[p.wait % moe_ring_state::P], 0));
-                    // two streams (GGML_CUDA_MOE_GROUPED_STREAMS=2): a done event covers its stream's groups only, the
-                    // previous group's (the other stream) too then
-                    if (two_streams && p.wait - 1 > r.waited) {
-                        CUDA_CHECK(cudaStreamWaitEvent(r.copy, r.done[(p.wait - 1) % moe_ring_state::P], 0));
-                    }
-                    r.waited = p.wait;
-                }
-                char * dst = r.base + (size_t) p.off;
-                const size_t bytes = p.e == n_expert - 1 ? span : stride;
-                const char * from = src_row[p.e] ? src_row[p.e] : lo + (size_t) p.e*stride;
-                r.from_mapping += !src_row[p.e] && !device->arenas.empty();
-                GGML_ASSERT(p.run >= 1);
-                const size_t run_bytes = (size_t) (p.run - 1)*stride + bytes;
-#if defined(GGML_USE_HIP)
-                // the mapping is pageable: the runtime stages such a copy on the SDMA ring, whose one
-                // lane it can then hold for good (every later DMA of the device queues behind it)
-                if (src_row[p.e] || !ggml_cuda_host_copy_bounce(dst, 0, from, 0, run_bytes, 1, r.copy))
-#endif
-                {
-                    CUDA_CHECK(cudaMemcpyAsync(dst, from, run_bytes, cudaMemcpyHostToDevice, r.copy));
-                }
-                if (bytes < stride) {
-                    CUDA_CHECK(cudaMemsetAsync(dst + bytes, 0, stride - bytes, r.copy));
-                }
-                r.copies += p.run;
-                r.calls++;
+                issue(p);
                 for (int j = 0; j < p.run; j++) {
                     bg[pi + j].issued = true;
                 }
@@ -12614,15 +12930,155 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             next_group_to_close++;
         }
     };
-    advance();
+    if (planned) {
+        advance();
+    }
+    // the plan waits for the routing (the CPU's share), so until it is known the absent experts are copied by batches of
+    // GGML_CUDA_MOE_RING_CPU_EARLY (32; 0: none), each batch issued once the previous one is copied (a batch's event, no
+    // timer): the first group's first, the hottest of the preload ranking first (GGML_CUDA_MOE_CACHE_PRELOAD; 4 Dec.: 2k
+    // -1.0 %, 8k - 10k -0.4 % against the experts' order), a group only once the previous one's are all copied (the
+    // ring's entries are taken in the groups' order, moe-ring.h; the group's later copies follow these). The routing
+    // then plans the rest without them
+    static const int early_b = getenv("GGML_CUDA_MOE_RING_CPU_EARLY") ? atoi(getenv("GGML_CUDA_MOE_RING_CPU_EARLY")) : 32;
+    if (ring_cpu && moe_ring_cpu_log) {
+        r.t_entry = ggml_time_us();
+        r.idle_at_entry += cudaStreamQuery(r.copy) == cudaSuccess;
+        (void) cudaGetLastError();
+        r.entries_seen++;
+    }
+    std::vector<int64_t> early_order;
+    size_t early_pos = 0;
+    bool early_pending = false;
+    // at most the ring's entries less a group's: never an entry of this block's own (moe_vram_ring::fits())
+    const size_t early_cap = r.ring.entries(eb) > (size_t) G + 1 ? r.ring.entries(eb) - G - 1 : 0;
+    if (ring_cpu && !planned && early_b > 0 && n_groups > 0) {
+        const std::vector<float> & prof = moe_ring_profile(n_expert);
+        int L = -1;
+        const bool scored = !prof.empty() && moe_cache_layer_number(w[0]->name, L) && L >= 0 && (size_t) (L + 1) * n_expert <= prof.size();
+        for (int64_t g = 0; g < n_groups; g++) {
+            const size_t first = early_order.size();
+            for (int64_t e = g*G; e < std::min<int64_t>((g + 1)*G, n_expert - 1); e++) {
+                if (!xe[0][e]) {
+                    early_order.push_back(e);
+                }
+            }
+            if (scored) {
+                std::stable_sort(early_order.begin() + first, early_order.end(), [&](int64_t x, int64_t y) {
+                    return prof[(size_t) L*n_expert + x] > prof[(size_t) L*n_expert + y];
+                });
+            }
+        }
+        if (early_order.size() > early_cap) {
+            early_order.resize(early_cap);
+        }
+        is_early.assign(n_expert, 0);
+    }
+    if (!r.early_ev && !early_order.empty()) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&r.early_ev, cudaEventDisableTiming));
+    }
+    // DIAGNOSTIC GGML_CUDA_MOE_RING_TIMELINE: each early batch's first copy started and last one done (copy stream)
+    static const bool tl_early = getenv("GGML_CUDA_MOE_RING_TIMELINE") != nullptr;
+    static std::vector<cudaEvent_t> tl_bs, tl_be;
+    size_t tl_nb = 0;
+    // the next batch, once the previous one is copied: false when there is no more
+    std::function<bool()> early_next = [&]() -> bool {
+        if (early_pos >= early_order.size()) {
+            return false;
+        }
+        if (early_pending) {
+            const cudaError_t q = cudaEventQuery(r.early_ev);
+            if (q == cudaErrorNotReady) {
+                (void) cudaGetLastError();
+                return true;
+            }
+            CUDA_CHECK(q);
+        }
+        const size_t end = std::min(early_order.size(), early_pos + (size_t) early_b);
+        if (tl_early) {
+            while (tl_bs.size() <= tl_nb) {
+                tl_bs.push_back(nullptr);
+                tl_be.push_back(nullptr);
+                CUDA_CHECK(cudaEventCreateWithFlags(&tl_bs.back(), 0));
+                CUDA_CHECK(cudaEventCreateWithFlags(&tl_be.back(), 0));
+            }
+            CUDA_CHECK(cudaEventRecord(tl_bs[tl_nb], r.copy));
+        }
+        for (; early_pos < end; early_pos++) {
+            const int64_t e = early_order[early_pos];
+            int64_t wait = -1;
+            const int64_t off = r.ring.take(moe_cache_key{w[0]->data, (int32_t) e}, seq0 + e / G, eb, &wait);
+            GGML_ASSERT(off >= 0);
+            GGML_ASSERT(wait < recorded && "an early copy waits for a group of its own block");
+            for (int k = 0; k < 3; k++) {
+                xe[k][e] = (uint64_t) (uintptr_t) (r.base + (size_t) off + role_off[k]);
+            }
+            by_group[e / G].push_back({e, wait, off, true, 1});
+            issue(by_group[e / G].back());
+            is_early[e] = 1;
+            r.early++;
+        }
+        CUDA_CHECK(cudaEventRecord(r.early_ev, r.copy));
+        if (tl_early) {
+            CUDA_CHECK(cudaEventRecord(tl_be[tl_nb], r.copy));
+            tl_nb++;
+        }
+        early_pending = true;
+        r.early_batches++;
+        return true;
+    };
+    early_next();
+    // DIAGNOSTIC GGML_CUDA_MOE_RING_TIMELINE=FILE (synchronizes each block): a line a block, in ms from the routing
+    // known (the bounds back, the stream idle): the GPU's arrival at the block (entry), its last group done, the copy
+    // stream's last copy done, the block's end on the GPU; the CPU job's start and end, the host's end of waiting for it
+    static const char * tl_path = getenv("GGML_CUDA_MOE_RING_TIMELINE");
+    static cudaEvent_t tl_ev[5] = {};   // entry, routing, last group, last copy, end
+    int64_t tl_route = 0, tl_wait = 0;
+    const uint64_t tl_copies0 = r.copies;
+    if (tl_path) {
+        if (!tl_ev[0]) {
+            for (auto & e : tl_ev) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&e, 0));
+            }
+        }
+        CUDA_CHECK(cudaEventRecord(tl_ev[0], cs));
+        r.cpu_t0 = r.cpu_t1 = 0;
+        if (!ring_cpu) {   // without the CPU share no hook sees the routing: the block's entry stands for it (entry 0)
+            tl_route = ggml_time_us();
+            CUDA_CHECK(cudaEventRecord(tl_ev[1], cs));
+        }
+    }
+    // DIAGNOSTIC (timeline): each group's stream before and after its wait for its copies
+    static std::vector<cudaEvent_t> tl_ga, tl_gb;
+    std::vector<uint8_t> tl_gseen(n_groups, 0);
+    if (tl_path) {
+        while ((int64_t) tl_ga.size() < n_groups) {
+            tl_ga.push_back(nullptr);
+            tl_gb.push_back(nullptr);
+            CUDA_CHECK(cudaEventCreateWithFlags(&tl_ga.back(), 0));
+            CUDA_CHECK(cudaEventCreateWithFlags(&tl_gb.back(), 0));
+        }
+    }
     std::function<void(int64_t)> before = [&](int64_t g) {
+        if (!planned) {
+            plan_copies(nullptr, nullptr);   // the grouped path did not plan them (it calls plan before any group)
+        }
         advance();
         GGML_ASSERT(next_group_to_close > g && "a group's copies wait for itself");
+        if (tl_path) {
+            CUDA_CHECK(cudaEventRecord(tl_ga[g], gstream));
+            tl_gseen[g] = 1;
+        }
         if (!by_group[g].empty()) {
             CUDA_CHECK(cudaStreamWaitEvent(gstream, r.copied[(seq0 + g) % moe_ring_state::P], 0));
         }
+        if (tl_path) {
+            CUDA_CHECK(cudaEventRecord(tl_gb[g], gstream));
+        }
     };
     std::function<void(int64_t)> after = [&](int64_t g) {
+        if (tl_path) {
+            CUDA_CHECK(cudaEventRecord(tl_ev[2], gstream));
+        }
         CUDA_CHECK(cudaEventRecord(r.done[(seq0 + g) % moe_ring_state::P], gstream));
         recorded = seq0 + g + 1;
         advance();
@@ -12640,9 +13096,491 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     for (int64_t e = 0; e < n_expert; e++) {
         held[e] = !(xe[0][e] >= (uint64_t) (uintptr_t) r.base && xe[0][e] < (uint64_t) (uintptr_t) (r.base + r.bytes));
     }
+    // whether the CPU may take experts of this block (its buffers); nothing is converted nor sent before its experts are chosen
+    const ggml_tensor * xa = gate->src[1], * ida = gate->src[2];
+    const int64_t n_tok = ida->ne[1], n_used = ida->ne[0], n_embd = xa->ne[0];
+    bool cpu_ready = false;
+    bool cpu_job = false, cpu_merged = false;
+    if (ring_cpu && !r.cpu_off && ggml_moe_cache.cpu_experts && xa->type == GGML_TYPE_F32 &&
+            xa->ne[1] == 1 && ida->type == GGML_TYPE_I32 && n_embd % 256 == 0 && n_used <= 64 &&
+            w[0]->ne[0] == n_embd && w[2]->ne[1] == n_embd) {
+        // the rows the CPU may take in a block, its pinned buffers' size (7.7 KiB a row here). 4 Dec.: at most 680 rows a
+        // block up to 4k tokens, 1 109 at 19k (Ryzen 7 3800XT): 2048 (15 MiB) instead of 8192 (61 MiB, which with the
+        // CPU team's own memory put the server past kswapd's watermark)
+        static const int64_t cap_rows = getenv("GGML_CUDA_MOE_RING_CPU_ROWS") ? atoll(getenv("GGML_CUDA_MOE_RING_CPU_ROWS")) : 2048;
+        const size_t q8_row = (size_t) (n_embd / QK8_0) * sizeof(block_q8_0);
+        if (!r.h_q8) {
+            const bool ok = moe_hosted_host_alloc(&r.h_q8, (size_t) cap_rows * q8_row) &&
+                moe_hosted_host_alloc(&r.h_tok, (size_t) cap_rows * sizeof(int32_t)) &&
+                moe_hosted_host_alloc(&r.h_out, (size_t) cap_rows * n_embd * sizeof(uint16_t)) &&
+                moe_hosted_host_alloc(&r.h_idx, (size_t) cap_rows * sizeof(int32_t)) &&
+                moe_hosted_host_alloc(&r.h_flag, 64);
+            r.d_q8 = ok ? moe_hosted_device_ptr(r.h_q8) : nullptr;
+            r.d_tok = ok ? moe_hosted_device_ptr(r.h_tok) : nullptr;
+            r.d_out = ok ? moe_hosted_device_ptr(r.h_out) : nullptr;
+            r.d_idx = ok ? moe_hosted_device_ptr(r.h_idx) : nullptr;
+            r.d_flag = ok ? (int32_t *) moe_hosted_device_ptr(r.h_flag) : nullptr;
+            if (ok) {
+                memset(r.h_flag, 0, 64);
+            }
+            if (!ok || !r.d_q8 || !r.d_tok || !r.d_out || !r.d_idx || !r.d_flag) {
+                r.cpu_off = true;
+                GGML_LOG_WARN("%s: GGML_CUDA_MOE_RING_CPU: no mapped host memory for its buffers (%.0f MiB), off\n", __func__,
+                    (double) cap_rows * (q8_row + 4 + n_embd * 2 + 4) / 1048576.0);
+            } else {
+                r.cap_rows = cap_rows;
+                MOE_CACHE_LOG("[moe-cache] CUDA%d prefill ring: the CPU's share on (up to %lld rows a block, blocks of up to %lld tokens)\n",
+                    device->physical, (long long) cap_rows, (long long) ring_cpu_tok);
+            }
+        }
+        cpu_ready = !r.cpu_off;
+    }
+    // the copies planned, and maybe the CPU's experts chosen, once the routing is known: the lightest absent experts the
+    // arena holds go to the CPU while their time stays under that of the copies left (moe_split_cpu_time_us: the
+    // dispatcher's model of the CPU rows and its measured scale; the copies at the link's rate one after another)
+    int64_t b_rows_total = INT64_MAX;   // the block's rows (the last combine waits for the whole CPU job)
+    bool dg_split_ok = false;
+    int dg_routed = 0, dg_absent = 0, dg_cand = 0, dg_k = 0, dg_rows = 0;
+    double dg_est = 0.0;
+    double dg_saved = 0.0, dg_gpu = 0.0, dg_copy = 0.0;   // DIAGNOSTIC (timeline): the GPU's model, us
+    double dg_best = 0.0;   // DIAGNOSTIC (timeline): the plan's block
+    // the previous job's worker waited for (its rows merged by the stream: done but for its bookkeeping), its time
+    // into the CPU model's scale (measured on the first blocks) and the totals
+    const auto settle = [&]() {
+        if (!r.cpu_unsettled) {
+            return;
+        }
+        r.cpu_unsettled = false;
+        r.cpu.wait();
+        if (r.cal_blocks <= moe_ring_cpu_cal_blocks) {
+            if (r.cal_blocks > 0) {
+                r.cal_job += r.cpu_job_us;
+                r.cal_model += r.cpu_model_us;
+            }
+            if (++r.cal_blocks > moe_ring_cpu_cal_blocks && r.cal_model > 0.0) {
+                r.cpu_scale = r.cal_job / r.cal_model;
+                MOE_CACHE_LOG("[moe-cache] CUDA%d prefill ring: the CPU's share, its model's scale %.2f (measured on %d blocks)\n",
+                    device->physical, r.cpu_scale, moe_ring_cpu_cal_blocks);
+            }
+        }
+        r.cpu_us += r.cpu_job_us;
+        r.cpu_rows += r.cpu_out_rows;
+    };
+    std::function<bool(const std::vector<int32_t> &, const int32_t *, const std::vector<int32_t> &, bool, std::vector<uint8_t> &)> plan_hook =
+            [&](const std::vector<int32_t> & b, const int32_t * row_dst, const std::vector<int32_t> & pass_starts, bool split_ok,
+                std::vector<uint8_t> & on_cpu) -> bool {
+        on_cpu.assign(n_expert, 0);
+        b_rows_total = b[n_expert];
+        if (tl_path) {
+            tl_route = ggml_time_us();
+            CUDA_CHECK(cudaEventRecord(tl_ev[1], cs));
+        }
+        if (r.gpu_pending) {   // the previous block's groups are done (its stream synchronized with this routing)
+            r.gpu_pending = false;
+            double us = 0.0;
+            for (const auto & ev : r.gpu_ev) {
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, ev[0], ev[1]));
+                us += 1000.0 * ms;
+            }
+            if (r.gpu_cal_blocks > 0) {   // the first block apart, as the CPU's
+                r.gpu_cal_meas += us;
+                r.gpu_cal_model += r.gpu_model_us;
+            }
+            if (++r.gpu_cal_blocks > moe_ring_cpu_cal_blocks) {
+                GGML_ASSERT(!r.gpu_timed && "the GPU's events gone while this block records them");
+                if (r.gpu_cal_model > 0.0) {
+                    r.gpu_scale = r.gpu_cal_meas / r.gpu_cal_model;
+                }
+                for (auto & ev : r.gpu_ev) {
+                    CUDA_CHECK(cudaEventDestroy(ev[0]));
+                    CUDA_CHECK(cudaEventDestroy(ev[1]));
+                }
+                r.gpu_ev.clear();
+                MOE_CACHE_LOG("[moe-cache] CUDA%d prefill ring: the CPU's share, its GPU model's scale %.2f (measured on %d blocks)\n",
+                    device->physical, r.gpu_scale, moe_ring_cpu_cal_blocks);
+            }
+        }
+        if (moe_ring_cpu_log) {
+            r.gap_us += ggml_time_us() - r.t_entry;
+            r.gap_blocks++;
+        }
+        for (int64_t e = 0; e < (int64_t) is_early.size(); e++) {
+            if (is_early[e]) {
+                r.early_unrouted += b[e + 1] == b[e];
+            }
+        }
+        int k_best = 0;
+        dg_split_ok = split_ok;
+        dg_routed = dg_absent = dg_cand = 0;
+        for (int64_t e = 0; e < n_expert; e++) {
+            dg_routed += b[e + 1] > b[e];
+            dg_absent += !xe[0][e];
+        }
+        std::vector<std::pair<int, int32_t>> cand;   // rows, expert
+        if (split_ok && cpu_ready) {
+            moe_hosted_state * st = moe_hosted_state_for(session, *device);
+            const double copy_us = (double) stride / std::max(1.0, st->pcie_bytes_per_us);
+            // the CPU's time of k experts and R rows of a prompt (every row its own token): fitted on 188 ring blocks of
+            // 1 824 - 3 069 tokens (Ryzen 7 3800XT, 8 threads, 2 Dec. 2026; residual 1.7 ms on 22 ms), its terms shared
+            // among the team's threads as the dispatcher's; then the scale measured on the first blocks
+            // (moe_ring_state::cpu_scale), frozen
+            const double gscale = r.gpu_scale;
+            const double share = moe_split_cpu_fit_threads / std::max(1, st->n_threads);
+            const double scale = r.cpu_scale;
+            const auto cpu_time = [&](int k, int64_t rows_k) {
+                return scale * share * (moe_ring_cpu_expert_us * k + moe_ring_cpu_row_us * (double) rows_k);
+            };
+            int n_copy = 0;
+            // what the CPU reads without a fault: the expert's arena slot, or its row registered in place (the mapping)
+            std::lock_guard<std::mutex> lock(session.mu);
+            const auto pinned = [&](const char * source, size_t bytes) {
+                const uintptr_t a = (uintptr_t) source;
+                auto range = std::upper_bound(device->pinned.begin(), device->pinned.end(), std::make_pair(a, UINTPTR_MAX));
+                return range != device->pinned.begin() && a + bytes <= (--range)->second;
+            };
+            // the absent routed experts of at most 256 rows the CPU reads without a fault, the lightest first (4 Dec.: taking
+            // copied experts too, the absent first, and holding each pass of down to the GPU's time: 2k +3.3 %, 16k - 19k
+            // -0.2 to -0.5 % against this, not better than without the CPU's share there)
+            for (int64_t e = 0; e < n_expert; e++) {
+                const int rows_e = b[e + 1] - b[e];
+                if (xe[0][e] || rows_e == 0) {
+                    continue;
+                }
+                n_copy++;
+                dg_cand += rows_e <= 256;
+                if (rows_e <= 256 && (src_row[e] || pinned(lo + (size_t) e*stride, e == n_expert - 1 ? span : stride))) {
+                    cand.push_back({rows_e, (int32_t) e});
+                }
+            }
+            std::sort(cand.begin(), cand.end());
+            // the block lasts as long as the longest of the CPU's experts, the copies left and the GPU's experts (all the
+            // routed ones less the CPU's)
+            double gpu_all = 0.0;
+            for (int64_t e = 0; e < n_expert; e++) {
+                gpu_all += moe_ring_gpu_us(b[e + 1] - b[e]);
+            }
+            double best = std::max(n_copy * copy_us, gscale * gpu_all), best_cpu = 0.0, saved = 0.0;
+            int64_t R = 0;
+            for (size_t i = 0; i < cand.size(); i++) {
+                const int rows_i = cand[i].first;
+                if (R + rows_i > r.cap_rows) {
+                    break;
+                }
+                const int k = (int) i + 1;
+                R += rows_i;
+                saved += moe_ring_gpu_us(rows_i);
+                const double cpu_t = cpu_time(k, R);
+                const double t = std::max({ cpu_t, (n_copy - k) * copy_us, gscale * (gpu_all - saved) });
+                if (t < best) {
+                    best = t;
+                    best_cpu = cpu_t;
+                    k_best = k;
+                }
+                if (cpu_t > best) {
+                    break;
+                }
+            }
+            dg_best = best;
+            dg_gpu = gscale * gpu_all;   // the GPU's model: all the routed experts, those of the chosen k, the copies left
+            dg_copy = n_copy * copy_us;
+            for (int k = 0; k < k_best; k++) {
+                dg_saved += gscale * moe_ring_gpu_us(cand[k].first);
+            }
+            dg_est = best_cpu;
+            dg_rows = 0;
+            for (int k = 0; k < k_best; k++) {
+                dg_rows += cand[k].first;
+            }
+            if (k_best > 0) {
+                r.cpu_model_us = best_cpu / std::max(1e-9, scale);   // for the scale's measure
+                r.cpu_est_us += best_cpu;
+                r.copy_est_us += (n_copy - k_best) * copy_us;
+            }
+        }
+        dg_k = k_best;
+        dg_cand = dg_cand * 1000 + (int) cand.size();
+        for (int k = 0; k < k_best; k++) {
+            on_cpu[cand[k].second] = 1;
+        }
+        plan_copies(&b, k_best ? &on_cpu : nullptr);
+        if (split_ok && cpu_ready && r.gpu_timed) {   // the GPU's model of this block, for its scale's measure
+            r.gpu_model_us = 0.0;
+            for (int64_t e = 0; e < n_expert; e++) {
+                r.gpu_model_us += on_cpu[e] ? 0.0 : moe_ring_gpu_us(b[e + 1] - b[e]);
+            }
+            r.gpu_pending = true;
+        }
+        if (k_best > 0) {
+            // the CPU's work, on its worker while this thread queues the groups: its experts in order, an expert's rows
+            // together, by calls of 256 rows at most (ggml_cpu_moe_experts_multi); each row's activation read by its
+            // token, its result put where the grouped path holds down's rows (its row_dst, or its row less its pass's
+            // start), the progress published by expert so that a pass's combine waits for its own rows only
+            r.cpu_list.clear();
+            std::vector<const char *> base;
+            int32_t off = 0;
+            for (int64_t e = 0; e < n_expert; e++) {
+                if (on_cpu[e]) {
+                    r.cpu_list.push_back({b[e], b[e + 1] - b[e], off});
+                    base.push_back(src_row[e] ? src_row[e] : lo + (size_t) e*stride);
+                    off += b[e + 1] - b[e];
+                }
+            }
+            std::vector<int32_t> ex_of;
+            for (int64_t e = 0; e < n_expert; e++) {
+                if (on_cpu[e]) {
+                    ex_of.push_back((int32_t) e);
+                }
+            }
+            // the tokens the CPU's rows read, each once, gathered as q8_0 now that they are known (no other token's
+            // activation is converted nor crosses the link); each CPU row's slot among them and its destination
+            std::vector<int32_t> slot((size_t) n_tok, -1), rslot, rdst;
+            rslot.reserve((size_t) off);
+            rdst.reserve((size_t) off);
+            int32_t * h_tok = (int32_t *) r.h_tok;
+            int n_u = 0;
+            for (const auto & c : r.cpu_list) {
+                for (int32_t rr = c[0]; rr < c[0] + c[1]; rr++) {
+                    const int32_t t = row_dst[rr] / (int32_t) n_used;
+                    if (slot[t] < 0) {
+                        slot[t] = n_u;
+                        h_tok[n_u++] = t;
+                    }
+                    rslot.push_back(slot[t]);
+                    rdst.push_back(row_dst[rr]);
+                }
+            }
+            const int nb = (int) (n_embd / QK8_0);
+            k_moe_ring_cpu_gather<<<(unsigned) n_u, 128, (size_t) nb * sizeof(block_q8_0), cs>>>((const float *) xa->data,
+                (int64_t) (xa->nb[2] / sizeof(float)), (const int32_t *) r.d_tok, (int) n_embd, (block_q8_0 *) r.d_q8);
+            CUDA_CHECK(cudaGetLastError());
+            if (!r.q8_ev) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&r.q8_ev, cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventRecord(r.q8_ev, cs));
+            const cudaEvent_t q8_ev = r.q8_ev;
+            const std::vector<int32_t> passes = pass_starts;
+            const ggml_tensor * wg = w[0], * wu = w[1], * wd = w[2];
+            const size_t ro[3] = { role_off[0], role_off[1], role_off[2] };
+            const int n_threads = moe_hosted_state_for(session, *device)->n_threads;
+            moe_ring_state * rp = &r;
+            const int64_t nu = n_used, ne = n_embd;
+            cpu_job = true;
+            r.cpu_blocks++;
+            r.cpu_experts += k_best;
+            r.cpu_out_rows = off;
+            __atomic_store_n((int32_t *) r.h_flag, 0, __ATOMIC_RELEASE);   // the worker idle (settled), the stream synchronized
+            r.cpu.run([rp, base, ex_of, rslot, rdst, q8_ev, passes, wg, wu, wd, ro, n_threads, ne]() {
+                const int64_t t0 = ggml_time_us();
+                CUDA_CHECK(cudaEventSynchronize(q8_ev));   // the activations gathered
+                rp->cpu_t0 = ggml_time_us();
+                const size_t q8_row = (size_t) (ne / QK8_0) * sizeof(block_q8_0);
+                std::vector<uint8_t> a8;
+                std::vector<int32_t> ex;
+                std::vector<const void *> src;
+                std::vector<int32_t> at;
+                std::vector<float> out;
+                uint16_t * h_out = (uint16_t *) rp->h_out;
+                int32_t * h_idx = (int32_t *) rp->h_idx;
+                int done = 0;
+                int64_t bound = 0;   // the rows (by expert) whose experts are computed, published after each call
+                auto flush = [&]() {
+                    const int n = (int) ex.size();
+                    if (n > 0) {
+                        out.resize((size_t) n * ne);
+                        ggml_moe_cache.cpu_experts(wg, wu, wd, nullptr, a8.data(), ex.data(), src.data(), 1, n, out.data(), n_threads);
+                        moe_ring_cpu_to_f16(out.data(), h_out + (size_t) done * ne, (int64_t) n * ne);
+                        memcpy(h_idx + done, at.data(), (size_t) n * sizeof(int32_t));
+                        done += n;
+                        a8.clear(); ex.clear(); src.clear(); at.clear();
+                    }
+                    __atomic_store_n((int32_t *) rp->h_flag, (int32_t) std::min<int64_t>(bound, INT32_MAX), __ATOMIC_RELEASE);
+                    rp->cpu.advance_to(bound);
+                };
+                size_t pass = 0, i = 0;
+                for (size_t k = 0; k < rp->cpu_list.size(); k++) {
+                    const int32_t r0 = rp->cpu_list[k][0], n_r = rp->cpu_list[k][1];
+                    size_t p = pass;
+                    while (p + 1 < passes.size() && r0 >= passes[p + 1]) {
+                        p++;
+                    }
+                    bound = r0;   // flushed now, every row below r0 is done
+                    if ((int) ex.size() + n_r > 256 || p != pass) {
+                        flush();   // a call within a pass: its combine waits for its own rows only
+                    }
+                    pass = p;
+                    for (int32_t rr = r0; rr < r0 + n_r; rr++, i++) {
+                        const size_t o = a8.size();
+                        a8.resize(o + q8_row);
+                        memcpy(a8.data() + o, (const uint8_t *) rp->h_q8 + (size_t) rslot[i] * q8_row, q8_row);
+                        ex.push_back(ex_of[k]);
+                        src.push_back(base[k] + ro[0]);
+                        src.push_back(base[k] + ro[1]);
+                        src.push_back(base[k] + ro[2]);
+                        at.push_back(passes.empty() ? rdst[i] : rr - passes[pass]);
+                    }
+                }
+                bound = INT64_MAX;
+                flush();
+                rp->cpu_job_us = (double) (ggml_time_us() - t0);
+                rp->cpu_t1 = ggml_time_us();
+            });
+        }
+        advance();
+        return k_best > 0;
+    };
+    std::function<void(float * const *, const int64_t *, int64_t, int64_t, cudaStream_t)> rows_hook =
+            [&](float * const * pieces, const int64_t * piece_rows, int64_t lo_row, int64_t hi_row, cudaStream_t s) {
+        // the CPU's experts whose rows lie in lo_row .. hi_row - 1: done, then into the pieces
+        int32_t j0 = -1, j1 = -1;
+        for (const auto & c : r.cpu_list) {
+            if (c[0] >= lo_row && c[0] + c[1] <= hi_row) {
+                j0 = j0 < 0 ? c[2] : j0;
+                j1 = c[2] + c[1];
+            }
+        }
+        if (hi_row < b_rows_total && (r.cpu_list.empty() || r.cpu_list[0][0] >= hi_row)) {
+            return;   // a pass of no CPU row (its experts in order: the first is the lowest)
+        }
+        const bool last = hi_row >= b_rows_total;
+        if (j0 >= 0 && j1 > j0) {
+            k_moe_ring_cpu_wait<<<1, 32, 0, s>>>((const volatile int32_t *) r.d_flag, last ? INT32_MAX : (int32_t) hi_row,
+                moe_ring_cpu_stall ? (unsigned long long *) ((char *) r.d_flag + 16) : nullptr);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        if (last) {
+            cpu_merged = true;
+            r.cpu_unsettled = true;
+        }
+        if (j0 >= 0 && j1 > j0) {
+            ggml_cuda_moe_f16_rows_in(pieces, piece_rows, (const uint16_t *) r.d_out + (size_t) j0 * n_embd,
+                (const int32_t *) r.d_idx + j0, j1 - j0, n_embd, s);
+        }
+    };
+    // the GPU model's scale: each group's time measured on the first blocks the CPU may share (then never again)
+    // (the blocks measured: those read, and the one read at this block's plan; none once enough: the events then go
+    // at this plan, before any group)
+    const bool gpu_measure = cpu_ready &&
+        r.gpu_cal_blocks + (r.gpu_pending ? 1 : 0) <= moe_ring_cpu_cal_blocks;
+    if (gpu_measure && r.gpu_ev.empty()) {
+        r.gpu_ev.resize((size_t) (n_expert / G));
+        for (auto & ev : r.gpu_ev) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev[0], 0));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev[1], 0));
+        }
+    }
+    r.gpu_timed = gpu_measure && (int64_t) r.gpu_ev.size() == n_expert / G;
+    // the previous block's CPU job waited for here, the thread asleep: the routing's stream synchronization below spins
+    // (HIP's default), and a thread spinning while the CPU computes slowed its experts by ~5 % (3 Dec.). Before the plan,
+    // which reuses the job's buffers
+    // while the previous block's job runs, the early batches go on, the host asleep between them: a batch's end (a host
+    // function on the copy stream) or the job's wakes it. Without it the host slept through the job with one batch queued
+    // (12k after 12k: ~23 ms a block, 203 of 332 copies early instead of 322; the prompt +11 %, 4 Dec.).
+    // GGML_CUDA_MOE_RING_CPU_PUMP=0: without
+    static const bool pump = !getenv("GGML_CUDA_MOE_RING_CPU_PUMP") || atoi(getenv("GGML_CUDA_MOE_RING_CPU_PUMP")) != 0;
+    if (pump && r.cpu_unsettled && !early_order.empty()) {
+        size_t armed_pos = SIZE_MAX;
+        for (;;) {
+            const int64_t seen = r.cpu.poked();
+            if (!r.cpu.busy_now() || !early_next()) {
+                break;
+            }
+            if (armed_pos != early_pos) {   // the batch in flight's end wakes the host
+                CUDA_CHECK(cudaLaunchHostFunc(r.copy, &moe_ring_state::cpu_worker::poke, &r.cpu));
+                armed_pos = early_pos;
+            }
+            r.cpu.wait_or_poke(seen);
+        }
+    }
+    settle();
+    if (gp_l >= 0) {
+        gp[gp_l].h_set = ggml_time_us();
+        gp[gp_l].cpu = ring_cpu;
+        gp[gp_l].early_set = r.early - gp[gp_l].early0;
+    }
     const int covered = ggml_cuda_moe_block_grouped_xe(ctx, cgraph, i, G, xe, &before, &after, &synced, dump_path ? &hb : nullptr,
-        &gstream);
+        &gstream, ring_cpu ? &plan_hook : nullptr, ring_cpu ? &rows_hook : nullptr, early_order.empty() ? nullptr : &early_next,
+        r.gpu_timed ? &r.gpu_ev : nullptr);
+    r.gpu_timed = false;
+    if (tl_path && tl_route) {
+        CUDA_CHECK(cudaEventRecord(tl_ev[3], r.copy));
+        CUDA_CHECK(cudaEventRecord(tl_ev[4], cs));
+        CUDA_CHECK(cudaEventSynchronize(tl_ev[4]));
+        CUDA_CHECK(cudaEventSynchronize(tl_ev[3]));
+        float ms[5] = {};
+        for (int k : { 0, 2, 3, 4 }) {
+            CUDA_CHECK(cudaEventElapsedTime(&ms[k], tl_ev[1], tl_ev[k]));
+        }
+        static FILE * tl_f = fopen(tl_path, "a");
+        if (tl_f) {
+            const auto rel = [&](int64_t t) { return t ? (double) (t - tl_route) / 1000.0 : -1.0; };
+            // each group: its stream's arrival at its wait for its copies (ms from the routing), the wait, its copies issued
+            // after the routing (not early) and the entries of those that waited for a group of this block
+            std::string grp;
+            for (int64_t g = 0; g < n_groups; g++) {
+                float ga = 0.0f, gw = 0.0f;
+                if (!tl_gseen[g]) {
+                    grp += " g- -1 -1 -1 -1";
+                    continue;
+                }
+                CUDA_CHECK(cudaEventElapsedTime(&ga, tl_ev[1], tl_ga[g]));
+                CUDA_CHECK(cudaEventElapsedTime(&gw, tl_ga[g], tl_gb[g]));
+                int late = 0, own = 0;
+                for (const auto & p : by_group[g]) {
+                    if (is_early.empty() || !is_early[p.e]) {
+                        late++;
+                        own += p.wait >= seq0;
+                    }
+                }
+                char t[96];
+                snprintf(t, sizeof(t), " g%lld %.2f %.3f %d %d", (long long) g, ga, gw, late, own);
+                grp += t;
+            }
+            // the early batches: the copy stream's idle time between them (a batch's first copy after the previous one's
+            // last), their span and the last one's end, in ms from the routing
+            float gaps = 0.0f, e_first = 0.0f, e_last = 0.0f;
+            for (size_t b = 0; b < tl_nb; b++) {
+                CUDA_CHECK(cudaEventSynchronize(tl_be[b]));
+                if (b > 0) {
+                    float g = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&g, tl_be[b - 1], tl_bs[b]));
+                    gaps += std::max(0.0f, g);
+                }
+            }
+            if (tl_nb > 0) {
+                CUDA_CHECK(cudaEventElapsedTime(&e_first, tl_ev[1], tl_bs[0]));
+                CUDA_CHECK(cudaEventElapsedTime(&e_last, tl_ev[1], tl_be[tl_nb - 1]));
+            }
+            fprintf(tl_f, "%s %lld k %d rows %d copies %llu entry %.2f groups %.2f copy %.2f end %.2f cpu %.2f %.2f wait %.2f est %.2f route_us %lld early %zu gaps %.2f efirst %.2f elast %.2f gpu_model %.2f saved_model %.3f copy_model %.2f best %.2f grp%s\n",
+                w[0]->name, (long long) n_tok, dg_k, dg_rows, (unsigned long long) (r.copies - tl_copies0), ms[0], ms[2], ms[3],
+                ms[4], rel(r.cpu_t0), rel(r.cpu_t1), rel(tl_wait), dg_est / 1000.0, (long long) tl_route, tl_nb, gaps, e_first, e_last, dg_gpu / 1000.0, dg_saved / 1000.0, dg_copy / 1000.0, dg_best / 1000.0, grp.c_str());
+            fflush(tl_f);
+        }
+    }
     GGML_ASSERT(covered > 0 && "a ring prompt MoE block the grouped path does not take");
+    if (moe_ring_cpu_stall && r.h_flag && strstr(w[0]->name, "blk.47.")) {
+        static double tick_us = 0.0;
+        if (tick_us == 0.0) {
+            int rate_khz = 1000000;   // CUDA: the global timer, in nanoseconds
+#if defined(GGML_USE_HIP)
+            (void) hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate, device->logical);
+#endif
+            tick_us = rate_khz > 0 ? 1000.0 / rate_khz : 0.0;
+        }
+        const volatile unsigned long long * st = (const volatile unsigned long long *) ((char *) r.h_flag + 16);
+        GGML_LOG_INFO("ring cpu stall: %lld tokens, intermediate passes %.0f us over %llu waits, last pass %.0f us over %llu waits (totals)\n",
+            (long long) n_tok, st[0] * tick_us, (unsigned long long) st[1], st[2] * tick_us, (unsigned long long) st[3]);
+    }
+    GGML_ASSERT((!cpu_job || cpu_merged) && "the CPU's rows of a ring block not merged");
+    static const bool cpu_log = getenv("GGML_CUDA_MOE_RING_CPU_LOG") && atoi(getenv("GGML_CUDA_MOE_RING_CPU_LOG")) != 0;
+    if (cpu_log && ring_cpu) {
+        GGML_LOG_INFO("ring cpu %s: ready %d split_ok %d routed %d absent %d light %d readable %d chosen %d rows %d est %.0f job %.0f; ",
+            w[0]->name, (int) cpu_ready, (int) dg_split_ok, dg_routed, dg_absent, dg_cand / 1000, dg_cand % 1000, dg_k, dg_rows, dg_est,
+            cpu_job ? r.cpu_job_us : 0.0);
+        GGML_LOG_INFO("ring cpu %s: %lld tokens, cpu experts %llu rows %llu (totals), job %.0f us, waited %.0f us total, est cpu %.0f copy %.0f ms total\n",
+            w[0]->name, (long long) n_tok, (unsigned long long) r.cpu_experts, (unsigned long long) r.cpu_rows, cpu_job ? r.cpu_job_us : 0.0,
+            r.cpu_wait_us, r.cpu_est_us / 1000.0, r.copy_est_us / 1000.0);
+    }
     if (two_streams && n_groups > 0) {
         // the block's last done event again on its stream, after the join: it covers both streams (moe_ring_drain, the
         // next block's first waits); the copies that already wait for the first record keep it
@@ -12666,6 +13604,30 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             fwrite(rows.data(), sizeof(int32_t), n_expert, f);
             fwrite(held.data(), 1, n_expert, f);
             fflush(f);
+        }
+    }
+    if (gp_l >= 0) {
+        gp[gp_l].h_ret = ggml_time_us();
+        gp[gp_l].early = r.early - gp[gp_l].early0;
+        gp[gp_l].copies = r.copies - gp[gp_l].copies0;
+        CUDA_CHECK(cudaEventRecord(gp[gp_l].out, cs));
+        if (gp_l == 47) {
+            CUDA_CHECK(cudaEventSynchronize(gp[47].out));
+            static FILE * f = fopen(gp_path, "a");
+            static int prompt = 0;
+            for (int l = 0; f && l < 48; l++) {
+                float g_in = 0.0f, g_out = 0.0f;   // ms from blk.0's GPU entry
+                CUDA_CHECK(cudaEventElapsedTime(&g_in, gp[0].in, gp[l].in));
+                CUDA_CHECK(cudaEventElapsedTime(&g_out, gp[0].in, gp[l].out));
+                fprintf(f, "p %d l %d tok %lld cpu %d idle %d g_in %.3f g_out %.3f h_in %.3f h_set %.3f h_ret %.3f early_set %llu early %llu copied %llu\n", prompt, l,
+                    (long long) gate->src[2]->ne[1], gp[l].cpu, gp[l].idle, g_in, g_out, (gp[l].h_in - gp[0].h_in) / 1000.0,
+                    (gp[l].h_set - gp[0].h_in) / 1000.0, (gp[l].h_ret - gp[0].h_in) / 1000.0, (unsigned long long) gp[l].early_set, (unsigned long long) gp[l].early,
+                    (unsigned long long) gp[l].copies);
+            }
+            if (f) {
+                fflush(f);
+            }
+            prompt++;
         }
     }
     r.seq = seq0 + n_groups;

@@ -4914,6 +4914,19 @@ static void ggml_cpu_moe_team_passive(void) {
 #endif
 }
 
+// ggml_moe_cache.cpu_team_spin: see ggml-backend-moe-cache.h
+static void ggml_cpu_moe_team_spin(bool spin) {
+#if defined(GGML_USE_OPENMP) && defined(KMP_VERSION_MAJOR)
+    static int dflt = -1;
+    if (dflt < 0) {
+        dflt = kmp_get_blocktime();
+    }
+    kmp_set_blocktime(spin ? dflt : 0);
+#else
+    GGML_UNUSED(spin);
+#endif
+}
+
 // Whole experts of one token on the CPU for the MoE block the GPU hosts (ggml_moe_cache.cpu_experts):
 // a small graph gate / up / swiglu / down over the given experts only, on the model's weight
 // tensors, computed by this thread and n_threads - 1 others. The thread that calls it has no MoE
@@ -5128,6 +5141,7 @@ void ggml_cpu_init(void) {
 
         ggml_moe_cache.cpu_experts = ggml_cpu_moe_experts;
         ggml_moe_cache.cpu_team_passive = ggml_cpu_moe_team_passive;
+        ggml_moe_cache.cpu_team_spin = ggml_cpu_moe_team_spin;
 
         is_first_call = false;
     }

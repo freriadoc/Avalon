@@ -297,6 +297,11 @@ struct ggml_moe_cache_api {
     // elsewhere): for a thread that computes CPU experts now and then beside the one that computes most of them. Its
     // workers otherwise spin for KMP_BLOCKTIME (200 ms) after each call, on the cores of the other team
     void (*cpu_team_passive)(void);
+    // the calling thread's OpenMP team after its next parallel regions: spinning for KMP_BLOCKTIME (spin, the default),
+    // or asleep at once. The scheduler's thread before each graph: asleep after a prompt's (its CPU work done, the team
+    // would otherwise spin 200 ms on the cores the prefill ring's CPU share computes on), spinning in generation (the
+    // experts' team between the layers)
+    void (*cpu_team_spin)(bool spin);
     // before the cache sizes itself on the free memory: create the queues and scratch later work needs
     void (*prepare_queues)(void * session, const struct ggml_cgraph * graph);
     // the routed rows of the largest MoE block the backend hosts (the scheduler leaves no larger one on the GPU)

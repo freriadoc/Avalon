@@ -657,14 +657,19 @@ size_t ggml_cuda_moe_f16_bytes(const int64_t n_tok, const int64_t rows, const in
 
 // the layer's tiles from the rows' bounds by expert (tile_first: n_expert + 1), and the activation as FP16.
 // buf: ggml_cuda_moe_f16_bytes, aligned to 64 bytes
+// skip: the experts the CPU computes (the prefill ring's CPU share), without tiles
 void ggml_cuda_moe_f16_begin(char * buf, const float * x, const int64_t x_stride, const int64_t n_tok, const int64_t rows,
-        const std::vector<int32_t> & bounds, std::vector<int32_t> & tile_first, cudaStream_t stream) {
+        const std::vector<int32_t> & bounds, std::vector<int32_t> & tile_first, cudaStream_t stream,
+        const std::vector<uint8_t> * skip) {
 #if defined(MOE_F16_HIP)
     const int64_t n_expert = (int64_t) bounds.size() - 1;
     std::vector<moe_f16_tile> tiles;
     tile_first.assign(n_expert + 1, 0);
     for (int64_t e = 0; e < n_expert; e++) {
         tile_first[e] = (int32_t) tiles.size();
+        if (skip && (*skip)[e]) {
+            continue;
+        }
         for (int r = bounds[e]; r < bounds[e + 1]; r += 128) {
             tiles.push_back({(int) e, r, std::min(128, bounds[e + 1] - r)});
         }
@@ -676,7 +681,45 @@ void ggml_cuda_moe_f16_begin(char * buf, const float * x, const int64_t x_stride
     }
     k_moe_f16_act<<<(unsigned) n_tok, 256, 0, stream>>>(x, x_stride, (_Float16 *) buf, 2560);
 #else
-    GGML_UNUSED_VARS(buf, x, x_stride, n_tok, rows, bounds, tile_first, stream);
+    GGML_UNUSED_VARS(buf, x, x_stride, n_tok, rows, bounds, tile_first, stream, skip);
+#endif // defined(MOE_F16_HIP)
+}
+
+#if defined(MOE_F16_HIP)
+// the prefill ring's CPU share: row j of src (FP16, n values, host memory the device reads) into down's row idx[j] of the
+// pieces (their FP16 rows)
+static __global__ void k_moe_f16_rows_in(const moe_f16_pieces D, const uint4 * __restrict__ src, const int32_t * __restrict__ idx,
+        const int n) {
+    const int r  = idx[blockIdx.x];
+    const int pc = (r >= D.row0[1]) + (r >= D.row0[2]) + (r >= D.row0[3]) + (r >= D.row0[4]);
+    uint4 * d = (uint4 *) ((_Float16 *) D.p[pc] + (int64_t) (r - D.row0[pc])*n);
+    const uint4 * s = src + (int64_t) blockIdx.x*(n/8);
+    for (int c = threadIdx.x; c < n/8; c += blockDim.x) {
+        d[c] = s[c];
+    }
+}
+#endif // defined(MOE_F16_HIP)
+
+// the prefill ring's CPU share: n_rows rows of n FP16 values (src, idx: device addresses of host memory) into down's
+// rows idx[j] of the pieces (ggml_cuda_moe_f16_combine's layout, FP16 rows)
+void ggml_cuda_moe_f16_rows_in(float * const * pieces, const int64_t * piece_rows, const void * src, const int32_t * idx,
+        const int n_rows, const int64_t n, cudaStream_t stream) {
+#if defined(MOE_F16_HIP)
+    GGML_ASSERT(n % 8 == 0 && ggml_cuda_moe_f16_rows16());
+    if (n_rows <= 0) {
+        return;
+    }
+    moe_f16_pieces D;
+    int64_t row0 = 0;
+    for (int i = 0; i < 5; i++) {
+        D.p[i]    = pieces[i];
+        D.row0[i] = (int) std::min<int64_t>(row0, INT32_MAX);
+        row0 += piece_rows[i];
+    }
+    k_moe_f16_rows_in<<<(unsigned) n_rows, 256, 0, stream>>>(D, (const uint4 *) src, idx, (int) n);
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(pieces, piece_rows, src, idx, n_rows, n, stream);
 #endif // defined(MOE_F16_HIP)
 }
 

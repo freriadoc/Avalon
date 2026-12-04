@@ -1806,7 +1806,11 @@ int ggml_cuda_moe_block_grouped_host(ggml_backend_cuda_context & ctx, const ggml
 #include <vector>
 int ggml_cuda_moe_block_grouped_xe(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int G,
         const std::vector<uint64_t> * xe, std::function<void(int64_t)> * before, std::function<void(int64_t)> * after,
-        std::function<void()> * synced, std::vector<int32_t> * bounds = nullptr, cudaStream_t * group_stream = nullptr);
+        std::function<void()> * synced, std::vector<int32_t> * bounds = nullptr, cudaStream_t * group_stream = nullptr,
+        std::function<bool(const std::vector<int32_t> &, const int32_t *, const std::vector<int32_t> &, bool, std::vector<uint8_t> &)> * plan = nullptr,
+        std::function<void(float * const *, const int64_t *, int64_t, int64_t, cudaStream_t)> * cpu_rows = nullptr,
+        std::function<bool()> * waiting = nullptr,
+        std::vector<std::array<cudaEvent_t, 2>> * group_ev = nullptr);
 // GGML_CUDA_MOE_GROUPED_STREAMS=2: the grouped block's groups alternate between two streams (2), else one (1); with two
 // the hooks run on the group's stream (*group_stream) and a group's done event covers that stream's groups only
 int ggml_cuda_moe_grouped_streams();

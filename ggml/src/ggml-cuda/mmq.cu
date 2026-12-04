@@ -894,6 +894,23 @@ struct moe_grouped_hooks {
     std::function<void()> * synced = nullptr;      // once the stream is synchronized (the rows read back)
     std::vector<int32_t> * bounds = nullptr;       // the rows' bounds by expert, read back (n_expert + 1)
     cudaStream_t * group_stream = nullptr;         // set to the group's stream before before() and after()
+    // the prefill ring's CPU share (moe-cache.cu, GGML_CUDA_MOE_RING_CPU): once the bounds are read back and before
+    // any group, plan gets them, each row's token x n_used + slot (row_dst, host memory, the rows by expert), the rows
+    // where down's passes start (empty: one pass, a row then held at its row_dst; else at its row less its pass's start)
+    // and whether the CPU may take experts here (the FP16 kernels, down's FP16 rows kept apart); it plans the ring's
+    // copies (xe_host changes: uploaded again after it) and marks the experts the CPU computes (cpu[e] != 0, true when
+    // there is one), whose tiles are then not launched. Before the rows lo .. hi - 1 are combined, cpu_rows writes the
+    // CPU's rows among them into the pieces (by a kernel on the stream)
+    std::function<bool(const std::vector<int32_t> & bounds, const int32_t * row_dst, const std::vector<int32_t> & pass_starts,
+        bool split_ok, std::vector<uint8_t> & cpu)> * plan = nullptr;
+    std::function<void(float * const * pieces, const int64_t * piece_rows, int64_t lo, int64_t hi, cudaStream_t stream)> * cpu_rows = nullptr;
+    // while the bounds are on their way back: called again and again until they are there or it returns false (no more
+    // to do), instead of a blocking synchronization (the ring's copies before the routing)
+    std::function<bool()> * waiting = nullptr;
+    // each FP16 group's GPU time (the ring's measure of its GPU model, once): when set, its n_expert / G pairs of events
+    // (created, with timing) recorded around each group's launches, from the end of its copies' wait; an empty group's
+    // one after the other
+    std::vector<std::array<cudaEvent_t, 2>> * group_ev = nullptr;
 };
 
 int ggml_cuda_moe_grouped_streams() {
@@ -907,7 +924,8 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
 
 // moe-f16.cu: the block's products in FP16 on the RDNA3 matrix cores (GGML_CUDA_MOE_F16=1)
 void ggml_cuda_moe_f16_begin(char * buf, const float * x, int64_t x_stride, int64_t n_tok, int64_t rows,
-        const std::vector<int32_t> & bounds, std::vector<int32_t> & tile_first, cudaStream_t stream);
+        const std::vector<int32_t> & bounds, std::vector<int32_t> & tile_first, cudaStream_t stream,
+        const std::vector<uint8_t> * skip = nullptr);
 void ggml_cuda_moe_f16_group(char * buf, int64_t n_tok, int64_t rows, int64_t n_expert, const std::vector<int32_t> & tile_first,
         int64_t e0, int64_t e1, ggml_type type_gu, ggml_type type_d, const uint64_t * xe, size_t row_gu, size_t row_d,
         const int32_t * ids, int n_used, float * down, int64_t down_stride, const float * sum_w, cudaStream_t stream, float * const * down_pieces = nullptr, const int64_t * down_piece_rows = nullptr,
@@ -919,10 +937,14 @@ int ggml_cuda_moe_block_grouped(ggml_backend_cuda_context & ctx, const ggml_cgra
 
 int ggml_cuda_moe_block_grouped_xe(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int G,
         const std::vector<uint64_t> * xe, std::function<void(int64_t)> * before, std::function<void(int64_t)> * after,
-        std::function<void()> * synced, std::vector<int32_t> * bounds, cudaStream_t * group_stream) {
+        std::function<void()> * synced, std::vector<int32_t> * bounds, cudaStream_t * group_stream,
+        std::function<bool(const std::vector<int32_t> &, const int32_t *, const std::vector<int32_t> &, bool, std::vector<uint8_t> &)> * plan,
+        std::function<void(float * const *, const int64_t *, int64_t, int64_t, cudaStream_t)> * cpu_rows,
+        std::function<bool()> * waiting, std::vector<std::array<cudaEvent_t, 2>> * group_ev) {
     const ggml_tensor * gate = cgraph->nodes[i], * up = cgraph->nodes[i + 1], * down = cgraph->nodes[i + 3];
     moe_grouped_hooks h;
     h.G = G; h.before = before; h.after = after; h.synced = synced; h.bounds = bounds; h.group_stream = group_stream;
+    h.plan = plan; h.cpu_rows = cpu_rows; h.waiting = waiting; h.group_ev = group_ev;
     return moe_block_grouped_impl(ctx, cgraph, i, gate->src[0], up->src[0], down->src[0], xe, &h);
 }
 
@@ -1173,7 +1195,8 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
     static char * pin = nullptr;
     static size_t pin_bytes = 0;
     const size_t xe_bytes = (xe_host || f16) ? 3*n_expert*sizeof(uint64_t) : 0;
-    const size_t pin_need = xe_bytes + (n_expert + 1)*sizeof(int32_t);
+    const size_t dst_bytes = hooks && hooks->plan ? (size_t) rows*sizeof(int32_t) : 0;   // each row's token x n_used + slot
+    const size_t pin_need = xe_bytes + (n_expert + 1)*sizeof(int32_t) + dst_bytes;
     std::lock_guard<std::mutex> pin_lock(pin_mu);
     if (pin_bytes < pin_need) {
         if (pin) {
@@ -1199,10 +1222,35 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
     }
     std::vector<int32_t> hb(n_expert + 1);
     CUDA_CHECK(cudaMemcpyAsync(pin ? (int32_t *) (pin + xe_bytes) : hb.data(), bounds.get(), (n_expert + 1)*sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    std::vector<int32_t> row_dst_own;
+    const int32_t * row_dst = nullptr;
+    if (dst_bytes) {
+        int32_t * h = pin ? (int32_t *) (pin + xe_bytes + (n_expert + 1)*sizeof(int32_t)) : (row_dst_own.resize(rows), row_dst_own.data());
+        CUDA_CHECK(cudaMemcpyAsync(h, ids_dst.get(), dst_bytes, cudaMemcpyDeviceToHost, stream));
+        row_dst = h;
+    }
     // GGML_CUDA_MOE_GROUPED_TIMING=1: the host's wait in this synchronization, and the stream's idle time after it (the
     // time to queue the first group), every 48 blocks
     static const bool timing = getenv("GGML_CUDA_MOE_GROUPED_TIMING") && atoi(getenv("GGML_CUDA_MOE_GROUPED_TIMING")) != 0;
     const int64_t t_sync0 = timing ? ggml_time_us() : 0;
+    if (hooks && hooks->waiting) {
+        static thread_local cudaEvent_t back = nullptr;
+        if (!back) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&back, cudaEventDisableTiming));
+        }
+        CUDA_CHECK(cudaEventRecord(back, stream));
+        while (true) {
+            const cudaError_t q = cudaEventQuery(back);
+            if (q == cudaSuccess) {
+                break;
+            }
+            GGML_ASSERT(q == cudaErrorNotReady);
+            (void) cudaGetLastError();
+            if (!(*hooks->waiting)()) {
+                break;
+            }
+        }
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     static int64_t t_wait = 0, n_blocks = 0, t_gap = 0;
     const int64_t t_sync1 = timing ? ggml_time_us() : 0;
@@ -1341,6 +1389,31 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
             }
         }
     }
+    // the prefill ring's CPU share: the ring plans its copies now (the routing known), maybe the CPU's experts
+    std::vector<uint8_t> cpu_e;
+    bool cpu_split = false;
+    if (hooks && hooks->plan) {
+        const bool split_ok = f16 && dsum && drows_cap && ggml_cuda_moe_f16_rows16() && hooks->cpu_rows && row_dst;
+        static const std::vector<int32_t> one_pass;
+        cpu_split = (*hooks->plan)(hb, row_dst, drows_idx ? pass_row : one_pass, split_ok, cpu_e) && split_ok &&
+            (int64_t) cpu_e.size() == n_expert;
+        if (xe_host) {   // the addresses the copies were given: uploaded again (the pinned copy's DMA is done: synchronized)
+            for (int k = 0; k < 3; k++) {
+                if (f16) {
+                    xe_own[k] = xe_host[k];
+                }
+                for (int64_t e = 0; e < n_expert; e++) {
+                    GGML_ASSERT(xe_host[k][e] % 2 == 0);
+                }
+                const void * xe_src = xe_host[k].data();
+                if (pin) {
+                    memcpy(pin + k*n_expert*sizeof(uint64_t), xe_src, n_expert*sizeof(uint64_t));
+                    xe_src = pin + k*n_expert*sizeof(uint64_t);
+                }
+                CUDA_CHECK(cudaMemcpyAsync(xe_dev.get() + k*n_expert, xe_src, n_expert*sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+            }
+        }
+    }
     if (drows_cap) {
         // every row is written apart, then the combine writes every token's row
     } else if (dsum && (two || f16)) {
@@ -1359,7 +1432,8 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
     }
     std::vector<int32_t> f16_tile_first;
     if (f16) {
-        ggml_cuda_moe_f16_begin(f16_buf, (const float *) x->data, x->nb[2] / sizeof(float), n_tok, rows, hb, f16_tile_first, stream);
+        ggml_cuda_moe_f16_begin(f16_buf, (const float *) x->data, x->nb[2] / sizeof(float), n_tok, rows, hb, f16_tile_first, stream,
+            cpu_split ? &cpu_e : nullptr);
     }
     size_t pass_cur = 0;
     if (drows_cap && drows_idx) {
@@ -1423,11 +1497,18 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
         ggml_cuda_mul_mat_q_switch_type(ctx, a, ls, GGML_PREC_Q8);
     };
     bool first_launch = true;
+    // DIAGNOSTIC GGML_CUDA_MOE_GROUP_TIMING=FILE (synchronizes each block): each FP16 group's GPU time, from the end of
+    // its copies' wait to its last launch, with its experts' rows, a line each: name, tokens, group, us, the G rows
+    static const char * gt_path = getenv("GGML_CUDA_MOE_GROUP_TIMING");
+    std::vector<std::array<cudaEvent_t, 2>> gt_ev(gt_path && f16 ? (size_t) (n_expert / G) : 0, std::array<cudaEvent_t, 2>{ nullptr, nullptr });
     for (int64_t g0 = 0; g0 < n_expert; g0 += G) {
         const int r0 = hb[g0], r1 = hb[g0 + G];
         cudaStream_t sg = gs[(g0 / G) & 1];
         if (drows_cap && drows_idx && pass_cur + 1 < pass_g.size() && g0 == pass_g[pass_cur + 1]) {
             // the pass ends here: its rows into the output, their memory to the next pass
+            if (cpu_split) {   // the CPU's rows of the pass among them
+                (*hooks->cpu_rows)(drows, drows_n, pass_row[pass_cur], pass_row[pass_cur + 1], stream);
+            }
             ggml_cuda_moe_f16_combine_part(drows, drows_n, (const float *) wr->data, ids_src1.get(), pass_row[pass_cur], pass_row[pass_cur + 1],
                 pass_cur == 0, n_tok, (int) n_used, down->ne[0], (float *) down->data, (int64_t) (down->nb[2] / sizeof(float)), stream);
             pass_cur++;
@@ -1443,13 +1524,27 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
         if (hooks && hooks->before) {
             (*hooks->before)(g0 / G);
         }
+        std::array<cudaEvent_t, 2> * gev = hooks && hooks->group_ev && f16 ? &(*hooks->group_ev)[g0 / G] : nullptr;
         if (r1 <= r0) {
+            if (gev) {
+                CUDA_CHECK(cudaEventRecord((*gev)[0], sg));
+                CUDA_CHECK(cudaEventRecord((*gev)[1], sg));
+            }
             if (hooks && hooks->after) {
                 (*hooks->after)(g0 / G);
             }
             continue;
         }
         if (f16) {
+            if (!gt_ev.empty()) {
+                for (auto & ev : gt_ev[g0 / G]) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&ev, 0));
+                }
+                CUDA_CHECK(cudaEventRecord(gt_ev[g0 / G][0], sg));
+            }
+            if (gev) {
+                CUDA_CHECK(cudaEventRecord((*gev)[0], sg));
+            }
             // by parts when the group's rows are more than H holds (an expert's alone always fit)
             const int64_t h_cap = ggml_cuda_moe_f16_h_rows(n_tok, rows);
             for (int64_t e0 = g0; e0 < g0 + G; ) {
@@ -1464,6 +1559,12 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
                     dsum && !drows_cap ? (const float *) wr->data : nullptr, sg, drows_cap ? drows : nullptr, drows_cap ? drows_n : nullptr,
                     drows_cap ? drows_idx : nullptr, hb[e0]);
                 e0 = e1;
+            }
+            if (!gt_ev.empty()) {
+                CUDA_CHECK(cudaEventRecord(gt_ev[g0 / G][1], sg));
+            }
+            if (gev) {
+                CUDA_CHECK(cudaEventRecord((*gev)[1], sg));
             }
             if (hooks && hooks->after) {
                 (*hooks->after)(g0 / G);
@@ -1487,11 +1588,40 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
         }
     }
     if (drows_cap && drows_idx) {
+        if (cpu_split) {
+            (*hooks->cpu_rows)(drows, drows_n, pass_row[pass_cur], rows, stream);
+        }
         ggml_cuda_moe_f16_combine_part(drows, drows_n, (const float *) wr->data, ids_src1.get(), pass_row[pass_cur], rows, pass_cur == 0,
             n_tok, (int) n_used, down->ne[0], (float *) down->data, (int64_t) (down->nb[2] / sizeof(float)), stream);
     } else if (drows_cap) {
+        if (cpu_split) {   // the CPU's rows among the others
+            (*hooks->cpu_rows)(drows, drows_n, 0, rows, stream);
+        }
         ggml_cuda_moe_f16_combine(drows, drows_n, (const float *) wr->data, n_tok, (int) n_used, down->ne[0], (float *) down->data,
             (int64_t) (down->nb[2] / sizeof(float)), stream);
+    }
+    if (!gt_ev.empty()) {
+        static FILE * gt_f = fopen(gt_path, "a");
+        for (size_t g = 0; g < gt_ev.size(); g++) {
+            if (!gt_ev[g][0]) {
+                continue;
+            }
+            CUDA_CHECK(cudaEventSynchronize(gt_ev[g][1]));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, gt_ev[g][0], gt_ev[g][1]));
+            if (gt_f) {
+                fprintf(gt_f, "%s %lld %zu %.1f", down->name, (long long) n_tok, g, ms * 1000.0f);
+                for (int64_t e = (int64_t) g*G; e < (int64_t) (g + 1)*G; e++) {
+                    fprintf(gt_f, " %d", hb[e + 1] - hb[e]);
+                }
+                fprintf(gt_f, "\n");
+            }
+            CUDA_CHECK(cudaEventDestroy(gt_ev[g][0]));
+            CUDA_CHECK(cudaEventDestroy(gt_ev[g][1]));
+        }
+        if (gt_f) {
+            fflush(gt_f);
+        }
     }
     // DIAGNOSTIC GGML_CUDA_MOE_DOWN_DUMP=dir (synchronizes): the block's output written to dir/<name>.bin, the first time
     // a name is seen with 4096 tokens or more

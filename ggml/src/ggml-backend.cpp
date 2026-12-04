@@ -1070,6 +1070,7 @@ struct ggml_backend_sched_plan {
     char * context_buffer     = nullptr;
     std::unordered_set<const struct ggml_tensor *> * moe_hosted = nullptr;
     int64_t moe_hosted_ring_rows = INT64_MAX;
+    bool moe_prompt_graph = false;
 };
 
 #define GGML_SCHED_MAX_PLANS 8
@@ -1182,6 +1183,8 @@ struct ggml_backend_sched {
     // GGML_CUDA_MOE_RING_PREFILL: the hosted blocks of more routed rows than this are the ring's (a prompt's blocks the
     // hosted path does not take); the others are computed by the hosted path, no ring. INT64_MAX: none
     int64_t moe_hosted_ring_rows;
+    // a prompt's graph: a MoE block of 128 tokens or more (the prefill ring's), ggml_moe_cache.cpu_team_spin
+    bool moe_prompt_graph;
 
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
@@ -1561,6 +1564,7 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
         sched->moe_hosted->clear();
     }
     sched->moe_hosted_ring_rows = INT64_MAX;
+    sched->moe_prompt_graph = false;
     if (!enabled || !sched->moe_cache_session || !ggml_moe_cache.cpu_experts) {
         return;
     }
@@ -1580,6 +1584,7 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
         const struct ggml_tensor * gate = glu->src[0];
         const struct ggml_tensor * up   = glu->src[1];
         const struct ggml_tensor * ids  = down->src[2];
+        sched->moe_prompt_graph |= ids && ids->ne[1] >= 128;
         const bool in_limits = ids && ids->ne[0] * ids->ne[1] <= max_rows && ids->ne[1] <= 1024;   // the hosted path's
         if (!((gate == graph->nodes[i] && up == graph->nodes[i + 1]) || (gate == graph->nodes[i + 1] && up == graph->nodes[i])) ||
             !host_weights(gate) || !host_weights(up) || !host_weights(down) ||
@@ -2687,6 +2692,15 @@ static bool ggml_backend_sched_prefetch_init(ggml_backend_sched_t sched, ggml_sc
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
+
+    // this thread's OpenMP team (the CPU backend's) asleep right after a prompt's CPU work: it spun 200 ms (KMP_BLOCKTIME)
+    // through the first MoE blocks, on the cores of the prefill ring's CPU share (19k: layer 0's CPU experts 34.4 ms
+    // instead of 26.8, the GPU waiting for them 3 ms, 3 Dec.); spinning between the graphs of generation (its experts).
+    // GGML_SCHED_PROMPT_TEAM_SPIN=1: spinning after a prompt's too (as before)
+    static const bool prompt_spin = getenv("GGML_SCHED_PROMPT_TEAM_SPIN") && atoi(getenv("GGML_SCHED_PROMPT_TEAM_SPIN")) != 0;
+    if (ggml_moe_cache.cpu_team_spin) {
+        ggml_moe_cache.cpu_team_spin(prompt_spin || !sched->moe_prompt_graph);
+    }
 
     struct moe_cache_scope {
         void * session;
@@ -3865,6 +3879,7 @@ static void ggml_backend_sched_plan_swap(ggml_backend_sched_t sched, ggml_backen
     std::swap(sched->context_buffer,        p->context_buffer);
     std::swap(sched->moe_hosted,            p->moe_hosted);
     std::swap(sched->moe_hosted_ring_rows,  p->moe_hosted_ring_rows);
+    std::swap(sched->moe_prompt_graph,      p->moe_prompt_graph);
     std::swap(sched->plan_key,              p->key);
     std::swap(sched->plan_key_n_nodes,      p->key_n_nodes);
     std::swap(sched->plan_gen,              p->gen);
