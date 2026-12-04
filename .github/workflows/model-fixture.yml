@@ -43,4 +43,7 @@ jobs:
         env:
           AVALON_FIXTURE_MODEL: ${{ github.workspace }}/qwen4exp-slice-4L.gguf
         run: |
-          ctest --test-dir build -R test-qwen4exp-fixture --output-on-failure --timeout 600
+          # the per-test cap is a backstop: each child self-caps at CASE_ALARM_S (240 s) and
+          # reports by name, so a hung case cannot eat the whole budget; this wall only fires
+          # if the runner itself is pathologically slow (a healthy runner runs the suite ~150 s; 900 s is ~6x that)
+          ctest --test-dir build -R test-qwen4exp-fixture --output-on-failure --timeout 900
