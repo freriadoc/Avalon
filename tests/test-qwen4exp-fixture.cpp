@@ -30,8 +30,12 @@
 #  include <unistd.h>
 #endif
 
+// per-case cap: a slow runner stays under this, a hung case dies alone at its cap and gets
+// named in the output, instead of one child burning the whole ctest budget
+static const unsigned CASE_ALARM_S = 240;
+
 static int run_case(const char * model_path, int case_no, const char * out_path) {
-    // cases 1-4, 6-13 pin every tensor to the CPU and only mean something in a CPU build: with a
+    // cases 1-4 and 6-15 pin every tensor to the CPU and only mean something in a CPU build: with a
     // device present the scheduler still ping-pongs nodes across devices at -ngl 0 (observed: 130
     // splits, the hc_init view crosses one, aborting without PR #90). case 5 is the device-boundary
     // case (#89's shape) and needs the GPU. exit 3 = skip for the wrong device setup, never a
@@ -40,6 +44,9 @@ static int run_case(const char * model_path, int case_no, const char * out_path)
     if (case_no == 5 ? !gpu : gpu) {
         return 3;
     }
+#ifndef _WIN32
+    alarm(CASE_ALARM_S);
+#endif
 
     llama_model_params mparams = llama_model_default_params();
     mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
@@ -310,6 +317,11 @@ int main(int argc, char ** argv) {
         int status = 0;
         waitpid(pid, &status, 0);
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) {
+            printf("case %d: %s ... FAIL (timeout: hit the %d s per-case alarm)\n", c, case_name(c), CASE_ALARM_S);
+            failures++;
+            continue;
+        }
         if (WIFEXITED(status) && WEXITSTATUS(status) == 3) {
             printf("case %d: %s ... skipped (wrong device setup: CPU cases 1-4 6-15, 5 needs a GPU)\n", c, case_name(c));
             continue;
@@ -363,7 +375,8 @@ int main(int argc, char ** argv) {
         if (skipped) {
             printf("case 13: %s ... skipped (wrong device setup: CPU cases 1-4 6-15, 5 needs a GPU)\n", case_name(13));
         } else {
-            printf("case 13: %s ... %s (%.1f s)\n", case_name(13), det_ok ? "ok" : "FAIL", dt13);
+            bool t13 = (WIFSIGNALED(s1) && WTERMSIG(s1) == SIGALRM) || (WIFSIGNALED(s2) && WTERMSIG(s2) == SIGALRM);
+            printf("case 13: %s ... %s (%.1f s)\n", case_name(13), t13 ? "FAIL (a child hit the per-case alarm)" : (det_ok ? "ok" : "FAIL"), dt13);
             if (!det_ok) {
                 failures++;
             }
