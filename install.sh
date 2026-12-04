@@ -9,7 +9,7 @@
 # Settings (environment): AVALON_DIR (source tree, default ~/Avalon), MODEL_DIR (default
 # ~/Avalon-models/Qwen3.8-Flash-Next-Avalon-GGUF), BIN_DIR (launcher, default ~/.local/bin), AMDGPU_TARGETS (skip the
 # detection), SKIP_MODEL=1 (build only), SKIP_VISION=1 (no vision projector: text only), FORCE=1 (go on past a failed
-# check), JOBS (build jobs, default nproc).
+# check), JOBS (build jobs, default nproc), AVALON_TUNE=1 (write the kernel memory settings, sudo).
 set -euo pipefail
 
 REPO_URL=https://github.com/freriadoc/Avalon
@@ -189,6 +189,31 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------
+# Kernel memory settings. The experts fill most of the RAM and are registered with the GPU driver (KFD) without being
+# pinned: when the kernel moves one of those pages (compaction), the driver stops every GPU queue of the server until
+# it has remapped it (steps of 0.5 - 2.5 s). No proactive compaction, no burst of reclaim and compaction after each
+# fragmentation event (watermark boost), kswapd woken a little earlier (a prompt's allocations no longer reclaim in the
+# server's own thread). System-wide, once: AVALON_TUNE=1 writes them with sudo.
+SYSCTL_FILE=/etc/sysctl.d/99-avalon-mem.conf
+SYSCTLS="vm.compaction_proactiveness = 0
+vm.watermark_boost_factor = 0
+vm.watermark_scale_factor = 30"
+tune_needed=0
+while read -r key _ val; do
+    [ "$(sysctl -n "$key" 2>/dev/null)" = "$val" ] || tune_needed=1
+done <<< "$SYSCTLS"
+if [ $tune_needed = 1 ]; then
+    if [ "${AVALON_TUNE:-0}" = 1 ]; then
+        say "Writing the kernel memory settings to $SYSCTL_FILE (sudo)"
+        printf '%s\n' "$SYSCTLS" | sudo tee "$SYSCTL_FILE" >/dev/null && sudo sysctl -q -p "$SYSCTL_FILE"
+    else
+        warn "recommended kernel memory settings not set (GPU stalls when the kernel compacts memory):
+$SYSCTLS
+  run the installer again with AVALON_TUNE=1 to write them to $SYSCTL_FILE (sudo, once)"
+    fi
+fi
+
+# ---------------------------------------------------------------------------------------------------------------------
 say "Installing the launcher $BIN_DIR/avalon-server"
 
 mkdir -p "$BIN_DIR"
@@ -200,7 +225,11 @@ cat > "$BIN_DIR/avalon-server" <<EOF
 cd "$MODEL_DIR"
 VISION=()
 [ -f $MMPROJ ] && VISION=(--mmproj $MMPROJ --no-mmproj-offload)
-exec "$SERVER" -m Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf \\
+# the server in a scope that never swaps (no root): the kernel leaves the experts and the GPU's host buffers in place
+# and takes the page cache and other programs' idle memory instead; without systemd, started as it is
+RUN=()
+systemd-run --user --scope -q -p MemorySwapMax=0 true 2>/dev/null && RUN=(systemd-run --user --scope -q -p MemorySwapMax=0)
+exec "\${RUN[@]}" "$SERVER" -m Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf \\
   -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \\
   -md MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf --spec-type ngram-simple,draft-mtp \\
   -ubd 256 -ctkd q8_0 -ctvd q8_0 "\${VISION[@]}" \\

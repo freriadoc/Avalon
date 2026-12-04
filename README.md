@@ -202,7 +202,14 @@ R9700, not measured here; 16 GB of RAM or more, ~98 GiB of disk), builds
 `llama-server` for the detected GPU, downloads the model and its MTP head (~89 GiB, resumable), verifies every file
 against its SHA-256 on Hugging Face and installs an `avalon-server` launcher in `~/.local/bin` with the command of
 [Run](#run). Settings (environment): `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`, `AMDGPU_TARGETS`, `SKIP_MODEL=1` (build
-only), `FORCE=1`; see the top of `install.sh`. Then:
+only), `FORCE=1`, `AVALON_TUNE=1` (below); see the top of `install.sh`.
+
+Kernel memory settings: the experts fill most of the RAM and are registered with the GPU driver; when the kernel
+compacts memory it moves their pages and the driver stops the GPU until it has remapped them (steps of 0.5 - 2.5 s).
+The installer checks three settings and prints them when they are missing; `AVALON_TUNE=1` writes them once to
+`/etc/sysctl.d/99-avalon-mem.conf` (sudo): `vm.compaction_proactiveness = 0`, `vm.watermark_boost_factor = 0`,
+`vm.watermark_scale_factor = 30`. The launcher also runs the server in a systemd scope that never swaps (no root
+needed). Measured here with both: no GPU stall over 10 servers at 64, 32 and 16 GB. Then:
 
 ```bash
 avalon-server          # OpenAI-compatible API on http://127.0.0.1:8080; extra arguments go to llama-server
