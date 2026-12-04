@@ -1441,6 +1441,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
+    // a packed view must land in the same buffer type as its sibling views: put in a CPU device buffer type
+    // (repack) its span is allocated outside the mapping, and that mapping range gets cut out of the ranges
+    // the sibling host views are allocated in
+    if (packed_view && use_mmap && !ggml_backend_buft_is_host(buft)) {
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (cpu_dev && ggml_backend_buft_get_device(buft) == cpu_dev) {
+            buft = ggml_backend_dev_buffer_type(cpu_dev);
+        }
+    }
+
     // an F32 tensor whose values are all BF16 values (a model converted from BF16): the same values in half the
     // bytes, for a device buffer (a CPU product would convert its activations to BF16); read once here to check
     if ((flags & TENSOR_BF16_IF_EXACT) && cur->type == GGML_TYPE_F32 && !(flags & TENSOR_ALLOW_RESHAPE) && !is_lazy &&
