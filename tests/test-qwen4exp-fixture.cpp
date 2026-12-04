@@ -17,6 +17,7 @@
 #include "llama.h"
 #include "download.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -291,26 +292,24 @@ int main(int argc, char ** argv) {
     }
     return 0;
 #else
-    // run all children first, evaluate after: probing for a GPU device (in run_case) would
-    // initialize HIP in the parent, and a later fork() would hand the child that state and break
-    // its GPU context
-    int statuses[16] = {0};
+    // children run one at a time (the parent must not touch GPU APIs between forks: probing a
+    // device would initialize HIP in the parent and break the next child's context), so results
+    // print as each one lands: on a ctest timeout the captured log is then a per-case time
+    // ledger, and the case with no line is the one that was running
+    const auto t_start = std::chrono::steady_clock::now();
     for (int c = 1; c <= 15; c++) {
         if (c == 13) {
             continue;  // two children, compared by the parent below
         }
         fflush(nullptr);
+        const auto t0 = std::chrono::steady_clock::now();
         pid_t pid = fork();
         if (pid == 0) {
             return run_case(model_path.c_str(), c, nullptr);
         }
-        waitpid(pid, &statuses[c], 0);
-    }
-    for (int c = 1; c <= 15; c++) {
-        if (c == 13) {
-            continue;
-        }
-        int status = statuses[c];
+        int status = 0;
+        waitpid(pid, &status, 0);
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (WIFEXITED(status) && WEXITSTATUS(status) == 3) {
             printf("case %d: %s ... skipped (wrong device setup: CPU cases 1-4 6-15, 5 needs a GPU)\n", c, case_name(c));
             continue;
@@ -319,13 +318,13 @@ int main(int argc, char ** argv) {
         const char * xf = xfail_reason(c);
         if (xf) {
             if (ok) {
-                printf("case %d: %s ... now PASSES: promote it out of xfail (%s is fixed)\n", c, case_name(c), xf);
+                printf("case %d: %s ... now PASSES: promote it out of xfail (%s is fixed) (%.1f s)\n", c, case_name(c), xf, dt);
                 failures++;
             } else {
-                printf("case %d: %s ... xfail as expected (%s)\n", c, case_name(c), xf);
+                printf("case %d: %s ... xfail as expected (%s) (%.1f s)\n", c, case_name(c), xf, dt);
             }
         } else {
-            printf("case %d: %s ... %s\n", c, case_name(c), ok ? "ok" : "FAIL");
+            printf("case %d: %s ... %s (%.1f s)\n", c, case_name(c), ok ? "ok" : "FAIL", dt);
             if (!ok) {
                 failures++;
             }
@@ -339,6 +338,7 @@ int main(int argc, char ** argv) {
         bool det_ok = false;
         bool skipped = false;
         int s1 = 0, s2 = 0;
+        const auto t13 = std::chrono::steady_clock::now();
         fflush(nullptr);
         pid_t p1 = fork();
         if (p1 == 0) {
@@ -359,20 +359,22 @@ int main(int argc, char ** argv) {
         std::error_code ec;
         std::filesystem::remove(fa, ec);
         std::filesystem::remove(fb, ec);
+        double dt13 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t13).count();
         if (skipped) {
             printf("case 13: %s ... skipped (wrong device setup: CPU cases 1-4 6-15, 5 needs a GPU)\n", case_name(13));
         } else {
-            printf("case 13: %s ... %s\n", case_name(13), det_ok ? "ok" : "FAIL");
+            printf("case 13: %s ... %s (%.1f s)\n", case_name(13), det_ok ? "ok" : "FAIL", dt13);
             if (!det_ok) {
                 failures++;
             }
         }
     }
+    double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     if (failures) {
-        printf("%d fixture case(s) failed\n", failures);
+        printf("%d fixture case(s) failed (%.1f s total)\n", failures, total);
         return 1;
     }
-    printf("all fixture cases ok\n");
+    printf("all fixture cases ok (%.1f s total)\n", total);
     return 0;
 #endif
 }
