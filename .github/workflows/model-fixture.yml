@@ -36,6 +36,9 @@ jobs:
           ls -l qwen4exp-slice-4L.gguf
           echo "f58d19923cf1dfcbaebe14a1d54c00f6f0dc47eb5bab9df2ffafccec906e28e7  qwen4exp-slice-4L.gguf" | sha256sum -c -
 
+      - name: check slice invariants
+        run: python3 scripts/check-qwen4exp-slice.py qwen4exp-slice-4L.gguf
+
       - name: test
         env:
           AVALON_FIXTURE_MODEL: ${{ github.workspace }}/qwen4exp-slice-4L.gguf
