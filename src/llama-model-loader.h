@@ -9,6 +9,7 @@
 
 #include "ggml-cpp.h"
 
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <map>
@@ -149,6 +150,8 @@ struct llama_model_loader {
     // TENSOR_BF16_IF_EXACT: tensors stored as F32 and loaded as BF16 (exactly the same values)
     std::set<std::string> bf16_from_f32;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
+    // the file ranges copied out of the mapping (file, offset, size): their pages are dropped once the load is done
+    std::vector<std::array<size_t, 3>> mmaps_copied;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {

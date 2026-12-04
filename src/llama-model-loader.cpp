@@ -15,6 +15,10 @@
 #include <regex>
 #include <unordered_set>
 
+#if defined(__linux__)
+#include <fcntl.h>
+#endif
+
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
@@ -1900,6 +1904,7 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                mmaps_copied.push_back({ (size_t) weight->idx, weight->offs, n_size });
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -2031,6 +2036,29 @@ bool llama_model_loader::load_all_data(
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
                 }
             }
+            // the tensors copied out of the mapping (sent to a device, or into a buffer of their own) no longer need their
+            // file's pages: out of the mapping where it still covers them, then out of the page cache. Without it they stayed
+            // cached for good (4 Dec., IQ3_KS hybrid: 3.9 GiB of dense and output pages; MemFree at kswapd's watermarks, ~0.5
+            // GiB, and its reclaims took the PLE table's rows the next prompt reads again; dropped: ~4.3 GiB free, no
+            // reclaim over 18 prompts). LLAMA_LOAD_KEEP_CACHE=1 keeps them (comparison)
+#if defined(__linux__)
+            static const bool keep = getenv("LLAMA_LOAD_KEEP_CACHE") && atoi(getenv("LLAMA_LOAD_KEEP_CACHE")) != 0;
+            if (!keep && !mmaps_copied.empty()) {
+                size_t dropped = 0;
+                for (const auto & r : mmaps_copied) {
+                    const auto & mmap_used = mmaps_used.at(r[0]);
+                    if (r[1] < mmap_used.second && r[1] + r[2] > mmap_used.first) {
+                        mappings.at(r[0])->unmap_fragment(r[1], r[1] + r[2]);   // whole pages only, inward
+                    }
+                    if (posix_fadvise(files.at(r[0])->file_id(), (off_t) r[1], (off_t) r[2], POSIX_FADV_DONTNEED) == 0) {
+                        dropped += r[2];
+                    }
+                }
+                LLAMA_LOG_INFO("%s: %.0f MiB of copied tensors dropped from the mapping and the page cache\n", __func__,
+                    dropped / 1048576.0);
+                mmaps_copied.clear();
+            }
+#endif
         }
         if (progress_callback) {
             // Even though the model is done loading, we still honor
