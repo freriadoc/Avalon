@@ -87,6 +87,12 @@ static int run_case(const char * model_path, int case_no, const char * out_path)
         cparams.type_v = GGML_TYPE_Q8_0;
     } else if (case_no == 13) {
         cparams.n_threads = 4;             // determinism: identical thread count in both children
+    } else if (case_no == 14) {
+        cparams.type_k = GGML_TYPE_Q5_1;   // #58 matrix: the title names q5_1 too
+        cparams.type_v = GGML_TYPE_Q5_1;
+    } else if (case_no == 15) {
+        cparams.n_ubatch = 4096;           // one ubatch at the cap: the #70 shape
+        cparams.n_ctx    = 8192;           // room for the continuation decode afterwards
     }
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
@@ -107,8 +113,10 @@ static int run_case(const char * model_path, int case_no, const char * out_path)
         n_tokens = 1200;               // #85 shape: several ubatches of text
     } else if (case_no == 5) {
         host_embd = true;              // #89 with the split boundary: the true before/after for PR #88
-    } else if (case_no == 11 || case_no == 12) {
+    } else if (case_no == 11 || case_no == 12 || case_no == 14) {
         n_tokens = 2100;               // same prompt length as case 3: the KV dup path runs at >2k
+    } else if (case_no == 15) {
+        n_tokens = 4096;               // one ubatch, exactly at the cap
     }
 
     llama_batch batch = llama_batch_init(n_tokens, host_embd ? (int) n_embd : 0, 1);
@@ -189,6 +197,8 @@ static const char * case_name(int c) {
         case 11: return "q4_0 KV with a 2100-token prompt (#58 matrix)";
         case 12: return "q8_0 KV with a 2100-token prompt (#58 matrix)";
         case 13: return "greedy logits identical across two processes (determinism)";
+        case 14: return "q5_1 KV with a 2100-token prompt (#58 matrix, completes the title)";
+        case 15: return "4096 tokens in a single ubatch at the n_ubatch cap (#70 shape)";
     }
     return "?";
 }
@@ -202,6 +212,7 @@ static const char * xfail_reason(int c) {
         case 9: return "#79 open, fix pending in PR #80 (psilofski): check_tensors rejects the packed expert views' data";
         case 11: return "#58 is broader than reported: q4_0 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
         case 12: return "#58 is broader than reported: q8_0 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
+        case 14: return "#58 as titled: q5_1 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
     }
     return nullptr;
 }
@@ -275,7 +286,7 @@ int main(int argc, char ** argv) {
     }
     int failures = 0;
 #ifdef _WIN32
-    for (int c = 1; c <= 13; c++) {
+    for (int c = 1; c <= 15; c++) {
         printf("case %d: %s ... (no fork on windows, run --case %d separately)\n", c, case_name(c), c);
     }
     return 0;
@@ -283,8 +294,11 @@ int main(int argc, char ** argv) {
     // run all children first, evaluate after: probing for a GPU device (in run_case) would
     // initialize HIP in the parent, and a later fork() would hand the child that state and break
     // its GPU context
-    int statuses[14] = {0};
-    for (int c = 1; c <= 12; c++) {
+    int statuses[16] = {0};
+    for (int c = 1; c <= 15; c++) {
+        if (c == 13) {
+            continue;  // two children, compared by the parent below
+        }
         fflush(nullptr);
         pid_t pid = fork();
         if (pid == 0) {
@@ -292,10 +306,13 @@ int main(int argc, char ** argv) {
         }
         waitpid(pid, &statuses[c], 0);
     }
-    for (int c = 1; c <= 12; c++) {
+    for (int c = 1; c <= 15; c++) {
+        if (c == 13) {
+            continue;
+        }
         int status = statuses[c];
         if (WIFEXITED(status) && WEXITSTATUS(status) == 3) {
-            printf("case %d: %s ... skipped (wrong device setup: CPU cases 1-4 6-13, 5 needs a GPU)\n", c, case_name(c));
+            printf("case %d: %s ... skipped (wrong device setup: CPU cases 1-4 6-15, 5 needs a GPU)\n", c, case_name(c));
             continue;
         }
         bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
@@ -343,7 +360,7 @@ int main(int argc, char ** argv) {
         std::filesystem::remove(fa, ec);
         std::filesystem::remove(fb, ec);
         if (skipped) {
-            printf("case 13: %s ... skipped (wrong device setup: CPU cases 1-4 6-13, 5 needs a GPU)\n", case_name(13));
+            printf("case 13: %s ... skipped (wrong device setup: CPU cases 1-4 6-15, 5 needs a GPU)\n", case_name(13));
         } else {
             printf("case 13: %s ... %s\n", case_name(13), det_ok ? "ok" : "FAIL");
             if (!det_ok) {
