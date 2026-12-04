@@ -126,12 +126,12 @@ def main():
         stem = os.path.basename(first)
         cut = stem.find("-00001-of-")
         shards = sorted(glob.glob(os.path.join(d, stem[:cut] + "-*.gguf"))) if nsplit > 1 else [src]
-    print(f"metadata from {os.path.basename(first)}, {len(shards)} shards")
+    print(f"metadata from {os.path.basename(first)}, {len(shards)} shards")  # noqa: NP100
 
     info = {}
     nbytes = {}
     data_start = {}
-    kv0 = None
+    kv0 = []  # KV pairs of the metadata shard (first), filled in the scan below
     for si, sp in enumerate(shards):
         _, kv, ts, ds = parse_header(sp)
         if os.path.abspath(sp) == os.path.abspath(first):
@@ -141,7 +141,7 @@ def main():
             info[name] = (dims, dt, si, off)
         for t in gguf.GGUFReader(sp).tensors:
             nbytes[t.name] = int(t.n_bytes)
-    print(f"tensors seen: {len(info)}")
+    print(f"tensors seen: {len(info)}")  # noqa: NP100
     assert next((v for k, t, v in kv0 if k == "general.alignment"), 32) == ALIGN, \
         "source data alignment differs from the writer's ALIGN"
 
@@ -271,8 +271,8 @@ def main():
     for f in files.values():
         f.close()
     out.close()
-    print(f"wrote {dst}: {len(keep)} tensors, {len(out_kv)} kvs, "
-          f"{os.path.getsize(dst)/1e9:.2f} GB")
+    print(f"wrote {dst}: {len(keep)} tensors, {len(out_kv)} kvs, "  # noqa: NP100
+          f"{os.path.getsize(dst) / 1e9:.2f} GB")
 
 
 if __name__ == "__main__":
