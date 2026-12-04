@@ -4,8 +4,10 @@
 // as a failure instead of killing the suite.
 //
 // what this catches: load-path bugs (this caught the CPU mmap load of packed expert layers
-// aborting when CPU_REPACK split the mapping range), hparams/tensor-table mismatches, and
-// decode-shape regressions (host embeddings, big ubatches, q5_0 KV).
+// aborting when CPU_REPACK split the mapping range), the packed-requires-mmap contract (NONE and
+// DIRECT_IO must be rejected), hparams/tensor-table mismatches, and decode-shape regressions
+// (host embeddings, big ubatches, quantized KV). xfail cases double as issue tripwires: #58
+// (quantized KV dup on CPU), #79 (check_tensors on packed views), #89 (fixed by PR #88).
 //
 // case 5 is the #89 gate and needs a device boundary: a host-embedding batch over 256 tokens
 // with every layer on the device must not abort in ggml_backend_sched_split_graph. on main
@@ -27,11 +29,12 @@
 #  include <unistd.h>
 #endif
 
-static int run_case(const char * model_path, int case_no) {
-    // cases 1-4 pin every tensor to the CPU and only mean something in a CPU build: with a device
-    // present the scheduler still ping-pongs nodes across devices at -ngl 0 (observed: 130 splits,
-    // the hc_init view crosses one, aborting without PR #88). case 5 is the device-boundary case
-    // (#89's shape) and needs the GPU. exit 3 = skip for the wrong device setup, never a false pass
+static int run_case(const char * model_path, int case_no, const char * out_path) {
+    // cases 1-4, 6-13 pin every tensor to the CPU and only mean something in a CPU build: with a
+    // device present the scheduler still ping-pongs nodes across devices at -ngl 0 (observed: 130
+    // splits, the hc_init view crosses one, aborting without PR #88). case 5 is the device-boundary
+    // case (#89's shape) and needs the GPU. exit 3 = skip for the wrong device setup, never a
+    // false pass
     bool gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr;
     if (case_no == 5 ? !gpu : gpu) {
         return 3;
@@ -40,10 +43,30 @@ static int run_case(const char * model_path, int case_no) {
     llama_model_params mparams = llama_model_default_params();
     mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
     mparams.n_gpu_layers = (case_no == 5) ? 99 : 0;
+    switch (case_no) {
+        case 6:  mparams.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;  break;
+        case 7:  mparams.load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK; break;
+        case 8:  mparams.load_mode = LLAMA_LOAD_MODE_NONE;       break;
+        case 9:  mparams.check_tensors   = true;                 break;
+        case 10: mparams.use_extra_bufts = false;                break;
+        default: break;
+    }
+    // packed expert layers must be memory mapped: the loader rejects the non-mmap modes
+    // (DIRECT_IO and NONE) with "packed expert layers need the model to be memory mapped"
+    bool negative_load = case_no == 6 || case_no == 8;
     llama_model * model = llama_model_load_from_file(model_path, mparams);
     if (!model) {
+        if (negative_load) {
+            return 0;
+        }
         fprintf(stderr, "fixture: failed to load %s\n", model_path);
         return 1;
+    }
+    if (negative_load) {
+        fprintf(stderr, "fixture: %s load of a packed-expert model should have been rejected\n",
+                case_no == 6 ? "DIRECT_IO" : "NONE");
+        llama_model_free(model);
+        return 2;
     }
 
     const int64_t n_embd = llama_model_n_embd(model);
@@ -56,6 +79,14 @@ static int run_case(const char * model_path, int case_no) {
     if (case_no == 3) {
         cparams.type_k = GGML_TYPE_Q5_0;   // #58: q5_0 KV with a > 2k-token prompt
         cparams.type_v = GGML_TYPE_Q5_0;
+    } else if (case_no == 11) {
+        cparams.type_k = GGML_TYPE_Q4_0;   // #58 matrix: q4_0 was reported fine
+        cparams.type_v = GGML_TYPE_Q4_0;
+    } else if (case_no == 12) {
+        cparams.type_k = GGML_TYPE_Q8_0;   // #58 matrix: q8_0
+        cparams.type_v = GGML_TYPE_Q8_0;
+    } else if (case_no == 13) {
+        cparams.n_threads = 4;             // determinism: identical thread count in both children
     }
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
@@ -76,6 +107,8 @@ static int run_case(const char * model_path, int case_no) {
         n_tokens = 1200;               // #85 shape: several ubatches of text
     } else if (case_no == 5) {
         host_embd = true;              // #89 with the split boundary: the true before/after for PR #88
+    } else if (case_no == 11 || case_no == 12) {
+        n_tokens = 2100;               // same prompt length as case 3: the KV dup path runs at >2k
     }
 
     llama_batch batch = llama_batch_init(n_tokens, host_embd ? (int) n_embd : 0, 1);
@@ -100,6 +133,26 @@ static int run_case(const char * model_path, int case_no) {
 
     int rc = llama_decode(ctx, batch);
     llama_batch_free(batch);
+
+    if (case_no == 13) {
+        // determinism producer: dump the final-position logits; the parent compares two children
+        // byte for byte. the logits row is the deepest output the pipeline produces: a split
+        // placement change, a repack difference or a batch-slot bug all perturb it
+        const float * logits = llama_get_logits(ctx);
+        FILE * fp = out_path ? fopen(out_path, "wb") : nullptr;
+        if (!logits || !fp) {
+            rc = 2;
+        } else {
+            size_t n = (size_t) llama_vocab_n_tokens(llama_model_get_vocab(model)) * sizeof(float);
+            if (fwrite(logits, 1, n, fp) != n) {
+                rc = 2;
+            }
+            fclose(fp);
+        }
+        llama_free(ctx);
+        llama_model_free(model);
+        return rc == 0 ? 0 : 2;
+    }
 
     // a second small decode proves the context survived (the #85 warmup class wedges the ctx)
     if (rc == 0) {
@@ -128,6 +181,14 @@ static const char * case_name(int c) {
         case 3: return "q5_0 KV with a 2100-token prompt (#58 shape)";
         case 4: return "text-only 1200 tokens across ubatches (#85 shape)";
         case 5: return "host-embd >256 tokens, all layers on device (the #89 gate, fixed by PR #88)";
+        case 6: return "DIRECT_IO load of packed experts is rejected (negative)";
+        case 7: return "mmap+mlock load, decode survives";
+        case 8: return "NONE load of packed experts is rejected (negative)";
+        case 9: return "load with check_tensors (validates packed row data, #79 path)";
+        case 10: return "load without extra buft types (CPU_REPACK off, mapping stays whole)";
+        case 11: return "q4_0 KV with a 2100-token prompt (#58 matrix)";
+        case 12: return "q8_0 KV with a 2100-token prompt (#58 matrix)";
+        case 13: return "greedy logits identical across two processes (determinism)";
     }
     return "?";
 }
@@ -138,8 +199,40 @@ static const char * xfail_reason(int c) {
     switch (c) {
         case 3: return "#58 open (Q5_0 -> F16 dup unsupported in ggml-cpu)";
         case 5: return "#89 #87 open, fix pending in PR #88 (alealexpro100)";
+        case 9: return "#79 open, fix pending in PR #80 (psilofski): check_tensors rejects the packed expert views' data";
+        case 11: return "#58 is broader than reported: q4_0 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
+        case 12: return "#58 is broader than reported: q8_0 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
     }
     return nullptr;
+}
+
+static bool files_identical(const std::string & a, const std::string & b) {
+    FILE * fa = fopen(a.c_str(), "rb");
+    FILE * fb = fopen(b.c_str(), "rb");
+    if (!fa || !fb) {
+        if (fa) fclose(fa);
+        if (fb) fclose(fb);
+        return false;
+    }
+    fseek(fa, 0, SEEK_END); fseek(fb, 0, SEEK_END);
+    long sa = ftell(fa), sb = ftell(fb);
+    rewind(fa); rewind(fb);
+    bool same = sa == sb && sa > 0;
+    std::vector<char> ba(1 << 16), bb(1 << 16);
+    while (same) {
+        size_t ra = fread(ba.data(), 1, ba.size(), fa);
+        size_t rb = fread(bb.data(), 1, bb.size(), fb);
+        if (ra != rb || memcmp(ba.data(), bb.data(), ra) != 0) {
+            same = false;
+            break;
+        }
+        if (ra == 0) {
+            break;
+        }
+    }
+    fclose(fa);
+    fclose(fb);
+    return same;
 }
 
 // AVALON_FIXTURE_MODEL: a local path, or an https URL (fetched with the same downloader as -hf:
@@ -178,31 +271,31 @@ int main(int argc, char ** argv) {
     }
     if (argc > 1 && !strcmp(argv[1], "--case")) {
         fflush(nullptr);
-        return run_case(model_path.c_str(), atoi(argv[2]));   // child mode, may abort on unfixed code
+        return run_case(model_path.c_str(), atoi(argv[2]), argc > 3 ? argv[3] : nullptr);
     }
     int failures = 0;
 #ifdef _WIN32
-    for (int c = 1; c <= 5; c++) {
+    for (int c = 1; c <= 13; c++) {
         printf("case %d: %s ... (no fork on windows, run --case %d separately)\n", c, case_name(c), c);
     }
     return 0;
 #else
-    // run all children first, evaluate after: probing for a GPU device (in xfail_reason) would
+    // run all children first, evaluate after: probing for a GPU device (in run_case) would
     // initialize HIP in the parent, and a later fork() would hand the child that state and break
     // its GPU context
-    int statuses[6] = {0};
-    for (int c = 1; c <= 5; c++) {
+    int statuses[14] = {0};
+    for (int c = 1; c <= 12; c++) {
         fflush(nullptr);
         pid_t pid = fork();
         if (pid == 0) {
-            return run_case(model_path.c_str(), c);
+            return run_case(model_path.c_str(), c, nullptr);
         }
         waitpid(pid, &statuses[c], 0);
     }
-    for (int c = 1; c <= 5; c++) {
+    for (int c = 1; c <= 12; c++) {
         int status = statuses[c];
         if (WIFEXITED(status) && WEXITSTATUS(status) == 3) {
-            printf("case %d: %s ... skipped (wrong device setup: 1-4 CPU builds, 5 needs a GPU)\n", c, case_name(c));
+            printf("case %d: %s ... skipped (wrong device setup: CPU cases 1-4 6-13, 5 needs a GPU)\n", c, case_name(c));
             continue;
         }
         bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
@@ -217,6 +310,43 @@ int main(int argc, char ** argv) {
         } else {
             printf("case %d: %s ... %s\n", c, case_name(c), ok ? "ok" : "FAIL");
             if (!ok) {
+                failures++;
+            }
+        }
+    }
+    // case 13: two children must produce identical logits; compare their output files
+    {
+        auto tmp = std::filesystem::temp_directory_path();
+        std::string fa = (tmp / "avalon-fixture-det-a.bin").string();
+        std::string fb = (tmp / "avalon-fixture-det-b.bin").string();
+        bool det_ok = false;
+        bool skipped = false;
+        int s1 = 0, s2 = 0;
+        fflush(nullptr);
+        pid_t p1 = fork();
+        if (p1 == 0) {
+            return run_case(model_path.c_str(), 13, fa.c_str());
+        }
+        waitpid(p1, &s1, 0);
+        if (WIFEXITED(s1) && WEXITSTATUS(s1) == 3) {
+            skipped = true;
+        } else if (WIFEXITED(s1) && WEXITSTATUS(s1) == 0) {
+            fflush(nullptr);
+            pid_t p2 = fork();
+            if (p2 == 0) {
+                return run_case(model_path.c_str(), 13, fb.c_str());
+            }
+            waitpid(p2, &s2, 0);
+            det_ok = WIFEXITED(s2) && WEXITSTATUS(s2) == 0 && files_identical(fa, fb);
+        }
+        std::error_code ec;
+        std::filesystem::remove(fa, ec);
+        std::filesystem::remove(fb, ec);
+        if (skipped) {
+            printf("case 13: %s ... skipped (wrong device setup: CPU cases 1-4 6-13, 5 needs a GPU)\n", case_name(13));
+        } else {
+            printf("case 13: %s ... %s\n", case_name(13), det_ok ? "ok" : "FAIL");
+            if (!det_ok) {
                 failures++;
             }
         }
