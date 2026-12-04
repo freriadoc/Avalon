@@ -9,10 +9,10 @@ name: model-fixture
       model_url:
         description: URL of the qwen4exp slice GGUF
         required: false
-        default: https://huggingface.co/cshingle/qwen4exp-fixture/resolve/main/qwen4exp-slice-4L.gguf
+        default: https://github.com/cshingle/qwen4exp-fixture/releases/download/v1/qwen4exp-slice-4L.gguf
 
 env:
-  MODEL_URL: ${{ inputs.model_url || 'https://huggingface.co/cshingle/qwen4exp-fixture/resolve/main/qwen4exp-slice-4L.gguf' }}
+  MODEL_URL: ${{ inputs.model_url || 'https://github.com/cshingle/qwen4exp-fixture/releases/download/v1/qwen4exp-slice-4L.gguf' }}
 
 jobs:
   fixture:
@@ -28,9 +28,9 @@ jobs:
 
       - name: fetch fixture
         # nightly pins curl+sha256; the test itself can also fetch at runtime (AVALON_FIXTURE_MODEL
-        # accepts an https URL via the -hf downloader, etag-cached) but that has no sha256 pin.
-        # Suggested improvement for the upstream repo: rehost the slice in a freriadoc HF repo and
-        # switch the URLs; pin the revision (resolve/<sha>) when doing so.
+        # accepts an https URL via the repo's downloader, etag-cached) but that has no sha256 pin.
+        # Suggested improvement for the upstream repo: rehost the slice in a freriadoc-owned repo
+        # (release asset or HF, either is ungated) and switch the URL to a pinned tag/revision.
         run: |
           curl -sSLf -o qwen4exp-slice-4L.gguf "$MODEL_URL"
           ls -l qwen4exp-slice-4L.gguf
