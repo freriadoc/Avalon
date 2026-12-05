@@ -206,7 +206,9 @@ bool ggml_cuda_flash_attn_ext_mma_f16_kv_quant_sparse(const int cc, const ggml_t
         // from 64k cells: below, a tile's union covers much of the context, each row would be dequantized by most
         // tiles (19k: prefill -8 % against the f16 copy; 251k: +1.6 %)
         K->ne[1] >= 65536 &&
-        gqa_ratio % 4 == 0 && gqa_ratio % 8 != 0 && Q->ne[1] > 8 && Q->ne[3] == 1 &&
+        // a tile mask: any ratio of whole tiles of 4 (the tile dispatch picks its instance from the mask, the kernel leaves
+        // the columns past the ratio out: 8 for qwen4's 16 / 2 heads); a dense mask: the path to (16, 4), not an 8
+        gqa_ratio % 4 == 0 && (tiles || gqa_ratio % 8 != 0) && Q->ne[1] > 8 && Q->ne[3] == 1 &&
         K->ne[1] % FATTN_KQ_STRIDE == 0 &&
         (tiles ? (mask->ne[1] == 16 || mask->ne[1] == 8 || mask->ne[1] == 1) : mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1);
 #endif // defined(GGML_USE_MUSA)
@@ -745,7 +747,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         float logit_softcap = 0.0f;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
         const bool ok = ggml_cuda_fattn_tile_mask_arch(cc) && gqa_opt_applies && logit_softcap == 0.0f && K->ne[0] == 256 && V->ne[0] == 256 &&
-            gqa_ratio % 4 == 0 && gqa_ratio % 8 != 0 && Q->ne[1] > 8 && Q->ne[3] == 1 && (mask->ne[1] == 16 || mask->ne[1] == 8 || mask->ne[1] == 1);
+            gqa_ratio % 4 == 0 && Q->ne[1] > 8 && Q->ne[3] == 1 && (mask->ne[1] == 16 || mask->ne[1] == 8 || mask->ne[1] == 1);
         return ok ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
     }
 
