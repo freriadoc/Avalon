@@ -352,6 +352,14 @@ int main(int argc, char ** argv) {
     if (model_path.empty()) {
         return 1;
     }
+#ifndef _WIN32
+    // several cases end in GGML_ABORT on purpose; ggml_print_backtrace() then forks a gdb to
+    // attach to the aborting process and blocks on it. on a runner where ptrace works that
+    // attach can hang (seen on the nightly: the frozen child held the inherited stdout open,
+    // so ctest reported Timeout even though the suite's own ledger had finished). the stacks
+    // add nothing here: the ledger records the aborts by case name and exit status
+    setenv("GGML_NO_BACKTRACE", "1", 1);
+#endif
     if (argc > 1 && !strcmp(argv[1], "--case")) {
         fflush(nullptr);
         return run_case(model_path.c_str(), atoi(argv[2]), argc > 3 ? argv[3] : nullptr);
