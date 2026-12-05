@@ -9,10 +9,10 @@ name: model-fixture
       model_url:
         description: URL of the qwen4exp slice GGUF
         required: false
-        default: https://github.com/cshingle/qwen4exp-fixture/releases/download/v1/qwen4exp-slice-4L.gguf
+        default: https://github.com/freriadoc/Avalon/releases/download/fixture-qwen4exp-v1/qwen4exp-slice-4L.gguf
 
 env:
-  MODEL_URL: ${{ inputs.model_url || 'https://github.com/cshingle/qwen4exp-fixture/releases/download/v1/qwen4exp-slice-4L.gguf' }}
+  MODEL_URL: ${{ inputs.model_url || 'https://github.com/freriadoc/Avalon/releases/download/fixture-qwen4exp-v1/qwen4exp-slice-4L.gguf' }}
 
 jobs:
   fixture:
