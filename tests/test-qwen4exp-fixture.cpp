@@ -34,6 +34,26 @@
 // named in the output, instead of one child burning the whole ctest budget
 static const unsigned CASE_ALARM_S = 240;
 
+// collect tensor names from the loader's per-tensor rejections:
+//   load_all_data: tensor 'NAME' has invalid data
+static std::vector<std::string> invalid_data_names(const std::string & path) {
+    std::vector<std::string> names;
+    FILE * fp = fopen(path.c_str(), "rb");
+    if (!fp) {
+        return names;
+    }
+    char line[512];
+    while (fgets(line, sizeof(line), fp)) {
+        const char * t = strstr(line, "tensor '");
+        const char * e = t ? strstr(t + 8, "' has invalid data") : nullptr;
+        if (t && e) {
+            names.push_back(std::string(t + 8, e));
+        }
+    }
+    fclose(fp);
+    return names;
+}
+
 static int run_case(const char * model_path, int case_no, const char * out_path) {
     // cases 1-4 and 6-15 pin every tensor to the CPU and only mean something in a CPU build: with a
     // device present the scheduler still ping-pongs nodes across devices at -ngl 0 (observed: 130
@@ -62,7 +82,52 @@ static int run_case(const char * model_path, int case_no, const char * out_path)
     // packed expert layers must be memory mapped: the loader rejects the non-mmap modes
     // (DIRECT_IO and NONE) with "packed expert layers need the model to be memory mapped"
     bool negative_load = case_no == 6 || case_no == 8;
+    // case 9: capture the loader's stderr to assert the failure signature. while #79's
+    // packed-view bug lives the rejection list must be exactly the *_exps views: an
+    // xfail for some other reason (crash, truncated file, a new unrelated abort) must
+    // not hide behind "xfail as expected". the corruption-rejection half of
+    // check_tensors cannot live here: every data region in this fixture is a
+    // size-only-validated type (f32/f16/q8_0/q5_1/bf16, and the packed parents are raw
+    // i8), so on promotion re-verify rejection of corrupt data some other way (the
+    // #79 pattern: quantize rows, then ggml_validate_row_data)
+    int stderr_fd = -1;
+    std::string err_path;
+#ifndef _WIN32
+    if (case_no == 9) {
+        err_path = (std::filesystem::temp_directory_path() / "avalon-fixture-c9-err.log").string();
+        fflush(stderr);
+        stderr_fd = dup(2);
+        if (stderr_fd >= 0) {
+            freopen(err_path.c_str(), "wb", stderr);
+        }
+    }
+#endif
     llama_model * model = llama_model_load_from_file(model_path, mparams);
+    if (case_no == 9) {
+#ifndef _WIN32
+        if (stderr_fd >= 0) {
+            fflush(stderr);
+            dup2(stderr_fd, 2);
+            close(stderr_fd);
+            if (!model) {
+                auto names = invalid_data_names(err_path);
+                std::error_code ec;
+                std::filesystem::remove(err_path, ec);
+                bool sig = !names.empty();
+                for (const auto & n : names) {
+                    if (n.size() < 12 || n.compare(n.size() - 12, 12, "_exps.weight") != 0) {
+                        sig = false;
+                    }
+                }
+                if (sig) {
+                    return 42;  // expected-failure signature confirmed
+                }
+                printf("case 9: load failed but not with the expected packed-view rejection (invalid-data rejections: %zu)\n", names.size());
+                return 43;
+            }
+        }
+#endif
+    }
     if (!model) {
         if (negative_load) {
             return 0;
@@ -216,7 +281,7 @@ static const char * case_name(int c) {
 static const char * xfail_reason(int c) {
     switch (c) {
         case 3: return "#58 open (Q5_0 -> F16 dup unsupported in ggml-cpu)";
-        case 9: return "#79 open, fix pending in PR #80 (psilofski): check_tensors rejects the packed expert views' data";
+        case 9: return "#79 closed as fixed (9f74c6af4) but packed expert views still abort check_tensors: ggml_validate_row_data rejects the view's byte extent as iq2_s rows";
         case 11: return "#58 is broader than reported: q4_0 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
         case 12: return "#58 is broader than reported: q8_0 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
         case 14: return "#58 as titled: q5_1 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
@@ -327,6 +392,15 @@ int main(int argc, char ** argv) {
         }
         bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
         const char * xf = xfail_reason(c);
+        if (c == 9 && xf && !ok) {
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 42) {
+                printf("case %d: %s ... xfail as expected (%s) (%.1f s)\n", c, case_name(c), xf, dt);
+            } else {
+                printf("case %d: %s ... FAIL (unexpected failure mode, not the packed-view signature) (%.1f s)\n", c, case_name(c), dt);
+                failures++;
+            }
+            continue;
+        }
         if (xf) {
             if (ok) {
                 printf("case %d: %s ... now PASSES: promote it out of xfail (%s is fixed) (%.1f s)\n", c, case_name(c), xf, dt);
