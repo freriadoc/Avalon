@@ -1069,6 +1069,59 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     }
     if (!prune_list.empty()) {
         gguf_set_val_u32(ctx_out.get(), ml.llm_kv(LLM_KV_BLOCK_COUNT).c_str(), blk_id);
+
+        // the per-layer arrays (one entry per block: the loader wants exactly block_count of them) lose the pruned
+        // layers' entries, and nextn_predict_layers the pruned MTP blocks at the end (qwen4exp: pruning the MTP
+        // block 40 of the BF16 gives the 40-block model that a separate MTP file completes)
+        const uint32_t n_layer_in = model->hparams.n_layer_all;
+        auto pruned = [&](uint32_t il) { return std::find(prune_list.begin(), prune_list.end(), (int) il) != prune_list.end(); };
+        const std::string arch_prefix = std::string(llm_arch_name(model->arch)) + ".";
+        std::vector<std::string> per_layer_keys;
+        for (int64_t k = 0; k < gguf_get_n_kv(ctx_out.get()); ++k) {
+            if (gguf_get_kv_type(ctx_out.get(), k) == GGUF_TYPE_ARRAY &&
+                    std::strncmp(gguf_get_key(ctx_out.get(), k), arch_prefix.c_str(), arch_prefix.size()) == 0 &&
+                    gguf_get_arr_n(ctx_out.get(), k) == n_layer_in) {
+                per_layer_keys.emplace_back(gguf_get_key(ctx_out.get(), k));
+            }
+        }
+        for (const std::string & key : per_layer_keys) {
+            const int64_t k = gguf_find_key(ctx_out.get(), key.c_str());
+            const gguf_type at = gguf_get_arr_type(ctx_out.get(), k);
+            size_t es = 0;
+            switch (at) {
+                case GGUF_TYPE_UINT8:  case GGUF_TYPE_INT8:  case GGUF_TYPE_BOOL:    es = 1; break;
+                case GGUF_TYPE_UINT16: case GGUF_TYPE_INT16:                         es = 2; break;
+                case GGUF_TYPE_UINT32: case GGUF_TYPE_INT32: case GGUF_TYPE_FLOAT32: es = 4; break;
+                case GGUF_TYPE_UINT64: case GGUF_TYPE_INT64: case GGUF_TYPE_FLOAT64: es = 8; break;
+                default: break;   // strings, nested arrays: left as they are
+            }
+            if (es == 0) {
+                continue;
+            }
+            const char * src = (const char *) gguf_get_arr_data(ctx_out.get(), k);
+            std::vector<char> kept;
+            for (uint32_t il = 0; il < n_layer_in; ++il) {
+                if (!pruned(il)) {
+                    kept.insert(kept.end(), src + il*es, src + (il + 1)*es);
+                }
+            }
+            gguf_set_arr_data(ctx_out.get(), key.c_str(), at, kept.data(), kept.size()/es);
+            LLAMA_LOG_INFO("%s: %s: %u -> %zu entries\n", __func__, key.c_str(), n_layer_in, kept.size()/es);
+        }
+        const uint32_t n_nextn = model->hparams.n_layer_nextn;
+        if (n_nextn > 0) {
+            uint32_t n_nextn_out = n_nextn;
+            for (uint32_t il = n_layer_in - n_nextn; il < n_layer_in; ++il) {
+                n_nextn_out -= pruned(il) ? 1 : 0;
+            }
+            const std::string key = ml.llm_kv(LLM_KV_NEXTN_PREDICT_LAYERS);
+            if (n_nextn_out == 0) {
+                gguf_remove_key(ctx_out.get(), key.c_str());
+            } else {
+                gguf_set_val_u32(ctx_out.get(), key.c_str(), n_nextn_out);
+            }
+            LLAMA_LOG_INFO("%s: %s: %u -> %u\n", __func__, key.c_str(), n_nextn, n_nextn_out);
+        }
     }
 
     // keep_split requires that the weights are sorted by split index

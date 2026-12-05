@@ -10,13 +10,19 @@ n_check = int(sys.argv[3]) if len(sys.argv) > 3 else 16
 S = {t.name: t for f in sorted(glob.glob(src + '/*.gguf')) for t in GGUFReader(f).tensors}
 R = [GGUFReader(f) for f in sorted(glob.glob(dst + '/*.gguf'))]
 D = {t.name: t for r in R for t in r.tensors}
+def digest(t):   # by 256 MiB pieces: a whole-tensor tobytes() would copy a 15 GiB PLE table into RAM
+    a = np.asarray(t.data).reshape(-1).view(np.uint8)
+    h = hashlib.sha1()
+    for i in range(0, a.size, 1 << 28):
+        h.update(a[i:i + (1 << 28)].tobytes())
+    return h.digest()
 bad = 0
 for name, t in S.items():
     if re.search(r'_exps\.weight$', name) and 'ffn_' in name and 'chexps' not in name:
         continue
     u = D.get(name)
     if u is None or u.tensor_type != t.tensor_type or list(u.shape) != list(t.shape) or \
-       hashlib.sha1(np.asarray(u.data).tobytes()).digest() != hashlib.sha1(np.asarray(t.data).tobytes()).digest():
+       digest(u) != digest(t):
         print('MISMATCH', name); bad += 1
 rng = random.Random(1)
 for key, field in R[0].fields.items():
