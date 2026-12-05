@@ -1,24 +1,20 @@
 #!/usr/bin/env bash
-# Avalon installer (Linux, ROCm): checks the machine, builds llama-server for the detected GPU, downloads the model with
-# its MTP draft head and Unsloth's vision projector (images), verifies every file against its SHA-256 on Hugging Face and
-# installs an `avalon-server` launcher.
+# Avalon installer (Linux, ROCm): checks the machine, builds llama-server for the detected GPU, downloads a model with
+# its MTP draft head (and, for Qwen3.8, Unsloth's vision projector), verifies every file against its SHA-256 on Hugging
+# Face and installs an `avalon-server` launcher. Two models: Qwen3.8-Flash-Next (~89 GiB) and Qwen4-35B-A3B (~39 GiB).
 #
 #   curl -fsSL https://raw.githubusercontent.com/freriadoc/Avalon/main/install.sh | bash
 #   or, from a clone: ./install.sh
 #
-# Settings (environment): AVALON_DIR (source tree, default ~/Avalon), MODEL_DIR (default
-# ~/Avalon-models/Qwen3.8-Flash-Next-Avalon-GGUF), BIN_DIR (launcher, default ~/.local/bin), AMDGPU_TARGETS (skip the
+# Settings (environment): AVALON_MODEL (qwen3.8 or qwen4; asked in a terminal, qwen3.8 otherwise), AVALON_DIR (source
+# tree, default ~/Avalon), MODEL_DIR (default ~/Avalon-models/<the model's repository>), BIN_DIR (launcher, default
+# ~/.local/bin), AMDGPU_TARGETS (skip the
 # detection), SKIP_MODEL=1 (build only), SKIP_VISION=1 (no vision projector: text only), FORCE=1 (go on past a failed
 # check), JOBS (build jobs, default nproc), AVALON_TUNE=1 (write the kernel memory settings, sudo).
 set -euo pipefail
 
 REPO_URL=https://github.com/freriadoc/Avalon
-HF_REPO=freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF
-# the vision projector: the Avalon GGUF has none, Unsloth's works with it as it is (docs/vision.md)
-MMPROJ_REPO=unsloth/Qwen3.8-Flash-Next-GGUF
-MMPROJ=mmproj-F16.gguf
 AVALON_DIR=${AVALON_DIR:-$HOME/Avalon}
-MODEL_DIR=${MODEL_DIR:-$HOME/Avalon-models/Qwen3.8-Flash-Next-Avalon-GGUF}
 BIN_DIR=${BIN_DIR:-$HOME/.local/bin}
 JOBS=${JOBS:-$(nproc)}
 ROCM=${ROCM_PATH:-/opt/rocm}
@@ -29,6 +25,52 @@ fail() {
     printf '\033[31merror: %s\033[0m\n' "$*" >&2
     if [ "${FORCE:-0}" = 1 ]; then warn "FORCE=1: going on"; else exit 1; fi
 }
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The model: AVALON_MODEL, else a question in the terminal (also under `curl | bash`), else Qwen3.8
+if [ -z "${AVALON_MODEL:-}" ] && [ "${SKIP_MODEL:-0}" != 1 ] && { exec 3</dev/tty; } 2>/dev/null; then
+    printf '\033[1mWhich model?\033[0m\n'
+    printf '  1) Qwen3.8-Flash-Next  512 experts, ~89 GiB of files, 20 GB GPU + 16 GB of RAM or more (the reference)\n'
+    printf '  2) Qwen4-35B-A3B       256 experts, ~39 GiB of files, 20 GB GPU + 64 GB of RAM (measured there only)\n'
+    printf 'Choice [1]: '
+    read -r choice <&3 || choice=
+    exec 3<&-
+    case "$choice" in 2|qwen4) AVALON_MODEL=qwen4 ;; *) AVALON_MODEL=qwen3.8 ;; esac
+fi
+AVALON_MODEL=${AVALON_MODEL:-qwen3.8}
+case "$AVALON_MODEL" in
+    qwen3.8|qwen38)
+        AVALON_MODEL=qwen3.8
+        MODEL_NAME=Qwen3.8-Flash-Next
+        HF_REPO=freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF
+        MODEL_GIB=89; DISK_GIB=98
+        MAIN_GGUF=Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf
+        # the MTP head is in the model's repository
+        MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf
+        SPEC="--spec-type ngram-simple,draft-mtp -ubd 256"
+        ENVS=
+        # the vision projector: the Avalon GGUF has none, Unsloth's works with it as it is (docs/vision.md)
+        MMPROJ_REPO=unsloth/Qwen3.8-Flash-Next-GGUF
+        MMPROJ=mmproj-F16.gguf
+        ;;
+    qwen4)
+        MODEL_NAME=Qwen4-35B-A3B
+        HF_REPO=freriadoc/Qwen4-35B-A3B-Avalon-GGUF
+        MODEL_GIB=39; DISK_GIB=44
+        MAIN_GGUF=Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf
+        # ggml-org's Q8_0 MTP head (its BF16 one aborts at load); a draft of 2 tokens: Avalon's default (a variable
+        # length up to 4) is ~10 % slower with this head
+        MTP_REPO=ggml-org/Qwen4-35B-A3B-GGUF; MTP_GGUF=mtp-Qwen4-35B-A3B-Q8_0.gguf
+        SPEC="--spec-type draft-mtp --spec-draft-n-max 2 -ubd 1024"
+        # the cache takes experts of 256 KiB and more (Qwen4's down projections are ~0.7 MiB): the measured setting
+        ENVS="export GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=\${GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB:-256}"
+        # no vision projector: not tried with Avalon yet
+        MMPROJ_REPO=; MMPROJ=
+        ;;
+    *) fail "AVALON_MODEL=$AVALON_MODEL: qwen3.8 or qwen4" ;;
+esac
+MODEL_DIR=${MODEL_DIR:-$HOME/Avalon-models/${HF_REPO#*/}}
+echo "model: $MODEL_NAME ($HF_REPO)"
 
 # ---------------------------------------------------------------------------------------------------------------------
 say "Checking the machine"
@@ -83,16 +125,22 @@ fi
 # RAM and disk
 ram_gib=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1048576 ))
 echo "RAM $ram_gib GiB"
-# The model (~89 GiB) is memory-mapped: what does not fit in RAM is read again from the disk. Measured on the reference
-# machine with the server's RAM capped at 14 GB (a 16 GB machine): MTP generation 90.3 against 99.0 t/s on a short
-# prompt; with 28 GB (a 32 GB machine) the prefill of a new 19k prompt -31 % (889 against 1,283 t/s). Not measured below.
-[ $ram_gib -ge 14 ] || fail "$ram_gib GiB of RAM: Avalon is measured with 16 GB or more (the model is memory-mapped, ~89 GiB)"
-[ $ram_gib -ge 28 ] || warn "$ram_gib GiB of RAM: generation stays close, new long prompts are slower (read again from the disk)"
+if [ "$AVALON_MODEL" = qwen4 ]; then
+    # Qwen4-35B-A3B: its experts (20.5 GB) and its per-layer embedding table (15.4 GB) stay in RAM; measured with 64 GB only
+    [ $ram_gib -ge 14 ] || fail "$ram_gib GiB of RAM: too little for Qwen4-35B-A3B (its experts and its embedding table, ~36 GB, are read from RAM)"
+    [ $ram_gib -ge 56 ] || warn "$ram_gib GiB of RAM: Qwen4-35B-A3B is measured with 64 GB only; below, what does not fit is read again from the disk"
+else
+    # The model (~89 GiB) is memory-mapped: what does not fit in RAM is read again from the disk. Measured on the reference
+    # machine with the server's RAM capped at 14 GB (a 16 GB machine): MTP generation 90.3 against 99.0 t/s on a short
+    # prompt; with 28 GB (a 32 GB machine) the prefill of a new 19k prompt -31 % (889 against 1,283 t/s). Not measured below.
+    [ $ram_gib -ge 14 ] || fail "$ram_gib GiB of RAM: Avalon is measured with 16 GB or more (the model is memory-mapped, ~89 GiB)"
+    [ $ram_gib -ge 28 ] || warn "$ram_gib GiB of RAM: generation stays close, new long prompts are slower (read again from the disk)"
+fi
 if [ "${SKIP_MODEL:-0}" != 1 ]; then
     mkdir -p "$MODEL_DIR"
     have=$(du -sk "$MODEL_DIR" 2>/dev/null | cut -f1)
     free=$(( ($(df -Pk "$MODEL_DIR" | awk 'NR == 2 {print $4}') + have) / 1048576 ))
-    [ $free -ge 98 ] || fail "$free GiB free for $MODEL_DIR: the model needs ~97 GiB (set MODEL_DIR elsewhere)"
+    [ $free -ge $DISK_GIB ] || fail "$free GiB free for $MODEL_DIR: the model needs ~$DISK_GIB GiB (set MODEL_DIR elsewhere)"
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -123,7 +171,7 @@ echo "built $SERVER"
 
 # ---------------------------------------------------------------------------------------------------------------------
 if [ "${SKIP_MODEL:-0}" != 1 ]; then
-    say "Downloading the model (~89 GiB, resumable: run the installer again if it stops)"
+    say "Downloading $MODEL_NAME (~$MODEL_GIB GiB, resumable: run the installer again if it stops)"
 
     VENV=$AVALON_DIR/.venv
     [ -x "$VENV/bin/python" ] || python3 -m venv "$VENV" || fail "python3 -m venv failed (Debian / Ubuntu: apt install python3-venv)"
@@ -168,10 +216,10 @@ if bad:
 print(f"  {len(files)} files OK")
 EOF
 
-    if [ "${SKIP_VISION:-0}" != 1 ]; then
-        say "Downloading the vision projector (Unsloth's $MMPROJ, 0.9 GB, for images; SKIP_VISION=1 skips it)"
-        "$VENV/bin/hf" download "$MMPROJ_REPO" "$MMPROJ" --local-dir "$MODEL_DIR"
-        "$VENV/bin/python" - "$MMPROJ_REPO" "$MODEL_DIR" "$MMPROJ" <<'EOF'
+    # one file of another repository, verified against its SHA-256 there
+    get_one() {   # REPO FILE
+        "$VENV/bin/hf" download "$1" "$2" --local-dir "$MODEL_DIR"
+        "$VENV/bin/python" - "$1" "$MODEL_DIR" "$2" <<'EOF'
 import hashlib, json, os, sys, urllib.request
 repo, root, name = sys.argv[1], sys.argv[2], sys.argv[3]
 tree = json.load(urllib.request.urlopen(f"https://huggingface.co/api/models/{repo}/tree/main"))
@@ -185,6 +233,16 @@ if h.hexdigest() != oid:
     sys.exit(f"{name}: SHA-256 mismatch, removed: run the installer again to download it")
 print(f"  {name} OK")
 EOF
+    }
+
+    if [ -n "$MTP_REPO" ]; then
+        say "Downloading the MTP draft head ($MTP_REPO, $MTP_GGUF)"
+        get_one "$MTP_REPO" "$MTP_GGUF"
+    fi
+
+    if [ -n "$MMPROJ" ] && [ "${SKIP_VISION:-0}" != 1 ]; then
+        say "Downloading the vision projector (Unsloth's $MMPROJ, 0.9 GB, for images; SKIP_VISION=1 skips it)"
+        get_one "$MMPROJ_REPO" "$MMPROJ"
     fi
 fi
 
@@ -214,28 +272,33 @@ $SYSCTLS
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------
-say "Installing the launcher $BIN_DIR/avalon-server"
+LAUNCHER=avalon-server-$AVALON_MODEL
+VISION_LINE=
+[ -n "$MMPROJ" ] && VISION_LINE="[ -f $MMPROJ ] && VISION=(--mmproj $MMPROJ --no-mmproj-offload)"
+say "Installing the launcher $BIN_DIR/$LAUNCHER (and avalon-server, the model installed last)"
 
 mkdir -p "$BIN_DIR"
-cat > "$BIN_DIR/avalon-server" <<EOF
+cat > "$BIN_DIR/$LAUNCHER" <<EOF
 #!/usr/bin/env bash
-# Avalon: Qwen3.8-Flash-Next with MTP, 256k context, OpenAI-compatible API on http://\${HOST:-127.0.0.1}:\${PORT:-8080}
+# Avalon: $MODEL_NAME with MTP, 256k context, OpenAI-compatible API on http://\${HOST:-127.0.0.1}:\${PORT:-8080}
 # Extra arguments go to llama-server (e.g. -c 65536 for a smaller context).
 # Images: the vision projector when it is there, its encoder on the CPU (its VRAM stays with the expert cache)
 cd "$MODEL_DIR"
+$ENVS
 VISION=()
-[ -f $MMPROJ ] && VISION=(--mmproj $MMPROJ --no-mmproj-offload)
+$VISION_LINE
 # the server in a scope that never swaps (no root): the kernel leaves the experts and the GPU's host buffers in place
 # and takes the page cache and other programs' idle memory instead; without systemd, started as it is
 RUN=()
 systemd-run --user --scope -q -p MemorySwapMax=0 true 2>/dev/null && RUN=(systemd-run --user --scope -q -p MemorySwapMax=0)
-exec "\${RUN[@]}" "$SERVER" -m Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf \\
+exec "\${RUN[@]}" "$SERVER" -m $MAIN_GGUF \\
   -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \\
-  -md MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf --spec-type ngram-simple,draft-mtp \\
-  -ubd 256 -ctkd q8_0 -ctvd q8_0 "\${VISION[@]}" \\
+  -md $MTP_GGUF $SPEC \\
+  -ctkd q8_0 -ctvd q8_0 "\${VISION[@]}" \\
   --host "\${HOST:-127.0.0.1}" --port "\${PORT:-8080}" "\$@"
 EOF
-chmod +x "$BIN_DIR/avalon-server"
+chmod +x "$BIN_DIR/$LAUNCHER"
+ln -sf "$LAUNCHER" "$BIN_DIR/avalon-server"
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) warn "$BIN_DIR is not in your PATH" ;; esac
 
-say "Done. Start it with: avalon-server   (then open http://127.0.0.1:8080)"
+say "Done. Start it with: avalon-server   (or $LAUNCHER; then open http://127.0.0.1:8080)"

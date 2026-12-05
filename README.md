@@ -199,10 +199,13 @@ curl -fsSL https://raw.githubusercontent.com/freriadoc/Avalon/main/install.sh | 
 
 The installer checks the machine (Linux, AVX2, ROCm 10.x or 7.x, an RDNA3 GPU, or RDNA4: reported working on a Radeon AI PRO
 R9700, not measured here; 16 GB of RAM or more, ~98 GiB of disk), builds
-`llama-server` for the detected GPU, downloads the model and its MTP head (~89 GiB, resumable), verifies every file
-against its SHA-256 on Hugging Face and installs an `avalon-server` launcher in `~/.local/bin` with the command of
-[Run](#run). Settings (environment): `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`, `AMDGPU_TARGETS`, `SKIP_MODEL=1` (build
-only), `FORCE=1`, `AVALON_TUNE=1` (below); see the top of `install.sh`.
+`llama-server` for the detected GPU, asks which model to install, downloads it with its MTP head (resumable), verifies
+every file against its SHA-256 on Hugging Face and installs an `avalon-server` launcher in `~/.local/bin` with the
+command of [Run](#run). Two models: **Qwen3.8-Flash-Next** (~89 GiB, the reference) and
+**[Qwen4-35B-A3B](#qwen4-35b-a3b)** (~39 GiB, with ggml-org's MTP head, measured with 64 GB of RAM). Each gets its own
+launcher, `avalon-server-qwen3.8` and `avalon-server-qwen4`; `avalon-server` starts the one installed last. Settings
+(environment): `AVALON_MODEL=qwen3.8` or `qwen4` (no question asked), `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`,
+`AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below); see the top of `install.sh`.
 
 Kernel memory settings: the experts fill most of the RAM and are registered with the GPU driver; when the kernel
 compacts memory it moves their pages and the driver stops the GPU until it has remapped them (steps of 0.5 - 2.5 s).
@@ -326,7 +329,7 @@ Options:
 
 More than two GPUs is untested.
 
-## Qwen4-35B-A3B (in progress)
+## Qwen4-35B-A3B
 
 Qwen4-35B-A3B (256 experts, 40 layers) came out on Dec 4, 2026, and three users had it running on Avalon the
 same day, each on their own card: [ParadiceNZ](https://github.com/ParadiceNZ) (RX 7800 XT, Windows),
@@ -339,7 +342,9 @@ the stock GGUFs with their [#100](https://github.com/freriadoc/Avalon/pull/100) 
 tensors at load, bilboquet's `qwen4` pre-tokenizer) and has three more expert types from
 ik_llama.cpp (IQ4_K, IQ5_K, IQ6_K) with FP16 prompt kernels at Qwen4's shape. Our own quantization (experts IQ4_K /
 IQ5_K, IQ5_K / IQ6_K on the edge layers) is closer to BF16 than Strata's Balanced package on Strata's own test (top-1
-92.37 % against 91.71 – 91.87 %, KL 0.063 against 0.068); its files come next on Hugging Face. On the RX 7900 XT
+92.37 % against 91.71 – 91.87 %, KL 0.063 against 0.068):
+[freriadoc/Qwen4-35B-A3B-Avalon-GGUF](https://huggingface.co/freriadoc/Qwen4-35B-A3B-Avalon-GGUF), installed by
+`AVALON_MODEL=qwen4` (or the installer's question). On the RX 7900 XT
 (PCIe 3.0, DDR4), with ggml-org's MTP head and `--spec-draft-n-max 2` (Qwen4's head drafts 2 tokens best): generation
 122 t/s on a short chat, 147 t/s at 32k and 123 t/s at 250k of context, prompts at 5 245 t/s (19k) to 4 952 t/s
 (250k). Thank you, ParadiceNZ, bilboquet and Mariomarquezt.
@@ -347,8 +352,8 @@ IQ5_K, IQ5_K / IQ6_K on the edge layers) is closer to BF16 than Strata's Balance
 ## Limits
 
 - **One model.** Avalon is tuned for Qwen3.8-Flash-Next; the GGUF files above use types and a layout stock llama.cpp
-  does not have. Other models run as in llama.cpp, without the expert cache work. Qwen4-35B-A3B is on its way
-  ([above](#qwen4-35b-a3b-in-progress)).
+  does not have. Qwen4-35B-A3B runs too ([above](#qwen4-35b-a3b)). Other models run as in llama.cpp, without the
+  expert cache work.
 - **GPUs measured.** One AMD GPU (RDNA3; RDNA4 and RDNA2 by users) and pairs of NVIDIA GPUs with the pipeline stages (see
   above). Two AMD GPUs and more than two GPUs: untested.
 - **Tuned on RDNA3 with ROCm 7.2 and 10.2.** CUDA builds and was measured on rented RTX 4090s (see
