@@ -335,7 +335,8 @@ same day, each on their own card: [ParadiceNZ](https://github.com/ParadiceNZ) (R
 [#93](https://github.com/freriadoc/Avalon/issues/93). Five of ParadiceNZ's fixes are merged (#94 – #98): the QSA
 attention for a GQA ratio of 8 (Qwen4's ran on the CPU), the hosted MoE wait, no shared-expert fusion for experts in
 host memory, the exit after a draft model that failed to load, and a card left without cache memory. `main` now loads
-the stock GGUFs (their merged tensors split at load, the `qwen4` pre-tokenizer) and has three more expert types from
+the stock GGUFs with their [#100](https://github.com/freriadoc/Avalon/pull/100) (ParadiceNZ's split of the merged
+tensors at load, bilboquet's `qwen4` pre-tokenizer) and has three more expert types from
 ik_llama.cpp (IQ4_K, IQ5_K, IQ6_K) with FP16 prompt kernels at Qwen4's shape. Our own quantization (experts IQ4_K /
 IQ5_K, IQ5_K / IQ6_K on the edge layers) is closer to BF16 than Strata's Balanced package on Strata's own test (top-1
 92.37 % against 91.71 – 91.87 %, KL 0.063 against 0.068); its files come next on Hugging Face. On the RX 7900 XT
