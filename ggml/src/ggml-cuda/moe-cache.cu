@@ -6939,6 +6939,11 @@ static int moe_cache_hosts(void * opaque, const void * gate, const void * up, co
     bool refused = false;
     for (const auto & device_ptr : session->devices) {
         const moe_cache_device & device = *device_ptr;
+        // no memory for the cache (another process holds the card): no pool will come, ggml-cuda cannot host the block
+        if (device.budget_ready && device.budget_limit == 0) {
+            refused = true;
+            continue;
+        }
         if (!device.pools_built || device.dead.load()) {
             continue;
         }
