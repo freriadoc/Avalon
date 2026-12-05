@@ -5411,6 +5411,476 @@ void dequantize_row_iq3_k(const block_iq3_k * GGML_RESTRICT x, float * GGML_REST
     }
 }
 
+// =============================== iq4_k, iq5_k, iq6_k: 4.5, 5.5, 6.625 bpw (ported from ik_llama.cpp, the same
+// algorithms as its generic, non-AVX2 paths; iq6_k's values are its grid table on every path)
+
+static const int8_t iq4nl_index[241] = {
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,  16,  16,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,
+      1,  17,  17,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,  18,   3,   3,   3,   3,   3,   3,   3,   3,   3,   3,
+      3,   3,   3,   3,   3,   3,  19,   4,   4,   4,   4,   4,   4,   4,   4,   4,   4,   4,   4,   4,   4,  20,   5,   5,   5,   5,   5,   5,   5,   5,   5,   5,
+      5,   5,  21,  21,   6,   6,   6,   6,   6,   6,   6,   6,   6,   6,   6,  22,   7,   7,   7,   7,   7,   7,   7,   7,   7,   7,  23,  23,   8,   8,   8,   8,
+      8,   8,   8,   8,   8,   8,  24,   9,   9,   9,   9,   9,   9,   9,   9,   9,   9,   9,  25,  10,  10,  10,  10,  10,  10,  10,  10,  10,  10,  10,  26,  26,
+     11,  11,  11,  11,  11,  11,  11,  11,  11,  11,  11,  11,  27,  27,  12,  12,  12,  12,  12,  12,  12,  12,  12,  12,  12,  12,  12,  12,  28,  13,  13,  13,
+     13,  13,  13,  13,  13,  13,  13,  13,  13,  13,  13,  13,  13,  13,  29,  14,  14,  14,  14,  14,  14,  14,  14,  14,  14,  14,  14,  14,  14,  14,  14,  14,
+     14,  14,  14,  14,  30,  15,  15,  15,  15,  15,  15,  15,  15,  15,  15,  15,  15
+};
+
+static inline int best_index_iq4k(const int8_t * values, float x) {
+    int ix = (int)x - values[0];
+    if (ix < 0 || ix >= 241) return ix < 0 ? 0 : 15;
+    ix = iq4nl_index[ix];
+    return ix < 16 ? ix : x - values[ix-16] < values[ix-15] - x ? ix-16 : ix-15;
+}
+
+static const int8_t iq5nl_index[248] = {
+      0,   0,   0,   0,   0,   0,  32,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,  33,  33,   2,   2,   2,   2,   2,   2,   2,   2,   2,  34,  34,   3,   3,
+      3,   3,   3,   3,   3,   3,  35,  35,   4,   4,   4,   4,   4,   4,   4,  36,  36,   5,   5,   5,   5,   5,   5,   5,  37,  37,   6,   6,   6,   6,   6,   6,
+      6,  38,   7,   7,   7,   7,   7,   7,  39,  39,   8,   8,   8,   8,   8,  40,  40,   9,   9,   9,   9,   9,  41,  41,  10,  10,  10,  10,  10,  42,  11,  11,
+     11,  11,  11,  43,  12,  12,  12,  12,  12,  44,  13,  13,  13,  13,  13,  45,  14,  14,  14,  14,  14,  46,  15,  15,  15,  15,  47,  47,  16,  16,  16,  16,
+     48,  17,  17,  17,  17,  17,  49,  18,  18,  18,  18,  18,  50,  19,  19,  19,  19,  19,  51,  20,  20,  20,  20,  20,  52,  21,  21,  21,  21,  21,  53,  53,
+     22,  22,  22,  22,  22,  54,  54,  23,  23,  23,  23,  23,  23,  55,  24,  24,  24,  24,  24,  24,  24,  56,  25,  25,  25,  25,  25,  25,  25,  57,  57,  26,
+     26,  26,  26,  26,  26,  26,  58,  58,  27,  27,  27,  27,  27,  27,  27,  27,  59,  28,  28,  28,  28,  28,  28,  28,  28,  28,  60,  29,  29,  29,  29,  29,
+     29,  29,  29,  29,  29,  61,  30,  30,  30,  30,  30,  30,  30,  30,  30,  30,  30,  62,  31,  31,  31,  31,  31,  31
+};
+
+static inline int best_index_iq5nl(const int8_t * values, float x) {
+    int ix = (int)x - values[0];
+    if (ix < 0 || ix >= 247) return ix < 0 ? 0 : 31;
+    ix = iq5nl_index[ix];
+    return ix < 32 ? ix : x - values[ix-32] < values[ix-31] - x ? ix-32 : ix-31;
+}
+
+static const uint8_t iq6nl_index[249] = {
+      0,   0,   0,  64,   1,   1,   1,   1,   1,  65,   2,   2,   2,   2,   2,  66,   3,   3,   3,   3,  67,  67,   4,   4,   4,   4,  68,   5,   5,   5,   5,  69,
+     69,   6,   6,   6,  70,  70,   7,   7,   7,  71,   8,   8,   8,  72,  72,   9,   9,   9,  73,  73,  10,  10,  10,  74,  11,  11,  11,  75,  12,  12,  12,  76,
+     13,  13,  13,  77,  14,  14,  14,  78,  15,  15,  79,  79,  16,  16,  80,  17,  17,  81,  81,  18,  18,  82,  19,  19,  83,  83,  20,  84,  84,  21,  85,  85,
+     22,  86,  86,  23,  87,  87,  24,  88,  88,  25,  89,  89,  26,  90,  90,  27,  91,  91,  28,  92,  29,  93,  93,  30,  94,  94,  31,  95,  95,  32,  96,  33,
+     97,  97,  34,  98,  98,  35,  99,  99,  36, 100, 100,  37, 101,  38, 102, 102,  39, 103, 103,  40, 104, 104,  41,  41, 105,  42,  42, 106, 106,  43, 107, 107,
+     44, 108, 108,  45,  45, 109,  46,  46,  46, 110,  47,  47, 111, 111,  48,  48, 112,  49,  49,  49, 113,  50,  50,  50, 114,  51,  51,  51, 115,  52,  52,  52,
+    116, 116,  53,  53,  53, 117,  54,  54,  54, 118, 118,  55,  55,  55, 119, 119,  56,  56,  56, 120, 120,  57,  57,  57, 121, 121,  58,  58,  58,  58, 122,  59,
+     59,  59,  59, 123, 123,  60,  60,  60,  60, 124,  61,  61,  61,  61,  61, 125,  62,  62,  62,  62,  62, 126,  63,  63,  63
+};
+
+static inline int best_index_iq6nl(const float * values, float x) {
+    int ix = (int)(x - values[0]);
+    if (ix < 0 || ix >= 249) return ix < 0 ? 0 : 63;
+    ix = iq6nl_index[ix];
+    return ix < 64 ? ix : x - values[ix-64] < values[ix-63] - x ? ix-64 : ix-63;
+}
+
+// the imatrix of a row, a block of 16 whose weights, values or their product vanish set to a tiny uniform weight
+// (ik_llama.cpp's QHelper)
+static void iqk_row_weights16(const float * GGML_RESTRICT src, const float * GGML_RESTRICT quant_weights, float * GGML_RESTRICT weight, int64_t n_per_row) {
+    const float eps = 1e-9f, eps2 = eps*eps;
+    for (int ib = 0; ib < n_per_row/16; ++ib) {
+        const float * wi = quant_weights + 16*ib;
+        const float * xb = src + 16*ib;
+        float * wb = weight + 16*ib;
+        float sumw2 = 0, sumx2 = 0, sumwx = 0;
+        for (int j = 0; j < 16; ++j) {
+            wb[j] = wi[j];
+            sumw2 += wb[j]*wb[j];
+            sumx2 += xb[j]*xb[j];
+            sumwx += wb[j]*fabsf(xb[j]);
+        }
+        if (sumw2 > 16*eps2 && sumx2 > 16*eps2 && sumwx > 16*eps2) continue;
+        for (int j = 0; j < 16; ++j) wb[j] = eps;
+    }
+}
+
+// the best scale of a block of 16 on a grid of n values and its shifted copy (ik_llama.cpp's search: 2*ntry+1
+// inverse scales from the block's extreme to each grid's end, both signs); returns the scale, sets *is_shifted
+#define IQK_BEST_SCALE16(VT, VALUES, SHIFTED, BEST_INDEX, X, W, NTRY, D_OUT, SHIFT_OUT, REFIT) do {      \
+    float amax_ = 0, max_ = 0;                                                                                \
+    for (int j = 0; j < 16; ++j) { float ax = fabsf((X)[j]); if (ax > amax_) { amax_ = ax; max_ = (X)[j]; } } \
+    (SHIFT_OUT) = false;                                                                                      \
+    if (amax_ < 1e-16f) { (D_OUT) = 0; break; }                                                               \
+    float d_ = (NTRY) > 0 ? -max_/(VALUES)[0] : max_/(VALUES)[0];                                             \
+    float id_ = 1/d_;                                                                                         \
+    float sqp = 0, s2p = 0, sqm = 0, s2m = 0;                                                                 \
+    for (int j = 0; j < 16; ++j) {                                                                            \
+        float w = (W)[j], al = id_*(X)[j];                                                                    \
+        float q = (VALUES)[BEST_INDEX((VALUES), al)];  sqp += w*q*(X)[j]; s2p += w*q*q;                       \
+        q = (VALUES)[BEST_INDEX((VALUES), -al)];       sqm += w*q*(X)[j]; s2m += w*q*q;                       \
+    }                                                                                                         \
+    d_ = sqp/s2p;                                                                                             \
+    float best_ = d_*sqp;                                                                                     \
+    if (s2m > 0 && sqm*sqm > best_*s2m) { d_ = sqm/s2m; best_ = d_*sqm; }                                     \
+    for (int itry = -(NTRY); itry <= (NTRY); ++itry) {                                                        \
+        for (int sh = 0; sh < 2; ++sh) {                                                                      \
+            const VT * v_ = sh ? (SHIFTED) : (VALUES);                                                        \
+            id_ = (itry + v_[0])/max_;                                                                        \
+            sqp = s2p = sqm = s2m = 0;                                                                        \
+            for (int j = 0; j < 16; ++j) {                                                                    \
+                float w = (W)[j], al = id_*(X)[j];                                                            \
+                float q = v_[BEST_INDEX(v_, al)];  sqp += w*q*(X)[j]; s2p += w*q*q;                           \
+                q = v_[BEST_INDEX(v_, -al)];       sqm += w*q*(X)[j]; s2m += w*q*q;                           \
+            }                                                                                                 \
+            if (s2p > 0 && sqp*sqp > best_*s2p) { d_ = sqp/s2p; best_ = d_*sqp; (SHIFT_OUT) = sh; }           \
+            if (s2m > 0 && sqm*sqm > best_*s2m) { d_ = sqm/s2m; best_ = d_*sqm; (SHIFT_OUT) = sh; }           \
+        }                                                                                                     \
+    }                                                                                                         \
+    if ((REFIT) && d_) {                                                                                      \
+        const VT * v_ = (SHIFT_OUT) ? (SHIFTED) : (VALUES);                                                   \
+        float sq = 0, s2 = 0;                                                                                 \
+        id_ = 1/d_;                                                                                           \
+        for (int j = 0; j < 16; ++j) {                                                                        \
+            float w = (W)[j]; float q = v_[BEST_INDEX(v_, id_*(X)[j])]; sq += w*q*(X)[j]; s2 += w*q*q;        \
+        }                                                                                                     \
+        if (s2 > 0) d_ = sq/s2;                                                                               \
+    }                                                                                                         \
+    (D_OUT) = d_;                                                                                             \
+} while (0)
+
+static void quantize_row_iq4_k_impl(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int n_per_row, const float * quant_weights) {
+    const int ntry = 7;
+    block_iq4_k * y = (block_iq4_k *)vy;
+    float scales[QK_K/16];
+    float weight[16];
+    uint8_t L[QK_K];
+    const int8_t * values = iq4k_values;
+    const int8_t * shifted_values = iq4k_values + 16;
+
+    for (int ibl = 0; ibl < n_per_row/QK_K; ++ibl) {
+        const float * xbl = x + ibl*QK_K;
+        memset(&y[ibl], 0, sizeof(block_iq4_k));
+        y[ibl].d = GGML_FP32_TO_FP16(0.f);
+        float sigma2 = 0;
+        for (int j = 0; j < QK_K; ++j) sigma2 += xbl[j]*xbl[j];
+        sigma2 *= 2.f/QK_K;
+
+        float max_scale = 0, amax_scale = 0;
+        uint16_t extra = 0;
+        for (int ib = 0; ib < QK_K/16; ++ib) {
+            const float * xb = xbl + 16*ib;
+            if (quant_weights) {
+                const float * qw = quant_weights + ibl*QK_K + 16*ib;
+                for (int j = 0; j < 16; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+            } else {
+                for (int j = 0; j < 16; ++j) weight[j] = xb[j]*xb[j];
+            }
+            float d; bool is_shifted;
+            IQK_BEST_SCALE16(int8_t, values, shifted_values, best_index_iq4k, xb, weight, ntry, d, is_shifted, 0);
+            if (is_shifted) extra |= (1 << ib);
+            scales[ib] = d;
+            if (fabsf(d) > amax_scale) { amax_scale = fabsf(d); max_scale = d; }
+        }
+        const float d = -max_scale/32;
+        y[ibl].d = GGML_FP32_TO_FP16(d);
+        y[ibl].extra = extra;
+        const float id = d ? 1/d : 0.f;
+        uint16_t * scales_h = (uint16_t *)y[ibl].scales_h;
+        float sumqx = 0, sumq2 = 0;
+        for (int ib = 0; ib < QK_K/16; ++ib) {
+            const int8_t * block_values = extra & (1 << ib) ? shifted_values : values;
+            int l = nearest_int(id*scales[ib]);
+            l = MAX(-32, MIN(31, l));
+            const float dl = d * l;
+            const float idl = dl ? 1/dl : 0.f;
+            uint8_t * Lb = L + 16*ib;
+            const float * xb = xbl + 16*ib;
+            if (quant_weights) {
+                const float * qw = quant_weights + ibl*QK_K + 16*ib;
+                for (int j = 0; j < 16; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+            } else {
+                for (int j = 0; j < 16; ++j) weight[j] = xb[j]*xb[j];
+            }
+            for (int j = 0; j < 16; ++j) {
+                Lb[j] = best_index_iq4k(block_values, idl*xb[j]);
+                const float w = weight[j];
+                const float q = block_values[Lb[j]]*l;
+                sumqx += w*q*xb[j];
+                sumq2 += w*q*q;
+            }
+            l += 32;
+            const uint8_t l_l = l & 0xf;
+            const uint8_t l_h = l >>  4;
+            if (ib%2 == 0) y[ibl].scales_l[ib/2] = l_l;
+            else y[ibl].scales_l[ib/2] |= (l_l << 4);
+            scales_h[ib/8] |= (l_h << 2*(ib%8));
+        }
+        if (sumq2 > 0) y[ibl].d = GGML_FP32_TO_FP16(sumqx/sumq2);
+        for (int i = 0; i < QK_K/32; ++i) {
+            for (int j = 0; j < 16; ++j) {
+                y[ibl].qs[16*i + j] = L[32*i + j] | (L[32*i + 16 + j] << 4);
+            }
+        }
+    }
+}
+
+static void quantize_row_iq5_k_impl(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int n_per_row, const float * quant_weights) {
+    const int ntry = 5;
+    block_iq5_k * y = (block_iq5_k *)vy;
+    float scales[QK_K/16];
+    float weight[16];
+    const int8_t * values = iq5nl_values;
+    const int8_t * shifted_values = iq5nl_values + 32;
+
+    for (int ibl = 0; ibl < n_per_row/QK_K; ++ibl) {
+        memset(&y[ibl], 0, sizeof(block_iq5_k));
+        y[ibl].d = GGML_FP32_TO_FP16(0.f);
+        const float * xbl = x + ibl*QK_K;
+        float sumx2 = 0;
+        for (int j = 0; j < QK_K; ++j) sumx2 += xbl[j]*xbl[j];
+        const float sigma2 = 2*sumx2/QK_K;
+
+        float max_scale = 0, max_abs_scale = 0;
+        uint16_t extra = 0;
+        for (int ib = 0; ib < QK_K/16; ++ib) {
+            const float * xb = xbl + 16*ib;
+            if (quant_weights) {
+                const float * qw = quant_weights + ibl*QK_K + 16*ib;
+                for (int j = 0; j < 16; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+            } else {
+                for (int j = 0; j < 16; ++j) weight[j] = 0.25f*sigma2 + xb[j]*xb[j];
+            }
+            float d; bool is_shifted;
+            IQK_BEST_SCALE16(int8_t, values, shifted_values, best_index_iq5nl, xb, weight, ntry, d, is_shifted, 1);
+            scales[ib] = d;
+            if (is_shifted) extra |= (1 << ib);
+            if (fabsf(d) > max_abs_scale) { max_abs_scale = fabsf(d); max_scale = d; }
+        }
+        if (!max_abs_scale) continue;
+        const float d = -max_scale/32;
+        y[ibl].d = GGML_FP32_TO_FP16(d);
+        y[ibl].extra = extra;
+        const float id = 1/d;
+        float sumqx = 0, sumq2 = 0;
+        for (int ib = 0; ib < QK_K/16; ++ib) {
+            int ls = nearest_int(id*scales[ib]);
+            ls = MAX(-32, MIN(31, ls));
+            const int uls = ls + 32;
+            y[ibl].scales_l[ib/2] |= ((uls & 0xf) << 4*(ib%2));
+            y[ibl].scales_h[ib/4] |= ((uls >>  4) << 2*(ib%4));
+            const float dl = d * ls;
+            if (!dl) continue;
+            const int8_t * block_values = extra & (1 << ib) ? shifted_values : values;
+            const float * xb = xbl + 16*ib;
+            if (quant_weights) {
+                const float * qw = quant_weights + ibl*QK_K + 16*ib;
+                for (int j = 0; j < 16; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+            } else {
+                for (int j = 0; j < 16; ++j) weight[j] = 0.25f*sigma2 + xb[j]*xb[j];
+            }
+            const float idl = 1/dl;
+            const int ib32 = ib/2;
+            const int offset = 16*(ib%2);
+            uint8_t * qs = y[ibl].qs + 32*(ib32/2) + offset;
+            uint8_t * qh = y[ibl].qh + 32*(ib32/8) + offset;
+            for (int j = 0; j < 16; ++j) {
+                const int ibest = best_index_iq5nl(block_values, idl*xb[j]);
+                qs[j] |= ((ibest & 0xf) << 4*(ib32%2));
+                qh[j] |= ((ibest >>  4) << (ib32%8));
+                const float w = weight[j];
+                const float q = block_values[ibest]*ls;
+                sumqx += w*q*xb[j];
+                sumq2 += w*q*q;
+            }
+        }
+        if (sumq2 > 0) y[ibl].d = GGML_FP32_TO_FP16(sumqx/sumq2);
+    }
+}
+
+static void quantize_row_iq6_k_impl(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int n_per_row, const float * quant_weights) {
+    const int ntry = 5;
+    block_iq6_k * y = (block_iq6_k *)vy;
+    float scales[QK_K/16];
+    float weight[16];
+    float values[128];
+    for (int i = 0; i < 128; ++i) values[i] = iq6nl_values[i];
+    const float * shifted_values = values + 64;
+
+    for (int ibl = 0; ibl < n_per_row/QK_K; ++ibl) {
+        memset(&y[ibl], 0, sizeof(block_iq6_k));
+        y[ibl].d = GGML_FP32_TO_FP16(0.f);
+        const float * xbl = x + ibl*QK_K;
+        float sumx2 = 0;
+        for (int j = 0; j < QK_K; ++j) sumx2 += xbl[j]*xbl[j];
+        const float sigma2 = 2*sumx2/QK_K;
+
+        float max_scale = 0, max_abs_scale = 0;
+        uint16_t extra = 0;
+        for (int ib = 0; ib < QK_K/16; ++ib) {
+            const float * xb = xbl + 16*ib;
+            if (quant_weights) {
+                const float * qw = quant_weights + ibl*QK_K + 16*ib;
+                for (int j = 0; j < 16; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+            } else {
+                for (int j = 0; j < 16; ++j) weight[j] = 0.25f*sigma2 + xb[j]*xb[j];
+            }
+            float d; bool is_shifted;
+            IQK_BEST_SCALE16(float, values, shifted_values, best_index_iq6nl, xb, weight, ntry, d, is_shifted, 1);
+            scales[ib] = d;
+            if (is_shifted) extra |= (1 << ib);
+            if (fabsf(d) > max_abs_scale) { max_abs_scale = fabsf(d); max_scale = d; }
+        }
+        if (!max_abs_scale) continue;
+        const float d = -max_scale/127;
+        y[ibl].d = GGML_FP32_TO_FP16(d);
+        y[ibl].extra = extra;
+        const float id = 1/d;
+        float sumqx = 0, sumq2 = 0;
+        for (int ib = 0; ib < QK_K/16; ++ib) {
+            int ls = nearest_int(id*scales[ib]);
+            ls = MAX(-127, MIN(127, ls));
+            y[ibl].scales[ib] = ls;
+            const float dl = d * ls;
+            if (!dl) continue;
+            const float * block_values = extra & (1 << ib) ? shifted_values : values;
+            const float * xb = xbl + 16*ib;
+            if (quant_weights) {
+                const float * qw = quant_weights + ibl*QK_K + 16*ib;
+                for (int j = 0; j < 16; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+            } else {
+                for (int j = 0; j < 16; ++j) weight[j] = 0.25f*sigma2 + xb[j]*xb[j];
+            }
+            const float idl = 1/dl;
+            const int ib32 = ib/2;
+            const int offset = 16*(ib%2);
+            uint8_t * qs = y[ibl].qs + 32*(ib32/2) + offset;
+            uint8_t * qh = y[ibl].qh + 32*(ib32/4) + offset;
+            for (int j = 0; j < 16; ++j) {
+                const int ibest = best_index_iq6nl(block_values, idl*xb[j]);
+                qs[j] |= ((ibest & 0xf) << 4*(ib32%2));
+                qh[j] |= ((ibest >>  4) << 2*(ib32%4));
+                const float w = weight[j];
+                const float q = block_values[ibest]*ls;
+                sumqx += w*q*xb[j];
+                sumq2 += w*q*q;
+            }
+        }
+        if (sumq2 > 0) y[ibl].d = GGML_FP32_TO_FP16(sumqx/sumq2);
+    }
+}
+
+#define IQK_QUANTIZE_FN(NAME, TYPE, IMPL)                                                                         \
+size_t quantize_##NAME(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) { \
+    GGML_ASSERT(n_per_row%QK_K == 0);                                                                         \
+    const size_t row_size = ggml_row_size(TYPE, n_per_row);                                                   \
+    float * weight = quant_weights ? malloc(n_per_row * sizeof(float)) : NULL;                                \
+    char * qrow = (char *)dst;                                                                                \
+    for (int64_t row = 0; row < nrow; ++row) {                                                                \
+        if (weight) iqk_row_weights16(src, quant_weights, weight, n_per_row);                                 \
+        IMPL(src, qrow, (int)n_per_row, weight);                                                              \
+        src += n_per_row;                                                                                     \
+        qrow += row_size;                                                                                     \
+    }                                                                                                         \
+    free(weight);                                                                                             \
+    return nrow * row_size;                                                                                   \
+}
+
+IQK_QUANTIZE_FN(iq4_k, GGML_TYPE_IQ4_K, quantize_row_iq4_k_impl)
+IQK_QUANTIZE_FN(iq5_k, GGML_TYPE_IQ5_K, quantize_row_iq5_k_impl)
+IQK_QUANTIZE_FN(iq6_k, GGML_TYPE_IQ6_K, quantize_row_iq6_k_impl)
+
+void quantize_row_iq4_k_ref(const float * GGML_RESTRICT x, block_iq4_k * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    quantize_iq4_k(x, y, 1, k, NULL);
+}
+
+void quantize_row_iq5_k_ref(const float * GGML_RESTRICT x, block_iq5_k * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    quantize_iq5_k(x, y, 1, k, NULL);
+}
+
+void quantize_row_iq6_k_ref(const float * GGML_RESTRICT x, block_iq6_k * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    quantize_iq6_k(x, y, 1, k, NULL);
+}
+
+void dequantize_row_iq4_k(const block_iq4_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int nb = k / QK_K;
+    for (int i = 0; i < nb; i++) {
+        const uint8_t * qs = x[i].qs;
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        uint16_t extra = x[i].extra;
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            const uint8_t sh = x[i].scales_h[ib/2] >> 4*(ib%2);
+            const float dl1 = d * (((x[i].scales_l[ib] & 0xf) | ((sh << 4) & 0x30)) - 32);
+            const float dl2 = d * (((x[i].scales_l[ib] >>  4) | ((sh << 2) & 0x30)) - 32);
+            const int8_t * values1 = extra & 1 ? iq4k_values + 16 : iq4k_values;
+            const int8_t * values2 = extra & 2 ? iq4k_values + 16 : iq4k_values;
+            extra >>= 2;
+            for (int j = 0; j < 16; ++j) {
+                y[j+ 0] = dl1 * values1[qs[j] & 0xf];
+                y[j+16] = dl2 * values2[qs[j] >>  4];
+            }
+            y  += 32;
+            qs += 16;
+        }
+    }
+}
+
+void dequantize_row_iq5_k(const block_iq5_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int nb = k / QK_K;
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint8_t * qs = x[i].qs;
+        const uint8_t * qh = x[i].qh;
+        const uint8_t * sl = x[i].scales_l;
+        const uint8_t * sh = x[i].scales_h;
+        uint16_t extra = x[i].extra;
+        int shift = 0;
+        for (int ib64 = 0; ib64 < QK_K/64; ++ib64) {
+            const float dl1 = d * (((sl[2*ib64+0] & 0xf) | ((sh[ib64] << 4) & 0x30)) - 32);
+            const float dl2 = d * (((sl[2*ib64+0] >>  4) | ((sh[ib64] << 2) & 0x30)) - 32);
+            const float dl3 = d * (((sl[2*ib64+1] & 0xf) | ((sh[ib64] >> 0) & 0x30)) - 32);
+            const float dl4 = d * (((sl[2*ib64+1] >>  4) | ((sh[ib64] >> 2) & 0x30)) - 32);
+            const int8_t * values1 = iq5nl_values + ((extra & 1) << 5);
+            const int8_t * values2 = iq5nl_values + ((extra & 2) << 4);
+            const int8_t * values3 = iq5nl_values + ((extra & 4) << 3);
+            const int8_t * values4 = iq5nl_values + ((extra & 8) << 2);
+            for (int j = 0; j < 16; ++j) {
+                y[j+ 0] = dl1 * values1[(qs[j+ 0] & 0xf) | (((qh[j+ 0] >> shift) & 1) << 4)];
+                y[j+16] = dl2 * values2[(qs[j+16] & 0xf) | (((qh[j+16] >> shift) & 1) << 4)];
+                y[j+32] = dl3 * values3[(qs[j+ 0] >>  4) | (((qh[j+ 0] >> shift) & 2) << 3)];
+                y[j+48] = dl4 * values4[(qs[j+16] >>  4) | (((qh[j+16] >> shift) & 2) << 3)];
+            }
+            y  += 64;
+            qs += 32;
+            extra >>= 4;
+            shift += 2;
+            if (shift == 8) { qh += 32; shift = 0; }
+        }
+    }
+}
+
+void dequantize_row_iq6_k(const block_iq6_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int nb = k / QK_K;
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint8_t * qs = x[i].qs;
+        const uint8_t * qh = x[i].qh;
+        const int8_t  * sl = x[i].scales;
+        uint16_t extra = x[i].extra;
+        int shift = 0;
+        for (int ib64 = 0; ib64 < QK_K/64; ++ib64) {
+            const float dl1 = d * sl[4*ib64 + 0];
+            const float dl2 = d * sl[4*ib64 + 1];
+            const float dl3 = d * sl[4*ib64 + 2];
+            const float dl4 = d * sl[4*ib64 + 3];
+            const int8_t * values1 = iq6nl_values + ((extra & 1) << 6);
+            const int8_t * values2 = iq6nl_values + ((extra & 2) << 5);
+            const int8_t * values3 = iq6nl_values + ((extra & 4) << 4);
+            const int8_t * values4 = iq6nl_values + ((extra & 8) << 3);
+            for (int j = 0; j < 16; ++j) {
+                y[j+ 0] = dl1 * values1[(qs[j+ 0] & 0xf) | (((qh[j+ 0] >> shift) & 0x03) << 4)];
+                y[j+16] = dl2 * values2[(qs[j+16] & 0xf) | (((qh[j+16] >> shift) & 0x03) << 4)];
+                y[j+32] = dl3 * values3[(qs[j+ 0] >>  4) | (((qh[j+ 0] >> shift) & 0x0c) << 2)];
+                y[j+48] = dl4 * values4[(qs[j+16] >>  4) | (((qh[j+16] >> shift) & 0x0c) << 2)];
+            }
+            y  += 64;
+            qs += 32;
+            extra >>= 4;
+            shift += 4;
+            if (shift == 8) { qh += 32; shift = 0; }
+        }
+    }
+}
+
 // iq3_ks: ik_llama.cpp's quantize_row_iq3_ks_impl with the super-block scale of iq3_k in place of its row scale
 // (a block of 32 keeps its signed 5-bit scale and its grid bit)
 static void quantize_row_iq3_ks_impl(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int n_per_row, const float * quant_weights) {
@@ -6147,6 +6617,18 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_IQ3_KS:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_iq3_ks, data, nb);
+            } break;
+        case GGML_TYPE_IQ4_K:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_iq4_k, data, nb);
+            } break;
+        case GGML_TYPE_IQ5_K:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_iq5_k, data, nb);
+            } break;
+        case GGML_TYPE_IQ6_K:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_iq6_k, data, nb);
             } break;
         case GGML_TYPE_IQ4_NL:
             {

@@ -366,6 +366,21 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
+    [GGML_TYPE_IQ4_K] = {
+        .vec_dot                  = ggml_vec_dot_iq4_k_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ5_K] = {
+        .vec_dot                  = ggml_vec_dot_iq5_k_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ6_K] = {
+        .vec_dot                  = ggml_vec_dot_iq6_k_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_IQ3_KS] = {
         .vec_dot                  = ggml_vec_dot_iq3_ks_q8_K,
         .vec_dot_type             = GGML_TYPE_Q8_K,
@@ -4601,7 +4616,8 @@ int ggml_cpu_has_sme2(void) {
 #endif
 }
 
-// The experts of the MoE block hosted by the GPU, IQ2_S / IQ3_K gate and up, IQ4_NL down, without a graph: an expert
+// The experts of the MoE block hosted by the GPU (gate and up: IQ2_S, IQ3_K, IQ3_KS, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_K,
+// IQ5_K, IQ6_K; down: IQ4_NL, Q2_0, IQ4_K, IQ5_K, IQ6_K), without a graph: an expert
 // with several rows (tokens of an MTP verification) has each weight block decoded once for all of them
 // (ggml_vec_dot_*_multi). The activations are quantized as the GPU's q8_1 (quantize_row_q8_0_gpu: blocks of 32),
 // not q8_K: the CPU and the GPU start from the same bytes (their results differ by 4e-4 instead of 1.5e-2) and the
@@ -4682,6 +4698,9 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
         case GGML_TYPE_IQ3_XXS: multi_k = ggml_vec_dot_iq3_xxs_q8_0_multi; break;
         case GGML_TYPE_IQ3_S:   multi_k = ggml_vec_dot_iq3_s_q8_0_multi;   break;
         case GGML_TYPE_IQ4_XS:  multi_k = ggml_vec_dot_iq4_xs_q8_0_multi;  break;
+        case GGML_TYPE_IQ4_K:   multi_k = ggml_vec_dot_iq4_k_q8_0_multi;   break;
+        case GGML_TYPE_IQ5_K:   multi_k = ggml_vec_dot_iq5_k_q8_0_multi;   break;
+        case GGML_TYPE_IQ6_K:   multi_k = ggml_vec_dot_iq6_k_q8_0_multi;   break;
         default: break;
     }
     // IQ2_S, IQ3_KS: the activation block scales as floats and their scaled sums, computed once per call (both kernels
@@ -4689,8 +4708,16 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
     void (*multi_kf)(int, float *, const void *, const void * const *, const float * const *, const float * const *, int) =
         tk == GGML_TYPE_IQ2_S ? ggml_vec_dot_iq2_s_q8_0_multi_f : tk == GGML_TYPE_IQ3_KS ? ggml_vec_dot_iq3_ks_q8_0_multi_f : NULL;
     const enum ggml_type td = down_w->type;
-    void (*multi_d)(int, float *, const void *, const void * const *, int) =
-        td == GGML_TYPE_IQ4_NL ? ggml_vec_dot_iq4_nl_q8_0_multi : td == GGML_TYPE_Q2_0 ? ggml_vec_dot_q2_0_q8_0_multi : NULL;
+    // down: n_ff a multiple of the type's block (32 for IQ4_NL, 64 for Q2_0, 256 for IQ4_K, IQ5_K, IQ6_K)
+    void (*multi_d)(int, float *, const void *, const void * const *, int) = NULL;
+    switch (td) {
+        case GGML_TYPE_IQ4_NL: multi_d = ggml_vec_dot_iq4_nl_q8_0_multi; break;
+        case GGML_TYPE_Q2_0:   multi_d = ggml_vec_dot_q2_0_q8_0_multi;   break;
+        case GGML_TYPE_IQ4_K:  multi_d = ggml_vec_dot_iq4_k_q8_0_multi;  break;
+        case GGML_TYPE_IQ5_K:  multi_d = ggml_vec_dot_iq5_k_q8_0_multi;  break;
+        case GGML_TYPE_IQ6_K:  multi_d = ggml_vec_dot_iq6_k_q8_0_multi;  break;
+        default: break;
+    }
     if ((!multi_k && !multi_kf) || !multi_d || up_w->type != tk ||
         n_embd % QK_K != 0 || n_ff % ggml_blck_size(td) != 0 || down_w->ne[0] != n_ff || down_w->ne[1] != n_embd || n <= 0 || n > 256) {
         return false;

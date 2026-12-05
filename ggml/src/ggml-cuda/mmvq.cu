@@ -73,6 +73,9 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
         case GGML_TYPE_IQ3_S:   return vec_dot_iq3_s_q8_1;
         case GGML_TYPE_IQ3_K:   return vec_dot_iq3_k_q8_1;
         case GGML_TYPE_IQ3_KS:  return vec_dot_iq3_ks_q8_1;
+        case GGML_TYPE_IQ4_K:   return vec_dot_iq4_k_q8_1;
+        case GGML_TYPE_IQ5_K:   return vec_dot_iq5_k_q8_1;
+        case GGML_TYPE_IQ6_K:   return vec_dot_iq6_k_q8_1;
         default:                return nullptr;
     }
 }
@@ -100,6 +103,9 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
         case GGML_TYPE_IQ3_S:   return VDR_IQ3_S_Q8_1_MMVQ;
         case GGML_TYPE_IQ3_K:   return VDR_IQ3_K_Q8_1_MMVQ;
         case GGML_TYPE_IQ3_KS:  return VDR_IQ3_KS_Q8_1_MMVQ;
+        case GGML_TYPE_IQ4_K:   return VDR_IQ4_K_Q8_1_MMVQ;
+        case GGML_TYPE_IQ5_K:   return VDR_IQ5_K_Q8_1_MMVQ;
+        case GGML_TYPE_IQ6_K:   return VDR_IQ6_K_Q8_1_MMVQ;
         case GGML_TYPE_IQ4_NL:  return VDR_IQ4_NL_Q8_1_MMVQ;
         case GGML_TYPE_IQ4_XS:  return VDR_IQ4_XS_Q8_1_MMVQ;
         default:                return 1;
@@ -2397,8 +2403,10 @@ static void mul_mat_vec_q_moe_entries_launch(
     const uint32_t grid_y = !grouped ? n_hits : std::max(1u, std::min(n_hits, group_grid > 0 ? (uint32_t) group_grid : 2 * n_hits / max_group));
     if (q8_dst) {
         // up / gate / GLU and the q8_1 of the result for down: 2 rows per warp (flat_k), as below
-        GGML_ASSERT(has_gate && nrows_x % QK8_1 == 0 && warp_size == QK8_1 && (int) (ncols_x / ggml_cuda_type_traits<type>::qk) >
-                    2 * (get_vdr_mmvq(type) * warp_size / ggml_cuda_type_traits<type>::qi));
+        // flat_k deals the (row, chunk) pairs of the 2 rows to the lanes for any K; a K of a warp pass or more per row pair
+        // (Qwen4-35B-A3B, K = 2048: 8 blocks of 256, 2 passes for the 4-VDR i-quants)
+        GGML_ASSERT(has_gate && nrows_x % QK8_1 == 0 && warp_size == QK8_1 && 2 * (int) (ncols_x / ggml_cuda_type_traits<type>::qk) >=
+                    get_vdr_mmvq(type) * warp_size / ggml_cuda_type_traits<type>::qi);
         ggml_cuda_mm_fusion_args_device fa{};
         fa.q8_dst = q8_dst;
         fa.q8_stride = q8_stride;
@@ -2886,6 +2894,24 @@ static void mul_mat_vec_q_switch_type(
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
             break;
+        case GGML_TYPE_IQ4_K:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ4_K>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ5_K:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ5_K>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ6_K:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ6_K>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
         default:
             GGML_ABORT("fatal error");
     }
@@ -3367,6 +3393,9 @@ void ggml_cuda_moe_cache_mmv(
         MOE_CACHE_MMV_CASE(GGML_TYPE_IQ3_S);
         MOE_CACHE_MMV_CASE(GGML_TYPE_IQ3_K);
         MOE_CACHE_MMV_CASE(GGML_TYPE_IQ3_KS);
+        MOE_CACHE_MMV_CASE(GGML_TYPE_IQ4_K);
+        MOE_CACHE_MMV_CASE(GGML_TYPE_IQ5_K);
+        MOE_CACHE_MMV_CASE(GGML_TYPE_IQ6_K);
         MOE_CACHE_MMV_CASE(GGML_TYPE_IQ1_S);
         MOE_CACHE_MMV_CASE(GGML_TYPE_IQ1_M);
         MOE_CACHE_MMV_CASE(GGML_TYPE_IQ4_NL);
@@ -3435,6 +3464,9 @@ void ggml_cuda_moe_cache_mmv_fused(
         MOE_CACHE_MMV_FUSED_CASE(GGML_TYPE_IQ3_S);
         MOE_CACHE_MMV_FUSED_CASE(GGML_TYPE_IQ3_K);
         MOE_CACHE_MMV_FUSED_CASE(GGML_TYPE_IQ3_KS);
+        MOE_CACHE_MMV_FUSED_CASE(GGML_TYPE_IQ4_K);
+        MOE_CACHE_MMV_FUSED_CASE(GGML_TYPE_IQ5_K);
+        MOE_CACHE_MMV_FUSED_CASE(GGML_TYPE_IQ6_K);
         MOE_CACHE_MMV_FUSED_CASE(GGML_TYPE_IQ1_S);
         MOE_CACHE_MMV_FUSED_CASE(GGML_TYPE_IQ1_M);
         MOE_CACHE_MMV_FUSED_CASE(GGML_TYPE_IQ4_NL);

@@ -1472,6 +1472,107 @@ static __device__ __forceinline__ int ggml_cuda_perm8(const uint32_t hi, const u
 #endif // defined(GGML_USE_HIP)
 }
 
+// iq4_k, iq5_k, iq6_k: a call takes a block of 32 (iqs = 4*ib32, as iq4_xs), its two blocks of 16 with their own
+// scale and grid; the 4-bit lookups by get_int_from_table_16 (4 bytes of indices below 16, one per byte), the 5th
+// and 6th index bits choosing between the lookups of the table's quarters
+#define VDR_IQ4_K_Q8_1_MMVQ 4
+#define VDR_IQ4_K_Q8_1_MMQ  4
+#define VDR_IQ5_K_Q8_1_MMVQ 4
+#define VDR_IQ5_K_Q8_1_MMQ  4
+#define VDR_IQ6_K_Q8_1_MMVQ 4
+#define VDR_IQ6_K_Q8_1_MMQ  4
+
+static __device__ __forceinline__ int iqk_lookup16(const uint32_t q, const int8_t * table) {
+    return get_int_from_table_16((int) q, table).x;
+}
+
+static __device__ __forceinline__ float vec_dot_iq4_k_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_iq4_k * bq4 = (const block_iq4_k *) vbq + kbx;
+    const int ib32 = iqs/4;
+    const int extra = bq4->extra >> (2*ib32);
+    const int8_t * values1 = iq4k_values + ((extra & 1) << 4);
+    const int8_t * values2 = iq4k_values + ((extra & 2) << 3);
+    const int * q8 = (const int *) bq8_1[ib32].qs;
+    int sumi1 = 0, sumi2 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t aux = get_int_b4(bq4->qs, iqs + j);
+        sumi1 = ggml_cuda_dp4a(iqk_lookup16(aux & 0x0f0f0f0f, values1), q8[j + 0], sumi1);
+        sumi2 = ggml_cuda_dp4a(iqk_lookup16((aux >> 4) & 0x0f0f0f0f, values2), q8[j + 4], sumi2);
+    }
+    const int sh  = bq4->scales_h[ib32/2] >> 4*(ib32%2);
+    const int ls1 = ((bq4->scales_l[ib32] & 0xf) | ((sh << 4) & 0x30)) - 32;
+    const int ls2 = ((bq4->scales_l[ib32] >>  4) | ((sh << 2) & 0x30)) - 32;
+    const float d = __half2float(bq4->d) * __low2float(bq8_1[ib32].ds);
+    return d * (ls1*sumi1 + ls2*sumi2);
+}
+
+static __device__ __forceinline__ float vec_dot_iq5_k_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_iq5_k * bq5 = (const block_iq5_k *) vbq + kbx;
+    const int ib32 = iqs/4;
+    const int ib64 = ib32/2, hi = ib32%2;
+    const int extra = bq5->extra >> (2*ib32);
+    const int8_t * values1 = iq5nl_values + ((extra & 1) << 5);
+    const int8_t * values2 = iq5nl_values + ((extra & 2) << 4);
+    const int * qs = (const int *) (bq5->qs + 32*ib64);
+    const int * qh = (const int *) (bq5->qh + 32*(ib64/4));
+    const int hshift = 2*(ib64%4) + hi;
+    const int * q8 = (const int *) bq8_1[ib32].qs;
+    int sumi1 = 0, sumi2 = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int8_t * values = j < 4 ? values1 : values2;
+        const uint32_t q = ((uint32_t) qs[j] >> 4*hi) & 0x0f0f0f0f;
+        const uint32_t m = (((uint32_t) qh[j] >> hshift) & 0x01010101) * 0xff;
+        const uint32_t v = (iqk_lookup16(q, values + 16) & m) | (iqk_lookup16(q, values) & ~m);
+        if (j < 4) {
+            sumi1 = ggml_cuda_dp4a((int) v, q8[j], sumi1);
+        } else {
+            sumi2 = ggml_cuda_dp4a((int) v, q8[j], sumi2);
+        }
+    }
+    const int ib  = 2*ib32;
+    const int ls1 = (((bq5->scales_l[ib32]     ) & 0xf) | (((bq5->scales_h[ib/4] >> 2*((ib+0)%4)) & 3) << 4)) - 32;
+    const int ls2 = (((bq5->scales_l[ib32] >> 4) & 0xf) | (((bq5->scales_h[ib/4] >> 2*((ib+1)%4)) & 3) << 4)) - 32;
+    const float d = __half2float(bq5->d) * __low2float(bq8_1[ib32].ds);
+    return d * (ls1*sumi1 + ls2*sumi2);
+}
+
+static __device__ __forceinline__ float vec_dot_iq6_k_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_iq6_k * bq6 = (const block_iq6_k *) vbq + kbx;
+    const int ib32 = iqs/4;
+    const int ib64 = ib32/2, hi = ib32%2;
+    const int extra = bq6->extra >> (2*ib32);
+    const int8_t * values1 = iq6nl_values + ((extra & 1) << 6);
+    const int8_t * values2 = iq6nl_values + ((extra & 2) << 5);
+    const int * qs = (const int *) (bq6->qs + 32*ib64);
+    const int * qh = (const int *) (bq6->qh + 32*(ib64/2));
+    const int hshift = 4*(ib64%2) + 2*hi;
+    const int * q8 = (const int *) bq8_1[ib32].qs;
+    int sumi1 = 0, sumi2 = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int8_t * values = j < 4 ? values1 : values2;
+        const uint32_t q  = ((uint32_t) qs[j] >> 4*hi) & 0x0f0f0f0f;
+        const uint32_t h  = ((uint32_t) qh[j] >> hshift);
+        const uint32_t m0 = (h & 0x01010101) * 0xff;
+        const uint32_t m1 = ((h >> 1) & 0x01010101) * 0xff;
+        const uint32_t v01 = (iqk_lookup16(q, values + 16) & m0) | (iqk_lookup16(q, values +  0) & ~m0);
+        const uint32_t v23 = (iqk_lookup16(q, values + 48) & m0) | (iqk_lookup16(q, values + 32) & ~m0);
+        const uint32_t v   = (v23 & m1) | (v01 & ~m1);
+        if (j < 4) {
+            sumi1 = ggml_cuda_dp4a((int) v, q8[j], sumi1);
+        } else {
+            sumi2 = ggml_cuda_dp4a((int) v, q8[j], sumi2);
+        }
+    }
+    const float d = __half2float(bq6->d) * __low2float(bq8_1[ib32].ds);
+    return d * (bq6->scales[2*ib32]*sumi1 + bq6->scales[2*ib32+1]*sumi2);
+}
+
 // iq3_k (ik_llama.cpp's vec_dot_iq3_k_q8_1): a thread takes 8 weights in each of the 4 blocks of 32 of
 // one half of the super-block; the 3-bit index and the grid bit (extra) form a nibble for the table
 // of 16 (the grid, then the shifted grid)

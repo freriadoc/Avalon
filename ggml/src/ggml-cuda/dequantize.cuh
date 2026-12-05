@@ -455,6 +455,61 @@ static __device__ __forceinline__ void dequantize_iq3_k(const void * vx, const i
     }
 }
 
+// iq4_k, iq5_k, iq6_k: a thread decodes 8 consecutive weights of a block of 32 (as iq3_k), its block of 16 fixed
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_iq4_k(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
+    const block_iq4_k * x = (const block_iq4_k *)vx + ibs;
+    const int ib32 = tid/4;
+    const int j0   = 8*(tid%4);
+    const int h    = j0/16;
+    const int ib   = 2*ib32 + h;
+    const int ls   = (((x->scales_l[ib32] >> 4*h) & 0xf) | (((x->scales_h[ib32/2] >> (4*(ib32%2) + 2*h)) & 3) << 4)) - 32;
+    const float d  = (float)x->d * ls;
+    const int8_t * values = iq4k_values + (((x->extra >> ib) & 1) << 4);
+    const uint8_t * qs = x->qs + 16*ib32 + (j0 % 16);
+    dst_t * y = yy + 32*ib32 + j0;
+    for (int j = 0; j < 8; ++j) {
+        y[j] = ggml_cuda_cast<dst_t>(d * values[(qs[j] >> 4*h) & 0xf]);
+    }
+}
+
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_iq5_k(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
+    const block_iq5_k * x = (const block_iq5_k *)vx + ibs;
+    const int ib32 = tid/4;
+    const int j0   = 8*(tid%4);
+    const int ib   = 2*ib32 + j0/16;
+    const int ib64 = ib32/2, hi = ib32%2;
+    const int ls   = (((x->scales_l[ib/2] >> 4*(ib%2)) & 0xf) | (((x->scales_h[ib/4] >> 2*(ib%4)) & 3) << 4)) - 32;
+    const float d  = (float)x->d * ls;
+    const int8_t * values = iq5nl_values + (((x->extra >> ib) & 1) << 5);
+    const uint8_t * qs = x->qs + 32*ib64 + j0;
+    const uint8_t * qh = x->qh + 32*(ib64/4) + j0;
+    const int sh = 2*(ib64%4) + hi;
+    dst_t * y = yy + 32*ib32 + j0;
+    for (int j = 0; j < 8; ++j) {
+        y[j] = ggml_cuda_cast<dst_t>(d * values[((qs[j] >> 4*hi) & 0xf) | (((qh[j] >> sh) & 1) << 4)]);
+    }
+}
+
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_iq6_k(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
+    const block_iq6_k * x = (const block_iq6_k *)vx + ibs;
+    const int ib32 = tid/4;
+    const int j0   = 8*(tid%4);
+    const int ib   = 2*ib32 + j0/16;
+    const int ib64 = ib32/2, hi = ib32%2;
+    const float d  = (float)x->d * x->scales[ib];
+    const int8_t * values = iq6nl_values + (((x->extra >> ib) & 1) << 6);
+    const uint8_t * qs = x->qs + 32*ib64 + j0;
+    const uint8_t * qh = x->qh + 32*(ib64/2) + j0;
+    const int sh = 4*(ib64%2) + 2*hi;
+    dst_t * y = yy + 32*ib32 + j0;
+    for (int j = 0; j < 8; ++j) {
+        y[j] = ggml_cuda_cast<dst_t>(d * values[((qs[j] >> 4*hi) & 0xf) | (((qh[j] >> sh) & 3) << 4)]);
+    }
+}
+
 template<typename dst_t>
 static __device__ __forceinline__ void dequantize_iq3_ks(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
     const block_iq3_ks * x = (const block_iq3_ks *)vx + ibs;
