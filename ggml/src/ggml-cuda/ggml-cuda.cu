@@ -336,6 +336,7 @@ __attribute__((constructor)) static void ggml_hip_set_hw_queues() {
     set_default("HSA_SCRATCH_SINGLE_LIMIT", "1048576");
     set_default("HSA_NO_SCRATCH_RECLAIM", "1");
     set_default("GPU_PINNED_MIN_XFER_SIZE", "1048576");
+    set_default("GGML_CUDA_MOE_RING_PREFILL", "900");
 #else
     setenv("GPU_MAX_HW_QUEUES", hw_queues, /*overwrite =*/ 0);
     setenv("ROCBLAS_DEVICE_MEMORY_SIZE", "65536", /*overwrite =*/ 0);
