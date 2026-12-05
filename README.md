@@ -326,10 +326,28 @@ Options:
 
 More than two GPUs is untested.
 
+## Qwen4-35B-A3B (in progress)
+
+Qwen4-35B-A3B (256 experts, 40 layers) came out on Dec 4, 2026, and three users had it running on Avalon the
+same day, each on their own card: [ParadiceNZ](https://github.com/ParadiceNZ) (RX 7800 XT, Windows),
+[bilboquet](https://github.com/bilboquet) (RX 6800 XT) and [Mariomarquezt](https://github.com/Mariomarquezt)
+(RX 7900 XTX); they compared their ports and picked the best parts of each in
+[#93](https://github.com/freriadoc/Avalon/issues/93). Five of ParadiceNZ's fixes are merged (#94 – #98): the QSA
+attention for a GQA ratio of 8 (Qwen4's ran on the CPU), the hosted MoE wait, no shared-expert fusion for experts in
+host memory, the exit after a draft model that failed to load, and a card left without cache memory. `main` now loads
+the stock GGUFs (their merged tensors split at load, the `qwen4` pre-tokenizer) and has three more expert types from
+ik_llama.cpp (IQ4_K, IQ5_K, IQ6_K) with FP16 prompt kernels at Qwen4's shape. Our own quantization (experts IQ4_K /
+IQ5_K, IQ5_K / IQ6_K on the edge layers) is closer to BF16 than Strata's Balanced package on Strata's own test (top-1
+92.37 % against 91.71 – 91.87 %, KL 0.063 against 0.068); its files come next on Hugging Face. On the RX 7900 XT
+(PCIe 3.0, DDR4), with ggml-org's MTP head and `--spec-draft-n-max 2` (Qwen4's head drafts 2 tokens best): generation
+122 t/s on a short chat, 147 t/s at 32k and 123 t/s at 250k of context, prompts at 5 245 t/s (19k) to 4 952 t/s
+(250k). Thank you, ParadiceNZ, bilboquet and Mariomarquezt.
+
 ## Limits
 
 - **One model.** Avalon is tuned for Qwen3.8-Flash-Next; the GGUF files above use types and a layout stock llama.cpp
-  does not have. Other models run as in llama.cpp, without the expert cache work.
+  does not have. Other models run as in llama.cpp, without the expert cache work. Qwen4-35B-A3B is on its way
+  ([above](#qwen4-35b-a3b-in-progress)).
 - **GPUs measured.** One AMD GPU (RDNA3; RDNA4 and RDNA2 by users) and pairs of NVIDIA GPUs with the pipeline stages (see
   above). Two AMD GPUs and more than two GPUs: untested.
 - **Tuned on RDNA3 with ROCm 7.2 and 10.2.** CUDA builds and was measured on rented RTX 4090s (see
@@ -347,6 +365,9 @@ More than two GPUs is untested.
   is built on its GPU expert cache and LFU admission; buun's expert heat profile recorded the shipped
   `moe-cache-ranking.bin`, and the expert arena in RAM follows buun's RAM tier of hot experts. Thank you.
 - [thecodacus](https://github.com/thecodacus): the expert prefetch.
+- [ParadiceNZ](https://github.com/ParadiceNZ), [bilboquet](https://github.com/bilboquet) and
+  [Mariomarquezt](https://github.com/Mariomarquezt): Qwen4-35B-A3B on Avalon the day it came out, and its first fixes
+  ([#93](https://github.com/freriadoc/Avalon/issues/93), #94 – #98).
 - [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) (Iwan Kawrakow): the IQ3_K and IQ3_KS types, the shared
   MTP head support.
 - [Strata](https://github.com/Niko1221/Strata) (Niko1221): the expert ranking format and the preload idea.
