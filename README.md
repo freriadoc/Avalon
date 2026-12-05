@@ -53,8 +53,9 @@ answers, the other rows: median of 2 runs (Nov 1, ROCm 7.2.4):
 | 256k context, 131k filled | 60.5 t/s | 88.0 t/s | 1,693 / 1,521 t/s |
 | 256k context, 250k filled | 57.3 t/s | 81.1 t/s | 1,491 / 1,342 t/s |
 
-Missed experts that every token of a verification routes only at rank 7 or lower are skipped, as Strata does (on by
-default; `GGML_CUDA_MOE_TAIL_SKIP=0` turns it off). Without it: 62.8 / 90.7 t/s on a short prompt, 51.2 / 71.0 t/s at
+Missed experts that every token of a verification routes only at rank 7 or lower are skipped, as Strata does on CUDA
+and RDNA4 (its route tail skip is off by default on RDNA3). On by default for Qwen3.8, off for Qwen4-35B-A3B;
+`GGML_CUDA_MOE_TAIL_SKIP=0` turns it off, `=7` on. Without it: 62.8 / 90.7 t/s on a short prompt, 51.2 / 71.0 t/s at
 250k filled, prefill within 3%. GSM8K is the same with and without (see [Quality](#quality)).
 
 The full 256k context fits with the MTP draft model, the KV cache in q8_0 / q4_0 and the expert cache, under 19.7 GiB

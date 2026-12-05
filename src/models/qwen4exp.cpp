@@ -5,6 +5,7 @@
 #include "../../ggml/src/ggml-backend-moe-cache.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cinttypes>
 
 // Small token batches (generation, an MTP verification): the token embedding rows gathered and dequantized by the host
@@ -261,6 +262,23 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         case 48: type = LLM_TYPE_A3B; break;
         case 40: type = LLM_TYPE_35B_A3B; break; // Qwen4-35B-A3B
         default: type = LLM_TYPE_UNKNOWN;
+    }
+
+    // Qwen4-35B-A3B: the expert cache's tail skip (missed experts routed only at the lowest ranks left out of a decode
+    // step, GGML_CUDA_MOE_TAIL_SKIP) is off by default: every token computes all its experts. A value set by the user
+    // is kept (GGML_CUDA_MOE_TAIL_SKIP=7 turns it on)
+    // (said at each load: --fit reads the hyperparameters once before, without logging)
+    static bool set_here = false;
+    if (type == LLM_TYPE_35B_A3B && (set_here || !getenv("GGML_CUDA_MOE_TAIL_SKIP"))) {
+        if (!set_here) {
+#ifdef _WIN32
+            _putenv_s("GGML_CUDA_MOE_TAIL_SKIP", "0");
+#else
+            setenv("GGML_CUDA_MOE_TAIL_SKIP", "0", 0);
+#endif
+            set_here = true;
+        }
+        LLAMA_LOG_INFO("%s: Qwen4-35B-A3B: expert tail skip off (GGML_CUDA_MOE_TAIL_SKIP=7 turns it on)\n", __func__);
     }
 }
 
