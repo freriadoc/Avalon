@@ -281,7 +281,7 @@ static const char * case_name(int c) {
 static const char * xfail_reason(int c) {
     switch (c) {
         case 3: return "#58 open (Q5_0 -> F16 dup unsupported in ggml-cpu)";
-        case 9: return "#79 closed as fixed (9f74c6af4) but packed expert views still abort check_tensors: ggml_validate_row_data rejects the view's byte extent as iq2_s rows";
+        case 9: return "separate unreported bug, not the fixed #79: packed views (iq2_s over an i8 parent) fail the size check, --check-tensors unusable on packed models";
         case 11: return "#58 is broader than reported: q4_0 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
         case 12: return "#58 is broader than reported: q8_0 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
         case 14: return "#58 as titled: q5_1 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
