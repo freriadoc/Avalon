@@ -7,12 +7,12 @@
 // aborting when CPU_REPACK split the mapping range), the packed-requires-mmap contract (NONE and
 // DIRECT_IO must be rejected), hparams/tensor-table mismatches, and decode-shape regressions
 // (host embeddings, big ubatches, quantized KV). xfail cases double as issue tripwires: #58
-// (quantized KV dup on CPU), #79 (check_tensors on packed views), #89 (fix pending in PR #90).
+// (quantized KV dup on CPU) and #79 (check_tensors on packed views).
 //
-// case 5 is the #89 gate and needs a device boundary: a host-embedding batch over 256 tokens
-// with every layer on the device must not abort in ggml_backend_sched_split_graph. on main
-// main the child aborts at the ggml.c view size assert, #89's stack (verified on
-// gfx1030); with the split-dependency fix PR #90 (bilboquet) adds, it decodes.
+// case 5 is the #89 #87 gate and needs a device boundary: a host-embedding batch over 256
+// tokens with every layer on the device must not abort in ggml_backend_sched_split_graph.
+// before the split-dependency fix (4bc34577f, PR #90) it aborted at the ggml.c view size
+// assert, #89's stack; verified passing on gfx1030 before and after the merge.
 
 #include "llama.h"
 #include "download.h"
@@ -37,7 +37,7 @@ static const unsigned CASE_ALARM_S = 240;
 static int run_case(const char * model_path, int case_no, const char * out_path) {
     // cases 1-4 and 6-15 pin every tensor to the CPU and only mean something in a CPU build: with a
     // device present the scheduler still ping-pongs nodes across devices at -ngl 0 (observed: 130
-    // splits, the hc_init view crosses one, aborting without PR #90). case 5 is the device-boundary
+    // splits, the hc_init view crosses one, aborting before PR #90 landed). case 5 is the device-boundary
     // case (#89's shape) and needs the GPU. exit 3 = skip for the wrong device setup, never a
     // false pass
     bool gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr;
@@ -120,7 +120,7 @@ static int run_case(const char * model_path, int case_no, const char * out_path)
     } else if (case_no == 4) {
         n_tokens = 1200;               // #85 shape: several ubatches of text
     } else if (case_no == 5) {
-        host_embd = true;              // #89 with the split boundary: the true before/after for PR #90
+        host_embd = true;              // #89 with the split boundary: the pre-4bc34577f abort shape
     } else if (case_no == 11 || case_no == 12 || case_no == 14) {
         n_tokens = 2100;               // same prompt length as case 3: the KV dup path runs at >2k
     } else if (case_no == 15) {
@@ -196,7 +196,7 @@ static const char * case_name(int c) {
         case 2: return "text-only batch >256 tokens (hc_init view path)";
         case 3: return "q5_0 KV with a 2100-token prompt (#58 shape)";
         case 4: return "text-only 1200 tokens across ubatches (#85 shape)";
-        case 5: return "host-embd >256 tokens, all layers on device (the #89 gate, fix pending in PR #90)";
+        case 5: return "host-embd >256 tokens, all layers on device (the #89 #87 gate, fixed by 4bc34577f)";
         case 6: return "DIRECT_IO load of packed experts is rejected (negative)";
         case 7: return "mmap+mlock load, decode survives";
         case 8: return "NONE load of packed experts is rejected (negative)";
@@ -216,7 +216,6 @@ static const char * case_name(int c) {
 static const char * xfail_reason(int c) {
     switch (c) {
         case 3: return "#58 open (Q5_0 -> F16 dup unsupported in ggml-cpu)";
-        case 5: return "#89 #87 open, fix pending in PR #90 (bilboquet): #88 was closed in favor of it";
         case 9: return "#79 open, fix pending in PR #80 (psilofski): check_tensors rejects the packed expert views' data";
         case 11: return "#58 is broader than reported: q4_0 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
         case 12: return "#58 is broader than reported: q8_0 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
