@@ -620,10 +620,18 @@ struct moe_cache_device {
     char * arena_base = nullptr;
     size_t arena_mapped = 0;                              // bytes mapped
     std::vector<std::pair<char *, size_t>> arena_pieces;   // the registered pieces
+#if defined(_WIN32)
+    std::vector<void *> arena_allocs;                      // VirtualAlloc bases (one per shape)
+    // the mappings of the model files behind the expert tensors: [start, end) is the file from offset
+    struct arena_file { uintptr_t start, end; HANDLE h; uint64_t offset; };
+    std::vector<arena_file> arena_files;
+    std::map<std::wstring, HANDLE> arena_handles;          // files opened with FILE_FLAG_NO_BUFFERING | OVERLAPPED
+#else
     // the mappings of the model files behind the expert tensors: [start, end) is the file from offset, read with O_DIRECT
     struct arena_file { uintptr_t start, end; int fd; uint64_t offset; };
     std::vector<arena_file> arena_files;
     std::map<std::string, int> arena_fds;   // the files opened with O_DIRECT, by path
+#endif
     uint64_t arena_gen = 0;   // bumped by a prefill's lending: a restoration's reads still queued give up
     bool arena_zone_ring = false;   // the zone lent to this prefill served the ring: not restored after it
     std::unique_ptr<moe_arena_readers> arena_readers;   // the CPU path's O_DIRECT reads, in parallel
@@ -3495,7 +3503,7 @@ static void moe_cache_pin_experts(const moe_cache_session & session, moe_cache_d
 // page cache (the default elsewhere: the arena and the direct load read /proc and use O_DIRECT)
 static size_t moe_cache_arena_mb() {
     const char * v = getenv("GGML_CUDA_MOE_ARENA_MB");
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     const size_t dflt = SIZE_MAX;
 #else
     const size_t dflt = 0;
@@ -3519,10 +3527,41 @@ static size_t moe_arena_read_number(const std::string & path, const char * key) 
     return SIZE_MAX;
 }
 
+static size_t moe_cache_total_ram_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof(ms);
+    return GlobalMemoryStatusEx(&ms) ? (size_t) ms.ullTotalPhys : SIZE_MAX;
+#elif defined(__linux__)
+    const size_t total = moe_arena_read_number("/proc/meminfo", "MemTotal:");
+    return total == SIZE_MAX ? SIZE_MAX : total << 10;
+#else
+    return SIZE_MAX;
+#endif
+}
+
+// driver registration ceiling for host memory: KFD allows RAM - RAM/64 - 1.5 GiB on Linux;
+// Windows WDDM caps GPU-resident shared system memory at 50 % of physical RAM (keep 4 GiB or 1/8 headroom for HIP host buffers)
+static size_t moe_cache_reg_limit_bytes(size_t ram) {
+#if defined(_WIN32)
+    const size_t wddm = ram / 2;
+    const size_t guard = std::min<size_t>((size_t) 4 << 30, ram / 8);
+    return wddm > guard ? wddm - guard : 0;
+#else
+    const size_t cut = ram / 64 + ((size_t) 3 << 29);
+    return ram > cut ? ram - cut : 0;
+#endif
+}
+
 // GGML_CUDA_MOE_ARENA_MB=auto (buun's rule for his RAM tier): the memory free to take now, less a margin
 // (GGML_CUDA_MOE_ARENA_MARGIN_MB, 4096): the smaller of MemAvailable and, under every cgroup v2 limit above this
 // process, the limit less what cannot be reclaimed without swap (anonymous, shared, kernel; the page cache can be)
 static size_t moe_cache_room_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof(ms);
+    return GlobalMemoryStatusEx(&ms) ? (size_t) ms.ullAvailPhys : SIZE_MAX;
+#else
     size_t room = moe_arena_read_number("/proc/meminfo", "MemAvailable:");
     room = room == SIZE_MAX ? SIZE_MAX : room << 10;
     std::ifstream cg("/proc/self/cgroup");
@@ -3546,6 +3585,7 @@ static size_t moe_cache_room_bytes() {
         }
     }
     return room;
+#endif
 }
 
 static size_t moe_cache_arena_margin_mb() {
@@ -3645,6 +3685,56 @@ static void moe_arena_open_files(moe_cache_device & device) {
         }
     }
     device.arena_files = std::move(merged);
+#elif defined(_WIN32)
+    using get_mapped_fn = DWORD (WINAPI *)(HANDLE, LPVOID, LPWSTR, DWORD);
+    static const get_mapped_fn get_mapped = [] {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        return k32 ? (get_mapped_fn) (void *) GetProcAddress(k32, "K32GetMappedFileNameW") : nullptr;
+    }();
+    if (!get_mapped) {
+        return;
+    }
+    for (const auto & t : device.seen_tensors) {
+        const uintptr_t addr = (uintptr_t) t.first;
+        bool known = false;
+        for (const auto & f : device.arena_files) {
+            known = known || (addr >= f.start && addr < f.end);
+        }
+        if (known) {
+            continue;
+        }
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(t.first, &mbi, sizeof(mbi)) || !mbi.AllocationBase) {
+            continue;
+        }
+        wchar_t dev_path[MAX_PATH * 4] = {};
+        const DWORD len = get_mapped(GetCurrentProcess(), mbi.AllocationBase, dev_path, (DWORD) (sizeof(dev_path) / sizeof(dev_path[0]) - 1));
+        if (len == 0) {
+            continue;
+        }
+        std::wstring full_path = std::wstring(L"\\\\?\\GLOBALROOT") + dev_path;
+        auto it = device.arena_handles.find(full_path);
+        if (it == device.arena_handles.end()) {
+            HANDLE h = CreateFileW(full_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                h = CreateFileW(full_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_OVERLAPPED, nullptr);
+            }
+            it = device.arena_handles.emplace(full_path, h).first;
+        }
+        if (it->second == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+        LARGE_INTEGER fsz = {};
+        if (!GetFileSizeEx(it->second, &fsz) || fsz.QuadPart <= 0) {
+            continue;
+        }
+        const uintptr_t base = (uintptr_t) mbi.AllocationBase;
+        device.arena_files.push_back({ base, base + (uintptr_t) fsz.QuadPart, it->second, 0 });
+    }
+    std::sort(device.arena_files.begin(), device.arena_files.end(),
+              [](const moe_cache_device::arena_file & a, const moe_cache_device::arena_file & b) { return a.start < b.start; });
 #else
     GGML_UNUSED(device);
 #endif
@@ -3678,14 +3768,18 @@ static void moe_cache_arena_create(moe_cache_device & device) {
     if (subs.empty()) {
         return;
     }
-    // under KFD's limit for registered memory (RAM - RAM/64 - 1.5 GiB for all processes), less 2 GiB for what ROCm
-    // locks itself (a copy from pageable memory) and the pinned buffers allocated later
+    // under the driver's limit for registered memory (on Linux less 2 GiB for temporary staging and pinned buffers;
+    // on Windows moe_cache_reg_limit_bytes already keeps WDDM headroom under RAM/2)
     {
-        const size_t total = moe_arena_read_number("/proc/meminfo", "MemTotal:");
-        if (total != SIZE_MAX) {
-            const size_t ram = total << 10;
-            const size_t kfd = ram - ram / 64 - ((size_t) 3 << 29) - ((size_t) 2 << 30);
-            want = std::min(want, kfd);
+        const size_t ram = moe_cache_total_ram_bytes();
+        if (ram != SIZE_MAX) {
+            const size_t lim = moe_cache_reg_limit_bytes(ram);
+#if defined(_WIN32)
+            const size_t cap = lim;
+#else
+            const size_t cap = lim > ((size_t) 2 << 30) ? lim - ((size_t) 2 << 30) : 0;
+#endif
+            want = std::min(want, cap);
         }
     }
     // the shares by bytes, each at least one layer and a half of its experts (a prefill holds a layer's experts while it
@@ -3721,20 +3815,20 @@ static void moe_cache_arena_create(moe_cache_device & device) {
     if (bytes == 0) {
         return;
     }
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     const int64_t t0 = ggml_time_us();
     moe_arena_open_files(device);
     if (device.arena_files.empty()) {
-        MOE_CACHE_LOG("[moe-cache] CUDA%d arena: no model file opened with O_DIRECT, no arena\n", device.physical);
+        MOE_CACHE_LOG("[moe-cache] CUDA%d arena: no model file opened for direct I/O, no arena\n", device.physical);
         return;
     }
+#if defined(__linux__)
     void * p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d arena: mmap of %zu MiB failed\n", device.physical, bytes >> 20);
         return;
     }
     moe_cache_host_huge_pages(p, bytes);
-    ggml_cuda_set_device(device.logical);
     char * base = (char *) p;
     {
         char * cur = base;
@@ -3743,6 +3837,28 @@ static void moe_cache_arena_create(moe_cache_device & device) {
             cur += x.bytes;
         }
     }
+#else
+    char * base = nullptr;
+    for (sub & x : subs) {
+        void * p = x.bytes > 0 ? VirtualAlloc(nullptr, x.bytes, MEM_RESERVE, PAGE_READWRITE) : nullptr;
+        if (x.bytes > 0 && !p) {
+            for (void * prev : device.arena_allocs) {
+                VirtualFree(prev, 0, MEM_RELEASE);
+            }
+            device.arena_allocs.clear();
+            MOE_CACHE_LOG("[moe-cache] CUDA%d arena: VirtualAlloc reserve of %zu MiB failed\n", device.physical, x.bytes >> 20);
+            return;
+        }
+        if (p) {
+            device.arena_allocs.push_back(p);
+            x.base = (char *) p;
+            if (!base) {
+                base = x.base;
+            }
+        }
+    }
+#endif
+    ggml_cuda_set_device(device.logical);
     // DIAGNOSTIC GGML_CUDA_MOE_ARENA_MAPPED=0: not mapped into the GPU's address space (only SDMA copies read it)
     static const bool mapped = !getenv("GGML_CUDA_MOE_ARENA_MAPPED") || atoi(getenv("GGML_CUDA_MOE_ARENA_MAPPED")) != 0;
     bool refused = false;
@@ -3753,8 +3869,17 @@ static void moe_cache_arena_create(moe_cache_device & device) {
                 continue;
             }
             const size_t n = std::min(x.piece, x.bytes - x.done);
+#if defined(_WIN32)
+            if (!VirtualAlloc(x.base + x.done, n, MEM_COMMIT, PAGE_READWRITE)) {
+                refused = true;
+                break;
+            }
+#endif
             if (cudaHostRegister(x.base + x.done, n, cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0)) != cudaSuccess) {
                 (void) cudaGetLastError();
+#if defined(_WIN32)
+                VirtualFree(x.base + x.done, n, MEM_DECOMMIT);
+#endif
                 refused = true;
                 break;
             }
@@ -3773,9 +3898,11 @@ static void moe_cache_arena_create(moe_cache_device & device) {
     const bool idle = getenv("GGML_CUDA_MOE_ARENA_IDLE") && atoi(getenv("GGML_CUDA_MOE_ARENA_IDLE")) != 0;
     std::string shapes;
     for (sub & x : subs) {
+#if defined(__linux__)
         if (x.done < x.bytes) {
             (void) munmap(x.base + x.done, x.bytes - x.done);   // the refused piece's half-done registration goes with it
         }
+#endif
         const int n = (int) (x.done / x.slot);
         if (n > 0) {
             auto a = std::make_unique<moe_expert_arena>();
@@ -3804,12 +3931,23 @@ static void moe_cache_arena_create(moe_cache_device & device) {
         }
         device.arena_pieces.clear();
         device.arenas.clear();
+#if defined(__linux__)
         (void) munmap(base, bytes);
-        MOE_CACHE_LOG("[moe-cache] CUDA%d arena: nothing registered (KFD's system memory limit)\n", device.physical);
+#else
+        for (void * p : device.arena_allocs) {
+            VirtualFree(p, 0, MEM_RELEASE);
+        }
+        device.arena_allocs.clear();
+#endif
+        MOE_CACHE_LOG("[moe-cache] CUDA%d arena: nothing registered (driver system memory limit)\n", device.physical);
         return;
     }
     device.arena_base = base;
+#if defined(_WIN32)
+    device.arena_mapped = done;
+#else
     device.arena_mapped = bytes;
+#endif
     static const int n_readers = getenv("GGML_CUDA_MOE_ARENA_READERS") ? std::max(1, atoi(getenv("GGML_CUDA_MOE_ARENA_READERS"))) : 8;
     device.arena_readers.reset(new moe_arena_readers(n_readers));
     if (moe_arena_restore_prompt() && !g_prefill_counts.load() && !device.layers.empty()) {
@@ -3830,7 +3968,7 @@ static void moe_cache_arena_create(moe_cache_device & device) {
     }
     MOE_CACHE_LOG("[moe-cache] CUDA%d arena: %d slots (%zu MiB of %zu asked, %.0f MiB hold every expert) registered in %.2f s%s: %s\n",
             device.physical, n_slots, done >> 20, want >> 20, need / 1048576.0, (ggml_time_us() - t0) / 1e6,
-            refused ? " (KFD's system memory limit reached)" : "", shapes.c_str());
+            refused ? " (driver registration limit reached)" : "", shapes.c_str());
 #else
     GGML_UNUSED(device);
 #endif
@@ -3842,14 +3980,21 @@ static void moe_cache_arena_free(moe_cache_device & device) {
     if (int * d = g_prefill_counts.exchange(nullptr)) {
         (void) cudaFree(d);
     }
-#if defined(__linux__)   // the arena is Linux-only: no file is opened elsewhere, and close() is not declared on Windows (#33)
+#if defined(_WIN32)
+    for (const auto & f : device.arena_handles) {
+        if (f.second != INVALID_HANDLE_VALUE) {
+            CloseHandle(f.second);
+        }
+    }
+    device.arena_handles.clear();
+#elif defined(__linux__)
     for (const auto & f : device.arena_fds) {
         if (f.second >= 0) {
             close(f.second);
         }
     }
-#endif
     device.arena_fds.clear();
+#endif
     device.arena_files.clear();
     if (!device.arena_base) {
         return;
@@ -3876,6 +4021,11 @@ static void moe_cache_arena_free(moe_cache_device & device) {
     device.arena_pieces.clear();
 #if defined(__linux__)
     (void) munmap(device.arena_base, device.arena_mapped);
+#elif defined(_WIN32)
+    for (void * p : device.arena_allocs) {
+        VirtualFree(p, 0, MEM_RELEASE);
+    }
+    device.arena_allocs.clear();
 #endif
     device.arena_base = nullptr;
     device.arenas.clear();
@@ -3924,13 +4074,21 @@ static int moe_arena_ranges(const moe_cache_job & j, const moe_cache_pool & p, c
 // the page-aligned span around it, the slot's part[] at its first byte. False on any failure (the slot is then aborted)
 static bool moe_arena_load_impl(const moe_cache_device & d, moe_expert_arena & ar, int s, const moe_cache_job & j,
                                 const moe_cache_pool & p) {
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     const char * src[MOE_ROLES];
     size_t n[MOE_ROLES];
     const int nr = moe_arena_ranges(j, p, src, n);
     char * cur = ar.ptr(s);
     char * const end = cur + ar.slot_bytes;
     const char * part[MOE_ROLES] = {};
+#if defined(_WIN32)
+    struct win_ev {
+        HANDLE h;
+        win_ev() : h(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+        ~win_ev() { if (h) CloseHandle(h); }
+    };
+    thread_local win_ev ev;
+#endif
     for (int r = 0; r < nr; r++) {
         const uintptr_t a = (uintptr_t) src[r];
         auto f = std::upper_bound(d.arena_files.begin(), d.arena_files.end(), a,
@@ -3944,7 +4102,7 @@ static bool moe_arena_load_impl(const moe_cache_device & d, moe_expert_arena & a
         if (f == d.arena_files.begin() || a + n[r] > (--f)->end) {
             static std::atomic<int> logged{0};
             if (logged.fetch_add(1) < 4) {
-                GGML_LOG_WARN("[moe-cache] arena: read of %p (%zu bytes) failed: in no model file opened with O_DIRECT\n",
+                GGML_LOG_WARN("[moe-cache] arena: read of %p (%zu bytes) failed: in no model file opened for direct I/O\n",
                               (const void *) a, n[r]);
             }
             return false;
@@ -3962,6 +4120,43 @@ static bool moe_arena_load_impl(const moe_cache_device & d, moe_expert_arena & a
             return false;
         }
         size_t got = 0;
+#if defined(_WIN32)
+        DWORD last_err = 0;
+        while (got < len) {
+            OVERLAPPED ov = {};
+            const uint64_t pos = aligned + got;
+            ov.Offset = (DWORD) (pos & 0xFFFFFFFFu);
+            ov.OffsetHigh = (DWORD) (pos >> 32);
+            ov.hEvent = ev.h;
+            ResetEvent(ev.h);
+            DWORD nread = 0;
+            const DWORD to_read = (DWORD) std::min<size_t>(len - got, (size_t) 1 << 30);
+            BOOL ok = ReadFile(f->h, cur + got, to_read, &nread, &ov);
+            if (!ok) {
+                last_err = GetLastError();
+                if (last_err == ERROR_IO_PENDING) {
+                    ok = GetOverlappedResult(f->h, &ov, &nread, TRUE);
+                    if (!ok) {
+                        last_err = GetLastError();
+                    }
+                } else if (last_err == ERROR_HANDLE_EOF) {
+                    break;
+                }
+            }
+            if (!ok || nread == 0) {
+                break;
+            }
+            got += (size_t) nread;
+        }
+        if (got < lead + n[r]) {
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) < 4) {
+                GGML_LOG_WARN("[moe-cache] arena: read of %p failed: %zu of %zu bytes at file offset %llu (err %lu)\n",
+                              (const void *) a, got, lead + n[r], (unsigned long long) aligned, (unsigned long) last_err);
+            }
+            return false;
+        }
+#else
         while (got < len) {
             const ssize_t k = pread(f->fd, cur + got, len - got, (off_t) (aligned + got));
             if (k < 0 && errno == EINTR) {
@@ -3980,6 +4175,7 @@ static bool moe_arena_load_impl(const moe_cache_device & d, moe_expert_arena & a
             }
             return false;
         }
+#endif
         part[r] = cur + lead;
         cur += len;
     }
@@ -4050,12 +4246,11 @@ static moe_ram_mode moe_cache_experts_fit(moe_cache_session & session, moe_cache
         bytes += r.second > b ? r.second - b : 0;
         end = std::max(end, r.second);
     }
-    const size_t total = moe_arena_read_number("/proc/meminfo", "MemTotal:");
-    if (total == SIZE_MAX) {
+    const size_t ram = moe_cache_total_ram_bytes();
+    if (ram == SIZE_MAX) {
         return MOE_RAM_ARENA;
     }
-    const size_t ram = total << 10;
-    const size_t kfd = ram - ram / 64 - ((size_t) 3 << 29);
+    const size_t kfd = moe_cache_reg_limit_bytes(ram);
     std::lock_guard<std::mutex> ram_lock(g_ram_plan_mu);
     moe_ram_plan & plan = g_ram_plan;
     const bool first = !plan.decided;
@@ -4077,8 +4272,16 @@ static moe_ram_mode moe_cache_experts_fit(moe_cache_session & session, moe_cache
     device.arena_quota = c.mode == MOE_RAM_ARENA && plan.n_devices > 1 && plan.total != 0 ? c.quota : SIZE_MAX;
     if (plan.n_devices <= 1 || plan.total == 0) {
         const size_t room = room_raw == SIZE_MAX ? 0 : (room_raw > reserve_one ? room_raw - reserve_one : 0);
+#if defined(_WIN32)
+        // Windows refuses hipHostRegister on read-only file mappings (Avalon#47): always use the VirtualAlloc arena
+        MOE_CACHE_LOG("[moe-cache] CUDA%d experts: %zu MiB, room %zu MiB, limit ~%zu MiB: the arena\n", device.physical,
+                bytes >> 20, room >> 20, kfd >> 20);
+        g_experts_all_in_ram = 0;
+        return MOE_RAM_ARENA;
+#else
         MOE_CACHE_LOG("[moe-cache] CUDA%d experts: %zu MiB, room %zu MiB, KFD limit ~%zu MiB: %s\n", device.physical,
                 bytes >> 20, room >> 20, kfd >> 20, c.mode == MOE_RAM_PIN_ALL ? "registered in place, read with O_DIRECT" : "the arena");
+#endif
     } else {
         if (first) {
             MOE_CACHE_LOG("[moe-cache] host RAM for the experts of %d cards: %zu MiB in all, room %zu MiB, reserve %zu MiB, "
@@ -4134,9 +4337,17 @@ static void moe_cache_build_pending(
         const char * d = getenv("GGML_CUDA_MOE_PIN_DIRECT");
         device.pin_direct = d && atoi(d) != 0;
         if (moe_cache_arena_mb() == SIZE_MAX && moe_cache_pin_enabled()) {
-            device.pin_direct = moe_cache_experts_fit(session, device) != MOE_RAM_ARENA;
-            device.arena_off = device.pin_direct;
-            device.pin_off = !device.pin_direct;
+            const bool fit_pin = moe_cache_experts_fit(session, device) != MOE_RAM_ARENA;
+#if defined(_WIN32)
+            GGML_UNUSED(fit_pin);
+            device.pin_direct = false;
+            device.arena_off = false;
+            device.pin_off = true;
+#else
+            device.pin_direct = fit_pin;
+            device.arena_off = fit_pin;
+            device.pin_off = !fit_pin;
+#endif
         }
     }
     if (share_host) {
@@ -6662,11 +6873,10 @@ static void moe_cache_host_experts(void * opaque, size_t bytes, int n_devices) {
     }
     // one card: its decision (moe_cache_experts_fit's rule) predicted now, before the first graph is built, so that the
     // graph and the scheduler choose the prefetch from the start on a machine whose RAM does not hold every expert
-    const size_t total = moe_arena_read_number("/proc/meminfo", "MemTotal:");
+    const size_t ram = moe_cache_total_ram_bytes();
     const size_t room_raw = moe_cache_room_bytes();
-    if (n_devices <= 1 && bytes > 0 && total != SIZE_MAX && room_raw != SIZE_MAX && g_experts_all_in_ram.load() < 0) {
-        const size_t ram = total << 10;
-        const size_t kfd = ram - ram / 64 - ((size_t) 3 << 29);
+    if (n_devices <= 1 && bytes > 0 && ram != SIZE_MAX && room_raw != SIZE_MAX && g_experts_all_in_ram.load() < 0) {
+        const size_t kfd = moe_cache_reg_limit_bytes(ram);
         const size_t reserve_one = moe_ram_reserve_bytes(1, moe_cache_arena_margin_mb(), 0, 0);
         const size_t room = room_raw > reserve_one ? room_raw - reserve_one : 0;
         if (!(bytes + ((size_t) 1 << 30) <= kfd && bytes <= room)) {
