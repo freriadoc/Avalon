@@ -97,7 +97,9 @@ experts, or the arena, take the available memory less this margin. Raise it (819
 while the server runs, or when the server slows down after a long session: what Avalon registered is not given back,
 and a machine short of free RAM pays for it in reclaim. `GGML_CUDA_MOE_ARENA_MB=N` fixes the arena's size instead.
 
-`GGML_CUDA_MOE_ARENA_MB=0` restores the old behavior (Linux; on Windows it is still the default).
+`GGML_CUDA_MOE_ARENA_MB=0` restores the old behavior. On Windows the experts always go through the arena, even when they
+all fit (the driver refuses to register the model's file mapping), and it takes at most half the RAM less 4 GiB (~28 GiB
+at 64 GB, ~12 GiB at 32 GB; ~6 GiB at 16 GB).
 
 Measured here with less RAM simulated: the server in a memory cgroup of 14 or 28 GB, and the driver's registration
 limit lowered to the one of a 16 or 32 GB machine (MTP, 32k context, short prompt, 5 answers of 512 tokens per server):

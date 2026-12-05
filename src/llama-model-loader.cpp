@@ -1609,7 +1609,7 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
             static const bool experts_direct = [] {
                 const char * a = getenv("GGML_CUDA_MOE_ARENA_MB");
                 const char * d = getenv("GGML_CUDA_MOE_PIN_DIRECT");
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
                 const bool arena = !a || strcmp(a, "0") != 0;
 #else
                 const bool arena = a && strcmp(a, "0") != 0;
