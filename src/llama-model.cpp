@@ -2067,6 +2067,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // arena's margin (GGML_CUDA_MOE_ARENA_MARGIN_MB, 4096: one for what comes between this and the arena's decision, the
     // draft and the context, one for after it). Never in part: its rows are hashed, so a part in RAM serves as many
     // reads as the same bytes of page cache would. Else the rows stay mapped and prefetched as before
+#if defined(__linux__)
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd) && per_layer_tok_embd->data) {
         const size_t ple = ggml_nbytes(per_layer_tok_embd);
         // the other weights' bytes in host memory, their ranges merged: a packed layer's gate, up and down are views
@@ -2123,6 +2124,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
     }
+#endif
 
     if (use_mmap_buffer) {
         for (auto & mapping : ml.mappings) {
