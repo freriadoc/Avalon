@@ -2555,6 +2555,11 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
             !ggml_is_quantized(up->src[0]->type)) {
         return false;
     }
+    // routed experts in host memory (the MoE expert cache): their block is the hosted MoE block's (gate, up, glu, down
+    // in a row), which this fusion would break by moving the shared expert between the glu and the down projection
+    if (!ggml_backend_buft_is_cuda(up->src[0]->buffer->buft)) {
+        return false;
+    }
     const ggml_tensor * input = up->src[1];
     const ggml_tensor * weight = up->src[0];
     const ggml_tensor * shared_weight = shared_up->src[0];
