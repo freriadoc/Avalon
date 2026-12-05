@@ -13,7 +13,8 @@
 // The structure, the int8-to-FP16 conversion by byte permutes, Q2_0's and the codebook formats' fast decode are
 // Strata-rdna3's native_h11p_kernel (src/prefill/moe_fused_iq.cu, MIT, nicejunjie and the Strata contributors), itself
 // after gufo's RoutedF16GEMMKernel (MIT, the gufo contributors). IQ3_K and IQ3_KS are decoded as MMQ's load tiles do.
-// IQ4_XS is IQ4_NL's decode with the 6-bit scale of each 32 values (a block of 256: 8 units).
+// IQ4_XS is IQ4_NL's decode with the 6-bit scale of each 32 values (a block of 256: 8 units). IQ4_K, IQ5_K, IQ6_K (gate/up):
+// their tables of 16, 32, 64 values by byte permutes, a scale and a grid bit per 16 values.
 //
 // RX 7900 XT, 512 experts, 10 a token, 9536 tokens (standalone bench): gate/up + SwiGLU 12.5 - 13.6 ms (46 - 50 TFLOPS;
 // MMQ: ~19.3 ms and its SwiGLU and quantization), down 6.2 - 6.5 ms (MMQ ~9.1); at 32768 tokens 53 - 54 TFLOPS.
@@ -28,9 +29,24 @@
 struct moe_f16_tile { int e, row0, n; };   // up to 128 routed rows of expert e, from row0
 
 static constexpr int T_IQ4_NL = GGML_TYPE_IQ4_NL, T_IQ2_S = GGML_TYPE_IQ2_S, T_Q2_0 = GGML_TYPE_Q2_0, T_IQ3_K = GGML_TYPE_IQ3_K, T_IQ3_KS = GGML_TYPE_IQ3_KS, T_IQ4_XS = GGML_TYPE_IQ4_XS;
-static __host__ __device__ constexpr int block_bytes(int t) { return t == T_IQ2_S ? 82 : t == T_IQ3_K ? 110 : t == T_IQ3_KS ? 104 : t == T_IQ4_XS ? 136 : 18; }
+static constexpr int T_IQ4_K = GGML_TYPE_IQ4_K, T_IQ5_K = GGML_TYPE_IQ5_K, T_IQ6_K = GGML_TYPE_IQ6_K;
+static __host__ __device__ constexpr int block_bytes(int t) {
+    return t == T_IQ2_S ? 82 : t == T_IQ3_K ? 110 : t == T_IQ3_KS ? 104 : t == T_IQ4_XS ? 136 : t == T_IQ4_K ? 144 : t == T_IQ5_K ? 176 : t == T_IQ6_K ? 212 : 18;
+}
 static __host__ __device__ constexpr int block_vals(int t)  { return t == T_IQ4_NL ? 32 : t == T_Q2_0 ? 64 : 256; }
-static __host__ __device__ constexpr int raw_words(int t)   { return t == T_IQ4_NL || t == T_IQ4_XS ? 5 : t == T_IQ3_K || t == T_IQ3_KS ? 10 : 3; }
+static __host__ __device__ constexpr int raw_words(int t)   {
+    return t == T_IQ4_NL || t == T_IQ4_XS || t == T_IQ4_K ? 5 : t == T_IQ5_K ? 9 : t == T_IQ3_K || t == T_IQ3_KS || t == T_IQ6_K ? 10 : 3;
+}
+
+// MOE_F16_KSCALE_F32 (1): IQ4_K, IQ5_K, IQ6_K decoded with their sub-block scale d x ls in FP32, each value rounded once
+// to FP16 (0: the scale in FP16, then the product, two roundings)
+// DIAGNOSTIC MOE_F16_PL_ALWAYS=1: IQ5_K and IQ6_K read their qh bit planes at every stage (no state kept in pl)
+#ifndef MOE_F16_PL_ALWAYS
+#define MOE_F16_PL_ALWAYS 0
+#endif
+#ifndef MOE_F16_KSCALE_F32
+#define MOE_F16_KSCALE_F32 1
+#endif
 
 // the host pass sees the kernels too; only the RDNA3 device pass has the FP16 WMMA
 #if defined(GGML_USE_HIP)
@@ -75,7 +91,32 @@ static __device__ __forceinline__ uint32_t table16_one(const uint32_t x, const u
     const uint32_t a = __builtin_amdgcn_perm(t1, t0, p), b = __builtin_amdgcn_perm(t3, t2, p);
     return __builtin_amdgcn_perm(b, a, ((x >> 1) & 0x04040404u) | 0x03020100u);
 }
-// 4 int8 times a scale as 4 FP16 (two words): a code c as the half 1024 + (c ^ 128), minus 1152, times the scale
+// 4 indices (0..31) through a 32-entry int8 table held in 8 words; 0..63 through 64 entries in 16 words
+static __device__ __forceinline__ uint32_t table32_one(const uint32_t x, const uint32_t t0, const uint32_t t1, const uint32_t t2, const uint32_t t3,
+        const uint32_t t4, const uint32_t t5, const uint32_t t6, const uint32_t t7) {
+    const uint32_t a = table16_one(x, t0, t1, t2, t3), b = table16_one(x, t4, t5, t6, t7);
+    return __builtin_amdgcn_perm(b, a, ((x >> 2) & 0x04040404u) | 0x03020100u);
+}
+static __device__ __forceinline__ uint32_t table64_iq6(const uint32_t x) {   // iq6nl_values' first 64 entries
+    const uint32_t a = table32_one(x, 0x938D8781u, 0xA8A39E98u, 0xBAB6B1ACu, 0xCAC6C2BEu, 0xD8D4D1CDu, 0xE4E1DEDBu, 0xF0EDEAE7u, 0xFBF8F5F3u);
+    const uint32_t b = table32_one(x, 0x060300FEu, 0x110E0C09u, 0x1E1B1714u, 0x2C282421u, 0x3B37332Fu, 0x4D48443Fu, 0x625C5752u, 0x79736D67u);
+    return __builtin_amdgcn_perm(b, a, ((x >> 3) & 0x04040404u) | 0x03020100u);
+}
+// 4 int8 times a scale as 4 FP16 (two words): a code c as the half 1024 + (c ^ 128), minus 1152, times the scale.
+// conv4o: plus a small integer shift folded into the offset (exact: c + shift, then the scale)
+static __device__ __forceinline__ void conv4o(const uint32_t q, const h2 sc, const h2 off, uint32_t & w0, uint32_t & w1) {
+    const uint32_t u = q ^ 0x80808080u;
+    w0 = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(h2, __builtin_amdgcn_perm(0x64646464u, u, 0x07010700u)) + off)*sc);
+    w1 = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(h2, __builtin_amdgcn_perm(0x64646464u, u, 0x07030702u)) + off)*sc);
+}
+// conv4f: the same in FP32, rounded once to FP16: (c + shift) x sc as fma(c + 128, sc, (shift - 128) sc), sc in FP32
+static __device__ __forceinline__ void conv4f(const uint32_t q, const float sc, const float osc, uint32_t & w0, uint32_t & w1) {
+    const uint32_t u = q ^ 0x80808080u;
+    const h2 a = {(_Float16) fmaf((float) (u & 255), sc, osc), (_Float16) fmaf((float) ((u >> 8) & 255), sc, osc)};
+    const h2 b = {(_Float16) fmaf((float) ((u >> 16) & 255), sc, osc), (_Float16) fmaf((float) (u >> 24), sc, osc)};
+    w0 = __builtin_bit_cast(uint32_t, a);
+    w1 = __builtin_bit_cast(uint32_t, b);
+}
 static __device__ __forceinline__ void conv4(const uint32_t q, const h2 sc, uint32_t & w0, uint32_t & w1) {
     const h2 off = {(_Float16) -1152.0f, (_Float16) -1152.0f};
     const uint32_t u = q ^ 0x80808080u;
@@ -108,6 +149,43 @@ template <int WT> static __device__ __forceinline__ void load_unit(const uint8_t
         raw[0] = ld32(bp + 2 + 4*ib);
         raw[1] = ld32(bp + 34 + 4*ib);
         raw[2] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16) | ((uint32_t) bp[74 + ib] << 24);
+    } else if constexpr (WT == T_IQ4_K) {   // 16 bytes a block of 32: low nibbles its values 0..15, high ones 16..31
+        const uint8_t * bp = wrow + (s >> 2)*144;
+        const int ib = 2*(s & 3) + uj;
+#pragma unroll
+        for (int k = 0; k < 4; k++) raw[k] = ld32(bp + 16 + 16*ib + 4*k);
+        // d, the scales' low nibbles, their high bits, the grid bits of the two blocks of 16
+        raw[4] = ld16(bp) | ((uint32_t) bp[8 + ib] << 16) | ((((uint32_t) bp[4 + ib/2] >> (4*(ib % 2))) & 15) << 24) |
+                 (((ld16(bp + 2) >> (2*ib)) & 3) << 28);
+    } else if constexpr (WT == T_IQ5_K) {   // the 5-bit indices: nibble uj of 32 bytes a block of 64, bit ib of qh
+        const uint8_t * bp = wrow + (s >> 2)*176;
+        const int ib = 2*(s & 3) + uj;
+        const uint8_t * qs = bp + 16 + 32*(s & 3);
+        if (MOE_F16_PL_ALWAYS || (s & 3) == 0) {
+#pragma unroll
+            for (int m = 0; m < 8; m++) pl[8 + m] = ld32(bp + 144 + 4*m);
+        }
+#pragma unroll
+        for (int m = 0; m < 8; m++) {
+            raw[m] = ((ld32(qs + 4*m) >> (4*uj)) & 0x0f0f0f0fu) | (((pl[8 + m] >> ib) & 0x01010101u) << 4);
+        }
+        raw[8] = ld16(bp) | ((uint32_t) bp[8 + ib] << 16) | ((((uint32_t) bp[4 + ib/2] >> (4*(ib % 2))) & 15) << 24) |
+                 (((ld16(bp + 2) >> (2*ib)) & 3) << 28);
+    } else if constexpr (WT == T_IQ6_K) {   // the 6-bit indices: nibble uj of 32 bytes a block of 64, 2 bits of qh
+        const uint8_t * bp = wrow + (s >> 2)*212;
+        const int ib64 = s & 3, ib = 2*ib64 + uj;
+        const uint8_t * qs = bp + 20 + 32*ib64;
+        if (MOE_F16_PL_ALWAYS || (s & 1) == 0) {   // 32 bytes of qh a block of 128
+#pragma unroll
+            for (int m = 0; m < 8; m++) pl[8 + m] = ld32(bp + 148 + 32*(ib64/2) + 4*m);
+        }
+        const int sh = 4*(ib64 & 1) + 2*uj;
+#pragma unroll
+        for (int m = 0; m < 8; m++) {
+            raw[m] = ((ld32(qs + 4*m) >> (4*uj)) & 0x0f0f0f0fu) | (((pl[8 + m] >> sh) & 0x03030303u) << 4);
+        }
+        raw[8] = ld16(bp) | (ld16(bp + 4 + 2*ib) << 16);   // d, the int8 scales of the two blocks of 16
+        raw[9] = (ld16(bp + 2) >> (2*ib)) & 3;             // their grid bits
     } else {   // IQ3_K, IQ3_KS: the 3-bit indices of the 32 values, a byte each, with their grid bit
         constexpr bool KS = WT == T_IQ3_KS;
         const uint8_t * bp = wrow + (s >> 2)*block_bytes(WT);
@@ -180,6 +258,63 @@ template <int WT> static __device__ __forceinline__ void put_unit(const uint32_t
             hw[4*l + 2] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, g.z ^ mb.x)*scl);
             hw[4*l + 3] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, g.w ^ mb.y)*scl);
         }
+    } else if constexpr (WT == T_IQ4_K || WT == T_IQ5_K || WT == T_IQ6_K) {
+        // the shifted grid (a bit of 'extra' per block of 16) is the base grid + 4 (IQ4_K), + 2 (IQ5_K), + 1 (IQ6_K)
+        // at every entry of the tables: the shift is folded into conv4o's offset, the value is the table's
+        constexpr int RW = raw_words(WT);
+        const uint32_t sw = raw[RW == 10 ? 8 : RW - 1];
+        const float d = (float) __builtin_bit_cast(_Float16, (uint16_t) sw);
+        int ls0, ls1;
+        uint32_t g;
+        if constexpr (WT == T_IQ6_K) {
+            ls0 = (int8_t) (sw >> 16); ls1 = (int8_t) (sw >> 24);
+            g = raw[9];
+        } else {
+            const uint32_t sl = (sw >> 16) & 255, sh = (sw >> 24) & 15;
+            ls0 = (int) ((sl & 15) | ((sh & 3) << 4)) - 32;
+            ls1 = (int) ((sl >> 4) | ((sh >> 2) << 4)) - 32;
+            g = sw >> 28;
+        }
+        constexpr float step = WT == T_IQ4_K ? 4.0f : WT == T_IQ5_K ? 2.0f : 1.0f;
+#if MOE_F16_KSCALE_F32
+        // the sub-block scale d x ls kept in FP32 and each value rounded once (FP16 d x ls, then x c: twice)
+        const float sc0 = d*(float) ls0, sc1 = d*(float) ls1;
+        const float osc0 = (-128.0f + step*(float) (g & 1))*sc0, osc1 = (-128.0f + step*(float) ((g >> 1) & 1))*sc1;
+        if constexpr (WT == T_IQ4_K) {
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                conv4f(table16_one(raw[k],      0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u), sc0, osc0, hw[2*k],     hw[2*k + 1]);
+                conv4f(table16_one(raw[k] >> 4, 0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u), sc1, osc1, hw[2*k + 8], hw[2*k + 9]);
+            }
+        } else {
+#pragma unroll
+            for (int m = 0; m < 8; m++) {
+                const uint32_t q = WT == T_IQ5_K
+                    ? table32_one(raw[m], 0xA4998E82u, 0xC7BFB6ADu, 0xE2DCD5CEu, 0xFAF4EEE8u, 0x110B05FFu, 0x2B241D17u, 0x4D443B33u, 0x796D6157u)
+                    : table64_iq6(raw[m]);
+                conv4f(q, m < 4 ? sc0 : sc1, m < 4 ? osc0 : osc1, hw[2*m], hw[2*m + 1]);
+            }
+        }
+#else
+        const _Float16 o0 = (_Float16) (-1152.0f + step*(float) (g & 1)), o1 = (_Float16) (-1152.0f + step*(float) ((g >> 1) & 1));
+        const h2 s0 = {(_Float16) (d*ls0), (_Float16) (d*ls0)}, s1 = {(_Float16) (d*ls1), (_Float16) (d*ls1)};
+        const h2 f0 = {o0, o0}, f1 = {o1, o1};
+        if constexpr (WT == T_IQ4_K) {   // iq4k_values' base grid is IQ4_NL's
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                conv4o(table16_one(raw[k],      0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u), s0, f0, hw[2*k],     hw[2*k + 1]);
+                conv4o(table16_one(raw[k] >> 4, 0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u), s1, f1, hw[2*k + 8], hw[2*k + 9]);
+            }
+        } else {
+#pragma unroll
+            for (int m = 0; m < 8; m++) {
+                const uint32_t q = WT == T_IQ5_K
+                    ? table32_one(raw[m], 0xA4998E82u, 0xC7BFB6ADu, 0xE2DCD5CEu, 0xFAF4EEE8u, 0x110B05FFu, 0x2B241D17u, 0x4D443B33u, 0x796D6157u)
+                    : table64_iq6(raw[m]);
+                conv4o(q, m < 4 ? s0 : s1, m < 4 ? f0 : f1, hw[2*m], hw[2*m + 1]);
+            }
+        }
+#endif // MOE_F16_KSCALE_F32
     } else {
         const float d = (float) __builtin_bit_cast(_Float16, (uint16_t) raw[8]);
         float d0, d1;
@@ -203,10 +338,10 @@ template <int WT> static __device__ __forceinline__ void put_unit(const uint32_t
 struct exp_args {
     const uint64_t * xw0, * xw1;   // each expert's rows (GU: gate, up; down: xw0), of row_bytes each
     int row_bytes;
-    const _Float16 * X;       // GU: the activation [n_tok][2560]; down: H [rows][640]
+    const _Float16 * X;       // GU: the activation [n_tok][E]; down: H [rows][F]
     const int32_t * ids;      // each routed row's token*n_used + slot
     int n_used;
-    _Float16 * out16;         // GU: H [rows][640]
+    _Float16 * out16;         // GU: H [rows][F]
     float * out;              // down summed: [n_tok] rows
     float * outp[5];          // down, not summed: its rows at ids; piece i holds the rows from out_row0[i] on
     int out_row0[5];
@@ -230,15 +365,31 @@ static __global__ void k_iq2s_grid16(uint8_t * out) {
     }
 }
 
+// a barrier after LDS stores that other waves read: their wait made explicit. ROCm 10.2's clang drops the
+// s_waitcnt lgkmcnt(0) of __syncthreads' release fence on the loop's back edge when the weights come by flat loads
+// (IQ3_K / IQ3_KS / IQ5_K / IQ6_K: only vmcnt(0) before s_barrier); in WGP mode another wave then reads the stage's
+// tiles before the stores land: wrong, varying results (bit-for-bit runs differ). MOE_F16_LDS_WAIT=0 to compare
+#ifndef MOE_F16_LDS_WAIT
+#define MOE_F16_LDS_WAIT 1
+#endif
+static __device__ __forceinline__ void lds_barrier() {
+#if MOE_F16_LDS_WAIT
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+    __syncthreads();
+}
+
 // GU: gate and up of 64 features (128 weight rows, interleaved) with their SwiGLU, written as FP16 rows; else down, 128
 // output rows, SUM: weighted into its token's row
 // at least 6 waves a SIMD (240 registers at most), which leaves room for a third block a WGP: the compiler took 246
 // (down Q2_0), 247 (down IQ4_NL) and 256 (gate/up IQ4_NL), a choice and not a need: 238, 147 and 152 with the bound
 // (Strata-rdna3's STRATA_NH_WPE does the same for its Q2_0 down). Standalone bench, 81 920 rows of 128 experts: gate/up
 // IQ4_NL 8.75 -> 7.93 ms, down IQ4_NL 4.98 -> 4.30. IQ2_S gate/up keeps its 254 (two blocks a WGP by its shared memory)
-template <int WT, bool GU, bool SUM>
+// E, F: the layer's sizes (n_embd, an expert's n_ff): Qwen3.8-Flash-Next 2560 / 640, Qwen4-35B-A3B 2048 / 512
+template <int WT, bool GU, bool SUM, int E, int F>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k_exp_f16(const exp_args a) {
-    constexpr int K = GU ? 2560 : 640, NS = K/64, NFB = (GU ? 640 : 2560) / (GU ? 64 : 128);
+    static_assert(E % 128 == 0 && F % 64 == 0, "the tiles: 64 features of gate/up, 128 output rows of down, stages of 64");
+    constexpr int K = GU ? E : F, NS = K/64, NFB = (GU ? F : E) / (GU ? 64 : 128);
     constexpr bool HG = WT == T_IQ2_S;
     __shared__ __attribute__((aligned(32))) _Float16 smem[(128 + 128)*HLD];
     const uint8_t * sgrid = a.grid16;
@@ -264,13 +415,13 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k
         u4 * wdst = (u4 *) &wt[ur][32*uj];
         uint32_t raw[raw_words(WT)];
         uint32_t pl[16];
-        __syncthreads();   // the previous item is done with the buffers (and the tables are written)
+        lds_barrier();   // the previous item is done with the buffers (and the tables are written)
         if (tid < 128) {
             const int r = t.row0 + min(tid, nrows - 1);   // rows past the item's end repeat its last one
             srow[tid] = GU ? a.ids[r] / a.n_used : r;
         }
         load_unit<WT>(wrow, 0, uj, raw, pl);
-        __syncthreads();
+        lds_barrier();
         const u4 * bsrc = (const u4 *) (a.X + (int64_t) srow[ur]*K + 32*uj);
         u4 b0 = bsrc[0], b1 = bsrc[1], b2 = bsrc[2], b3 = bsrc[3];
         put_unit<WT>(raw, wdst, sgrid, ssign);
@@ -286,7 +437,7 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k
             for (int nt = 0; nt < 4; nt++) acc[mt][nt] = (v8f) 0.0f;
 #pragma unroll 1
         for (int s = 0; s < NS; s++) {
-            __syncthreads();   // stage s is in LDS
+            lds_barrier();   // stage s is in LDS
             if (on) {
                 if (ncol == 4) {
 #pragma unroll
@@ -319,7 +470,7 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k
                 }
             }
             if (s + 1 < NS) {
-                __syncthreads();   // every wave is done with stage s
+                lds_barrier();   // every wave is done with stage s
                 put_unit<WT>(raw, wdst, sgrid, ssign);
                 bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
                 if (s + 2 < NS) {
@@ -352,7 +503,7 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k
                             const h2 v = {(_Float16) fminf(fmaxf(hv[2*j], -65504.0f), 65504.0f), (_Float16) fminf(fmaxf(hv[2*j + 1], -65504.0f), 65504.0f)};
                             hw[j] = __builtin_bit_cast(uint32_t, v);
                         }
-                        *(u4 *) (a.out16 + (int64_t) (t.row0 + r)*640 + fb*64 + 16*wm + 8*mt) = u4{hw[0], hw[1], hw[2], hw[3]};
+                        *(u4 *) (a.out16 + (int64_t) (t.row0 + r)*F + fb*64 + 16*wm + 8*mt) = u4{hw[0], hw[1], hw[2], hw[3]};
                     }
                 }
         } else {
@@ -398,7 +549,9 @@ __global__ void k_moe_f16_act(const float * __restrict__ x, const int64_t x_stri
     }
 }
 
-template <int WT, bool GU, bool SUM> void launch(const exp_args & a, const int n_items, cudaStream_t stream) {
+// n_tiles: the work items are each tile's feature blocks (gate/up: F/64 of them, down: E/128)
+template <int WT, bool GU, bool SUM, int E, int F> void launch(const exp_args & a, const int n_tiles, cudaStream_t stream) {
+    const int n_items = n_tiles * (GU ? F/64 : E/128);
     // a block an item: the items are of unequal work (an expert's last tile has fewer rows), which blocks walking a fixed
     // share of them (504, GGML_CUDA_MOE_F16_BLOCKS=504) do not balance. 81 920 rows of 128 experts (standalone bench on
     // Strata-rdna3's pf_f16_bench data): gate/up IQ3_KS 9.41 -> 8.70 ms, IQ3_K 9.14 -> 8.56, IQ4_NL 9.09 -> 8.79, IQ2_S
@@ -410,16 +563,64 @@ template <int WT, bool GU, bool SUM> void launch(const exp_args & a, const int n
         if (!said && getenv("GGML_CUDA_MOE_F16_REGS")) {
             said = true;
             hipFuncAttributes fa{};
-            (void) hipFuncGetAttributes(&fa, (const void *) k_exp_f16<WT, GU, SUM>);
-            GGML_LOG_INFO("k_exp_f16 type %d %s%s: %d registers, %d B of shared memory, grid %d for %d items\n", WT, GU ? "gate/up" : "down", SUM ? " summed" : "",
-                fa.numRegs, (int) fa.sharedSizeBytes, (int) grid, n_items);
+            (void) hipFuncGetAttributes(&fa, (const void *) k_exp_f16<WT, GU, SUM, E, F>);
+            GGML_LOG_INFO("k_exp_f16 type %d %s%s E %d F %d: %d registers, %d B of shared memory, %d B of private memory (spills), grid %d for %d items\n",
+                WT, GU ? "gate/up" : "down", SUM ? " summed" : "", E, F, fa.numRegs, (int) fa.sharedSizeBytes, (int) fa.localSizeBytes, (int) grid, n_items);
         }
     }
-    k_exp_f16<WT, GU, SUM><<<grid, 256, 0, stream>>>(a);
+    k_exp_f16<WT, GU, SUM, E, F><<<grid, 256, 0, stream>>>(a);
+}
+
+// DIAGNOSTIC (ggml_cuda_moe_f16_decode_rows): the rows as the kernels see them, through load_unit and put_unit, a thread
+// a (row, half of a stage), its stages in order (the bit planes kept in pl), into out [n_rows][K] as FP16
+template <int WT>
+__global__ void k_moe_f16_decode(const uint8_t * w, const int64_t row_bytes, const int n_rows, const int K, _Float16 * out) {
+    const int t = blockIdx.x*blockDim.x + threadIdx.x;
+    if (t >= 2*n_rows) {
+        return;
+    }
+    const int row = t >> 1, uj = t & 1;
+    const uint8_t * wrow = w + (int64_t) row*row_bytes;
+    uint32_t raw[raw_words(WT)];
+    uint32_t pl[16] = {};
+    for (int s = 0; s < K/64; s++) {
+        load_unit<WT>(wrow, s, uj, raw, pl);
+        u4 v[4];
+        put_unit<WT>(raw, v, nullptr, nullptr);
+        u4 * o = (u4 *) (out + (int64_t) row*K + 64*s + 32*uj);
+        for (int k = 0; k < 4; k++) o[k] = v[k];
+    }
 }
 
 } // namespace
 #endif // defined(GGML_USE_HIP)
+
+// DIAGNOSTIC: n_rows rows of K values of a type the FP16 kernels decode (not IQ2_S), from device memory, into out (device,
+// FP16) as the kernels decode them; synchronous. Returns false for a type it does not decode
+bool ggml_cuda_moe_f16_decode_rows(const int type, const void * w, const int64_t row_bytes, const int64_t n_rows, const int64_t K, void * out) {
+#if defined(MOE_F16_HIP)
+    const unsigned grid = (unsigned) ((2*n_rows + 255)/256);
+    const uint8_t * wp = (const uint8_t *) w;
+    _Float16 * op = (_Float16 *) out;
+    switch (type) {
+        case GGML_TYPE_IQ4_NL: k_moe_f16_decode<T_IQ4_NL><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
+        case GGML_TYPE_IQ4_XS: k_moe_f16_decode<T_IQ4_XS><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
+        case GGML_TYPE_IQ4_K:  k_moe_f16_decode<T_IQ4_K><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
+        case GGML_TYPE_IQ5_K:  k_moe_f16_decode<T_IQ5_K><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
+        case GGML_TYPE_IQ6_K:  k_moe_f16_decode<T_IQ6_K><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
+        case GGML_TYPE_IQ3_K:  k_moe_f16_decode<T_IQ3_K><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
+        case GGML_TYPE_IQ3_KS: k_moe_f16_decode<T_IQ3_KS><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
+        case GGML_TYPE_Q2_0:   k_moe_f16_decode<T_Q2_0><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
+        default: return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    return true;
+#else
+    GGML_UNUSED_VARS(type, w, row_bytes, n_rows, K, out);
+    return false;
+#endif // defined(MOE_F16_HIP)
+}
 
 #if defined(MOE_F16_HIP)
 // down's separate rows (row t n_used + k: the k-th expert of token t; piece i holds the rows from row0[i] on) weighted
@@ -621,8 +822,15 @@ void ggml_cuda_moe_f16_combine(float * const * pieces, const int64_t * piece_row
 bool ggml_cuda_moe_f16_applies(const int cc, const ggml_tensor * wg, const ggml_tensor * wd) {
 #if defined(MOE_F16_HIP)
     static const bool on = !getenv("GGML_CUDA_MOE_F16") || atoi(getenv("GGML_CUDA_MOE_F16")) != 0;
-    const auto gu_ok = [](ggml_type t) { return t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_K || t == GGML_TYPE_IQ3_KS || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS; };
-    const auto d_ok  = [](ggml_type t) { return t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_Q2_0; };
+    // the layer's sizes the kernels are built for (k_exp_f16's E, F): Qwen3.8-Flash-Next and Qwen4-35B-A3B
+    const int64_t E = wg->ne[0], F = wg->ne[1];
+    const bool shape_ok = (E == 2560 && F == 640) || (E == 2048 && F == 512);
+    // the types of 256 values a block for down only when its rows (F values) are a whole number of them (Qwen4's 512,
+    // not Qwen3.8's 640)
+    const auto gu_ok = [](ggml_type t) { return t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_K || t == GGML_TYPE_IQ3_KS || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS ||
+                                                t == GGML_TYPE_IQ4_K || t == GGML_TYPE_IQ5_K || t == GGML_TYPE_IQ6_K; };
+    const auto d_ok  = [&](ggml_type t) { return t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_Q2_0 ||
+                                                 (F % 256 == 0 && (t == GGML_TYPE_IQ4_K || t == GGML_TYPE_IQ5_K || t == GGML_TYPE_IQ6_K)); };
     // DIAGNOSTIC GGML_CUDA_MOE_F16_ONLY_GU=T / _ONLY_D=T: only the layers whose gate/up (down) is of ggml type T
     static const int only_gu = getenv("GGML_CUDA_MOE_F16_ONLY_GU") ? atoi(getenv("GGML_CUDA_MOE_F16_ONLY_GU")) : -1;
     static const int only_d  = getenv("GGML_CUDA_MOE_F16_ONLY_D")  ? atoi(getenv("GGML_CUDA_MOE_F16_ONLY_D"))  : -1;
@@ -631,10 +839,10 @@ bool ggml_cuda_moe_f16_applies(const int cc, const ggml_tensor * wg, const ggml_
     if ((only_gu >= 0 && (int) wg->type != only_gu) || (only_d >= 0 && (int) wd->type != only_d) || (int) wg->type == no_gu) {
         return false;
     }
-    return on && GGML_CUDA_CC_IS_RDNA3(cc) && gu_ok(wg->type) && d_ok(wd->type) &&
-        wg->ne[0] == 2560 && wg->ne[1] == 640 && wd->ne[0] == 640 && wd->ne[1] == 2560 &&
-        wg->nb[1] == (size_t) (2560/block_vals(wg->type)*block_bytes(wg->type)) &&
-        wd->nb[1] == (size_t) ( 640/block_vals(wd->type)*block_bytes(wd->type));
+    return on && GGML_CUDA_CC_IS_RDNA3(cc) && shape_ok && gu_ok(wg->type) && d_ok(wd->type) &&
+        wd->ne[0] == F && wd->ne[1] == E &&
+        wg->nb[1] == (size_t) (E/block_vals(wg->type)*block_bytes(wg->type)) &&
+        wd->nb[1] == (size_t) (F/block_vals(wd->type)*block_bytes(wd->type));
 #else
     GGML_UNUSED_VARS(cc, wg, wd);
     return false;
@@ -649,9 +857,9 @@ int64_t ggml_cuda_moe_f16_h_rows(const int64_t n_tok, const int64_t rows) {
     return on ? std::min(rows, std::max(rows/8 + 1, n_tok)) : rows;
 }
 
-// the bytes its buffers take: the activation [n_tok][2560] and H [ggml_cuda_moe_f16_h_rows][640] as FP16, the tiles, a tail
-size_t ggml_cuda_moe_f16_bytes(const int64_t n_tok, const int64_t rows, const int64_t n_expert) {
-    return (size_t) n_tok*2560*2 + (size_t) ggml_cuda_moe_f16_h_rows(n_tok, rows)*640*2 +
+// the bytes its buffers take: the activation [n_tok][n_embd] and H [ggml_cuda_moe_f16_h_rows][n_ff] as FP16, the tiles, a tail
+size_t ggml_cuda_moe_f16_bytes(const int64_t n_tok, const int64_t rows, const int64_t n_expert, const int64_t n_embd, const int64_t n_ff) {
+    return (size_t) n_tok*n_embd*2 + (size_t) ggml_cuda_moe_f16_h_rows(n_tok, rows)*n_ff*2 +
         (size_t) (rows/128 + n_expert + 1)*sizeof(moe_f16_tile) + 256;
 }
 
@@ -660,7 +868,7 @@ size_t ggml_cuda_moe_f16_bytes(const int64_t n_tok, const int64_t rows, const in
 // skip: the experts the CPU computes (the prefill ring's CPU share), without tiles
 void ggml_cuda_moe_f16_begin(char * buf, const float * x, const int64_t x_stride, const int64_t n_tok, const int64_t rows,
         const std::vector<int32_t> & bounds, std::vector<int32_t> & tile_first, cudaStream_t stream,
-        const std::vector<uint8_t> * skip) {
+        const std::vector<uint8_t> * skip, const int64_t n_embd, const int64_t n_ff) {
 #if defined(MOE_F16_HIP)
     const int64_t n_expert = (int64_t) bounds.size() - 1;
     std::vector<moe_f16_tile> tiles;
@@ -675,13 +883,13 @@ void ggml_cuda_moe_f16_begin(char * buf, const float * x, const int64_t x_stride
         }
     }
     tile_first[n_expert] = (int32_t) tiles.size();
-    char * tl = buf + (size_t) n_tok*2560*2 + (size_t) ggml_cuda_moe_f16_h_rows(n_tok, rows)*640*2;
+    char * tl = buf + (size_t) n_tok*n_embd*2 + (size_t) ggml_cuda_moe_f16_h_rows(n_tok, rows)*n_ff*2;
     if (!tiles.empty()) {
         CUDA_CHECK(cudaMemcpyAsync(tl, tiles.data(), tiles.size()*sizeof(moe_f16_tile), cudaMemcpyHostToDevice, stream));
     }
-    k_moe_f16_act<<<(unsigned) n_tok, 256, 0, stream>>>(x, x_stride, (_Float16 *) buf, 2560);
+    k_moe_f16_act<<<(unsigned) n_tok, 256, 0, stream>>>(x, x_stride, (_Float16 *) buf, n_embd);
 #else
-    GGML_UNUSED_VARS(buf, x, x_stride, n_tok, rows, bounds, tile_first, stream, skip);
+    GGML_UNUSED_VARS(buf, x, x_stride, n_tok, rows, bounds, tile_first, stream, skip, n_embd, n_ff);
 #endif // defined(MOE_F16_HIP)
 }
 
@@ -745,35 +953,33 @@ const uint8_t * ggml_cuda_moe_f16_iq2s_grid(cudaStream_t stream) {
 #endif // defined(MOE_F16_HIP)
 }
 
-// the experts e0 .. e1 - 1 (their weights on the device): gate, up and SwiGLU into H, then down.
-// xe: each expert's gate, up and down rows (3 x n_expert addresses, on the device); ids: each row's token*n_used + slot;
-// sum_w: ggml_mul_mat_id_sum's weights (down then holds a row per token, zeroed before the first group), else nullptr;
-// down_pieces: down's rows, not summed, in 5 pieces of memory of down_piece_rows[i] rows, else in down
-// down_piece_ids: each row's index in the pieces (the passes), else ids
-// h_row0: the first row H holds for this launch (its rows up to e1's end: ggml_cuda_moe_f16_h_rows at most)
-void ggml_cuda_moe_f16_group(char * buf, const int64_t n_tok, const int64_t rows, const int64_t n_expert, const std::vector<int32_t> & tile_first,
+#if defined(MOE_F16_HIP)
+template <int E, int F>
+static void moe_f16_group_impl(char * buf, const int64_t n_tok, const int64_t rows, const int64_t n_expert, const std::vector<int32_t> & tile_first,
         const int64_t e0, const int64_t e1, const ggml_type type_gu, const ggml_type type_d, const uint64_t * xe, const size_t row_gu,
         const size_t row_d, const int32_t * ids, const int n_used, float * down, const int64_t down_stride, const float * sum_w,
         cudaStream_t stream, float * const * down_pieces, const int64_t * down_piece_rows, const int32_t * down_piece_ids, const int64_t h_row0) {
-#if defined(MOE_F16_HIP)
     const int n_tiles = tile_first[e1] - tile_first[e0];
     if (n_tiles <= 0) {
         return;
     }
     // H holds the rows from h_row0 on (the first row of e0 or before): the kernels address it by the row
     _Float16 * x16 = (_Float16 *) buf;
-    _Float16 * h16 = (_Float16 *) ((uintptr_t) (x16 + (size_t) n_tok*2560) - (uintptr_t) h_row0*640*sizeof(_Float16));
-    const moe_f16_tile * tiles = (const moe_f16_tile *) (buf + (size_t) n_tok*2560*2 + (size_t) ggml_cuda_moe_f16_h_rows(n_tok, rows)*640*2) + tile_first[e0];
+    _Float16 * h16 = (_Float16 *) ((uintptr_t) (x16 + (size_t) n_tok*E) - (uintptr_t) h_row0*F*sizeof(_Float16));
+    const moe_f16_tile * tiles = (const moe_f16_tile *) (buf + (size_t) n_tok*E*2 + (size_t) ggml_cuda_moe_f16_h_rows(n_tok, rows)*F*2) + tile_first[e0];
     exp_args a = {};
     a.ids = ids; a.n_used = n_used; a.tiles = tiles; a.n_tiles = n_tiles;
     a.grid16 = type_gu == GGML_TYPE_IQ2_S ? ggml_cuda_moe_f16_iq2s_grid(stream) : nullptr;
     a.xw0 = xe; a.xw1 = xe + n_expert; a.row_bytes = (int) row_gu; a.X = x16; a.out16 = h16;
     switch (type_gu) {
-        case GGML_TYPE_IQ2_S:  launch<T_IQ2_S,  true, false>(a, n_tiles*10, stream); break;
-        case GGML_TYPE_IQ3_K:  launch<T_IQ3_K,  true, false>(a, n_tiles*10, stream); break;
-        case GGML_TYPE_IQ3_KS: launch<T_IQ3_KS, true, false>(a, n_tiles*10, stream); break;
-        case GGML_TYPE_IQ4_NL: launch<T_IQ4_NL, true, false>(a, n_tiles*10, stream); break;
-        case GGML_TYPE_IQ4_XS: launch<T_IQ4_XS, true, false>(a, n_tiles*10, stream); break;
+        case GGML_TYPE_IQ2_S:  launch<T_IQ2_S, true, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_IQ3_K:  launch<T_IQ3_K, true, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_IQ3_KS: launch<T_IQ3_KS, true, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_IQ4_NL: launch<T_IQ4_NL, true, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_IQ4_XS: launch<T_IQ4_XS, true, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_IQ4_K:  launch<T_IQ4_K, true, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_IQ5_K:  launch<T_IQ5_K, true, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_IQ6_K:  launch<T_IQ6_K, true, false, E, F>(a, n_tiles, stream); break;
         default: GGML_ABORT("fatal error");
     }
     a.xw0 = xe + 2*n_expert; a.xw1 = nullptr; a.row_bytes = (int) row_d; a.X = h16; a.out16 = nullptr;
@@ -789,13 +995,41 @@ void ggml_cuda_moe_f16_group(char * buf, const int64_t n_tok, const int64_t rows
         row0 += down_pieces ? down_piece_rows[i] : 0;
     }
     if (type_d == GGML_TYPE_IQ4_NL) {
-        if (sum_w) launch<T_IQ4_NL, false, true>(a, n_tiles*20, stream); else launch<T_IQ4_NL, false, false>(a, n_tiles*20, stream);
+        if (sum_w) launch<T_IQ4_NL, false, true, E, F>(a, n_tiles, stream); else launch<T_IQ4_NL, false, false, E, F>(a, n_tiles, stream);
     } else if (type_d == GGML_TYPE_Q2_0) {
-        if (sum_w) launch<T_Q2_0, false, true>(a, n_tiles*20, stream); else launch<T_Q2_0, false, false>(a, n_tiles*20, stream);
+        if (sum_w) launch<T_Q2_0, false, true, E, F>(a, n_tiles, stream); else launch<T_Q2_0, false, false, E, F>(a, n_tiles, stream);
+    } else if constexpr (F % 256 == 0) {   // the types of 256 values a block (Qwen4's rows of 512)
+        switch (type_d) {
+            case GGML_TYPE_IQ4_K: if (sum_w) launch<T_IQ4_K, false, true, E, F>(a, n_tiles, stream); else launch<T_IQ4_K, false, false, E, F>(a, n_tiles, stream); break;
+            case GGML_TYPE_IQ5_K: if (sum_w) launch<T_IQ5_K, false, true, E, F>(a, n_tiles, stream); else launch<T_IQ5_K, false, false, E, F>(a, n_tiles, stream); break;
+            case GGML_TYPE_IQ6_K: if (sum_w) launch<T_IQ6_K, false, true, E, F>(a, n_tiles, stream); else launch<T_IQ6_K, false, false, E, F>(a, n_tiles, stream); break;
+            default: GGML_ABORT("fatal error");
+        }
     } else {
         GGML_ABORT("fatal error");
     }
+}
+#endif // defined(MOE_F16_HIP)
+
+// the experts e0 .. e1 - 1 (their weights on the device): gate, up and SwiGLU into H, then down.
+// xe: each expert's gate, up and down rows (3 x n_expert addresses, on the device); ids: each row's token*n_used + slot;
+// sum_w: ggml_mul_mat_id_sum's weights (down then holds a row per token, zeroed before the first group), else nullptr;
+// down_pieces: down's rows, not summed, in 5 pieces of memory of down_piece_rows[i] rows, else in down
+// down_piece_ids: each row's index in the pieces (the passes), else ids
+// h_row0: the first row H holds for this launch (its rows up to e1's end: ggml_cuda_moe_f16_h_rows at most)
+void ggml_cuda_moe_f16_group(char * buf, const int64_t n_tok, const int64_t rows, const int64_t n_expert, const std::vector<int32_t> & tile_first,
+        const int64_t e0, const int64_t e1, const ggml_type type_gu, const ggml_type type_d, const uint64_t * xe, const size_t row_gu,
+        const size_t row_d, const int32_t * ids, const int n_used, float * down, const int64_t down_stride, const float * sum_w,
+        cudaStream_t stream, float * const * down_pieces, const int64_t * down_piece_rows, const int32_t * down_piece_ids, const int64_t h_row0, const int64_t n_embd, const int64_t n_ff) {
+#if defined(MOE_F16_HIP)
+    if (n_embd == 2560 && n_ff == 640) {
+        moe_f16_group_impl<2560, 640>(buf, n_tok, rows, n_expert, tile_first, e0, e1, type_gu, type_d, xe, row_gu, row_d, ids, n_used, down, down_stride, sum_w, stream, down_pieces, down_piece_rows, down_piece_ids, h_row0);
+    } else if (n_embd == 2048 && n_ff == 512) {
+        moe_f16_group_impl<2048, 512>(buf, n_tok, rows, n_expert, tile_first, e0, e1, type_gu, type_d, xe, row_gu, row_d, ids, n_used, down, down_stride, sum_w, stream, down_pieces, down_piece_rows, down_piece_ids, h_row0);
+    } else {
+        GGML_ABORT("%s: no kernels for a layer of %lld / %lld", __func__, (long long) n_embd, (long long) n_ff);
+    }
 #else
-    GGML_UNUSED_VARS(buf, n_tok, rows, n_expert, tile_first, e0, e1, type_gu, type_d, xe, row_gu, row_d, ids, n_used, down, down_stride, sum_w, stream, down_pieces, down_piece_rows, down_piece_ids, h_row0);
+    GGML_UNUSED_VARS(buf, n_tok, rows, n_expert, tile_first, e0, e1, type_gu, type_d, xe, row_gu, row_d, ids, n_used, down, down_stride, sum_w, stream, down_pieces, down_piece_rows, down_piece_ids, h_row0, n_embd, n_ff);
 #endif // defined(MOE_F16_HIP)
 }

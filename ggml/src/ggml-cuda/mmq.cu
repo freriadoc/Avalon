@@ -236,7 +236,7 @@ static mmq_scratch_layout mmq_scratch_get_layout(const ggml_tensor * dst, int cc
 }
 
 bool ggml_cuda_moe_f16_applies(int cc, const ggml_tensor * wg, const ggml_tensor * wd);
-size_t ggml_cuda_moe_f16_bytes(int64_t n_tok, int64_t rows, int64_t n_expert);
+size_t ggml_cuda_moe_f16_bytes(int64_t n_tok, int64_t rows, int64_t n_expert, int64_t n_embd, int64_t n_ff);
 int64_t ggml_cuda_moe_f16_h_rows(int64_t n_tok, int64_t rows);
 void ggml_cuda_elided_rescue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);   // ggml-cuda.cu
 bool ggml_cuda_elided_rescued(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node);
@@ -307,7 +307,7 @@ size_t ggml_cuda_moe_down_rows_gate_scratch(const ggml_tensor * gate, const ggml
     const int     passes = ggml_cuda_moe_f16_down_passes();
     const int64_t cap    = passes > 1 ? std::min<int64_t>(rows, rows / passes + rows / 16 + 1) : rows;
     const size_t  idx    = passes > 1 ? GGML_PAD((size_t) rows*sizeof(int32_t), 64) + 64 : 0;
-    return mmq_scratch_get_layout(gate, cc).src1_q8_1 + 64 + ggml_cuda_moe_f16_bytes(n_tok, rows, gate->src[0]->ne[2]) + 64 + idx +
+    return mmq_scratch_get_layout(gate, cc).src1_q8_1 + 64 + ggml_cuda_moe_f16_bytes(n_tok, rows, gate->src[0]->ne[2], gate->src[0]->ne[0], gate->src[0]->ne[1]) + 64 + idx +
         (size_t) std::max<int64_t>(cap - held, 0)*row;
 }
 
@@ -937,11 +937,11 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
 // moe-f16.cu: the block's products in FP16 on the RDNA3 matrix cores (GGML_CUDA_MOE_F16=1)
 void ggml_cuda_moe_f16_begin(char * buf, const float * x, int64_t x_stride, int64_t n_tok, int64_t rows,
         const std::vector<int32_t> & bounds, std::vector<int32_t> & tile_first, cudaStream_t stream,
-        const std::vector<uint8_t> * skip = nullptr);
+        const std::vector<uint8_t> * skip, int64_t n_embd, int64_t n_ff);
 void ggml_cuda_moe_f16_group(char * buf, int64_t n_tok, int64_t rows, int64_t n_expert, const std::vector<int32_t> & tile_first,
         int64_t e0, int64_t e1, ggml_type type_gu, ggml_type type_d, const uint64_t * xe, size_t row_gu, size_t row_d,
-        const int32_t * ids, int n_used, float * down, int64_t down_stride, const float * sum_w, cudaStream_t stream, float * const * down_pieces = nullptr, const int64_t * down_piece_rows = nullptr,
-        const int32_t * down_piece_ids = nullptr, int64_t h_row0 = 0);
+        const int32_t * ids, int n_used, float * down, int64_t down_stride, const float * sum_w, cudaStream_t stream, float * const * down_pieces, const int64_t * down_piece_rows,
+        const int32_t * down_piece_ids, int64_t h_row0, int64_t n_embd, int64_t n_ff);
 
 int ggml_cuda_moe_block_grouped(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     return moe_block_grouped_impl(ctx, cgraph, i, nullptr, nullptr, nullptr, nullptr);
@@ -1167,7 +1167,7 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
     // place of gate's quantized activation; gate, up and the swiglu are then not written (down reads H)
     std::vector<uint64_t> xe_own[3];
     bool f16 = ggml_cuda_moe_f16_applies(cc, wg, wd) && wg->nb[1] == wu->nb[1] && ggml_cuda_moe_grouped_streams() != 2 &&
-        ggml_cuda_moe_f16_bytes(n_tok, rows, n_expert) + 64 <= q8_gu_bytes && x->nb[2] % (2*sizeof(float)) == 0;
+        ggml_cuda_moe_f16_bytes(n_tok, rows, n_expert, wg->ne[0], wg->ne[1]) + 64 <= q8_gu_bytes && x->nb[2] % (2*sizeof(float)) == 0;
     if (f16) {
         const ggml_tensor * w3[3] = { wg, wu, wd };
         for (int k = 0; k < 3; k++) {
@@ -1192,7 +1192,7 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
             f16_said++;
             GGML_LOG_INFO("%s: %s: FP16 %d (applies %d, types %s / %s, nb1 %zu / %zu / %zu, bytes %zu of %zu, x nb2 %zu, xe %d, addr %llx)\n", __func__, down->name,
                 (int) f16, (int) ggml_cuda_moe_f16_applies(cc, wg, wd), ggml_type_name(wg->type), ggml_type_name(wd->type), wg->nb[1], wu->nb[1], wd->nb[1],
-                ggml_cuda_moe_f16_bytes(n_tok, rows, n_expert), q8_gu_bytes, x->nb[2], (int) (xe_host != nullptr),
+                ggml_cuda_moe_f16_bytes(n_tok, rows, n_expert, wg->ne[0], wg->ne[1]), q8_gu_bytes, x->nb[2], (int) (xe_host != nullptr),
                 (unsigned long long) (xe_host ? xe_host[0][0] : 0));
         }
     }
@@ -1327,7 +1327,7 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
             add((char *) sd_t->data, ggml_nbytes(sd_t));
         }
         if (sg) {
-            char * tail = f16_buf + ggml_cuda_moe_f16_bytes(n_tok, rows, n_expert);
+            char * tail = f16_buf + ggml_cuda_moe_f16_bytes(n_tok, rows, n_expert, wg->ne[0], wg->ne[1]);
             char * end  = (char *) sg_t->data + ggml_nbytes(sg_t);
             if (ggml_cuda_moe_f16_down_passes() > 1) {   // each row's index in its pass, before the rows
                 char * q = (char *) (((uintptr_t) tail + 63) & ~(uintptr_t) 63);
@@ -1445,7 +1445,7 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
     std::vector<int32_t> f16_tile_first;
     if (f16) {
         ggml_cuda_moe_f16_begin(f16_buf, (const float *) x->data, x->nb[2] / sizeof(float), n_tok, rows, hb, f16_tile_first, stream,
-            cpu_split ? &cpu_e : nullptr);
+            cpu_split ? &cpu_e : nullptr, wg->ne[0], wg->ne[1]);
     }
     size_t pass_cur = 0;
     if (drows_cap && drows_idx) {
@@ -1569,7 +1569,7 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
                     wg->nb[1], wd->nb[1], ids_dst.get(), (int) n_used, (float *) down->data,
                     drows_cap ? down->ne[0] : (int64_t) ((dsum ? down->nb[2] : down->nb[1]) / sizeof(float)),
                     dsum && !drows_cap ? (const float *) wr->data : nullptr, sg, drows_cap ? drows : nullptr, drows_cap ? drows_n : nullptr,
-                    drows_cap ? drows_idx : nullptr, hb[e0]);
+                    drows_cap ? drows_idx : nullptr, hb[e0], wg->ne[0], wg->ne[1]);
                 e0 = e1;
             }
             if (!gt_ev.empty()) {
@@ -1664,8 +1664,8 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
             }
             GGML_LOG_INFO("f16 debug %s: %zu values, %zu non-finite (first at %zu), max |v| %g\n", what, n, bad, first, mx);
         };
-        scan16("x16", f16_buf, (size_t) n_tok*2560);
-        scan16("h16 (the last launch's rows and older ones)", f16_buf + (size_t) n_tok*2560*2, (size_t) ggml_cuda_moe_f16_h_rows(n_tok, rows)*640);
+        scan16("x16", f16_buf, (size_t) n_tok*wg->ne[0]);
+        scan16("h16 (the last launch's rows and older ones)", f16_buf + (size_t) n_tok*wg->ne[0]*2, (size_t) ggml_cuda_moe_f16_h_rows(n_tok, rows)*wg->ne[1]);
         {
             const size_t n = ggml_nbytes(down)/sizeof(float);
             std::vector<float> d(n);
