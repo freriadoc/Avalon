@@ -13067,7 +13067,8 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         const bool scored = !prof.empty() && moe_cache_layer_number(w[0]->name, L) && L >= 0 && (size_t) (L + 1) * n_expert <= prof.size();
         for (int64_t g = 0; g < n_groups; g++) {
             const size_t first = early_order.size();
-            for (int64_t e = g*G; e < std::min<int64_t>((g + 1)*G, n_expert - 1); e++) {
+            const int64_t e_end = (g + 1)*G < n_expert - 1 ? (g + 1)*G : n_expert - 1;
+            for (int64_t e = g*G; e < e_end; e++) {
                 if (!xe[0][e]) {
                     early_order.push_back(e);
                 }
@@ -13504,7 +13505,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                         done += n;
                         a8.clear(); ex.clear(); src.clear(); at.clear();
                     }
-                    __atomic_store_n((int32_t *) rp->h_flag, (int32_t) std::min<int64_t>(bound, INT32_MAX), __ATOMIC_RELEASE);
+                    __atomic_store_n((int32_t *) rp->h_flag, bound < INT32_MAX ? (int32_t) bound : INT32_MAX, __ATOMIC_RELEASE);
                     rp->cpu.advance_to(bound);
                 };
                 size_t pass = 0, i = 0;
