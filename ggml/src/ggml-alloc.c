@@ -441,7 +441,9 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
     return size;
 }
 
-static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage) {
+// need: the chunks' sizes without the growth margin of a borrowed buffer (ggml_gallocr_reserve_n_impl), or NULL
+static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage,
+        const size_t * need) {
     struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
     if (buf == NULL) {
         return NULL;
@@ -450,10 +452,20 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
     if (ggml_moe_cache.plan_borrows) {
         // the whole list is known before the first chunk: let a borrowing type seat it at once
         size_t sizes[GGML_VBUFFER_MAX_CHUNKS];
+        bool margin = false;
         for (int n = 0; n < talloc->n_chunks; n++) {
             sizes[n] = talloc->chunks[n]->max_size;
+            margin = margin || (need && need[n] < sizes[n]);
         }
-        ggml_moe_cache.plan_borrows(buft, sizes, talloc->n_chunks);
+        // the margin does not fit the cache: the exact sizes, rather than a loan outside it (8 GiB of VRAM, Qwen4-35B-A3B
+        // past 116k: 378 + 128 MiB asked for a graph of 394, a largest gap of 502, the buffer allocated outside the cache)
+        if (!ggml_moe_cache.plan_borrows(buft, sizes, talloc->n_chunks) && margin) {
+            for (int n = 0; n < talloc->n_chunks; n++) {
+                talloc->chunks[n]->max_size = need[n];
+                sizes[n] = need[n];
+            }
+            ggml_moe_cache.plan_borrows(buft, sizes, talloc->n_chunks);
+        }
     }
 
     for (int n = 0; n < talloc->n_chunks; n++) {
@@ -1382,10 +1394,14 @@ static bool ggml_gallocr_reserve_n_impl(
         // 3 for a 250k prompt). Doubling a prompt's buffer (GiB) lent 2.2 to 2.6 GiB more for its last ubatch, needing a
         // few MiB more than the first (chunks of 1 GiB capped it before the bands' single chunk)
         const bool borrowed = galloc->buffers[i] && ggml_moe_cache.borrows && ggml_moe_cache.borrows(galloc->bufts[i]);
+        size_t need[GGML_VBUFFER_MAX_CHUNKS] = { 0 };
+        bool has_need = false;
         if (realloc && !shrinking && galloc->buffers[i]) {
             for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
                 struct tallocr_chunk * chunk = galloc->buf_tallocs[i]->chunks[c];
                 const size_t cur_chunk_size = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
+                need[c] = MAX(chunk->max_size, cur_chunk_size);
+                has_need = has_need || borrowed;
                 if (borrowed && cur_chunk_size > 0 && chunk->max_size > cur_chunk_size) {
                     const size_t margin = MIN(cur_chunk_size, (size_t) 128 << 20);
                     chunk->max_size = MAX(chunk->max_size, MIN(cur_chunk_size + margin, galloc->buf_tallocs[i]->max_chunk_size));
@@ -1417,7 +1433,8 @@ static bool ggml_gallocr_reserve_n_impl(
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
             } else {
-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE,
+                        has_need ? need : NULL);
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;
@@ -1437,6 +1454,14 @@ void ggml_gallocr_reserve_n_size(
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
             sizes[i] += galloc->buf_tallocs[i]->chunks[c]->max_size;
         }
+    }
+}
+
+void ggml_gallocr_reserve_n_live(
+        ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, size_t * sizes) {
+    GGML_ASSERT(ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ true));
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        sizes[i] = galloc->buf_tallocs[i]->live_max;
     }
 }
 
@@ -1646,6 +1671,26 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     }
 
     return true;
+}
+
+size_t ggml_gallocr_get_lent_size(ggml_gallocr_t galloc, int buffer_id) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    struct vbuffer * buf = galloc->buffers[buffer_id];
+    if (buf == NULL || !ggml_moe_cache.lent) {
+        return 0;
+    }
+    for (int i = 0; i < buffer_id; i++) {
+        if (galloc->buffers[i] == buf) {
+            return 0;
+        }
+    }
+    size_t size = 0;
+    for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[c]; c++) {
+        if (ggml_moe_cache.lent(buf->chunks[c])) {
+            size += ggml_backend_buffer_get_size(buf->chunks[c]);
+        }
+    }
+    return size;
 }
 
 size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {

@@ -1876,7 +1876,6 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         /*.data         =*/ obj_alloc_size > 0 ? (void *)(result + 1) : data,
         /*.name         =*/ { 0 },
         /*.extra        =*/ NULL,
-        /*.padding      =*/ { 0 },
     };
 
     // TODO: this should not be needed as long as we don't rely on aligned SIMD loads
@@ -6879,6 +6878,59 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[2] = weights;
     result->src[3] = mask;
 
+    return result;
+}
+
+struct ggml_tensor * ggml_lightning_indexer_pos(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * cell_pos,
+        struct ggml_tensor  * tok_pos) {
+
+    GGML_ASSERT(       q->type == GGML_TYPE_F32);
+    GGML_ASSERT( weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(cell_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(cell_pos) && ggml_nelements(cell_pos) == k->ne[2]);
+    GGML_ASSERT( tok_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(tok_pos)  && ggml_nelements(tok_pos)  == q->ne[2]);
+    GGML_ASSERT(      q->ne[0] == k->ne[0]);
+    GGML_ASSERT(      q->ne[1] == weights->ne[0]);
+    GGML_ASSERT(      k->ne[1] == 1);
+    GGML_ASSERT(      q->ne[2] == weights->ne[1]);
+    GGML_ASSERT(weights->ne[2] == 1);
+    GGML_ASSERT(      q->ne[3] == 1 && k->ne[3] == 1 && weights->ne[3] == 1);
+
+    int64_t ne[4] = { k->ne[2], q->ne[2], 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    result->op     = GGML_OP_LIGHTNING_INDEXER;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = weights;
+    result->src[3] = cell_pos;
+    result->src[GGML_LIGHTNING_INDEXER_TOK_POS_SRC] = tok_pos;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_lightning_indexer_pos_topk(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * cell_pos,
+        struct ggml_tensor  * tok_pos,
+        int                   top_k) {
+    GGML_ASSERT(top_k > 0 && top_k < k->ne[2]);
+    struct ggml_tensor * scores = ggml_lightning_indexer_pos(ctx, q, k, weights, cell_pos, tok_pos);
+    // the same node, its result the selection: [top_k, n_batch, 2] I32
+    int64_t ne[4] = { top_k, q->ne[2], 2, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_I32, 4, ne);
+    result->op = GGML_OP_LIGHTNING_INDEXER;
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        result->src[i] = scores->src[i];
+    }
+    ggml_set_op_params_i32(result, GGML_LIGHTNING_INDEXER_TOPK_PARAM, top_k);
     return result;
 }
 

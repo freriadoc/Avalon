@@ -4264,11 +4264,15 @@ private:
                     // on an RTX 4090, 4490 t/s against ~6000 for 19k). It is placed instead on the last boundary of the
                     // prompt cut in equal ubatches (17396 + 17396): at most one ubatch before the end as before, and no
                     // ubatch more than the equal cut has. LLAMA_SERVER_CKPT_EQUAL=0: 4 + n_ubatch
+                    // the ubatch llama will cut this prompt in (ubatch_fit: less than n_ubatch when the cache cannot lend a
+                    // full one): cut at n_ubatch, a batch went in two ubatches, the second short (8 GiB of VRAM, a 250k
+                    // prompt at -ub 4096: 4033 tokens a batch, 2816 + 1217, 122 ubatches instead of 89)
+                    const int32_t n_ubatch_cut = (int32_t) llama_n_ubatch_fit(ctx_tgt, (uint32_t) std::max(0, slot.task->n_tokens() - slot.prompt.n_tokens()));
                     if (slot.n_ckpt_tail < 0) {
                         static const bool ckpt_equal = !getenv("LLAMA_SERVER_CKPT_EQUAL") || atoi(getenv("LLAMA_SERVER_CKPT_EQUAL")) != 0;
-                        const int32_t g   = std::min(n_batch, n_ubatch);
+                        const int32_t g   = std::min(n_batch, n_ubatch_cut);
                         int32_t       rem = slot.task->n_tokens() - 4 - slot.prompt.n_tokens();
-                        slot.n_ckpt_tail = n_ubatch;
+                        slot.n_ckpt_tail = n_ubatch_cut;
                         if (ckpt_equal && g > 0 && rem > g) {
                             for (int32_t k = (rem + g - 1) / g; k > 1; k--) {
                                 rem -= (rem + k - 1) / k;
@@ -4291,7 +4295,7 @@ private:
                                 stop = last_user_pos;
                             }
                         }
-                        const int32_t g = std::min(n_batch, n_ubatch);
+                        const int32_t g = std::min(n_batch, n_ubatch_cut);
                         const int32_t r = stop - pos;
                         if (r > g) {
                             const int32_t k = (r + g - 1) / g;

@@ -24,5 +24,7 @@ bool ggml_cuda_top_k_qsa_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 // the radix top-k of rows of F32 scores whose columns past *n_live score -inf (ggml_set_live_count); with no more live columns
 // than k (few rows: the fused kernel) the columns below k are written without the passes, in order (ggml_qsa_decode)
+// scratch: ggml_cuda_top_k_live_scratch_size bytes of temporary memory, or nullptr for pool memory
 void ggml_cuda_top_k_live(ggml_cuda_pool & pool, const float * src, int * dst, int ncols, int nrows, int k, const int * n_live,
-        cudaStream_t stream);
+        cudaStream_t stream, char * scratch = nullptr);
+size_t ggml_cuda_top_k_live_scratch_size(int ncols, int nrows);

@@ -2782,6 +2782,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         ggml_moe_cache.ring_zone(sched->moe_cache_session, backend, zones[0], (size_t) step * n);
                         sched->prefill_pinned = true;   // the ring pins the experts it reads in place
                     }
+                } else if (n == 1 && (!getenv("GGML_CUDA_MOE_RING_ONE") || atoi(getenv("GGML_CUDA_MOE_RING_ONE")) != 0)) {
+                    // the lone zone the cache kept (two do not fit its slab, moe_cache_setup_zone) as the ring; without it
+                    // the prompt's experts went to memory outside the cache and overflowed it (8 GiB of VRAM, Qwen4-35B-A3B,
+                    // a 19k prompt: 20 450 MiB used, 460 t/s; with it 3 090 t/s). GGML_CUDA_MOE_RING_ONE=0: none
+                    pf.n_slots = 1;
+                    pf.slot_data[0] = zones[0];
+                    pf.used[0] = false;
+                    pf.lent = true;
+                    pf.lend_backend = backend;
+                    ggml_moe_cache.ring_zone(sched->moe_cache_session, backend, zones[0], sched->prefetch_slot_bytes);
+                    sched->prefill_pinned = true;
                 } else if (n == 1) {
                     ggml_moe_cache.restore(sched->moe_cache_session, backend);
                 }
@@ -4068,6 +4079,21 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
 }
 
+void ggml_backend_sched_reserve_live(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
+    GGML_ASSERT(sched);
+    GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
+    GGML_ASSERT(sizes);
+
+    ggml_backend_sched_reset(sched);
+
+    ggml_backend_sched_synchronize(sched);
+
+    ggml_backend_sched_split_graph(sched, measure_graph);
+
+    sched->galloc = sched->galloc_main;
+    ggml_gallocr_reserve_n_live(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+}
+
 static void ggml_backend_sched_prime_moe_cache(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 
 bool ggml_backend_sched_compute_borrowed(ggml_backend_sched_t sched) {
@@ -4090,7 +4116,7 @@ void ggml_backend_sched_release_borrowed(ggml_backend_sched_t sched) {
 
 size_t ggml_backend_sched_compute_room(ggml_backend_sched_t sched) {
     if (!sched->moe_cache_session || !ggml_moe_cache.lend_room || !ggml_moe_cache.borrows) {
-        return 0;
+        return SIZE_MAX;
     }
     size_t room = 0;
     bool any = false;
@@ -4099,17 +4125,16 @@ size_t ggml_backend_sched_compute_room(ggml_backend_sched_t sched) {
         if (ggml_backend_buft_is_host(buft) || !ggml_moe_cache.borrows(buft)) {
             continue;
         }
+        // nothing to lend now is a room of the own chunks alone, not "no cache" (0 was taken for no limit)
         const size_t lend = ggml_moe_cache.lend_room(sched->moe_cache_session, sched->backends[i]);
-        if (lend == 0) {
-            return 0;
-        }
         // this scheduler's own chunks go back before the next graph's are borrowed (ggml_gallocr_reserve_n frees, then
-        // allocates)
-        const size_t r = lend + ggml_gallocr_get_buffer_size(sched->galloc_main, i);
+        // allocates): only those the cache lent. A chunk allocated outside it was counted too, twice the room (8 GiB of
+        // VRAM, Qwen4-35B-A3B past 133k: 511 MiB free + a 506 MiB chunk outside, a ubatch of 4096 instead of 2304)
+        const size_t r = lend + ggml_gallocr_get_lent_size(sched->galloc_main, i);
         room = any ? std::min(room, r) : r;
         any = true;
     }
-    return any ? room : 0;
+    return any ? room : SIZE_MAX;
 }
 
 bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {

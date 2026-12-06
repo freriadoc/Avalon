@@ -284,7 +284,9 @@ void ggml_cuda_op_ssm_conv_dil(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 }
 
 // GGML_OP_PLE_MIX, first kernel: the scale of the norm of value*gate, a block a token, its streams one after the other:
-// rms_norm_f32<1024, 1, true>'s sum of a row of n_embd values (4 a thread, the same reduction), so the same bits
+// rms_norm_f32<block_size, 1, true>'s sum of a row of n_embd values (4 a thread, the same reduction), so the same bits:
+// rms_norm takes blocks of 1024 threads for rows of 2049 to 4096 values, 512 for 1025 to 2048 (Qwen4-35B-A3B)
+template <int block_size>
 static __global__ void k_ple_mix_scale_f32(const float * __restrict__ value, const float * __restrict__ gate, float * __restrict__ scale,
         const int n_embd, const int hc, const float eps) {
     const int     tid = threadIdx.x;
@@ -302,7 +304,7 @@ static __global__ void k_ple_mix_scale_f32(const float * __restrict__ value, con
             const float4 xs = make_float4(v.x*g, v.y*g, v.z*g, v.w*g);
             tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
         }
-        tmp = block_reduce<block_reduce_method::SUM, 1024>(tmp, s_sum);
+        tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
         if (tid == 0) {
             scale[t*hc + h] = rsqrtf(tmp / n_embd + eps);
         }
@@ -374,7 +376,7 @@ bool ggml_cuda_ple_mix_supported(const ggml_tensor * dst) {
             return false;
         }
     }
-    return dst->type == GGML_TYPE_F32 && n_embd % 128 == 0 && n_embd > 2048 && n_embd <= 4096 && hc >= 1 && hc <= 8 &&
+    return dst->type == GGML_TYPE_F32 && n_embd % 128 == 0 && n_embd > 1024 && n_embd <= 4096 && hc >= 1 && hc <= 8 &&
         d_conv >= 1 && d_conv <= 8 && (d_conv - 1)*dil <= 96 && dst->ne[2] <= INT32_MAX && dst->ne[3] == 1;
 }
 
@@ -391,8 +393,13 @@ void ggml_cuda_op_ple_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return;
     }
     ggml_cuda_pool_alloc<float> scale(ctx.pool(), (size_t) n_t*hc);
-    k_ple_mix_scale_f32<<<dim3((unsigned) n_t), 1024, 0, ctx.stream()>>>((const float *) value->data, (const float *) gate->data, scale.get(),
-        (int) n_embd, (int) hc, eps);
+    if (n_embd <= 2048) {
+        k_ple_mix_scale_f32<512><<<dim3((unsigned) n_t), 512, 0, ctx.stream()>>>((const float *) value->data, (const float *) gate->data,
+            scale.get(), (int) n_embd, (int) hc, eps);
+    } else {
+        k_ple_mix_scale_f32<1024><<<dim3((unsigned) n_t), 1024, 0, ctx.stream()>>>((const float *) value->data, (const float *) gate->data,
+            scale.get(), (int) n_embd, (int) hc, eps);
+    }
     const dim3   blocks((unsigned) (n_embd*hc / 128), (unsigned) ((n_t + 31) / 32));
     const size_t smem = 128*((d_conv - 1)*dil + 32)*sizeof(float);
     k_ple_mix_f32<<<blocks, 128, smem, ctx.stream()>>>((const float *) hidden->data, (const float *) value->data, (const float *) gate->data,

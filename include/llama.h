@@ -606,6 +606,9 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ctx_seq  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_batch    (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
+    // the ubatch a prompt of n_tokens would be decoded in now: n_ubatch, or less when the compute buffers are borrowed
+    // from a MoE cache that cannot lend a full one (a server cutting a prompt in equal ubatches cuts at this size)
+    LLAMA_API uint32_t llama_n_ubatch_fit(struct llama_context * ctx, uint32_t n_tokens);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
 

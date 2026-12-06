@@ -162,6 +162,10 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
+    // J > 16: one k01 step at a time. Unrolled by the compiler at J == 24 / 32, the 4 steps took 256 VGPRs and
+    // spilled 120 B/thread (a ROCr scratch per hardware queue) and ran 32 % slower (q8_0 4096 x 14336: 184 -> 125 us
+    // at 32 columns, ROCm 10.2, 6 Dec.); at J == 16 the unrolled loop is 3.5 % faster and does not spill
+#pragma unroll (J <= 16 ? MMQ_TILE_NE_K/QI8_0 : 1)
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
         const int k0 = k00 + k01;
 

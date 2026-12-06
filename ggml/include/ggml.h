@@ -221,7 +221,8 @@
 
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
-#define GGML_MAX_SRC            10
+// 11 (upstream 10): ggml_qsa_decode takes 10 sources, and the scheduler's scratch (GGML_SCHED_SCRATCH_SRC) takes the last
+#define GGML_MAX_SRC            11
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
 
@@ -731,7 +732,7 @@ extern "C" {
 
         void * extra; // extra things e.g. for ggml-cuda.cu
 
-        char padding[8];
+        // (upstream: char padding[8], taken by the 11th source: the size stays a multiple of GGML_MEM_ALIGN)
     };
 
     static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);
@@ -2902,6 +2903,31 @@ extern "C" {
         struct ggml_tensor  * k,
         struct ggml_tensor  * weights,
         struct ggml_tensor  * mask);
+
+    // the same with the causal mask from positions instead of a dense mask (qwen4exp's pools): key i is seen by token
+    // t when 0 <= cell_pos[i] <= tok_pos[t], else it scores -inf (ggml_qsa_select's CAUSAL mode, never built)
+    // cell_pos: [n_kv] i32 (< 0: an empty key), tok_pos: [n_batch] i32; one stream (ne3 = 1)
+    #define GGML_LIGHTNING_INDEXER_TOK_POS_SRC 6
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_pos(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * cell_pos,
+        struct ggml_tensor  * tok_pos);
+
+    // ggml_lightning_indexer_pos with ggml_top_k of its scores fused (a backend that never writes the [n_kv, n_batch] scores):
+    // I32 [top_k, n_batch, 2], plane 0 the selected keys, plane 1 their scores (F32 bits); the selection is ggml_top_k's
+    // (the top_k largest scores, the lower keys first among equal ones), in key order. top_k < n_kv
+    #define GGML_LIGHTNING_INDEXER_TOPK_PARAM 14
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_pos_topk(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * cell_pos,
+        struct ggml_tensor  * tok_pos,
+        int                   top_k);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)

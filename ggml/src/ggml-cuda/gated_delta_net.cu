@@ -220,7 +220,8 @@ static void ggml_cuda_op_gated_delta_net_impl(
         ggml_cuda_gdn_wmma_args wa = { q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, nullptr, n_tokens,
                                        sq1, sq2, sv1, sv2, sb1, sb2, state_ids, state_row_stride };
         const ggml_tensor * scratch_t = dst->src[GGML_SCHED_SCRATCH_SRC];
-        const size_t        need      = ggml_cuda_gdn_wmma_scratch_size(n_tokens);
+        wa.hv = (int) dst->src[2]->ne[1];
+        const size_t        need      = ggml_cuda_gdn_wmma_scratch_size(n_tokens, wa.hv);
         ggml_cuda_pool_alloc<char> pool_scratch(ctx.pool());
         wa.scratch = scratch_t && ggml_nbytes(scratch_t) >= need ? scratch_t->data : (void *) pool_scratch.alloc(need);
 #ifdef GGML_USE_HIP

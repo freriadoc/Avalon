@@ -287,8 +287,85 @@ static ggml_tensor qsa_dec_view(ggml_type type, void * data, ggml_backend_buffer
     return t;
 }
 
+// the op's sizes (no memory read): every field of qsa_dec_args but the pointers
+static void qsa_dec_shape(const ggml_tensor * dst, qsa_dec_args & a) {
+    const ggml_tensor * q = dst->src[0], * idx_q = dst->src[1], * idx_k = dst->src[2], * members = dst->src[3];
+    const ggml_tensor * tail = dst->src[4], * k = dst->src[8], * v = dst->src[9];
+    a.idx_scale = ggml_get_op_params_f32(dst, 1);
+    a.idx_dim = (int) idx_q->ne[0]; a.n_idx_h = (int) idx_q->ne[1]; a.kpool = (int) members->ne[0]; a.n_pool = (int) members->ne[1];
+    a.n_top = std::min<int>(ggml_get_op_params_i32(dst, 2), a.n_pool); a.n_tail = (int) tail->ne[0];
+    a.n_cells = (int) k->ne[2]; a.n_t = (int) q->ne[2]; a.n_kvh = (int) k->ne[1]; a.D = (int) q->ne[0];
+    a.n_sel = GGML_PAD(a.n_top*a.kpool + a.n_tail, FATTN_KQ_STRIDE);
+    a.idx_type = idx_k->type; a.k_type = k->type; a.v_type = v->type;
+    a.s_idx_q1 = idx_q->nb[1]; a.s_idx_q2 = idx_q->nb[2]; a.s_idx_k = idx_k->nb[1]; a.s_tail = tail->nb[1];
+    a.k_nb1 = k->nb[1]; a.k_nb2 = k->nb[2]; a.v_nb1 = v->nb[1]; a.v_nb2 = v->nb[2];
+}
+
+// the temporary memory of the op, in the scheduler's scratch (GGML_SCHED_SCRATCH_SRC): its own buffers, then the top-k's
+// and the flash attention's. In the pool, each new count of queries (1 for a draft, up to 5 for an MTP check) added buffers
+// that the pool kept: 124 MiB at the end of a 19k prompt and its answer on Qwen3.8 (12 buffers of 6 to 16 MiB), past the
+// MoE cache's sizing; in the scratch the graph's compute buffer holds them, lent by the cache for the graph
+struct qsa_dec_layout {
+    size_t score = 0, top = 0, rows = 0, cnt = 0, mask = 0, k16 = 0, v16 = 0, topk = 0, fa = 0, size = 0;
+};
+
+static qsa_dec_layout qsa_dec_get_layout(const qsa_dec_args & a, size_t fa_bytes) {
+    qsa_dec_layout l;
+    const size_t n_t = a.n_t, n_sel = a.n_sel;
+    l.score = l.size; l.size += GGML_PAD((size_t) a.n_pool*n_t*sizeof(float),   256);
+    l.top   = l.size; l.size += GGML_PAD((size_t) a.n_top*n_t*sizeof(int32_t),  256);
+    l.rows  = l.size; l.size += GGML_PAD(n_sel*n_t*sizeof(int32_t),              256);
+    l.cnt   = l.size; l.size += GGML_PAD(2*n_t*sizeof(int32_t),                  256);
+    l.mask  = l.size; l.size += GGML_PAD(n_sel*n_t*sizeof(half),                 256);
+    l.k16   = l.size; l.size += GGML_PAD(n_sel*n_t*a.n_kvh*a.D*sizeof(half),     256);
+    l.v16   = l.size; l.size += GGML_PAD(n_sel*n_t*a.n_kvh*a.D*sizeof(half),     256);
+    l.topk  = l.size; l.size += GGML_PAD(ggml_cuda_top_k_live_scratch_size(a.n_pool, a.n_t), 256);
+    l.fa    = l.size; l.size += GGML_PAD(fa_bytes, 256);
+    return l;
+}
+
+// the flash attention of step 5 over the gathered rows (k16, v16, mask: may be null for a size query)
+struct qsa_dec_fa {
+    ggml_tensor tq, tk, tv, tm, fa;
+};
+
+static void qsa_dec_fa_build(qsa_dec_fa & f, const ggml_tensor * dst, const qsa_dec_args & a, half * k16, half * v16, half * mask) {
+    const ggml_tensor * q = dst->src[0];
+    // a query per stream, as the gathered attention of qwen4exp's graph (K/V [D, n_sel, n_kvh, n_t] of the rows)
+    const int64_t D = a.D, n_head = q->ne[1], n_t = a.n_t, n_sel = a.n_sel, n_kvh = a.n_kvh;
+    f.tq = qsa_dec_view(GGML_TYPE_F32, q->data, q->buffer, D, 1, n_head, n_t, q->nb[2], q->nb[1], q->nb[2]);
+    const size_t hb = D*sizeof(half);
+    f.tk = qsa_dec_view(GGML_TYPE_F16, k16, dst->buffer, D, n_sel, n_kvh, n_t, n_kvh*hb, hb, n_sel*n_kvh*hb);
+    f.tv = qsa_dec_view(GGML_TYPE_F16, v16, dst->buffer, D, n_sel, n_kvh, n_t, n_kvh*hb, hb, n_sel*n_kvh*hb);
+    f.tm = qsa_dec_view(GGML_TYPE_F16, mask, dst->buffer, n_sel, 1, 1, n_t,
+                        n_sel*sizeof(half), n_sel*sizeof(half), n_sel*sizeof(half));
+    f.fa = *dst;
+    f.fa.op = GGML_OP_FLASH_ATTN_EXT;
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        f.fa.src[i] = nullptr;
+    }
+    memset(f.fa.op_params, 0, sizeof(f.fa.op_params));
+    const float params[3] = { ggml_get_op_params_f32(dst, 0), 0.0f, 0.0f };
+    memcpy(f.fa.op_params, params, sizeof(params));
+    f.fa.src[0] = &f.tq; f.fa.src[1] = &f.tk; f.fa.src[2] = &f.tv; f.fa.src[3] = &f.tm;
+    ggml_prec_set_acc(&f.fa, GGML_PREC_F32);
+}
+
+size_t ggml_cuda_qsa_decode_scratch_size(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    qsa_dec_args a = {};
+    qsa_dec_shape(dst, a);
+    qsa_dec_fa f;
+    qsa_dec_fa_build(f, dst, a, nullptr, nullptr, nullptr);
+    // the KV length is given (fattn_kv_max), as in the op: no KV_max of the attention's own; the query also records the
+    // kernel's private memory for the queues' scratch (ggml_cuda_prime_queues)
+    int dummy = 0;
+    ctx.fattn_kv_max = &dummy;
+    const size_t fa_bytes = ggml_cuda_flash_attn_ext_scratch_size(ctx, &f.fa);
+    ctx.fattn_kv_max = nullptr;
+    return qsa_dec_get_layout(a, fa_bytes).size;
+}
+
 void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * q        = dst->src[0];
     const ggml_tensor * idx_q    = dst->src[1];
     const ggml_tensor * idx_k    = dst->src[2];
     const ggml_tensor * members  = dst->src[3];
@@ -302,30 +379,37 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     ggml_cuda_mk_direct(ctx.mk, stream);
 
     qsa_dec_args a = {};
+    qsa_dec_shape(dst, a);
     a.idx_q = (const float *) idx_q->data; a.idx_k = (const char *) idx_k->data; a.members = (const int32_t *) members->data;
     a.tail = (const int32_t *) tail->data; a.cell_pos = (const int32_t *) cell_pos->data;
     a.tok_pos = (const int32_t *) tok_pos->data;
     a.tok_rank = tok_pos->ne[1] >= 2 ? (const int32_t *) ((const char *) tok_pos->data + tok_pos->nb[1]) : a.tok_pos;
     a.meta = (const int32_t *) meta->data; a.k = (const char *) k->data; a.v = (const char *) v->data;
-    a.idx_scale = ggml_get_op_params_f32(dst, 1);
-    a.idx_dim = (int) idx_q->ne[0]; a.n_idx_h = (int) idx_q->ne[1]; a.kpool = (int) members->ne[0]; a.n_pool = (int) members->ne[1];
-    a.n_top = std::min<int>(ggml_get_op_params_i32(dst, 2), a.n_pool); a.n_tail = (int) tail->ne[0];
-    a.n_cells = (int) k->ne[2]; a.n_t = (int) q->ne[2]; a.n_kvh = (int) k->ne[1]; a.D = (int) q->ne[0];
-    a.n_sel = GGML_PAD(a.n_top*a.kpool + a.n_tail, FATTN_KQ_STRIDE);
-    a.idx_type = idx_k->type; a.k_type = k->type; a.v_type = v->type;
-    a.s_idx_q1 = idx_q->nb[1]; a.s_idx_q2 = idx_q->nb[2]; a.s_idx_k = idx_k->nb[1]; a.s_tail = tail->nb[1];
-    a.k_nb1 = k->nb[1]; a.k_nb2 = k->nb[2]; a.v_nb1 = v->nb[1]; a.v_nb2 = v->nb[2];
 
+    // the scheduler's scratch when it gave one (its own buffers at least: the top-k's and the attention's check theirs),
+    // else pool memory
+    const ggml_tensor * scratch_t = dst->src[GGML_SCHED_SCRATCH_SRC];
+    const size_t scratch_bytes = scratch_t && scratch_t->data ? ggml_nbytes(scratch_t) : 0;
+    const qsa_dec_layout l = qsa_dec_get_layout(a, 0);
+    char * scratch = scratch_bytes >= l.fa ? (char *) scratch_t->data : nullptr;
     ggml_cuda_pool & pool = ctx.pool();
-    ggml_cuda_pool_alloc<float>   score(pool, (size_t) a.n_pool*a.n_t);
-    ggml_cuda_pool_alloc<int32_t> top(pool, (size_t) a.n_top*a.n_t);
-    ggml_cuda_pool_alloc<int32_t> rows(pool, (size_t) a.n_sel*a.n_t);
-    ggml_cuda_pool_alloc<int32_t> cnt(pool, 2*(size_t) a.n_t);
-    ggml_cuda_pool_alloc<half>    mask(pool, (size_t) a.n_sel*a.n_t);
-    ggml_cuda_pool_alloc<half>    k16(pool, (size_t) a.n_sel*a.n_t*a.n_kvh*a.D);
-    ggml_cuda_pool_alloc<half>    v16(pool, (size_t) a.n_sel*a.n_t*a.n_kvh*a.D);
-    a.score = score.get(); a.top = top.get(); a.rows = rows.get(); a.cnt = cnt.get(); a.kv_max = cnt.get() + a.n_t;
-    a.mask = mask.get(); a.k16 = k16.get(); a.v16 = v16.get();
+    ggml_cuda_pool_alloc<float>   score(pool);
+    ggml_cuda_pool_alloc<int32_t> top(pool);
+    ggml_cuda_pool_alloc<int32_t> rows(pool);
+    ggml_cuda_pool_alloc<int32_t> cnt(pool);
+    ggml_cuda_pool_alloc<half>    mask(pool);
+    ggml_cuda_pool_alloc<half>    k16(pool);
+    ggml_cuda_pool_alloc<half>    v16(pool);
+    if (scratch) {
+        a.score = (float *) (scratch + l.score); a.top = (int32_t *) (scratch + l.top); a.rows = (int32_t *) (scratch + l.rows);
+        a.cnt = (int32_t *) (scratch + l.cnt); a.mask = (half *) (scratch + l.mask);
+        a.k16 = (half *) (scratch + l.k16); a.v16 = (half *) (scratch + l.v16);
+    } else {
+        a.score = score.alloc((size_t) a.n_pool*a.n_t); a.top = top.alloc((size_t) a.n_top*a.n_t);
+        a.rows = rows.alloc((size_t) a.n_sel*a.n_t); a.cnt = cnt.alloc(2*(size_t) a.n_t); a.mask = mask.alloc((size_t) a.n_sel*a.n_t);
+        a.k16 = k16.alloc((size_t) a.n_sel*a.n_t*a.n_kvh*a.D); a.v16 = v16.alloc((size_t) a.n_sel*a.n_t*a.n_kvh*a.D);
+    }
+    a.kv_max = a.cnt + a.n_t;
 
     // 1, 2
     if (idx_k->type == GGML_TYPE_Q8_0 && a.idx_dim == 128 && a.n_t <= QSA_DEC_SQ_MAX_T) {
@@ -336,7 +420,8 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         k_qsa_dec_score<<<dim3((a.n_pool + QSA_DEC_SCORE_WARPS - 1) / QSA_DEC_SCORE_WARPS, a.n_t), QSA_DEC_SCORE_WARPS*WARP_SIZE, smem, stream>>>(a);
     }
     CUDA_CHECK(cudaGetLastError());
-    ggml_cuda_top_k_live(pool, a.score, a.top, a.n_pool, a.n_t, a.n_top, a.meta + 1, stream);
+    const bool topk_scratch = scratch && scratch_bytes >= l.fa && ggml_cuda_top_k_live_scratch_size(a.n_pool, a.n_t) > 0;
+    ggml_cuda_top_k_live(pool, a.score, a.top, a.n_pool, a.n_t, a.n_top, a.meta + 1, stream, topk_scratch ? scratch + l.topk : nullptr);
     // 3, 4
     k_qsa_dec_compact<<<a.n_t, QSA_DEC_CT_THREADS, 0, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
@@ -361,26 +446,18 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     }
     CUDA_CHECK(cudaGetLastError());
 
-    // 5: a query per stream, as the gathered attention of qwen4exp's graph (K/V [D, n_sel, n_kvh, n_t] of the rows)
-    const int64_t D = a.D, n_head = q->ne[1], n_t = a.n_t, n_sel = a.n_sel, n_kvh = a.n_kvh;
-    ggml_tensor tq = qsa_dec_view(GGML_TYPE_F32, q->data, q->buffer, D, 1, n_head, n_t, q->nb[2], q->nb[1], q->nb[2]);
-    const size_t hb = D*sizeof(half);
-    ggml_tensor tk = qsa_dec_view(GGML_TYPE_F16, a.k16, dst->buffer, D, n_sel, n_kvh, n_t, n_kvh*hb, hb, n_sel*n_kvh*hb);
-    ggml_tensor tv = qsa_dec_view(GGML_TYPE_F16, a.v16, dst->buffer, D, n_sel, n_kvh, n_t, n_kvh*hb, hb, n_sel*n_kvh*hb);
-    ggml_tensor tm = qsa_dec_view(GGML_TYPE_F16, a.mask, dst->buffer, n_sel, 1, 1, n_t,
-                                  n_sel*sizeof(half), n_sel*sizeof(half), n_sel*sizeof(half));
-    ggml_tensor fa = *dst;
-    fa.op = GGML_OP_FLASH_ATTN_EXT;
-    for (int i = 0; i < GGML_MAX_SRC; ++i) {
-        fa.src[i] = nullptr;
+    // 5
+    qsa_dec_fa f;
+    qsa_dec_fa_build(f, dst, a, a.k16, a.v16, a.mask);
+    // the rest of the scratch: the attention takes it if it is enough (launch_fattn checks), else the pool
+    ggml_tensor fa_scratch = {};
+    if (scratch && scratch_bytes > l.fa) {
+        fa_scratch = qsa_dec_view(GGML_TYPE_I8, scratch + l.fa, dst->buffer, (int64_t) (scratch_bytes - l.fa), 1, 1, 1,
+                                  scratch_bytes - l.fa, scratch_bytes - l.fa, scratch_bytes - l.fa);
+        f.fa.src[GGML_SCHED_SCRATCH_SRC] = &fa_scratch;
     }
-    memset(fa.op_params, 0, sizeof(fa.op_params));
-    const float params[3] = { ggml_get_op_params_f32(dst, 0), 0.0f, 0.0f };
-    memcpy(fa.op_params, params, sizeof(params));
-    fa.src[0] = &tq; fa.src[1] = &tk; fa.src[2] = &tv; fa.src[3] = &tm;
-    ggml_prec_set_acc(&fa, GGML_PREC_F32);
     ctx.fattn_kv_max = a.kv_max;
-    ggml_cuda_flash_attn_ext(ctx, &fa);
+    ggml_cuda_flash_attn_ext(ctx, &f.fa);
     ctx.fattn_kv_max = nullptr;
 }
 

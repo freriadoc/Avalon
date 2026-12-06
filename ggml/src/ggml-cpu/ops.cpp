@@ -9,6 +9,7 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <functional>
 #include <cfloat>
 #include <cmath>
 
@@ -12775,10 +12776,66 @@ void ggml_compute_forward_lightning_indexer(
     const ggml_tensor * w = dst->src[2]; // weights
     const ggml_tensor * m = dst->src[3]; // mask
 
+    // the fused top-k (ggml_lightning_indexer_pos_topk): a token's scores, then the selection of ggml_top_k
+    const int top_k = ggml_get_op_params_i32(dst, GGML_LIGHTNING_INDEXER_TOPK_PARAM);
+    if (top_k > 0) {
+        GGML_ASSERT(dst->type == GGML_TYPE_I32 && q->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && m->type == GGML_TYPE_I32);
+        const int32_t * cpos = (const int32_t *) m->data;
+        const int32_t * tpos = (const int32_t *) dst->src[GGML_LIGHTNING_INDEXER_TOK_POS_SRC]->data;
+        const int n_embd = q->ne[0], n_head = q->ne[1], n_tokens = q->ne[2], n_kv = k->ne[2];
+        GGML_ASSERT(q->ne[3] == 1 && top_k < n_kv);
+        ggml_to_float_t const to_f = ggml_get_type_traits(k->type)->to_float;
+        GGML_ASSERT(k->type == GGML_TYPE_F32 || to_f);
+        const int ith = params->ith, nth = params->nth;
+        char * wd = (char *) params->wdata + ith*(n_embd*sizeof(float) + n_kv*sizeof(uint64_t) + CACHE_LINE_SIZE);
+        float    * kf   = (float *) wd;
+        uint64_t * keys = (uint64_t *) (wd + n_embd*sizeof(float));
+        const int dt = (n_tokens + nth - 1)/nth, t0 = dt*ith, t1 = MIN(t0 + dt, n_tokens);
+        int32_t * d_idx = (int32_t *) dst->data;
+        float   * d_sc  = (float *) dst->data + (size_t) n_tokens*top_k;
+        for (int t = t0; t < t1; ++t) {
+            const float * w_row = (const float *) ((const char *) w->data + t*w->nb[1]);
+            for (int ik = 0; ik < n_kv; ++ik) {
+                const char * k_row = (const char *) k->data + ik*k->nb[2];
+                const float * kr = (const float *) k_row;
+                if (to_f && k->type != GGML_TYPE_F32) {
+                    to_f(k_row, kf, n_embd);
+                    kr = kf;
+                }
+                float score = 0.0f;
+                for (int h = 0; h < n_head; ++h) {
+                    float qk = 0.0f;
+                    ggml_vec_dot_f32(n_embd, &qk, 0, (const float *) ((const char *) q->data + h*q->nb[1] + t*q->nb[2]), 0, kr, 0, 1);
+                    score += MAX(qk, 0.0f)*w_row[h];
+                }
+                if (!(cpos[ik] >= 0 && cpos[ik] <= tpos[t])) {
+                    score = -INFINITY;
+                }
+                uint32_t bits;
+                memcpy(&bits, &score, sizeof(bits));
+                const uint32_t ord = bits ^ ((uint32_t) (-(int32_t) (bits >> 31)) | 0x80000000u);
+                keys[ik] = ((uint64_t) ord << 32) | (uint64_t) (0xFFFFFFFFu - (uint32_t) ik);
+            }
+            std::nth_element(keys, keys + top_k - 1, keys + n_kv, std::greater<uint64_t>());
+            // in key order
+            std::sort(keys, keys + top_k, [](uint64_t a, uint64_t b) { return (uint32_t) a > (uint32_t) b; });
+            for (int j = 0; j < top_k; ++j) {
+                const uint32_t ord = (uint32_t) (keys[j] >> 32);
+                const uint32_t bits = ord & 0x80000000u ? ord ^ 0x80000000u : ~ord;
+                d_idx[(size_t) t*top_k + j] = (int32_t) (0xFFFFFFFFu - (uint32_t) keys[j]);
+                memcpy(&d_sc[(size_t) t*top_k + j], &bits, sizeof(float));
+            }
+        }
+        return;
+    }
+
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
-    GGML_ASSERT(   m->type == GGML_TYPE_F16);
+    GGML_ASSERT(   m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
+    // an I32 mask: the cells' positions, the tokens' in src[GGML_LIGHTNING_INDEXER_TOK_POS_SRC] (ggml_lightning_indexer_pos)
+    const int32_t * cell_pos = m->type == GGML_TYPE_I32 ? (const int32_t *) m->data : nullptr;
+    const int32_t * tok_pos  = cell_pos ? (const int32_t *) dst->src[GGML_LIGHTNING_INDEXER_TOK_POS_SRC]->data : nullptr;
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -12842,7 +12899,11 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                if (cell_pos) {
+                    dst_row[ik] = cell_pos[ik] >= 0 && cell_pos[ik] <= tok_pos[t] ? score : -INFINITY;
+                } else {
+                    dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                }
             }
         }
     }

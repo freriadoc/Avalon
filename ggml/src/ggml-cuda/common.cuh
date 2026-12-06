@@ -1530,6 +1530,18 @@ struct ggml_cuda_stream_context {
 
 #define GGML_CUDA_MMQ_SCRATCH_KEY 12
 
+// The activation of a hyper-connection's down product when the normalized streams have no image (ggml_cuda_hc_down16,
+// GGML_CUDA_HC_DOWN_RES): the streams the norm read (x: [T][ns][n_embd] contiguous in a token, F32 or FP16, tokens
+// tok_bytes apart), the norm's scale of each (token, stream) and its weights [ns][n_embd] (folded into the weight)
+struct ggml_cuda_dense_f16_res {
+    const void *  x         = nullptr;
+    bool          x16       = false;
+    size_t        tok_bytes = 0;
+    const float * scales    = nullptr;
+    const float * wn        = nullptr;
+    int           ns        = 4;
+};
+
 // the bytes of a tensor's own memory: the first half of them for one reserved so (GGML_TENSOR_FLAG_HALF)
 // (the normalized streams of a hyper-connection read, RMS_NORM and the MUL in its place: the norm's scale of each
 // (token, stream) before them, as ggml_cuda_hc_down16 lays them out)
@@ -1602,6 +1614,7 @@ struct ggml_backend_cuda_context {
     // the product's node and the image, until the product has run
     const ggml_tensor * x16_mm = nullptr;
     const void *        x16_p  = nullptr;
+    ggml_cuda_dense_f16_res x16_res;   // x set: no image, the product from the streams the norm read
     // the last scratch group of the previous graph given to graph_optimize (ggml_cuda_add_mmq_scratch), for a graph
     // that continues it (a prefill's gate in the split after its up, each split taking one prefetched weight)
     ggml_tensor *       mmq_carry_scratch = nullptr;

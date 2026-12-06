@@ -55,6 +55,7 @@ bool ggml_cuda_host_rows_node(ggml_backend_cuda_context & ctx, ggml_tensor * nod
 #else
 
 #include "common.cuh"
+#include "lightning-indexer.cuh"
 #include "topk-moe.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
@@ -573,6 +574,14 @@ struct moe_cache_device {
     size_t band_zone_bytes = 0;
     int band_zones = 0;
     std::vector<std::pair<size_t, size_t>> band_loans;
+    // the borrowers (a context's backend): the largest of the last 16 loans each asked for, and the bytes it holds now.
+    // What one asked for and gave back is kept for it (moe_cache_lend_room): the MTP draft's compute buffer goes back after
+    // each of its graphs, and the prompt's ubatch took its place (8 GiB of VRAM, 250k: 600 to 640 MiB of 631, the draft's
+    // 92 MiB allocated outside the cache at every batch). The largest of several: the draft's small loans (1 to 3 MiB)
+    // between its prompt graphs, taken alone, left 3 MiB for its next 92
+    std::map<void *, std::array<size_t, 16>> borrower_asked;
+    std::map<void *, size_t> borrower_want;
+    std::map<void *, size_t> borrower_held;
     moe_cache_device(int logical, int physical) : logical(logical), physical(physical) {}
 
     int logical;
@@ -641,6 +650,7 @@ struct moe_cache_device {
     size_t automatic_reserve_bytes = 0;
     size_t budget_reserve_bytes = 0;
     size_t budget_limit = 0;
+    size_t budget_sysfs_free = 0; // HIP: the driver's free VRAM the budget was taken from (0: not read from sysfs)
     size_t preload_bytes = 0;   // what moe_cache_preload installed (EXPERT SPLIT, DEAL=2: where the next card's band starts)
     int64_t preload_us = 0;     // the time its copies took, from the first to the end of the last (the link's measured rate)
     size_t coordinator_allocated_bytes = 0;
@@ -1204,11 +1214,13 @@ static moe_cache_config moe_cache_read_config() {
 // not on the card's size (the cache itself takes the free memory minus this). The queues and their scratch are created
 // before (moe_cache_prepare_queues); measured after (11 Oct., Qwen3.8-Flash-Next, 256k, MTP, 8192-token ubatches,
 // LD_PRELOAD tools/kfdalloc): ~170 MiB at the peak, of which rocBLAS and graph buffers ~25, ~145 outside the KFD
-// allocations (queue rings, page tables). 500 covers it about three times. Also the default margin of --fit, which sets
-// the reserve when it runs.
+// allocations (queue rings, page tables). 300 since 6 Dec.: the page tables of the registered experts are taken from the
+// slab (moe_cache_build_pending), the dense attention kernels no longer spill (no ROCr scratch on each hardware queue);
+// left after the sizing over a 22-request session at 20 GiB: 91 MiB (Qwen3.8), 133 (Qwen4), and the card's 76 MiB
+// above the 19.91 GiB line. Also the default margin of --fit, which sets the reserve when it runs.
 static size_t moe_cache_recommended_reserve_bytes(size_t total_vram) {
     constexpr size_t MiB = 1024 * 1024;
-    return std::min<size_t>(400 * MiB, total_vram / 4);
+    return std::min<size_t>(300 * MiB, total_vram / 4);
 }
 
 static bool moe_cache_fail(const moe_cache_session & session, const char * stage) {
@@ -1915,10 +1927,15 @@ static void moe_cache_prepare_queues(void * opaque, const struct ggml_cgraph * g
             continue;
         }
         if (device.backend_ctx && graph) {
+            bool dense_noted = false;
             for (int i = 0; i < graph->n_nodes; ++i) {
                 ggml_tensor * node = graph->nodes[i];
                 if (node->op == GGML_OP_FLASH_ATTN_EXT && ggml_cuda_flash_attn_ext_supported(device.logical, node)) {
                     ggml_cuda_flash_attn_ext_scratch_size(*device.backend_ctx, node);
+                }
+                if (!dense_noted && (node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_QSA_DECODE)) {
+                    ggml_cuda_flash_attn_ext_note_dense(*device.backend_ctx, node);
+                    dense_noted = true;
                 }
             }
         }
@@ -2625,6 +2642,7 @@ static bool moe_cache_prepare_budget(
                 MOE_CACHE_LOG("[moe-cache] CUDA%d free source=sysfs: hip=%zu MiB sysfs=%zu MiB (total %zu MiB)\n",
                         device.physical, free_memory >> 20, sysfs_free >> 20, sysfs_total >> 20);
                 free_memory = sysfs_free;
+                device.budget_sysfs_free = sysfs_free;
             } else {
                 MOE_CACHE_LOG("[moe-cache] CUDA%d free source=sysfs unavailable, using hip=%zu MiB\n",
                         device.physical, free_memory >> 20);
@@ -2973,7 +2991,7 @@ static bool moe_cache_band_layout(const std::vector<moe_cache_shape *> & shapes,
 // place in every pool, so a loan of any size up to the slab takes from every shape alike and finds one contiguous piece.
 static bool moe_cache_allocate_banded(moe_cache_session & session, moe_cache_device & device,
         const std::vector<moe_cache_shape *> & shapes, size_t budget) {
-    const size_t band = moe_cache_band_bytes();
+    size_t band = moe_cache_band_bytes();
     if (!band || shapes.empty()) {
         return false;
     }
@@ -2984,6 +3002,12 @@ static bool moe_cache_allocate_banded(moe_cache_session & session, moe_cache_dev
         }
     }
     int n_bands = (int)std::min<size_t>(budget / band, INT_MAX / 2);
+    // the budget's remainder under a band (125 MiB of 1 149 at 8 GiB of VRAM, Qwen4-35B-A3B: 11 % of the slab) spread over
+    // the bands, each a little larger (4 KiB aligned) instead of left unused
+    const size_t band_nominal = band;
+    if (n_bands > 0) {
+        band = std::max(band, (budget / (size_t)n_bands) & ~(size_t)4095);
+    }
     ggml_cuda_set_device(device.logical);
     char * slab = nullptr;
     while (n_bands >= 8) {
@@ -3052,8 +3076,8 @@ static bool moe_cache_allocate_banded(moe_cache_session & session, moe_cache_dev
                 device.pools.back()->covers_all_entries ? "complete" : "partial", ((size_t)slot_count * shape.expert_size) >> 20);
     }
     device.allocated_bytes += allocated;
-    MOE_CACHE_LOG("[moe-cache] CUDA%d banded slab: %d bands of %zu MiB (%zu MiB), %zu KiB unused (%.2f %%)\n",
-            device.physical, n_bands, band >> 20, allocated >> 20, (allocated - placed) >> 10, 100.0 * (double)(allocated - placed) / (double)allocated);
+    MOE_CACHE_LOG("[moe-cache] CUDA%d banded slab: %d bands of %.1f MiB (%zu MiB; %zu MiB nominal), %zu KiB unused (%.2f %%)\n",
+            device.physical, n_bands, band / 1048576.0, allocated >> 20, band_nominal >> 20, (allocated - placed) >> 10, 100.0 * (double)(allocated - placed) / (double)allocated);
     if (!moe_cache_start_worker(session, device)) {
         GGML_ABORT("moe-cache: the fill worker did not start");
     }
@@ -4171,6 +4195,23 @@ static void moe_cache_build_pending(
         }
         device.host_ready = true;
     }
+
+#if defined(GGML_USE_HIP)
+    // what the driver took since the budget was read comes out of the slab, not out of the reserve: the GPU page tables
+    // of the expert ranges just registered (~2 MiB per GiB registered: 94 MiB for Qwen3.8's 48.6 GiB, 32 for Qwen4's
+    // 19.9, 6 Dec.), which grow with the RAM and which the reserve cannot know. Read once, at the first build
+    if (device.budget_sysfs_free > 0) {
+        size_t now_free  = 0;
+        size_t now_total = 0;
+        if (moe_cache_sysfs_free(device.physical, now_free, now_total) && now_free < device.budget_sysfs_free) {
+            const size_t taken = device.budget_sysfs_free - now_free;
+            device.budget_limit = device.budget_limit > taken ? device.budget_limit - taken : 0;
+            MOE_CACHE_LOG("[moe-cache] CUDA%d capacity: %zu MiB taken since the budget was read (page tables of the "
+                    "registered experts), granted=%zu MiB\n", device.physical, taken >> 20, device.budget_limit >> 20);
+        }
+        device.budget_sysfs_free = 0;
+    }
+#endif
 
     const size_t scratch_reserve =
         moe_cache_scratch_total(device.scratch_reserve);
@@ -5779,6 +5820,16 @@ static void moe_cache_setup_zone(moe_cache_device & device, size_t zone_bytes, i
         while (zones > 0 && (size_t)zones * slot > total / 2) {
             zones--;
         }
+        // the prefetch borrows two slots or none (moe_cache_lend): a lone slot is never lent, and it kept its bytes from
+        // the compute buffers' loans (450 MiB of a 1 GiB slab at 8 GiB of VRAM, Qwen4-35B-A3B: a prompt's ubatch cut
+        // from 4096 to 512 tokens)
+        // with the prefill ring, a lone zone is kept: the ring takes it alone (ggml_backend_sched_compute_splits;
+        // GGML_CUDA_MOE_RING_ONE=0: none)
+        static const bool ring_one = (!getenv("GGML_CUDA_MOE_RING_ONE") || atoi(getenv("GGML_CUDA_MOE_RING_ONE")) != 0) &&
+            getenv("GGML_CUDA_MOE_RING_PREFILL") && atoi(getenv("GGML_CUDA_MOE_RING_PREFILL")) > 0;
+        if (zones < 2 && !(ring_one && zones == 1)) {
+            zones = 0;
+        }
         device.band_zones = zones;
         device.band_zone_bytes = slot;
         device.band_zone_begin = total - (size_t)zones * slot;
@@ -5799,7 +5850,8 @@ static void moe_cache_setup_zone(moe_cache_device & device, size_t zone_bytes, i
                 slot >> 20, device.band_zone_begin >> 20, total >> 20);
         if (zones < n_zones) {
             MOE_CACHE_LOG("[moe-cache] CUDA%d zone: only %d of %d prefetch slots reserved%s\n",
-                    device.physical, zones, n_zones, zones < 2 ? ", the prefetch will not borrow" : "");
+                    device.physical, zones, n_zones, zones == 1 ? ", the prefill ring takes it alone" :
+                    zones < 2 ? ", the prefetch will not borrow (the slab lends it all)" : "");
         }
         return;
     }
@@ -7228,7 +7280,9 @@ static int moe_cache_lend(void * opaque, void * backend, size_t bytes, void ** z
             n_slots += (pool.zone_end - pool.zone_begin) / pool.zone_slice;
         }
     }
-    if (n_slots < 2) {
+    // the ring's lone zone (moe_cache_setup_zone) is lent alone (GGML_CUDA_MOE_RING_ONE=0: never)
+    static const bool ring_one = (!getenv("GGML_CUDA_MOE_RING_ONE") || atoi(getenv("GGML_CUDA_MOE_RING_ONE")) != 0);
+    if (n_slots < 2 && !(ring_one && banded && n_slots == 1)) {
         return 0;
     }
 
@@ -7369,7 +7423,17 @@ static size_t moe_cache_lend_room(void * opaque, void * backend) {
     if (device->band_slab) {
         size_t free_bytes = 0, largest = 0;
         moe_cache_band_room(*device, free_bytes, largest);
-        return free_bytes;
+        // the other borrowers' next loans kept free: what each asked for last and does not hold now
+        size_t kept = 0;
+        for (const auto & want : device->borrower_want) {
+            if (want.first == backend) {
+                continue;
+            }
+            const auto held = device->borrower_held.find(want.first);
+            const size_t h = held != device->borrower_held.end() ? held->second : 0;
+            kept += want.second > h ? want.second - h : 0;
+        }
+        return free_bytes > kept ? free_bytes - kept : 0;
     }
     size_t room = 0;
     for (const auto & pool_ptr : device->pools) {
@@ -7429,38 +7493,39 @@ static bool moe_cache_borrows(ggml_backend_buffer_type_t buft) {
     return ggml_backend_cuda_borrowed_buffer_type_source(buft, &opaque, &backend) && opaque;
 }
 
-static void moe_cache_plan_borrows(ggml_backend_buffer_type_t buft, const size_t * sizes, int n_sizes) {
+static bool moe_cache_plan_borrows(ggml_backend_buffer_type_t buft, const size_t * sizes, int n_sizes) {
     void * opaque = nullptr;
     ggml_backend_t backend = nullptr;
     if (!ggml_backend_cuda_borrowed_buffer_type_source(buft, &opaque, &backend)) {
-        return;
+        return true;
     }
     moe_cache_session * session = (moe_cache_session *)opaque;
     moe_cache_device * device = session ? moe_cache_device_for_backend(*session, backend) : nullptr;
     if (!device) {
-        return;
+        return true;
     }
     std::lock_guard<std::mutex> lock(session->mu);
     device->loan_plan_bytes.clear();
     device->loan_plan_pool.clear();
     if (device->dead.load() || !device->budget_ready) {
-        return;
+        return true;
     }
 
     // BANDS: no seating to plan, only the room to count
     if (device->band_slab) {
-        size_t left = 0, largest = 0, need = 0;
+        size_t left = 0, largest = 0, need = 0, biggest = 0;
         moe_cache_band_room(*device, left, largest);
         std::string desc;
         for (int i = 0; i < n_sizes; i++) {
             if (sizes[i]) {
                 need += (sizes[i] + 4095) & ~(size_t)4095;
+                biggest = std::max(biggest, (sizes[i] + 4095) & ~(size_t)4095);
                 desc += " " + std::to_string((sizes[i] + (1 << 19)) >> 20);
             }
         }
         MOE_CACHE_LOG("[moe-cache] CUDA%d loan plan: chunks MiB%s, %zu MiB of %zu free (largest gap %zu)%s\n", device->physical,
-                desc.c_str(), need >> 20, left >> 20, largest >> 20, need <= left ? "" : ": NO ROOM");
-        return;
+                desc.c_str(), need >> 20, left >> 20, largest >> 20, need <= left && biggest <= largest ? "" : ": NO ROOM");
+        return need <= left && biggest <= largest;
     }
     std::vector<moe_cache_pool *> lenders;
     for (auto & pool_ptr : device->pools) {
@@ -7476,7 +7541,7 @@ static void moe_cache_plan_borrows(ggml_backend_buffer_type_t buft, const size_t
     }
     const size_t np = lenders.size(), n = blocks.size();
     if (!n || !np) {
-        return;
+        return true;
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -7515,7 +7580,7 @@ static void moe_cache_plan_borrows(ggml_backend_buffer_type_t buft, const size_t
     if (search.best.empty()) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d loan plan: no seating for %zu chunks (%.2f ms)\n",
                 device->physical, n, ms);
-        return;
+        return false;
     }
     for (size_t i = 0; i < n; i++) {
         device->loan_plan_bytes.push_back(blocks[i]);
@@ -7523,6 +7588,7 @@ static void moe_cache_plan_borrows(ggml_backend_buffer_type_t buft, const size_t
     }
     MOE_CACHE_LOG("[moe-cache] CUDA%d loan plan: %zu chunks over %zu pools, most lent %d%% (%.2f ms)\n",
             device->physical, n, np, (int)(100 * search.best_max), ms);
+    return true;
 }
 
 // Borrow 'bytes' of contiguous device memory from the cache of this backend's device.
@@ -7555,6 +7621,16 @@ static void * moe_cache_borrow(void * opaque, void * backend, size_t bytes) {
     // the slots the chunk overlaps (a slot astride a neighbouring loan is already out)
     if (device->band_slab) {
         const size_t size = (bytes + 4095) & ~(size_t)4095;
+        if (device->borrower_want.find(backend) == device->borrower_want.end()) {
+            MOE_CACHE_LOG("[moe-cache] CUDA%d borrower %zu (%p): first loan of %zu MiB\n", device->physical,
+                    device->borrower_want.size() + 1, backend, size >> 20);
+        }
+        {
+            auto & asked = device->borrower_asked[backend];   // zero-initialized on insertion
+            std::rotate(asked.begin(), asked.begin() + 1, asked.end());
+            asked.back() = size;
+            device->borrower_want[backend] = *std::max_element(asked.begin(), asked.end());
+        }
         const size_t a = moe_cache_band_find(*device, size);
         if (a == SIZE_MAX) {
             size_t left = 0, largest = 0;
@@ -7587,6 +7663,7 @@ static void * moe_cache_borrow(void * opaque, void * backend, size_t bytes) {
         }
         device->band_loans.insert(std::upper_bound(device->band_loans.begin(), device->band_loans.end(), std::make_pair(a, a + size)),
                 std::make_pair(a, a + size));
+        device->borrower_held[backend] += size;
         device->zone_lends++;
         device->zone_lend_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         MOE_CACHE_LOG("[moe-cache] CUDA%d borrow: %zu MiB at %zu MiB of the slab, %.2f ms\n", device->physical, bytes >> 20, a >> 20,
@@ -7736,6 +7813,10 @@ static void moe_cache_give_back(void * opaque, void * backend, void * ptr) {
             }
             const size_t b = device->band_loans[i].second;
             device->band_loans.erase(device->band_loans.begin() + i);
+            auto held = device->borrower_held.find(backend);
+            if (held != device->borrower_held.end()) {
+                held->second -= std::min(held->second, b - a);
+            }
             moe_cache_band_release(*device, a, b);
             device->zone_restores++;
             MOE_CACHE_LOG("[moe-cache] CUDA%d give back: %zu MiB at %zu MiB\n", device->physical, (b - a) >> 20, a >> 20);
@@ -14410,6 +14491,7 @@ void ggml_moe_cache_register(const void * owner) {
     ggml_moe_cache.qsa_query_min_kv = ggml_cuda_qattn_query_min_kv;
     ggml_moe_cache.qsa_list = ggml_cuda_qsa_list;
     ggml_moe_cache.ring_usable = moe_cache_ring_usable;
+    ggml_moe_cache.indexer_topk = ggml_cuda_lightning_indexer_topk_available;
     ggml_moe_cache.plan = nullptr;   // nodes are served by the hosted MoE only (moe_cache_begin)
     ggml_moe_cache.dispatch = nullptr;   // nodes are served by the hosted MoE only (moe_cache_begin)
     ggml_moe_cache.collect = nullptr;   // nodes are served by the hosted MoE only (moe_cache_begin)

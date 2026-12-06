@@ -12,8 +12,9 @@
 // The kernel is Strata-rdna3's prompt GEMM (src/prefill/wmma_gemm.cu, pfg::kernel_bk64, MIT, nicejunjie and the Strata
 // contributors) with the activation read in F32. RX 7900 XT, 32768 tokens (standalone bench): 81 - 86 TFLOPS, 21.3 ms for
 // 10240 x 2560, 12.2 ms for 6144 x 2560, 12.0 ms for 2560 x 6144, where MMQ's int8 products take 30.8, 18.4 and 18.2 ms
-// (~56 TFLOPS) and the quantization of the activation. From 1024 weight rows (GGML_CUDA_DENSE_F16_MIN_ROWS): with the
-// products of 512 and 640 rows too, a prompt of 32768 tokens took 11.38 s instead of 11.25 s (one run each).
+// (~56 TFLOPS) and the quantization of the activation. From 512 weight rows (GGML_CUDA_DENSE_F16_MIN_ROWS; 1024 before
+// 6 Dec.: a single run at 32768 tokens had found 11.38 s against 11.25 s): Qwen3.8's 19k prompt 5582 -> 5551 ms (4 runs
+// each, alternated; KLD 0.00313 against a floor of 0.00322 between two runs), Qwen4's -0.6 / -0.7 % (two alternated pairs).
 
 #include "common.cuh"
 
@@ -33,6 +34,9 @@ typedef float    v8f  __attribute__((ext_vector_type(8)));
 struct u4 { uint32_t x, y, z, w; };
 
 constexpr int BM = 128, BN = 256, BK = 64, LDK = BK + 8, GM = 8;
+// a weight times the norm's weights (WN) is decoded times this power of two, taken back as the product is written: the
+// small products (a weight of 0.01 times a norm weight of 0.01) stay above FP16's subnormals (6.1e-5)
+constexpr float WN_GAIN = 256.0f;
 
 static __device__ __forceinline__ v8f wmma(const v16h a, const v16h b, const v8f c) {
 #if defined(DENSE_F16_DEVICE)
@@ -54,8 +58,10 @@ static __device__ __forceinline__ uint32_t pack(const float a, const float b) {
 }
 
 // rows [0, n_rows) of a Q8_0 weight (rows of K/32 blocks: a half scale then 32 int8) as FP16 [n_rows][K], a block a thread
+// WN: times wn, a factor per column (the norm's weights of a hyper-connection read, ggml_cuda_dense_f16_res)
+template <bool WN>
 static __global__ void k_dense_f16_weight(const char * __restrict__ W, const size_t nbw, const int nblk, const int64_t n_rows,
-        _Float16 * __restrict__ out) {
+        _Float16 * __restrict__ out, const float * __restrict__ wn) {
     const int64_t n = n_rows*nblk;
     for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
         const int64_t row = i/nblk;
@@ -68,7 +74,12 @@ static __global__ void k_dense_f16_weight(const char * __restrict__ W, const siz
             uint32_t w[4];
 #pragma unroll
             for (int j = 0; j < 4; j++) {
-                w[j] = pack(d*(float) (int8_t) blk[2 + 8*q + 2*j], d*(float) (int8_t) blk[2 + 8*q + 2*j + 1]);
+                if constexpr (WN) {
+                    const float2 f = *(const float2 *) (wn + b*32 + 8*q + 2*j);
+                    w[j] = pack(d*(float) (int8_t) blk[2 + 8*q + 2*j]*(f.x*WN_GAIN), d*(float) (int8_t) blk[2 + 8*q + 2*j + 1]*(f.y*WN_GAIN));
+                } else {
+                    w[j] = pack(d*(float) (int8_t) blk[2 + 8*q + 2*j], d*(float) (int8_t) blk[2 + 8*q + 2*j + 1]);
+                }
             }
             o[q] = u4{w[0], w[1], w[2], w[3]};
         }
@@ -76,17 +87,30 @@ static __global__ void k_dense_f16_weight(const char * __restrict__ W, const siz
 }
 
 // BF16 weights [n][K] as FP16 (exact but for the values FP16 cannot hold)
-static __global__ void k_dense_f16_weight_bf16(const uint16_t * __restrict__ W, const int64_t n, _Float16 * __restrict__ out) {
+template <bool WN>
+static __global__ void k_dense_f16_weight_bf16(const uint16_t * __restrict__ W, const int64_t n, _Float16 * __restrict__ out,
+        const float * __restrict__ wn, const int K) {
     for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
-        out[i] = (_Float16) __uint_as_float((uint32_t) W[i] << 16);
+        const float v = __uint_as_float((uint32_t) W[i] << 16);
+        if constexpr (WN) {
+            out[i] = (_Float16) (v*(wn[(uint32_t) (i % K)]*WN_GAIN));
+        } else {
+            out[i] = (_Float16) v;
+        }
     }
 }
 
 // Y[m][n] = sum_k W[n][k] X[m][k]: X F32 (X16: FP16) [M] rows of nbx bytes, W FP16 [N][K], Y F32 rows of ldy floats.
 // K % 64 == 0
-template <bool X16>
-static __global__ void __launch_bounds__(256) k_dense_f16(const char * __restrict__ X, const _Float16 * __restrict__ W,
-        float * __restrict__ Y, const int M, const int N, const int K, const size_t ldy, const size_t nbx) {
+// SC: X are the streams a hyper-connection's norm read ([M][NS][NE], K = NS NE), each to be scaled by the norm's scale
+// of its (token, stream), scales[m NS + c] (the norm's weights are in W: k_dense_f16_weight's WN). The streams are staged
+// as they are (FP16 ones copied) and the scales applied to the accumulators, in FP32: at the end of stream c they are
+// multiplied by scales[c] / scales[c + 1], at the end of the last one by its scale
+// (s3 (S3 + s2/s3 (S2 + s1/s2 (S1 + s0/s1 S0)))): 4 products a value of the output, none a value staged
+template <bool X16, bool SC>
+static __device__ __forceinline__ void dense_f16_body(const char * __restrict__ X, const _Float16 * __restrict__ W,
+        float * __restrict__ Y, const int M, const int N, const int K, const size_t ldy, const size_t nbx,
+        const float * __restrict__ scales, const int NS, const int NE) {
     __shared__ __align__(16) _Float16 sA[BM][LDK];
     __shared__ __align__(16) _Float16 sB[BN][LDK];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
@@ -96,7 +120,13 @@ static __global__ void __launch_bounds__(256) k_dense_f16(const char * __restric
     const int m0 = (first_m + (b % (GM*num_n)) % gsize)*BM, n0 = ((b % (GM*num_n))/gsize)*BN;
     const int sr = tid >> 3, sq = tid & 7;   // 32 rows a pass, 8 values a thread
     const auto ldA = [&](const int k0, const int r) -> u4 {
-        if constexpr (X16) {
+        if constexpr (SC && !X16) {
+            // streams not normalized yet: saturated
+            const float4 * p = (const float4 *) (X + (size_t) min(m0 + r, M - 1)*nbx + (size_t) (k0 + 8*sq)*sizeof(float));
+            const float4 a = p[0], c = p[1];
+            const auto cl = [](const float v) { return fminf(fmaxf(v, -65504.0f), 65504.0f); };
+            return u4{pack(cl(a.x), cl(a.y)), pack(cl(a.z), cl(a.w)), pack(cl(c.x), cl(c.y)), pack(cl(c.z), cl(c.w))};
+        } else if constexpr (X16) {
             return *(const u4 *) (X + (size_t) min(m0 + r, M - 1)*nbx + (size_t) (k0 + 8*sq)*sizeof(_Float16));
         } else {
             const float4 * p = (const float4 *) (X + (size_t) min(m0 + r, M - 1)*nbx + (size_t) (k0 + 8*sq)*sizeof(float));
@@ -133,6 +163,7 @@ static __global__ void __launch_bounds__(256) k_dense_f16(const char * __restric
     store();
     __syncthreads();
     const int ar = 64*wm + l16, br = 64*wn + l16;
+    const bool ne_pow2 = (NE & (NE - 1)) == 0;
     for (int k0 = 0; k0 < K; k0 += BK) {
         const bool more = k0 + BK < K;
         if (more) {
@@ -155,6 +186,32 @@ static __global__ void __launch_bounds__(256) k_dense_f16(const char * __restric
             store();
             __syncthreads();
         }
+        if constexpr (SC) {
+            // the end of a stream (NE a power of two: no division), after the next stage left the registers; the last
+            // stream's: its scale itself (and the weight's gain taken back), so the values are written as they are
+            if (ne_pow2 ? ((k0 + BK) & (NE - 1)) == 0 : (k0 + BK) % NE == 0) {
+                const int c = k0/NE;
+                // the lane's first token, opaque to the compiler, and the last stream's scale applied here, not as the
+                // values are written: else the tokens' addresses and scales were kept across the loop over the stages,
+                // 64 registers spilled (a private segment: scratch memory for the queue, +43 MiB of VRAM at the peak)
+                int mt = m0 + 64*wm + hi;
+                __asm__ volatile("" : "+v"(mt));
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    v8f f;
+#pragma unroll
+                    for (int e = 0; e < 8; e++) {
+                        const float * sm = scales + (size_t) min(mt + 16*i + 2*e, M - 1)*NS + c;
+                        f[e] = more ? sm[0]/sm[1] : sm[0]*(1.0f/WN_GAIN);
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        acc[i][j] *= f;
+                    }
+                    __asm__ volatile("" : "+v"(mt) : : "memory");   // 16 tokens' scales at a time
+                }
+            }
+        }
     }
     // element e of a lane: token 2 e + hi of the tile, the lane's weight row
 #pragma unroll
@@ -176,6 +233,19 @@ static __global__ void __launch_bounds__(256) k_dense_f16(const char * __restric
     }
 }
 
+template <bool X16>
+static __global__ void __launch_bounds__(256) k_dense_f16(const char * __restrict__ X, const _Float16 * __restrict__ W,
+        float * __restrict__ Y, const int M, const int N, const int K, const size_t ldy, const size_t nbx) {
+    dense_f16_body<X16, false>(X, W, Y, M, N, K, ldy, nbx, nullptr, 1, 1);
+}
+
+template <bool X16>
+static __global__ void __launch_bounds__(256) k_dense_f16_sc(const char * __restrict__ X, const _Float16 * __restrict__ W,
+        float * __restrict__ Y, const int M, const int N, const int K, const size_t ldy, const size_t nbx,
+        const float * __restrict__ scales, const int NS, const int NE) {
+    dense_f16_body<X16, true>(X, W, Y, M, N, K, ldy, nbx, scales, NS, NE);
+}
+
 } // namespace
 #endif // defined(GGML_USE_HIP)
 
@@ -188,7 +258,7 @@ size_t ggml_cuda_dense_f16_min_bytes(const ggml_tensor * src0) {
 bool ggml_cuda_dense_f16_applies(const int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
 #if defined(DENSE_F16_HIP)
     static const bool on = !getenv("GGML_CUDA_DENSE_F16") || atoi(getenv("GGML_CUDA_DENSE_F16")) != 0;
-    static const int64_t min_rows = getenv("GGML_CUDA_DENSE_F16_MIN_ROWS") ? atoll(getenv("GGML_CUDA_DENSE_F16_MIN_ROWS")) : 1024;
+    static const int64_t min_rows = getenv("GGML_CUDA_DENSE_F16_MIN_ROWS") ? atoll(getenv("GGML_CUDA_DENSE_F16_MIN_ROWS")) : 512;
     // BF16 weights (the MoE router, the indexer's projections): any width, in place of hipBLAS, whose calls each wait
     // ~1.6 ms on the host after converting the activation to BF16 (72 a ubatch); GGML_CUDA_DENSE_F16_BF16=0: hipBLAS
     static const bool bf16 = !getenv("GGML_CUDA_DENSE_F16_BF16") || atoi(getenv("GGML_CUDA_DENSE_F16_BF16")) != 0;
@@ -212,12 +282,15 @@ bool ggml_cuda_dense_f16_applies(const int cc, const ggml_tensor * src0, const g
 #endif // defined(DENSE_F16_HIP)
 }
 
-// a 2D Q8_0 weight of any number of rows against the FP16 image of a prompt batch's activation (the hyper-connections'
+// a 2D Q8_0 (or BF16) weight of any number of rows against the FP16 image of a prompt batch's activation (the hyper-connections'
 // down, 320 rows x 10240: 4.05 ms at 32768 tokens on the standalone bench, where MMQ on the q8_1 image takes 4.8 - 5.0)
 bool ggml_cuda_dense_f16_image_applies(const int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
 #if defined(DENSE_F16_HIP)
     static const bool on = !getenv("GGML_CUDA_DENSE_F16") || atoi(getenv("GGML_CUDA_DENSE_F16")) != 0;
-    return on && GGML_CUDA_CC_IS_RDNA3(cc) && src0->type == GGML_TYPE_Q8_0 && src0->nb[1] == ggml_row_size(GGML_TYPE_Q8_0, src0->ne[0]) &&
+    // or a BF16 one, contiguous (Qwen4-35B-A3B's hc_ffn_down, 256 rows x 8192)
+    const bool w_ok = src0->type == GGML_TYPE_Q8_0 ? src0->nb[1] == ggml_row_size(GGML_TYPE_Q8_0, src0->ne[0]) :
+                      src0->type == GGML_TYPE_BF16 && src0->nb[0] == sizeof(uint16_t) && src0->nb[1] == (size_t) src0->ne[0]*sizeof(uint16_t);
+    return on && GGML_CUDA_CC_IS_RDNA3(cc) && w_ok &&
         dst->type == GGML_TYPE_F32 && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src0->ne[0] % BK == 0 && src1->ne[1] >= 512 && src1->ne[0] == src0->ne[0] &&
         dst->nb[0] == sizeof(float) && dst->nb[1] % sizeof(float) == 0 && src0->ne[1] < (1 << 30) && src1->ne[1] < (1 << 30);
@@ -229,8 +302,10 @@ bool ggml_cuda_dense_f16_image_applies(const int cc, const ggml_tensor * src0, c
 
 // the product; w16: scratch of w16_bytes >= ggml_cuda_dense_f16_min_bytes, aligned to 16 bytes, free until the kernels ran
 // x16: the activation as FP16 rows of K values, contiguous and 16-byte aligned (an image its producer wrote), else nullptr
+// res: the activation is not in memory: the streams a hyper-connection's norm read, its scales and its weights
+// (ggml_cuda_dense_f16_res), the product of the normalized streams computed from them
 void ggml_cuda_dense_f16(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, char * w16, const size_t w16_bytes,
-        cudaStream_t stream, const void * x16) {
+        cudaStream_t stream, const void * x16, const ggml_cuda_dense_f16_res * res) {
 #if defined(DENSE_F16_HIP)
     const int64_t K = src0->ne[0], N = src0->ne[1], T = src1->ne[1];
     int64_t rows = (int64_t) (w16_bytes/((size_t) K*sizeof(half)));
@@ -239,15 +314,34 @@ void ggml_cuda_dense_f16(const ggml_tensor * src0, const ggml_tensor * src1, ggm
     for (int64_t r0 = 0; r0 < N; r0 += rows) {
         const int64_t n = std::min(rows, N - r0);
         if (src0->type == GGML_TYPE_BF16) {
-            k_dense_f16_weight_bf16<<<(unsigned) std::min<int64_t>((n*K + 255)/256, 8192), 256, 0, stream>>>(
-                (const uint16_t *) ((const char *) src0->data + r0*src0->nb[1]), n*K, (_Float16 *) w16);
+            const unsigned wgrid = (unsigned) std::min<int64_t>((n*K + 255)/256, 8192);
+            const uint16_t * wsrc = (const uint16_t *) ((const char *) src0->data + r0*src0->nb[1]);
+            if (res) {
+                k_dense_f16_weight_bf16<true><<<wgrid, 256, 0, stream>>>(wsrc, n*K, (_Float16 *) w16, res->wn, (int) K);
+            } else {
+                k_dense_f16_weight_bf16<false><<<wgrid, 256, 0, stream>>>(wsrc, n*K, (_Float16 *) w16, nullptr, (int) K);
+            }
         } else {
             const int64_t nblk = n*(K/32);
-            k_dense_f16_weight<<<(unsigned) std::min<int64_t>((nblk + 255)/256, 8192), 256, 0, stream>>>(
-                (const char *) src0->data + r0*src0->nb[1], src0->nb[1], (int) (K/32), n, (_Float16 *) w16);
+            const unsigned wgrid = (unsigned) std::min<int64_t>((nblk + 255)/256, 8192);
+            if (res) {
+                k_dense_f16_weight<true><<<wgrid, 256, 0, stream>>>((const char *) src0->data + r0*src0->nb[1], src0->nb[1], (int) (K/32), n,
+                    (_Float16 *) w16, res->wn);
+            } else {
+                k_dense_f16_weight<false><<<wgrid, 256, 0, stream>>>((const char *) src0->data + r0*src0->nb[1], src0->nb[1], (int) (K/32), n,
+                    (_Float16 *) w16, nullptr);
+            }
         }
         const unsigned grid = (unsigned) (((T + BM - 1)/BM)*((n + BN - 1)/BN));
-        if (x16) {
+        if (res) {
+            if (res->x16) {
+                k_dense_f16_sc<true><<<grid, 256, 0, stream>>>((const char *) res->x, (const _Float16 *) w16, (float *) dst->data + r0,
+                    (int) T, (int) n, (int) K, dst->nb[1]/sizeof(float), res->tok_bytes, res->scales, res->ns, (int) (K/res->ns));
+            } else {
+                k_dense_f16_sc<false><<<grid, 256, 0, stream>>>((const char *) res->x, (const _Float16 *) w16, (float *) dst->data + r0,
+                    (int) T, (int) n, (int) K, dst->nb[1]/sizeof(float), res->tok_bytes, res->scales, res->ns, (int) (K/res->ns));
+            }
+        } else if (x16) {
             k_dense_f16<true><<<grid, 256, 0, stream>>>((const char *) x16, (const _Float16 *) w16, (float *) dst->data + r0,
                 (int) T, (int) n, (int) K, dst->nb[1]/sizeof(float), (size_t) K*sizeof(_Float16));
         } else {
@@ -257,6 +351,6 @@ void ggml_cuda_dense_f16(const ggml_tensor * src0, const ggml_tensor * src1, ggm
     }
     CUDA_CHECK(cudaGetLastError());
 #else
-    GGML_UNUSED_VARS(src0, src1, dst, w16, w16_bytes, stream, x16);
+    GGML_UNUSED_VARS(src0, src1, dst, w16, w16_bytes, stream, x16, res);
 #endif // defined(DENSE_F16_HIP)
 }

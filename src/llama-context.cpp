@@ -1149,6 +1149,17 @@ void llama_context::sched_reserve() {
         n_nodes_pp         = ggml_graph_n_nodes(gf);
         n_inputs_pp        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_pp = this->n_input_tensors;
+
+        // the device compute buffer of a full ubatch (ubatch_fit's deferred line)
+        if (!model.hparams.no_alloc) {
+            size_t b = 0;
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                if (!ggml_backend_buft_is_host(backend_buft[i])) {
+                    b = std::max(b, ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]));
+                }
+            }
+            ub_cb_full_bytes = b;
+        }
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -1170,32 +1181,21 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: graph nodes: prompt %d (%u tokens), generation %d; capacity %zu (%u tensors)\n", __func__, n_nodes_pp, n_tokens, n_nodes_tg,
             cap_nodes, (unsigned) model.n_tensors());
-    // the device compute buffer of a prompt ubatch as a + b x tokens (ubatch_fit): the worst case is measured again at
-    // half the ubatch (planned, nothing allocated); with the size just reserved, two points of a line. Once, at the
-    // first reservation with borrowed buffers: the layout of the graph does not change after that
+    // the device compute buffer of a prompt ubatch as a + b x tokens (ubatch_fit, ub_line_measure)
     if (!model.hparams.no_alloc && ub_cb_per_token == 0.0 && n_tokens >= 2048 && cparams.causal_attn &&
             ggml_backend_sched_compute_borrowed(sched.get())) {
-        auto device_bytes = [&](const size_t * sz) {
-            size_t b = 0;
-            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-                if (!ggml_backend_buft_is_host(backend_buft[i])) {
-                    b = std::max(b, sz ? sz[i] : ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]));
-                }
-            }
-            return b;
-        };
-        const size_t   full   = device_bytes(nullptr);
-        const uint32_t n_half = n_tokens / 2 / 256 * 256;
-        std::vector<size_t> sz(backend_ptrs.size(), 0);
-        if (full > 0 && n_half >= 256 &&
-                graph_reserve(n_half, n_seqs, std::min(n_half, cparams.n_outputs_max), mctx.get(), true, sz.data())) {
-            const size_t half = device_bytes(sz.data());
-            if (half > 0 && half < full) {
-                ub_cb_per_token = (double) (full - half) / (double) (n_tokens - n_half);
-                ub_cb_fixed     = std::max(0.0, (double) full - ub_cb_per_token * n_tokens);
-                LLAMA_LOG_INFO("%s: prompt compute buffer: %.1f MiB at %u tokens, %.1f MiB at %u: %.1f MiB + %.1f KiB per token\n",
-                        __func__, full / 1048576.0, n_tokens, half / 1048576.0, n_half, ub_cb_fixed / 1048576.0, ub_cb_per_token / 1024.0);
-            }
+        // measured now only if the cache cannot lend a full ubatch now (the bytes allocated for it at the first
+        // reservation, which hold more than its live peak, with ubatch_fit's margin); else at the first ubatch_fit that
+        // finds it short (ub_line_measure): never on a card where a full ubatch always fits (72 ms at -ub 4096, 127 at
+        // -ub 32768 of the server's start, Qwen4-35B-A3B)
+        ub_line_tokens = n_tokens;
+        ub_line_seqs   = n_seqs;
+        const size_t room = ggml_backend_sched_compute_room(sched.get());
+        if (ub_cb_full_bytes == 0 || room == SIZE_MAX || (double) room < ub_fit_need((double) ub_cb_full_bytes)) {
+            ub_line_measure(mctx.get(), n_tokens, n_seqs);
+        } else {
+            LLAMA_LOG_INFO("%s: prompt compute buffer line deferred: the cache can lend %.0f MiB, a full ubatch takes %.0f MiB\n",
+                    __func__, room / 1048576.0, ub_cb_full_bytes / 1048576.0);
         }
     }
 
@@ -2522,33 +2522,154 @@ void llama_context::stage_ubatch_for(uint32_t n_tokens) {
     }
 }
 
+// ubatch_fit's margin over a compute buffer of 'bytes': LLAMA_UBATCH_FIT_MARGIN (MiB, 64) + LLAMA_UBATCH_FIT_PCT (%, 5).
+// 256 MiB + 10 % before 6 Dec.: 8 GiB of VRAM, Qwen4-35B-A3B, the prefill ring's lone zone, a 19k prompt: ubatch 2304 /
+// 1536, 1957 / 1460 t/s; now 4096, 3094 / 3084 t/s, the same peak (20 304 MiB), no loan refused
+static void ub_fit_margin(double & mib, double & pct) {
+    static const double m = getenv("LLAMA_UBATCH_FIT_MARGIN") ? atof(getenv("LLAMA_UBATCH_FIT_MARGIN")) : 64.0;
+    static const double p = getenv("LLAMA_UBATCH_FIT_PCT")    ? atof(getenv("LLAMA_UBATCH_FIT_PCT"))    : 5.0;
+    mib = m;
+    pct = p;
+}
+
+double llama_context::ub_fit_need(double bytes) const {
+    double mib, pct;
+    ub_fit_margin(mib, pct);
+    return bytes * (1.0 + pct / 100.0) + mib * 1048576.0;
+}
+
+// the device compute buffer of a prompt ubatch as a + b x tokens (ubatch_fit): the graph planned (nothing allocated)
+// at the ubatch and at its half, each point the peak of its live bytes, two points of a line. Once: the layout of the
+// graph does not change after that. Not the sizes of the chunks: they depend on the room the cache had then (8 GiB of
+// VRAM, Qwen4-35B-A3B: 511 + 132 MiB placed for 536 MiB needed at 4096 tokens, a line of 153 MiB + 122.7 KiB per token
+// instead of 261 MiB + 68.7 KiB); the placement is the margin's part (ubatch_fit). False if not measured
+bool llama_context::ub_line_measure(const llama_memory_context_i * mctx, uint32_t n_tokens, uint32_t n_seqs) {
+    auto device_bytes = [&](const size_t * sz) {
+        size_t b = 0;
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            if (!ggml_backend_buft_is_host(backend_buft[i])) {
+                b = std::max(b, sz ? sz[i] : ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]));
+            }
+        }
+        return b;
+    };
+    const uint32_t n_half = n_tokens / 2 / 256 * 256;
+    std::vector<size_t> sz_full(backend_ptrs.size(), 0), sz(backend_ptrs.size(), 0);
+    reserve_live = true;
+    const bool ok = n_half >= 256 &&
+        graph_reserve(n_tokens, n_seqs, std::min(n_tokens, cparams.n_outputs_max), mctx, true, sz_full.data()) &&
+        graph_reserve(n_half,   n_seqs, std::min(n_half,   cparams.n_outputs_max), mctx, true, sz.data());
+    reserve_live = false;
+    const size_t full = ok ? device_bytes(sz_full.data()) : 0;
+    if (full > 0) {
+        const size_t half = device_bytes(sz.data());
+        if (half > 0 && half < full) {
+            ub_cb_per_token = (double) (full - half) / (double) (n_tokens - n_half);
+            ub_cb_fixed     = std::max(0.0, (double) full - ub_cb_per_token * n_tokens);
+            LLAMA_LOG_INFO("%s: prompt compute buffer: %.1f MiB at %u tokens, %.1f MiB at %u: %.1f MiB + %.1f KiB per token\n",
+                    __func__, full / 1048576.0, n_tokens, half / 1048576.0, n_half, ub_cb_fixed / 1048576.0, ub_cb_per_token / 1024.0);
+        }
+    }
+    // the line with the indexer's slices halved: kept if smaller at the ubatch (a model without the indexer: equal).
+    // Where the indexer's top-k is fused (ggml_moe_cache.indexer_topk: HIP) and one stream holds the cells (its
+    // positions mode), qwen4exp's prompt batches have no slices to halve: the two reservations are skipped there.
+    // Elsewhere (NVIDIA, RDNA2) the halved slices let a larger ubatch fit when VRAM is short: 8 GiB, a 250k prompt,
+    // RDNA3 without the fused top-k: 4096 tokens instead of 2816, 2704 t/s against 2078; at an equal ubatch (2816)
+    // 2259 / 2258 t/s against 2071 / 2068. LLAMA_LI_SLICE_HALF=0 never halves them
+    static const bool li_half_env = !getenv("LLAMA_LI_SLICE_HALF") || atoi(getenv("LLAMA_LI_SLICE_HALF")) != 0;
+    const bool li_fused = (!getenv("LLAMA_LI_TOPK") || atoi(getenv("LLAMA_LI_TOPK")) != 0) &&   // as qwen4exp
+                          ggml_moe_cache.indexer_topk && ggml_moe_cache.indexer_topk() &&
+                          (cparams.kv_unified || cparams.n_seq_max == 1);
+    if (ub_cb_per_token > 0.0 && li_half_env && !li_fused) {
+        std::fill(sz_full.begin(), sz_full.end(), 0);
+        std::fill(sz.begin(), sz.end(), 0);
+        cparams.li_slice_mib = 256;
+        reserve_live = true;
+        const bool ok_h =
+            graph_reserve(n_tokens, n_seqs, std::min(n_tokens, cparams.n_outputs_max), mctx, true, sz_full.data()) &&
+            graph_reserve(n_half,   n_seqs, std::min(n_half,   cparams.n_outputs_max), mctx, true, sz.data());
+        reserve_live = false;
+        cparams.li_slice_mib = 512;
+        const size_t full_h = ok_h ? device_bytes(sz_full.data()) : 0;
+        const size_t half_h = ok_h ? device_bytes(sz.data()) : 0;
+        if (full_h > 0 && half_h > 0 && half_h < full_h && full_h + ((size_t) 1 << 20) < full) {
+            ub_cb_per_token_half = (double) (full_h - half_h) / (double) (n_tokens - n_half);
+            ub_cb_fixed_half     = std::max(0.0, (double) full_h - ub_cb_per_token_half * n_tokens);
+            LLAMA_LOG_INFO("%s: prompt compute buffer, indexer slices halved: %.1f MiB at %u tokens, %.1f MiB at %u: %.1f MiB + %.1f KiB per token\n",
+                    __func__, full_h / 1048576.0, n_tokens, half_h / 1048576.0, n_half, ub_cb_fixed_half / 1048576.0, ub_cb_per_token_half / 1024.0);
+        }
+    }
+    ub_line_tokens = 0;   // measured (or failed): never again
+    return ub_cb_per_token > 0.0;
+}
+
 // Strata's prompt chunk (src/program/generate.cpp, plan_lend and the serve path's lend; MIT): the largest chunk whose
 // buffers the expert cache can lend, each request lending only what its own chunk needs. Here the compute buffers of a
 // prompt ubatch are borrowed from the cache and planned for each graph, so a request needs only its ubatch: the largest
 // on the 256-token grid, up to n_ubatch, whose compute buffer (a + b x tokens, measured at the reservation) fits in
 // what the cache can lend now (its free room above the floor and under the prefetch zones, with what the buffers
-// already hold), with a margin of 256 MiB + 10 % (the placement into chunks; the line measured at n_ubatch and its half
+// already hold), with a margin of 64 MiB + 5 % (the placement into chunks; the line measured at n_ubatch and its half
 // underestimates small ubatches: 1 025 MiB for 1 330 at 4096, qwen4exp); the prompt then goes in equal parts of at most
 // that (llama_batch_allocr::break_cap). Bookkeeping already kept, nothing measured. LLAMA_UBATCH_FIT=0: n_ubatch always
 uint32_t llama_context::ubatch_fit(uint32_t n_tokens) {
     static const bool on = !getenv("LLAMA_UBATCH_FIT") || atoi(getenv("LLAMA_UBATCH_FIT")) != 0;
     const uint32_t n_max = cparams.n_ubatch;
-    if (!on || n_tokens <= 512 || ub_cb_per_token <= 0.0 || !sched || !cparams.causal_attn) {
+    cparams.li_slice_mib = 512;
+    cparams.qsa_tiles_room = SIZE_MAX;
+    if (!on || n_tokens <= 512 || (ub_cb_per_token <= 0.0 && ub_line_tokens == 0) || !sched || !cparams.causal_attn) {
         return n_max;
     }
     const size_t room = ggml_backend_sched_compute_room(sched.get());
-    if (room == 0) {
-        return n_max;
+    if (room == SIZE_MAX) {
+        return n_max;   // no borrowed compute buffers: no limit
     }
-    const double margin = 256.0 * 1048576.0;
-    const double avail  = ((double) room - margin) / 1.10 - ub_cb_fixed;
-    const double fit    = avail > 0.0 ? avail / ub_cb_per_token : 0.0;
-    uint32_t n_ub = fit >= (double) n_max ? n_max : std::max<uint32_t>(512, (uint32_t) fit / 256 * 256);
-    n_ub = std::min(n_ub, n_max);
-    if (n_ub != ub_fit_last && n_tokens > n_ub) {
-        LLAMA_LOG_INFO("%s: prompt ubatch %u (n_ubatch %u): the cache can lend %.0f MiB, a ubatch takes %.0f MiB + %.1f KiB per token\n",
-                __func__, n_ub, n_max, room / 1048576.0, ub_cb_fixed / 1048576.0, ub_cb_per_token / 1024.0);
-        ub_fit_last = n_ub;
+    double margin_mib, margin_pct;
+    ub_fit_margin(margin_mib, margin_pct);
+    // the line deferred at the reservation (sched_reserve): not needed while the cache can lend a full ubatch, else
+    // measured now, once (the graph reserved between two graphs, as sched_reserve's)
+    if (ub_cb_per_token <= 0.0) {
+        if ((double) room >= ub_fit_need((double) ub_cb_full_bytes)) {
+            const double left = ((double) room - margin_mib * 1048576.0) / (1.0 + margin_pct / 100.0) - (double) ub_cb_full_bytes;
+            cparams.qsa_tiles_room = left > 0.0 ? (size_t) left : 0;
+            return n_max;
+        }
+        const auto mctx = memory ? memory->init_full() : nullptr;
+        LLAMA_LOG_INFO("%s: the cache can lend %.0f MiB, a full ubatch takes %.0f MiB: the prompt compute buffer's line measured now\n",
+                __func__, room / 1048576.0, ub_cb_full_bytes / 1048576.0);
+        if (!mctx || !ub_line_measure(mctx.get(), ub_line_tokens, ub_line_seqs)) {
+            return n_max;
+        }
+    }
+    const double margin = margin_mib * 1048576.0;
+    auto fit_of = [&](double fixed, double per_token) -> uint32_t {
+        const double avail = ((double) room - margin) / (1.0 + margin_pct / 100.0) - fixed;
+        const double fit   = avail > 0.0 ? avail / per_token : 0.0;
+        const uint32_t n   = fit >= (double) n_max ? n_max : std::max<uint32_t>(512, (uint32_t) fit / 256 * 256);
+        return std::min(n, n_max);
+    };
+    uint32_t n_ub = fit_of(ub_cb_fixed, ub_cb_per_token);
+    // the indexer's slices halved when that gives a larger ubatch (twice its launches, half its scores' bytes)
+    bool li_half = false;
+    if (n_ub < n_max && ub_cb_per_token_half > 0.0) {
+        const uint32_t n_h = fit_of(ub_cb_fixed_half, ub_cb_per_token_half);
+        if (n_h > n_ub) {
+            n_ub    = n_h;
+            li_half = true;
+        }
+    }
+    cparams.li_slice_mib = li_half ? 256 : 512;
+    // what the line leaves of the room at this ubatch (the attention's tiles of the first batches take it, or lists)
+    {
+        const double fixed = li_half ? ub_cb_fixed_half : ub_cb_fixed, per_token = li_half ? ub_cb_per_token_half : ub_cb_per_token;
+        const double left  = ((double) room - margin) / (1.0 + margin_pct / 100.0) - fixed - per_token * (double) std::min(n_ub, n_tokens);
+        cparams.qsa_tiles_room = left > 0.0 ? (size_t) left : 0;
+    }
+    if ((n_ub != ub_fit_last || li_half != ub_fit_li_half) && n_tokens > n_ub) {
+        LLAMA_LOG_INFO("%s: prompt ubatch %u (n_ubatch %u): the cache can lend %.0f MiB, a ubatch takes %.0f MiB + %.1f KiB per token%s\n",
+                __func__, n_ub, n_max, room / 1048576.0, (li_half ? ub_cb_fixed_half : ub_cb_fixed) / 1048576.0,
+                (li_half ? ub_cb_per_token_half : ub_cb_per_token) / 1024.0, li_half ? " (indexer slices halved)" : "");
+        ub_fit_last    = n_ub;
+        ub_fit_li_half = li_half;
     }
     return n_ub;
 }
@@ -4044,7 +4165,7 @@ ggml_cgraph * llama_context::graph_reserve(
     // initialize scheduler with the specified graph
     if (split_only) {
         if (sizes) {
-            ggml_backend_sched_reserve_size(sched.get(), gf, sizes);
+            (reserve_live ? ggml_backend_sched_reserve_live : ggml_backend_sched_reserve_size)(sched.get(), gf, sizes);
         } else {
             ggml_backend_sched_split_graph(sched.get(), gf);
         }
@@ -5807,6 +5928,10 @@ uint32_t llama_n_batch(const llama_context * ctx) {
 
 uint32_t llama_n_ubatch(const llama_context * ctx) {
     return ctx->n_ubatch();
+}
+
+uint32_t llama_n_ubatch_fit(llama_context * ctx, uint32_t n_tokens) {
+    return ctx->ubatch_fit(n_tokens);
 }
 
 uint32_t llama_n_seq_max(const llama_context * ctx) {

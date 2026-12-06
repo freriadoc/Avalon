@@ -2,7 +2,7 @@
 // RDNA3 matrix cores (GGML_CUDA_HC_UPMIX=0 turns it off):
 //   mixed[t][d] = scale sum_c xn[t][c][d] sigmoid(W_up[c n_embd + d] . lo[t])
 // in the place of the product W_up lo (hc n_embd values a token: 1.34 GB written at 32768 tokens, then read back) and of
-// the mix (GGML_OP_DSV4_HC_PRE, gated). The gate stays in the products' accumulators. W_up is Q8_0, decoded to FP16
+// the mix (GGML_OP_DSV4_HC_PRE, gated). The gate stays in the products' accumulators. W_up is Q8_0 (or BF16), decoded to FP16
 // with its scale as the experts' kernels do (moe-f16.cu); lo is converted to FP16 as it is staged; an item is 128 rows of W_up (32
 // values d x the 4 streams, row 4 di + c) x 128 tokens, the blocks walk the items. The structure is Strata-rdna3's
 // native_h11p_kernel (MIT), as moe-f16.cu's.
@@ -55,8 +55,16 @@ __device__ __forceinline__ void conv4(const uint32_t q, const h2 sc, uint32_t & 
     w1 = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(h2, __builtin_amdgcn_perm(0x64646464u, u, 0x07030702u)) + off)*sc);
 }
 
+// 2 BF16 (a word) as 2 FP16 (a word), saturated
+__device__ __forceinline__ uint32_t bf2h(const uint32_t q) {
+    const float x = __uint_as_float(q << 16), y = __uint_as_float(q & 0xffff0000u);
+    const h2 h = {(_Float16) fminf(fmaxf(x, -65504.0f), 65504.0f), (_Float16) fminf(fmaxf(y, -65504.0f), 65504.0f)};
+    return __builtin_bit_cast(uint32_t, h);
+}
+
 struct mix_args {
-    const uint8_t * W; int64_t row_bytes;   // row r: W + r row_bytes, Q8_0, K values
+    const uint8_t * W; int64_t row_bytes;   // row r: W + r row_bytes, Q8_0 (or BF16: bf16), K values
+    bool bf16;
     const float * lo; int64_t lo_tok;       // [T][K] (floats between two tokens), converted to FP16 as it is staged
     const _Float16 * lo16;                  // k_hc_upmix2: lo as FP16 rows [T][K]
     const float * xn; int64_t xn_tok;       // [T][4][n_embd] (floats between two tokens)
@@ -70,6 +78,7 @@ struct mix_args {
     float scale;
 };
 
+template <bool BF16>
 __global__ void __launch_bounds__(256) k_hc_upmix(const mix_args a) {
     const int K = a.K, NS = K/64, NE = a.n_embd, NFB = NE/32;
     __shared__ __attribute__((aligned(32))) _Float16 smem[(128 + 128)*HLD];
@@ -83,22 +92,37 @@ __global__ void __launch_bounds__(256) k_hc_upmix(const mix_args a) {
         const int tile = w / NFB, fb = w % NFB, tok0 = tile*128, nrows = min(128, a.T - tok0);
         const int d0 = fb*32;
         // weight row ur of the item: value d0 + ur / 4 of stream ur % 4
-        const uint8_t * wrow = a.W + (int64_t) ((ur & 3)*NE + d0 + (ur >> 2))*a.row_bytes + uj*34;
+        // a Q8_0 block of 32 values (34 bytes), or 32 BF16 values (64 bytes)
+        const uint8_t * wrow = a.W + (int64_t) ((ur & 3)*NE + d0 + (ur >> 2))*a.row_bytes + uj*(BF16 ? 64 : 34);
         u4 * bdst = (u4 *) &bt[ur][32*uj];
         u4 * wdst = (u4 *) &wt[ur][32*uj];
-        uint32_t raw[9];
+        uint32_t raw[BF16 ? 16 : 9];
         auto load = [&](const int s) {
-            const uint8_t * bp = wrow + s*68;
+            if constexpr (BF16) {
+                const u4 * bp = (const u4 *) (wrow + s*128);
 #pragma unroll
-            for (int k = 0; k < 8; k++) raw[k] = ld32(bp + 2 + 4*k);
-            raw[8] = ld16(bp);
+                for (int k = 0; k < 4; k++) {
+                    const u4 v = bp[k];
+                    raw[4*k] = v.x; raw[4*k + 1] = v.y; raw[4*k + 2] = v.z; raw[4*k + 3] = v.w;
+                }
+            } else {
+                const uint8_t * bp = wrow + s*68;
+#pragma unroll
+                for (int k = 0; k < 8; k++) raw[k] = ld32(bp + 2 + 4*k);
+                raw[8] = ld16(bp);
+            }
         };
         auto put = [&]() {
-            const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) raw[8]);
-            const h2 sc = {d, d};
             uint32_t hw[16];
+            if constexpr (BF16) {
 #pragma unroll
-            for (int k = 0; k < 8; k++) conv4(raw[k], sc, hw[2*k], hw[2*k + 1]);
+                for (int k = 0; k < 16; k++) hw[k] = bf2h(raw[k]);
+            } else {
+                const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) raw[8]);
+                const h2 sc = {d, d};
+#pragma unroll
+                for (int k = 0; k < 8; k++) conv4(raw[k], sc, hw[2*k], hw[2*k + 1]);
+            }
 #pragma unroll
             for (int k = 0; k < 4; k++) wdst[k] = u4{hw[4*k], hw[4*k + 1], hw[4*k + 2], hw[4*k + 3]};
         };
@@ -221,12 +245,12 @@ __global__ void k_hc_lo_f16(const float * __restrict__ lo, const int64_t lo_tok,
     }
 }
 
-constexpr int ULD = 328;   // halves per LDS row of W_up: K = 320 + 8
+// K: 320 (Qwen3.8), or 256 (Qwen4-35B-A3B: 2.6 KB less of LDS a row group, the same block)
 // MODE: 0 the normalized streams read, 1 lazy from F32 streams, 2 lazy from FP16 streams; a template, not a.lazy and
 // a.res16: with the three epilogues in one kernel the 512-thread bound of 127 registers no longer holds them (5.8 ms)
-template <int NT, int MODE>
+template <int NT, int MODE, int K = 320>
 __global__ void __launch_bounds__(NT) k_hc_upmix2(const mix_args a) {
-    constexpr int K = 320;
+    constexpr int ULD = K + 8;   // halves per LDS row of W_up
     const int NE = a.n_embd;
     __shared__ __attribute__((aligned(32))) _Float16 sW[64][ULD];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
@@ -234,12 +258,18 @@ __global__ void __launch_bounds__(NT) k_hc_upmix2(const mix_args a) {
     const int t0 = blockIdx.y*(NT/2) + 16*wave, d0 = blockIdx.x*16;
     for (int i = tid; i < 64*(K/32); i += NT) {
         const int rr = i/(K/32), q = i%(K/32), c = rr/16, dd = rr%16;
-        const uint8_t * bp = a.W + (int64_t) (c*NE + d0 + dd)*a.row_bytes + q*34;
-        const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) ld16(bp));
-        const h2 sc = {d, d};
         uint32_t hw[16];
+        if (a.bf16) {
+            const uint32_t * bp = (const uint32_t *) (a.W + (int64_t) (c*NE + d0 + dd)*a.row_bytes + q*64);
 #pragma unroll
-        for (int k = 0; k < 8; k++) conv4(ld32(bp + 2 + 4*k), sc, hw[2*k], hw[2*k + 1]);
+            for (int k = 0; k < 16; k++) hw[k] = bf2h(bp[k]);
+        } else {
+            const uint8_t * bp = a.W + (int64_t) (c*NE + d0 + dd)*a.row_bytes + q*34;
+            const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) ld16(bp));
+            const h2 sc = {d, d};
+#pragma unroll
+            for (int k = 0; k < 8; k++) conv4(ld32(bp + 2 + 4*k), sc, hw[2*k], hw[2*k + 1]);
+        }
         u4 * dst = (u4 *) &sW[rr][32*q];
 #pragma unroll
         for (int k = 0; k < 4; k++) dst[k] = u4{hw[4*k], hw[4*k + 1], hw[4*k + 2], hw[4*k + 3]};
@@ -413,17 +443,29 @@ __global__ void __launch_bounds__(NV_NT) k_hc_upmix_nv(const mix_args_nv a) {
 } // namespace
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
-// mm: W_up (Q8_0) lo; pre: the gated mix of xn [n_embd, 4, T] by mm's output. Whether the one kernel takes both
+#if defined(HC_MIX_HIP)
+// whether k_hc_upmix2 takes this K: 320, and 256 (Qwen4-35B-A3B; GGML_CUDA_HC_UPMIX2_K256=0: k_hc_upmix)
+static bool hc_upmix2_k(const int64_t K) {
+    static const int nt = getenv("GGML_CUDA_HC_UPMIX_NT") ? atoi(getenv("GGML_CUDA_HC_UPMIX_NT")) : 512;
+    static const bool k256 = !getenv("GGML_CUDA_HC_UPMIX2_K256") || atoi(getenv("GGML_CUDA_HC_UPMIX2_K256")) != 0;
+    return nt == 512 && (K == 320 || (K == 256 && k256));
+}
+#endif // defined(HC_MIX_HIP)
+
+// mm: W_up (Q8_0 or BF16) lo; pre: the gated mix of xn [n_embd, 4, T] by mm's output. Whether the one kernel takes both
 bool ggml_cuda_hc_upmix_supported(const int cc, const ggml_tensor * mm, const ggml_tensor * pre) {
 #if defined(HC_MIX_HIP)
     static const bool on = !getenv("GGML_CUDA_HC_UPMIX") || atoi(getenv("GGML_CUDA_HC_UPMIX")) != 0;
     const ggml_tensor * w = mm->src[0], * lo = mm->src[1], * xn = pre->src[0];
     const int64_t K = w->ne[0], T = lo->ne[1], n_embd = xn->ne[0];
-    return on && GGML_CUDA_CC_IS_RDNA3(cc) && w->type == GGML_TYPE_Q8_0 && lo->type == GGML_TYPE_F32 && xn->type == GGML_TYPE_F32 &&
+    // W_up Q8_0, or BF16 (Qwen4-35B-A3B's hc_ffn_up), contiguous rows
+    const bool w_ok = w->type == GGML_TYPE_Q8_0 ? w->nb[1] == (size_t) (K/32*34) && (uintptr_t) w->data % 2 == 0 :
+                      w->type == GGML_TYPE_BF16 && w->nb[0] == 2 && w->nb[1] == (size_t) K*2 && (uintptr_t) w->data % 16 == 0;
+    return on && GGML_CUDA_CC_IS_RDNA3(cc) && w_ok && lo->type == GGML_TYPE_F32 && xn->type == GGML_TYPE_F32 &&
         pre->type == GGML_TYPE_F32 && ggml_get_op_params_i32(pre, 1) != 0 && ggml_get_op_params_i32(mm, 3) == GGML_PREC_DEFAULT &&
         K % 64 == 0 && n_embd % 32 == 0 && xn->ne[1] == 4 && w->ne[1] == 4*n_embd && w->ne[2] == 1 && w->ne[3] == 1 &&
         lo->ne[0] == K && lo->ne[2] == 1 && T >= 256 && xn->ne[2] == T && xn->ne[3] == 1 && pre->ne[0] == n_embd && pre->ne[1] == T &&
-        w->nb[1] == (size_t) (K/32*34) && (uintptr_t) w->data % 2 == 0 && lo->nb[0] == sizeof(float) && lo->nb[1] % 16 == 0 && (uintptr_t) lo->data % 16 == 0 &&
+        lo->nb[0] == sizeof(float) && lo->nb[1] % 16 == 0 && (uintptr_t) lo->data % 16 == 0 &&
         xn->nb[0] == sizeof(float) && xn->nb[1] == (size_t) n_embd*sizeof(float) && xn->nb[2] % 16 == 0 && (uintptr_t) xn->data % 16 == 0 &&
         pre->nb[0] == sizeof(float) && pre->nb[1] % 16 == 0 && (uintptr_t) pre->data % 16 == 0;
 #elif defined(HC_MIX_NV)
@@ -443,6 +485,18 @@ bool ggml_cuda_hc_upmix_supported(const int cc, const ggml_tensor * mm, const gg
 #endif // defined(HC_MIX_HIP)
 }
 
+// the bytes of scratch the kernel reads lo from as FP16 (k_hc_upmix2, K = 320), 0 when it converts lo as it stages it
+// (k_hc_upmix: Qwen4-35B-A3B's K = 256): the gate product's scratch, nothing else writes it
+size_t ggml_cuda_hc_upmix_scratch_size(const ggml_tensor * mm, const ggml_tensor * pre) {
+#if defined(HC_MIX_HIP)
+    const int64_t K = mm->src[0]->ne[0], T = mm->src[1]->ne[1], n_embd = pre->src[0]->ne[0];
+    return hc_upmix2_k(K) && n_embd % 16 == 0 ? (size_t) T*K*sizeof(_Float16) : 0;
+#else
+    // NVIDIA: lo as FP16 always
+    return (size_t) mm->src[1]->ne[0]*mm->src[1]->ne[1]*sizeof(half);
+#endif // defined(HC_MIX_HIP)
+}
+
 // res (lazy): the normalized streams were not written; res are the streams the norm read ([n_embd, 4, T]), w its weights
 // ([n_embd, 4]), and the memory of the normalized streams holds the norm's scale of each (token, stream)
 void ggml_cuda_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre, const ggml_tensor * res,
@@ -453,6 +507,7 @@ void ggml_cuda_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
     cudaStream_t stream = ctx.stream();
     mix_args a;
     a.W = (const uint8_t *) w->data; a.row_bytes = (int64_t) w->nb[1];
+    a.bf16 = w->type == GGML_TYPE_BF16;
     a.lo = (const float *) lo->data; a.lo_tok = (int64_t) (lo->nb[1]/sizeof(float));
     a.xn = (const float *) xn->data; a.xn_tok = (int64_t) (xn->nb[2]/sizeof(float));
     a.lazy = res != nullptr;
@@ -463,7 +518,6 @@ void ggml_cuda_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
     a.out = (float *) pre->data; a.out_tok = (int64_t) (pre->nb[1]/sizeof(float));
     a.T = (int) T; a.K = (int) K; a.n_embd = (int) n_embd;
     a.scale = ggml_get_op_params_f32(pre, 0);
-    static const int nt = getenv("GGML_CUDA_HC_UPMIX_NT") ? atoi(getenv("GGML_CUDA_HC_UPMIX_NT")) : 512;
     // lo as FP16 in the memory of the product's own result, which no kernel writes (the gate stays in the accumulators)
     // and which lives until the mix that reads it
     const auto disjoint = [](const ggml_tensor * x, const ggml_tensor * y) {
@@ -472,13 +526,21 @@ void ggml_cuda_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
     };
     // (a product not allocated, GGML_TENSOR_FLAG_ELIDED: in its scratch)
     const ggml_tensor * lo16_t = (mm->flags & GGML_TENSOR_FLAG_ELIDED) ? mm->src[GGML_SCHED_SCRATCH_SRC] : mm;
-    if (nt == 512 && K == 320 && n_embd % 16 == 0 && lo16_t && lo16_t->data && ggml_nbytes(lo16_t) >= (size_t) T*K*sizeof(_Float16) &&
+    if (hc_upmix2_k(K) && n_embd % 16 == 0 && lo16_t && lo16_t->data && ggml_nbytes(lo16_t) >= (size_t) T*K*sizeof(_Float16) &&
             (uintptr_t) lo16_t->data % 16 == 0 &&
             disjoint(lo16_t, pre) && disjoint(lo16_t, lo) && disjoint(lo16_t, xn) && (!res || disjoint(lo16_t, res))) {
         a.lo16 = (const _Float16 *) lo16_t->data;
         k_hc_lo_f16<<<(unsigned) T, 160, 0, stream>>>(a.lo, a.lo_tok, (_Float16 *) lo16_t->data, (int) K);
         const dim3 grid((unsigned) (n_embd/16), (unsigned) ((T + 255)/256));
-        if (!a.lazy) {
+        if (K == 256) {
+            if (!a.lazy) {
+                k_hc_upmix2<512, 0, 256><<<grid, 512, 0, stream>>>(a);
+            } else if (!a.res16) {
+                k_hc_upmix2<512, 1, 256><<<grid, 512, 0, stream>>>(a);
+            } else {
+                k_hc_upmix2<512, 2, 256><<<grid, 512, 0, stream>>>(a);
+            }
+        } else if (!a.lazy) {
             k_hc_upmix2<512, 0><<<grid, 512, 0, stream>>>(a);
         } else if (!a.res16) {
             k_hc_upmix2<512, 1><<<grid, 512, 0, stream>>>(a);
@@ -489,7 +551,11 @@ void ggml_cuda_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
         return;
     }
     const int64_t items = (T + 127)/128*(n_embd/32);
-    k_hc_upmix<<<(unsigned) std::min<int64_t>(items, 4096), 256, 0, stream>>>(a);
+    if (a.bf16) {
+        k_hc_upmix<true><<<(unsigned) std::min<int64_t>(items, 4096), 256, 0, stream>>>(a);
+    } else {
+        k_hc_upmix<false><<<(unsigned) std::min<int64_t>(items, 4096), 256, 0, stream>>>(a);
+    }
     CUDA_CHECK(cudaGetLastError());
 #elif defined(HC_MIX_NV)
     const ggml_tensor * w = mm->src[0], * lo = mm->src[1], * xn = pre->src[0];

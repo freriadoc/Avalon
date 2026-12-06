@@ -2589,7 +2589,10 @@ struct llama_model_qwen4exp : public llama_model_base {
         // the helpers alone, graph_mtp builds its own body
         struct no_build {};
         graph(const llama_model & model, const llm_graph_params & params, no_build) :
-            llm_build_delta_net_base(params), model(model) {}
+            llm_build_delta_net_base(params), mtp_graph(true), model(model) {}
+
+        // the MTP draft's graph (graph_mtp, the only user of no_build)
+        const bool mtp_graph = false;
 
         // HC replaces every layer norm: residual is [n_embd, hc, n_tokens]
         ggml_tensor * build_hc_mix(

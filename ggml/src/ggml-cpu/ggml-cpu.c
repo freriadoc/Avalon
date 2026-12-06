@@ -3314,6 +3314,10 @@ struct ggml_cplan ggml_graph_plan(
                         // temp buffer for dequantizing lightning indexer keys
                         const int64_t ne10 = node->src[1]->ne[0];
                         cur += sizeof(float)*ne10*n_tasks;
+                        // the fused top-k: a token's keys
+                        if (ggml_get_op_params_i32(node, GGML_LIGHTNING_INDEXER_TOPK_PARAM) > 0) {
+                            cur += sizeof(uint64_t)*node->src[1]->ne[2]*n_tasks + CACHE_LINE_SIZE*n_tasks;
+                        }
                     } break;
                 default:
                     break;

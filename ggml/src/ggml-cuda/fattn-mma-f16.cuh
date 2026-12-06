@@ -35,6 +35,26 @@ struct fattn_mma_config {
         return fattn_mma_config{(nthreads_), (occupancy_), (nbatch_fa_), (nbatch_K2_), (nbatch_V2_), (nbatch_combine_), (nstages_target_), (Q_in_reg_)};           \
     }                                                                                                                                                              \
 
+// RDNA (WMMA): the dynamic shared memory launch_fattn asks for (nbytes_shared_total; one stage and no swizzle without cp.async, the
+// mask counted for ncols1 == ncols), at most 64 KiB per block: an oversized config is refused by the compiler instead of
+// by hipFuncSetAttribute at its first launch (6 Dec.: K/V batches of 64 rows with whole V rows at D = 256, 69 888 B).
+// Checked up to D = 256, the MMA kernel's range on AMD (ggml_cuda_get_best_fattn_kernel): the 64-column tiles at D = 512
+// and 576 would ask for 66 560 and 74 752 B and are never launched there
+static constexpr int ggml_cuda_fattn_mma_amd_shared_bytes(const int DKQ, const int ncols, const int nthreads, const int nbatch_fa,
+        const int nbatch_K2, const int nbatch_V2, const int nbatch_combine, const bool Q_in_reg) {
+    const int KV      = nbatch_fa * ((nbatch_K2 > nbatch_V2 ? nbatch_K2 : nbatch_V2) + 4) * 4;
+    const int Q       = ncols * (DKQ/2 + 4) * 4;
+    const int mask    = ncols * (nbatch_fa/2 + 4) * 4;
+    const int combine = nthreads/32 * 16 * (nbatch_combine + 4) * 4;
+    const int main    = Q_in_reg ? (Q > KV + mask ? Q : KV + mask) : Q + KV + mask;
+    return combine > main ? combine : main;
+}
+
+#define GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(DKQ_, DV_, ncols_, nthreads_, occupancy_, nbatch_fa_, nbatch_K2_, nbatch_V2_, nbatch_combine_, nstages_target_, Q_in_reg_) \
+    static_assert((DKQ_) > 256 || ggml_cuda_fattn_mma_amd_shared_bytes((DKQ_), (ncols_), (nthreads_), (nbatch_fa_), (nbatch_K2_), (nbatch_V2_),                     \
+        (nbatch_combine_), (Q_in_reg_)) <= 65536, "shared memory over 64 KiB");                                                                                   \
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(DKQ_, DV_, ncols_, nthreads_, occupancy_, nbatch_fa_, nbatch_K2_, nbatch_V2_, nbatch_combine_, nstages_target_, Q_in_reg_)
+
 static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config_ampere(const int DKQ, const int DV, const int ncols) {
     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64,  8, 128, 2, 128,  32,  32,  32, 2, true);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 16, 128, 2,  64,  32,  32,  32, 2, true);
@@ -137,64 +157,69 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
     // 9536 queries: 127.4 -> 120.0 ms (f16), 129.5 -> 121.5 (q8_0 / q4_0 gathered);
     // the dense kernel loses (23.4 -> 24.3 ms at 16k cells) and keeps its batches of 64
     if (DKQ == 256 && DV == 256 && ncols_key == (64 | FATTN_MMA_CFG_SPARSE)) {
+        static_assert(ggml_cuda_fattn_mma_amd_shared_bytes(256, 64, 256, 32, 32, 32, 32, false) <= 65536, "shared memory over 64 KiB");
         return fattn_mma_config(256, 6, 32, 32, 32, 32, 1, false);
     }
     // one query's heads on 16 columns, its own cells (LLAMA_QSA_TILE_COLS=1)
     if (DKQ == 256 && DV == 256 && ncols_key == (16 | FATTN_MMA_CFG_SPARSE)) {
+        static_assert(ggml_cuda_fattn_mma_amd_shared_bytes(256, 16, 64, 32, 128, 128, 128, false) <= 65536, "shared memory over 64 KiB");
         return fattn_mma_config(64, 2, 32, 128, 128, 128, 1, false);
     }
     const int ncols = ncols_key & ~FATTN_MMA_CFG_SPARSE;
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64,  8, 128, 2,  64,  32,  32,  32, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 16, 128, 2,  64,  32,  32,  32, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 32, 128, 2,  64,  32,  32,  32, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 64, 128, 2,  64,  32,  32,  32, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD( 64,  64,  8, 128, 2,  64,  32,  32,  32, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD( 64,  64, 16, 128, 2,  64,  32,  32,  32, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD( 64,  64, 32, 128, 2,  64,  32,  32,  32, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD( 64,  64, 64, 128, 2,  64,  32,  32,  32, 1, true);
 
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 80,  80,  8,  64, 2,  32,  40,  40,  40, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 80,  80, 16,  64, 2,  32,  40,  40,  40, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 80,  80, 32, 128, 2,  64,  40,  40,  40, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 80,  80, 64, 128, 2,  64,  40,  40,  40, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD( 80,  80,  8,  64, 2,  32,  40,  40,  40, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD( 80,  80, 16,  64, 2,  32,  40,  40,  40, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD( 80,  80, 32, 128, 2,  64,  40,  40,  40, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD( 80,  80, 64, 128, 2,  64,  40,  40,  40, 1, true);
 
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 96,  96,  8,  64, 2,  32,  48,  48,  48, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 96,  96, 16,  64, 2,  32,  48,  48,  48, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 96,  96, 32, 128, 2,  64,  48,  48,  48, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 96,  96, 64, 128, 2,  64,  48,  48,  48, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD( 96,  96,  8,  64, 2,  32,  48,  48,  48, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD( 96,  96, 16,  64, 2,  32,  48,  48,  48, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD( 96,  96, 32, 128, 2,  64,  48,  48,  48, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD( 96,  96, 64, 128, 2,  64,  48,  48,  48, 1, true);
 
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(112, 112,  8,  64, 2,  32,  56,  56,  56, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(112, 112, 16,  64, 2,  32,  56,  56,  56, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(112, 112, 32, 128, 2,  64,  56,  56,  56, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(112, 112, 64, 128, 2,  64,  56,  56,  56, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(112, 112,  8,  64, 2,  32,  56,  56,  56, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(112, 112, 16,  64, 2,  32,  56,  56,  56, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(112, 112, 32, 128, 2,  64,  56,  56,  56, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(112, 112, 64, 128, 2,  64,  56,  56,  56, 1, true);
 
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128,  8,  64, 2,  32,  64,  64,  64, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 16,  64, 2,  32,  64,  64,  64, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 32, 128, 2,  64,  64,  64,  64, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 64, 128, 2,  64,  64,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(128, 128,  8,  64, 2,  32,  64,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(128, 128, 16,  64, 2,  32,  64,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(128, 128, 32, 128, 2,  64,  64,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(128, 128, 64, 128, 2,  64,  64,  64,  64, 1, true);
 
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128,  8,  64, 2,  32,  96,  64,  64, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128, 16,  64, 2,  32,  96,  64,  64, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128, 32, 128, 2,  64,  96,  64,  64, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128, 64, 128, 2,  64,  96,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(192, 128,  8,  64, 2,  32,  96,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(192, 128, 16,  64, 2,  32,  96,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(192, 128, 32, 128, 2,  64,  96,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(192, 128, 64, 128, 2,  64,  96,  64,  64, 1, true);
 
     // D=256 exceeds the 256 VGPRs of RDNA3 and spills to scratch (up to 1900 B/thread, a 144 MiB
     // scratch allocation per prefill launch): Q stays in shared memory, and the 64-column tile
     // (prefill) loads K/V in batches of 64 (qwen4exp: 1756 -> 564 B/thread for the f16 prefill
-    // kernel, 1692 -> 520 for the turbo decode one; halving the batches makes the turbo ones worse)
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256,  8,  64, 2,  32, 128, 128, 128, 1, false);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 16,  64, 2,  32, 128, 128, 128, 1, false);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 32, 256, 2,  64, 128, 128,  64, 1, false);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 64, 256, 2,  64,  64,  64,  64, 1, false);
+    // kernel, 1692 -> 520 for the turbo decode one; halving the batches makes the turbo ones worse).
+    // The 64-column tile takes 32 K/V rows per batch, whole rows of K and V: 236 VGPRs and no spill with ROCm 10.2's
+    // clang (176 B/thread with 64 rows in halves: a 14.4 MiB scratch on every hardware queue that runs it, after the
+    // cache's sizing); 64 whole rows would not fit the 64 KiB of shared memory with Q in it (69 888 B)
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(256, 256,  8,  64, 2,  32, 128, 128, 128, 1, false);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(256, 256, 16,  64, 2,  32, 128, 128, 128, 1, false);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(256, 256, 32, 256, 2,  64, 128, 128,  64, 1, false);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(256, 256, 64, 256, 2,  32, 128, 128,  64, 1, false);
 
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(320, 256, 32, 128, 2,  32, 160, 128, 128, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(320, 256, 64, 128, 2,  32, 160, 128, 128, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(320, 256, 32, 128, 2,  32, 160, 128, 128, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(320, 256, 64, 128, 2,  32, 160, 128, 128, 1, true);
 
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512,  8, 128, 3,  64,  96,  64, 128, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 16, 128, 3,  64,  96,  64, 128, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 32, 128, 2,  32, 128, 128, 128, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 64, 128, 2,  32, 128, 128, 128, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(512, 512,  8, 128, 3,  64,  96,  64, 128, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(512, 512, 16, 128, 3,  64,  96,  64, 128, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(512, 512, 32, 128, 2,  32, 128, 128, 128, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(512, 512, 64, 128, 2,  32, 128, 128, 128, 1, true);
 
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512,  8, 128, 3,  64,  96,  64, 128, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512, 16, 128, 3,  64,  96,  64, 128, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512, 32, 128, 2,  32, 160, 128, 128, 1, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512, 64, 128, 2,  32, 160, 128, 128, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(576, 512,  8, 128, 3,  64,  96,  64, 128, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(576, 512, 16, 128, 3,  64,  96,  64, 128, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(576, 512, 32, 128, 2,  32, 160, 128, 128, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE_AMD(576, 512, 64, 128, 2,  32, 160, 128, 128, 1, true);
 
     return fattn_mma_config(32, 1, 0, 0, 0, 0, 0, false);
 }
@@ -1082,7 +1107,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
                 constexpr bool use_cp_async = nstages == 1;
                 if constexpr (kv_q & 1) {
-                    flash_attn_ext_f16_load_tile<stride_tile_V, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, FATTN_KV_Q4_0>
+                    // kv_q & 4: a q8_0 V (the MTP draft's cache, -ctvd q8_0), else q4_0
+                    flash_attn_ext_f16_load_tile<stride_tile_V, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse,
+                        (kv_q & 4) ? FATTN_KV_Q8_0 : FATTN_KV_Q4_0>
                         (V_h2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices, i0_start);
                 } else {
                     flash_attn_ext_f16_load_tile<stride_tile_V, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
@@ -1880,11 +1907,11 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
            (DKQ == 256 && DV == 256 && ncols1 ==  1 && ncols2 == 16);  // one query, its 12 heads on the 16 columns (LLAMA_QSA_TILE_COLS=1)
 }
 
-// the sparse gather reads a q8_0 K and a q4_0 V directly (flash_attn_ext_dequant_chunk), D = 256 (qwen4exp)
+// the sparse gather reads a q8_0 K and a q4_0 or q8_0 V directly (flash_attn_ext_dequant_chunk), D = 256 (qwen4exp)
 static bool ggml_cuda_flash_attn_ext_mma_f16_kv_quant(const ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
-    return K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0 && K->ne[0] == 256 && V->ne[0] == 256 &&
+    return K->type == GGML_TYPE_Q8_0 && (V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q8_0) && K->ne[0] == 256 && V->ne[0] == 256 &&
         K->nb[0] == ggml_type_size(K->type) && V->nb[0] == ggml_type_size(V->type) &&
         K->nb[1] % sizeof(half2) == 0 && V->nb[1] % sizeof(half2) == 0;
 }
@@ -2190,14 +2217,17 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             GGML_ASSERT(!mask_tiles || tile_shape);
             if (mask_tiles || kv_quant_sparse || ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2)) {
                 constexpr bool use_sparse_kernel = true;
-                // q8_0 K and q4_0 V gathered as they are, dequantized per row: no f16 copy of the whole K/V
+                // q8_0 K and q4_0 (or q8_0) V gathered as they are, dequantized per row: no f16 copy of the whole K/V
+                const bool v_q8 = kv_quant_sparse && dst->src[2]->type == GGML_TYPE_Q8_0;
                 if (mask_tiles && kv_quant_sparse) {
-                    fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, use_sparse_kernel, 3>;
+                    fattn_kernel = v_q8 ? flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, use_sparse_kernel, 7>
+                                        : flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, use_sparse_kernel, 3>;
                     kv_quant = true;
                 } else if (mask_tiles) {
                     fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, use_sparse_kernel, 2>;
                 } else if (kv_quant_sparse) {
-                    fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, use_sparse_kernel, 1>;
+                    fattn_kernel = v_q8 ? flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, use_sparse_kernel, 5>
+                                        : flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, use_sparse_kernel, 1>;
                     kv_quant = true;
                 } else {
                     fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel>;
@@ -2206,8 +2236,8 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                 set_config(ncols | FATTN_MMA_CFG_SPARSE);
 
                 // one flag per variant of the sparse kernel (the quantized and tile-mask ones are other kernels)
-                static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES][4] = {};
-                const int variant = (mask_tiles ? 2 : 0) | (kv_quant ? 1 : 0);
+                static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES][8] = {};
+                const int variant = (mask_tiles ? 2 : 0) | (kv_quant ? 1 : 0) | (v_q8 ? 4 : 0);
                 if (!shared_memory_limit_raised[id][variant]) {
                     CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
                     shared_memory_limit_raised[id][variant] = true;

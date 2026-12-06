@@ -896,6 +896,61 @@ size_t ggml_cuda_flash_attn_ext_scratch_size(ggml_backend_cuda_context & ctx, gg
     return size;
 }
 
+// The dense attention of a few queries (a short prompt, under the indexer's top-k, or the first ubatch of a prompt cut
+// before a checkpoint, 60 tokens) runs in no graph reserved when the MoE cache is sized: its kernel's scratch was
+// allocated by its first launch, past the sizing (on Qwen3.8 at 20 GiB, flash_attn_ext_f16<256, 256, 16, 4>: 176 B for
+// each of the device's 86016 threads, 14.44 MiB per queue, twice). Its private memory for every count of queries, the
+// dimensions and types of `node`'s attention (a flash attention or ggml_qsa_decode), for ggml_cuda_prime_queues
+void ggml_cuda_flash_attn_ext_note_dense(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    const ggml_tensor * q = node->src[0];
+    const ggml_tensor * k = nullptr;
+    int64_t D = q->ne[0], n_head = 0, n_kvh = 0;
+    size_t  k_cell = 0, k_head = 0, v_cell = 0, v_head = 0;
+    const ggml_tensor * v = nullptr;
+    float scale = 1.0f;
+    if (node->op == GGML_OP_FLASH_ATTN_EXT) {        // K/V [D, n_kv, n_kvh]
+        k = node->src[1]; v = node->src[2];
+        n_head = q->ne[2]; n_kvh = k->ne[2];
+        k_cell = k->nb[1]; k_head = k->nb[2]; v_cell = v->nb[1]; v_head = v->nb[2];
+    } else if (node->op == GGML_OP_QSA_DECODE) {     // q [D, n_head, n_t], K/V [D, n_kvh, n_cells]
+        k = node->src[8]; v = node->src[9];
+        n_head = q->ne[1]; n_kvh = k->ne[1];
+        k_cell = k->nb[2]; k_head = k->nb[1]; v_cell = v->nb[2]; v_head = v->nb[1];
+    } else {
+        return;
+    }
+    memcpy(&scale, node->op_params, sizeof(float));
+    const int64_t DV = v->ne[0];
+    for (const int64_t n_kv : { 256, 8192 }) {
+        for (const int64_t n : { 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128, 512, 2048 }) {
+            ggml_tensor tq = {}, tk = {}, tv = {}, tm = {};
+            tq.type = GGML_TYPE_F32; tq.buffer = q->buffer;
+            tq.ne[0] = D; tq.ne[1] = n; tq.ne[2] = n_head; tq.ne[3] = 1;
+            tq.nb[0] = sizeof(float); tq.nb[1] = D*n_head*sizeof(float); tq.nb[2] = D*sizeof(float); tq.nb[3] = tq.nb[1]*n;
+            tk.type = k->type; tk.buffer = k->buffer;
+            tk.ne[0] = D; tk.ne[1] = n_kv; tk.ne[2] = n_kvh; tk.ne[3] = 1;
+            tk.nb[0] = ggml_type_size(k->type); tk.nb[1] = k_cell; tk.nb[2] = k_head; tk.nb[3] = k_cell*n_kv;
+            tv.type = v->type; tv.buffer = v->buffer;
+            tv.ne[0] = DV; tv.ne[1] = n_kv; tv.ne[2] = n_kvh; tv.ne[3] = 1;
+            tv.nb[0] = ggml_type_size(v->type); tv.nb[1] = v_cell; tv.nb[2] = v_head; tv.nb[3] = v_cell*n_kv;
+            tm.type = GGML_TYPE_F16; tm.buffer = q->buffer;
+            tm.ne[0] = n_kv; tm.ne[1] = GGML_PAD(n, 64); tm.ne[2] = 1; tm.ne[3] = 1;
+            tm.nb[0] = sizeof(half); tm.nb[1] = n_kv*sizeof(half); tm.nb[2] = tm.nb[1]*tm.ne[1]; tm.nb[3] = tm.nb[2];
+            ggml_tensor dst = {};
+            dst.type = GGML_TYPE_F32; dst.op = GGML_OP_FLASH_ATTN_EXT; dst.buffer = q->buffer;
+            dst.ne[0] = DV; dst.ne[1] = n_head; dst.ne[2] = n; dst.ne[3] = 1;
+            dst.nb[0] = sizeof(float); dst.nb[1] = DV*sizeof(float); dst.nb[2] = dst.nb[1]*n_head; dst.nb[3] = dst.nb[2]*n;
+            const float params[3] = { scale, 0.0f, 0.0f };
+            memcpy(dst.op_params, params, sizeof(params));
+            ggml_prec_set_acc(&dst, GGML_PREC_F32);
+            dst.src[0] = &tq; dst.src[1] = &tk; dst.src[2] = &tv; dst.src[3] = &tm;
+            if (ggml_cuda_flash_attn_ext_supported(ctx.device, &dst)) {
+                ggml_cuda_flash_attn_ext_scratch_size(ctx, &dst);
+            }
+        }
+    }
+}
+
 // GGML_CUDA_QSA_TILE_STATS=1 (diagnostic): for a tile mask (ggml_qsa_select_tiles), the cells each 16-query tile
 // gathers (the union of its queries' selections): mean, max, per layer and batch, against the context. Synchronizes
 // (not under a graph capture: run with GGML_CUDA_DISABLE_GRAPHS=1)

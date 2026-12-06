@@ -1017,8 +1017,12 @@ size_t ggml_cuda_top_k_scratch_size(const ggml_tensor * dst) {
 }
 
 void ggml_cuda_top_k_live(ggml_cuda_pool & pool, const float * src, int * dst, int ncols, int nrows, int k, const int * n_live,
-        cudaStream_t stream) {
+        cudaStream_t stream, char * scratch) {
     g_top_k_all_live = true;
-    top_k_radix_cuda(pool, nullptr, src, dst, ncols, nrows, k, stream, n_live);
+    top_k_radix_cuda(pool, scratch, src, dst, ncols, nrows, k, stream, n_live);
     g_top_k_all_live = false;
+}
+
+size_t ggml_cuda_top_k_live_scratch_size(int ncols, int nrows) {
+    return top_k_row_min_rows() > 0 && nrows >= top_k_row_min_rows() ? 0 : top_k_radix_scratch_bytes(ncols, nrows);
 }

@@ -243,6 +243,9 @@ struct ggml_moe_cache_api {
     // returns it. Called between graphs, never concurrently with plan/dispatch.
     void * (*borrow)(void * session, void * backend, size_t bytes);
     void (*give_back)(void * session, void * backend, void * ptr);
+    // true if 'buf' holds memory borrowed from a cache, false if it was allocated outside it (a borrowed buffer type's
+    // fallback when no pool could spare the bytes)
+    bool (*lent)(ggml_backend_buffer_t buf);
 
     // Buffer type whose allocations come from this session's cache on that backend's
     // device (falling back to a normal allocation), for the scheduler's compute buffers.
@@ -250,7 +253,8 @@ struct ggml_moe_cache_api {
 
     // ggml-alloc announces every chunk it is about to allocate from 'buft', before the
     // first one, so that the provider can seat them all at once. Other types are ignored.
-    void (*plan_borrows)(ggml_backend_buffer_type_t buft, const size_t * sizes, int n_sizes);
+    // Returns false when the cache cannot hold them (they would be allocated outside it), else true
+    bool (*plan_borrows)(ggml_backend_buffer_type_t buft, const size_t * sizes, int n_sizes);
 
     // true if allocations of 'buft' are borrowed from a cache: ggml-alloc then also shrinks
     // them when a graph needs less, so that the cache gets the memory back
@@ -328,6 +332,9 @@ struct ggml_moe_cache_api {
     // registered RAM (the arena of a machine with less RAM than the experts take), where the ring would copy the others
     // through the page cache; the scheduler then keeps the prefetch and the graph builds no summed down. null: not known
     bool (*ring_usable)(void);
+    // whether every GPU of the backend has the lightning indexer with the top-k fused (ggml_lightning_indexer_pos_topk,
+    // which never writes the [n_kv, n_batch] scores); null or false: the graph builder keeps the scores and ggml_top_k
+    bool (*indexer_topk)(void);
     // the hosted MoE's cost, to choose it over the prefetch: a block of 'rows' routed rows takes fixed_us + rows * row_us
     // hosted, its expert tensors' bytes / copy_bytes_per_us prefetched; false when not known (no device yet)
     bool (*hosted_cost)(void * session, double * copy_bytes_per_us, double * fixed_us, double * row_us);

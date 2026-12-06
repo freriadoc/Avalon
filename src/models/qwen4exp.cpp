@@ -743,20 +743,27 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
         ggml_build_forward_expand(gf, cur);
 
+        // the last layer: the residual's output rows taken before the attention, so that the whole residual (128 MiB in F32
+        // at 4096 tokens) dies with its mix instead of living through the indexer's scores (the plan's peak). The rows of
+        // the attention's output and of the inject are taken after it, as below
+        const bool crop_last = il == n_layer - 1 && crop_before_nextn(inp_out_ids);
+        if (crop_last) {
+            res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+            res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+            res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+            ggml_build_forward_expand(gf, res_hc);
+        }
+
         if (hparams.is_recr(il)) {
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
         } else {
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
         }
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (crop_last) {
             // everything below is per token, so drop the rows that produce no output
             cur    = ggml_get_rows(ctx0, cur,    inp_out_ids);
             inject = ggml_get_rows(ctx0, inject, inp_out_ids);
-
-            res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
-            res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
-            res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
         }
 
         res_hc = build_hc_combine(res_hc, cur, inject, il);
@@ -1389,6 +1396,13 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
     const int64_t n_sel    = inp_kpool->n_sel;
     const bool    pos_mode = inp_kpool->pos_mode;
 
+    // the indexer with the top-k fused where the backend has it (ggml_moe_cache.indexer_topk: RDNA3): no [n_pool, n_t]
+    // scores (256 MiB a slice of 1024 queries at 256k cells, the peak of the QSA layers' prompt batches), no slices;
+    // the same selection. LLAMA_LI_TOPK=0: the scores and ggml_top_k
+    static const bool li_topk_env = !getenv("LLAMA_LI_TOPK") || atoi(getenv("LLAMA_LI_TOPK")) != 0;
+    const bool li_topk = li_topk_env && pos_mode && !inp_kpool->fixed && n_tokens >= 64 && n_top_pool < n_pool &&
+        ggml_moe_cache.indexer_topk && ggml_moe_cache.indexer_topk();
+
     // the selection of the queries [t0, t0 + n_t): their top blocks then the incomplete tail (n_kv for
     // missing cells), and the score of each selected block
     struct slice_sel {
@@ -1401,28 +1415,49 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
         // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
         // which is the lightning indexer with every head weight set to that scale
         ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_t), 1.0f/sqrtf((float) idx_dim));
-        ggml_tensor * pool_mask = pos_mode ?
-            ggml_qsa_select(ctx0, nullptr, nullptr, inp_kpool->pool_end,
-                    n_t == n_tokens ? inp_kpool->tok_rank : ggml_view_1d(ctx0, inp_kpool->tok_rank, n_t, t0*sizeof(int32_t)),
-                    (int32_t) kpool, GGML_QSA_SELECT_CAUSAL) :
-            (n_t == n_tokens ? inp_kpool->pool_mask : inp_view(inp_kpool->pool_mask, t0, n_t, [&] {
-                return ggml_view_2d(ctx0, inp_kpool->pool_mask, n_pool, n_t, inp_kpool->pool_mask->nb[1], t0*inp_kpool->pool_mask->nb[1]); }));
-        ggml_tensor * score = ggml_lightning_indexer(ctx0, q_t, pooled, weights, pool_mask); // [n_pool, n_t]
-        // a backend's indexer may read the pooled keys in their cache rows through pool_cells (ggml-cuda for small
-        // batches, ggml_cuda_indexer_absorbs_gather): an extra source keeps the indices alive until it ran
-        if (inp_kpool->cache_safe) {
-            score->src[4] = inp_kpool->pool_cells;
+        // positions: the indexer masks the blocks itself from the blocks' ends and the tokens' ranks (the causal mask
+        // of QSA_SELECT, F16 [n_pool, n_t], is never built: 128 MiB and a launch less per slice at 256k)
+        ggml_tensor * tok_rank_t = !pos_mode ? nullptr :
+            n_t == n_tokens ? inp_kpool->tok_rank : ggml_view_1d(ctx0, inp_kpool->tok_rank, n_t, t0*sizeof(int32_t));
+        ggml_tensor * score = nullptr; // [n_pool, n_t]
+        ggml_tensor * top_k = nullptr; // [n_top_pool, n_t], unordered
+        ggml_tensor * top_score_f = nullptr;
+        if (li_topk) {
+            // [n_top_pool, n_t, 2] I32: the pools, then their scores' F32 bits (a view of that plane typed F32)
+            ggml_tensor * li = ggml_lightning_indexer_pos_topk(ctx0, q_t, pooled, weights, inp_kpool->pool_end, tok_rank_t, (int) n_top_pool);
+            if (inp_kpool->cache_safe) {
+                li->src[4] = inp_kpool->pool_cells;
+            }
+            res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, li, il});
+            cb(li, "indexer_topk", il);
+            top_k = ggml_view_2d(ctx0, li, n_top_pool, n_t, li->nb[1], 0);
+            cb(top_k, "indexer_top_k", il);
+            top_score_f = ggml_view_2d(ctx0, li, n_top_pool, n_t, li->nb[1], li->nb[2]);
+            top_score_f->type = GGML_TYPE_F32;
+        } else if (pos_mode) {
+            score = ggml_lightning_indexer_pos(ctx0, q_t, pooled, weights, inp_kpool->pool_end, tok_rank_t);
+        } else {
+            ggml_tensor * pool_mask = n_t == n_tokens ? inp_kpool->pool_mask : inp_view(inp_kpool->pool_mask, t0, n_t, [&] {
+                return ggml_view_2d(ctx0, inp_kpool->pool_mask, n_pool, n_t, inp_kpool->pool_mask->nb[1], t0*inp_kpool->pool_mask->nb[1]); });
+            score = ggml_lightning_indexer(ctx0, q_t, pooled, weights, pool_mask);
         }
-        res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
-        cb(score, "indexer_score", il);
+        if (!li_topk) {
+            // a backend's indexer may read the pooled keys in their cache rows through pool_cells (ggml-cuda for small
+            // batches, ggml_cuda_indexer_absorbs_gather): an extra source keeps the indices alive until it ran
+            if (inp_kpool->cache_safe) {
+                score->src[4] = inp_kpool->pool_cells;
+            }
+            res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
+            cb(score, "indexer_score", il);
 
-        ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_t], unordered
-        cb(top_k, "indexer_top_k", il);
-        // a fixed graph has a block for every pool the cache can hold: the live ones are the first layout_meta[1]
-        // (complete pools), read on the device; the others score -inf (their pool_end is -1)
-        if (inp_kpool->fixed) {
-            ggml_set_live_count(score, inp_kpool->layout_meta, 1);
-            ggml_set_live_count(top_k, inp_kpool->layout_meta, 1);
+            top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_t], unordered
+            cb(top_k, "indexer_top_k", il);
+            // a fixed graph has a block for every pool the cache can hold: the live ones are the first layout_meta[1]
+            // (complete pools), read on the device; the others score -inf (their pool_end is -1)
+            if (inp_kpool->fixed) {
+                ggml_set_live_count(score, inp_kpool->layout_meta, 1);
+                ggml_set_live_count(top_k, inp_kpool->layout_meta, 1);
+            }
         }
 
         ggml_tensor * tail = n_t == n_tokens ? inp_kpool->tail_idxs : inp_view(inp_kpool->tail_idxs, t0, n_t, [&] {
@@ -1433,6 +1468,9 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
         sel_idx = ggml_concat(ctx0, sel_idx, tail, 0);
         GGML_ASSERT(sel_idx->ne[0] == n_sel);
 
+        if (li_topk) {
+            return { sel_idx, top_score_f };
+        }
         ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_t), top_k);
         top_score = ggml_reshape_2d(ctx0, top_score, n_top_pool, n_t);
         return { sel_idx, top_score };
@@ -1521,8 +1559,13 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
         cb(sel, "indexer_sel", il);
         return sel;
     };
-    const size_t  slice_bytes = (size_t) 512 << 20;
-    const int64_t n_slice     = std::max<int64_t>(1, (int64_t) (slice_bytes / (n_kv*ggml_type_size(GGML_TYPE_F16))));
+    // the draft's indexer by slices of half as many queries: its scores (F32 [n_kv/kpool, n_t], 256 MiB a slice of 1024
+    // queries at 256k cells) are its compute buffer's peak, and its prompt batches (-ubd 1024) then take two launches
+    // instead of one (-128 MiB); the target's batches already run several slices there (4 at -ub 4096), each one more
+    // would cost a launch per 1024 queries
+    const size_t  slice_bytes = (size_t) (mtp_graph ? 256 : cparams.li_slice_mib) << 20;
+    // the fused top-k has no scores to slice: one selection for the batch (or for an attention slice)
+    const int64_t n_slice     = li_topk ? n_tokens : std::max<int64_t>(1, (int64_t) (slice_bytes / (n_kv*ggml_type_size(GGML_TYPE_F16))));
     qsa_sel res_d;
     // the tile mask: the indexer's scores still by slices (its [n_pool, n_t] F32 grows like the dense mask), their
     // selections joined, then one mask by tiles of 16 queries for one flash attention (ggml-cuda's sparse kernel reads
@@ -1544,7 +1587,21 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_moe_cache.qsa_list(mctx_hyb->get_attn()->type_k(), mctx_hyb->get_attn()->type_v(), (int) hparams.n_embd_head_k(),
             (int) n_head, (int) n_head_kv);
     const bool    qsa_tiles = qsa_tiles_be || qsa_list;
-    const int32_t qsa_cols  = qsa_list ? 1 : qsa_tile_cols(n_kv);
+    int32_t qsa_cols = qsa_list ? 1 : qsa_tile_cols(n_kv);
+    // tiles of 16 queries (a mask of n_kv x n_tokens F16 while n_kv is under qsa_query_min_kv: the first batches of a prompt)
+    // only within the room ubatch_fit left above its line, measured at a full context, where the attention takes lists:
+    // else lists here too (a ubatch of 4096 at 12k - 16k cells took 545 MiB against the 424 of all the others, which the
+    // cache at 8 GiB could not lend)
+    if (qsa_cols == 16 && !qsa_tile_cols_forced() && cparams.qsa_tiles_room != SIZE_MAX) {
+        const auto mask_bytes = [&](int64_t cols) {
+            const int64_t n_tiles = (n_tokens + cols - 1)/cols;
+            const int64_t n_list  = GGML_PAD(std::min<int64_t>(n_kv, cols*n_sel), 256);
+            return (double) n_list*n_tiles*sizeof(int32_t) + (double) n_list*cols*n_tiles*sizeof(ggml_fp16_t);
+        };
+        if (mask_bytes(16) - mask_bytes(1) > (double) cparams.qsa_tiles_room) {
+            qsa_cols = 1;
+        }
+    }
     // the tile mask also for a batch that fits one slice (the first batches of a prompt, n_kv up to ~28k cells at 9536
     // tokens), which otherwise runs the dense masked flash attention over every cell; LLAMA_QSA_TILES_ALL=0 keeps that
     static const bool qsa_tiles_all = [] { const char * e = getenv("LLAMA_QSA_TILES_ALL"); return !e || atoi(e) != 0; }();
@@ -1681,9 +1738,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     }
 
     if (sel.tiles) {
-        // one flash attention for all the queries, by the tile mask; a q8_0 K and a q4_0 V stay as they are: ggml-cuda
-        // gathers them quantized from 64k cells (no f16 copy), below converts them once in the flash attention's node
-        const bool kv_direct = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0;
+        // one flash attention for all the queries, by the tile mask; a q8_0 K and a q4_0 or q8_0 V (the MTP draft's) stay
+        // as they are: ggml-cuda gathers them quantized from 64k cells (no f16 copy), below converts them once in the
+        // flash attention's node
+        const bool kv_direct = k->type == GGML_TYPE_Q8_0 && (v->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q8_0);
         if (ggml_is_quantized(k->type) && !kv_direct) {
             k = ggml_cast(ctx0, k, GGML_TYPE_F16);
         }
@@ -1704,7 +1762,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         // converts a quantized K/V to f16 into a buffer counted in its node, once per launch (512 MiB at
         // 256k): convert them once for the layer, every slice reads the copies. From 64k cells a q8_0 K and a
         // q4_0 V stay as they are: ggml-cuda's sparse gather reads them directly (no copy: 512 MiB at 256k)
-        const bool kv_direct = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0 && k->ne[2] >= 65536;
+        const bool kv_direct = k->type == GGML_TYPE_Q8_0 && (v->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q8_0) &&
+            k->ne[2] >= 65536;
         if (ggml_is_quantized(k->type) && !kv_direct) {
             k = ggml_cast(ctx0, k, GGML_TYPE_F16);
         }
@@ -2540,11 +2599,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     // A prompt's batch: the score over two halves of the tokens, one after the other. The key and the query's norm, of
     // the residual's size each (40 KiB a token), are alive next to the residual that left the layer before as F32: the
     // peak of the compute buffer. A token's score reads its own column alone: the same operations on the same values.
-    // LLAMA_PLE_GATE_SLICES=1: one pass; =N: N slices (LLAMA_GDN_SLICES_MIN: the fewest tokens of a slice)
+    // From 2 048 tokens on (slices of 1 024 at least): the plateau of a 4 096-token ubatch at 256k with 8 GiB of VRAM
+    // (the residual, the key and the query's norm, 128 MiB each). LLAMA_PLE_GATE_SLICES=1: one pass; =N: N slices
+    // (LLAMA_PLE_SLICES_MIN: the fewest tokens of a slice)
     ggml_tensor * s = nullptr;
     {
         static const int     n_slices_env = getenv("LLAMA_PLE_GATE_SLICES") ? atoi(getenv("LLAMA_PLE_GATE_SLICES")) : 2;
-        static const int64_t slice_min    = getenv("LLAMA_GDN_SLICES_MIN") ? std::max(256, atoi(getenv("LLAMA_GDN_SLICES_MIN"))) : 4096;
+        static const int64_t slice_min    = getenv("LLAMA_PLE_SLICES_MIN") ? std::max(256, atoi(getenv("LLAMA_PLE_SLICES_MIN"))) : 1024;
         const int64_t n_slices = std::min<int64_t>(std::max(n_slices_env, 1), 8);
         if (n_slices > 1 && ubatch.n_seqs == 1 && n_tokens >= slice_min * n_slices && emb->ne[1] == n_tokens && emb->ne[2] == 1 &&
                 emb->type == GGML_TYPE_F32 && ggml_is_contiguous(emb) && hidden->type == GGML_TYPE_F32 && ggml_is_contiguous(hidden) &&
@@ -2591,7 +2652,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         const int64_t n_slots = (int64_t) cparams.n_rs_seq + 1;
         const int64_t n_tail  = hist_m + n_slots - 1;   // the tokens whose norm the rollback slots keep
         ggml_tensor * norm_w  = model.layers[il].ple_norm_conv;
-        if (mix_on && ubatch.n_seqs == 1 && n_tokens > 256 && n_tokens >= n_tail && n_embd % 128 == 0 && n_embd > 2048 &&
+        if (mix_on && ubatch.n_seqs == 1 && n_tokens > 256 && n_tokens >= n_tail && n_embd % 128 == 0 && n_embd > 1024 &&
                 n_embd <= 4096 && hc <= 8 && kern_m <= 8 && hist_m <= 96 && norm_w->type == GGML_TYPE_F32 &&
                 norm_w->ne[0] == n_embd && norm_w->ne[1] == hc && ggml_is_contiguous(value) && ggml_is_contiguous(gate)) {
             ggml_tensor * conv_states_all = inp->mctx->get_p_l(il);

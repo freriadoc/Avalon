@@ -52,6 +52,16 @@ struct llama_cparams {
 
     int32_t  nextn_layer_offset = 0;
 
+    // the lightning indexer's score slices of a prompt graph (MiB of F16 keys a slice reads; its F32 scores take half):
+    // 512, or 256 when the compute buffers borrowed from the MoE cache cannot hold a full ubatch with 512
+    // (llama_context::ubatch_fit)
+    uint32_t li_slice_mib = 512;
+
+    // the bytes a prompt graph may take above the line ubatch_fit counted (SIZE_MAX: no limit): qwen4exp's attention takes
+    // its tiles of 16 queries (a mask of n_kv x n_tokens F16 up to qsa_query_min_kv cells, 128 MiB at 16k x 4096, the
+    // first batches of a prompt) only within it, else its lists per query (llama_context::ubatch_fit)
+    size_t qsa_tiles_room = SIZE_MAX;
+
     enum llama_moe_cache_mode moe_cache_mode;
     size_t moe_cache_budget_mib;
     size_t moe_cache_reserve_mib;

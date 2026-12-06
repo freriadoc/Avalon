@@ -323,6 +323,8 @@ extern "C" {
 
     // Initialize backend buffers from a measure graph
     GGML_API void                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
+    // the same, each buffer's peak of live bytes (independent of how the buffer would be cut in chunks)
+    GGML_API void                 ggml_backend_sched_reserve_live(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph); // returns success
     // true if the scheduler's device compute buffers are borrowed from a MoE cache (GGML_SCHED_BORROW_COMPUTE): a graph
     // takes what it needs when it runs, a new worst case need not be allocated beforehand
@@ -331,7 +333,8 @@ extern "C" {
     // will not compute before the owner borrows again); the next graph reserves its own
     GGML_API void                 ggml_backend_sched_release_borrowed(ggml_backend_sched_t sched);
     // the bytes the MoE cache could lend this scheduler's device compute buffers now (what it lends and what they hold),
-    // the least over the devices whose buffers it lends; 0 when none is borrowed or the cache does not know
+    // the least over the devices whose buffers it lends; SIZE_MAX when none is borrowed or the cache does not know (no
+    // limit)
     GGML_API size_t               ggml_backend_sched_compute_room(ggml_backend_sched_t sched);
 
     GGML_API int                  ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched);

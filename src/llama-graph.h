@@ -912,6 +912,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.li_slice_mib != other.cparams.li_slice_mib) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&

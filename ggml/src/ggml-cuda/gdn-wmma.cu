@@ -98,8 +98,9 @@ static __device__ __forceinline__ void gw_lds_barrier() {
 
 // A block per (key head, chunk), a wave per value head of the key head: T then P, FP16 row-major (1 KB), at
 // tp[(chunk * HV + value head) * 512].
-__global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep(const ggml_cuda_gdn_wmma_args a, _Float16 * __restrict__ tp) {
-    __shared__ float sa[GW_VPK][GW_CK * GW_CK], sg[GW_VPK][GW_CK], sb[GW_VPK][GW_CK];
+template <int HV>
+__global__ void __launch_bounds__(32 * (HV / GW_HK)) gdn_wmma_prep(const ggml_cuda_gdn_wmma_args a, _Float16 * __restrict__ tp) {
+    __shared__ float sa[(HV / GW_HK)][GW_CK * GW_CK], sg[(HV / GW_HK)][GW_CK], sb[(HV / GW_HK)][GW_CK];
     const int qh = blockIdx.x, ch = blockIdx.y, w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
     const int vh = qh + w * GW_HK;
     const int64_t t0 = (int64_t) ch * GW_CK, T = a.T;
@@ -140,7 +141,7 @@ __global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep(const ggml_cuda_gdn
         sb[w][l] = ok ? a.beta[(t0 + l) * a.sb2 + vh * a.sb1] : 0.0f;
     }
     gw_lds_wait();
-    _Float16 * out = tp + ((int64_t) ch * GW_HV + vh) * (2 * GW_CK * GW_CK);
+    _Float16 * out = tp + ((int64_t) ch * HV + vh) * (2 * GW_CK * GW_CK);
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
         const int t = 2 * v + hi;
@@ -179,11 +180,12 @@ static __device__ __forceinline__ const float * gw_v_row(const ggml_cuda_gdn_wmm
     const int64_t row = ggml_cuda_ssm_conv_out_row(t, a.v_tail_T, a.v_tail_ck);
     return row < a.v_tail_T ? a.v + row * a.sv2 : a.v_tail + (row - a.v_tail_T) * a.sv2;
 }
+template <int HV>
 static __device__ __forceinline__ void gw_load(gw_chunk & in, const ggml_cuda_gdn_wmma_args & a, const unsigned * __restrict__ tp,
                                                int64_t t0, int vh, int qh) {
     const int t = threadIdx.x >> 4, r = (threadIdx.x & 15) * 8;
     const int64_t tt = min(t0 + t, a.T - 1);
-    in.tp = tp[((t0 / GW_CK) * GW_HV + vh) * (GW_CK * GW_CK) + threadIdx.x];
+    in.tp = tp[((t0 / GW_CK) * HV + vh) * (GW_CK * GW_CK) + threadIdx.x];
     const float * kt = a.k + tt * a.sq2 + qh * a.sq1 + r;
     const float * qt = a.q + tt * a.sq2 + qh * a.sq1 + r;
     const float * vt = gw_v_row(a, tt) + vh * a.sv1 + r;
@@ -215,6 +217,7 @@ static __device__ __forceinline__ unsigned gw_touch(const ggml_cuda_gdn_wmma_arg
 // Per chunk: stage it (k / q FP16, k also transposed, v, the gate's running sum, beta, T and P); barrier (1);
 // X = K S0, QS = Q S0; Y, D, o (written out); the state update; barrier (2), before the next chunk's staging
 // overwrites what the slower waves still read.
+template <int HV>
 __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan(const ggml_cuda_gdn_wmma_args a, const unsigned * __restrict__ tp) {
     __shared__ __attribute__((aligned(16))) _Float16 sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[GW_S * GW_CK],
         stp[2 * GW_CK * GW_CK];
@@ -238,7 +241,7 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan(const ggml_cuda_gdn_
     }
     const float out_scale = rsqrtf((float) GW_S);
     gw_chunk cur;
-    gw_load(cur, a, tp, 0, vh, qh);
+    gw_load<HV>(cur, a, tp, 0, vh, qh);
     unsigned touched = 0;
     for (int64_t t0 = 0; t0 < T; t0 += GW_CK) {
         {   // stage this chunk
@@ -269,7 +272,7 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan(const ggml_cuda_gdn_
             }
         }
         if (t0 + GW_CK < T) {
-            gw_load(cur, a, tp, t0 + GW_CK, vh, qh);   // lands during this chunk
+            gw_load<HV>(cur, a, tp, t0 + GW_CK, vh, qh);   // lands during this chunk
         }
         const unsigned touch_now = gw_touch(a, t0 + GW_AHEAD * GW_CK, vh, qh);
         gw_lds_barrier();   // (1) this chunk staged
@@ -299,7 +302,7 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan(const ggml_cuda_gdn_
         for (int v = 0; v < 8; ++v) {
             const int64_t t = t0 + 2 * v + hi;
             if (t < T) {
-                a.dst[(t * GW_HV + vh) * GW_S + col] = o[v] * out_scale;
+                a.dst[(t * HV + vh) * GW_S + col] = o[v] * out_scale;
             }
         }
         const float gl = sg[GW_CK - 1];
@@ -1261,13 +1264,13 @@ static bool g2_active() {
 }
 #endif // !GGML_USE_HIP && !GGML_USE_MUSA
 
-size_t ggml_cuda_gdn_wmma_scratch_size(int64_t T) {
+size_t ggml_cuda_gdn_wmma_scratch_size(int64_t T, int64_t hv) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (g2_active()) {   // one super-block's, whatever T
         return g2_scratch_bytes(g2_nimg(g2_nps(g2_np()), g2_npo(g2_np())));
     }
 #endif
-    return (size_t) ((T + GW_CK - 1) / GW_CK) * GW_HV * (2 * GW_CK * GW_CK) * sizeof(uint16_t);
+    return (size_t) ((T + GW_CK - 1) / GW_CK) * hv * (2 * GW_CK * GW_CK) * sizeof(uint16_t);
 }
 
 bool ggml_cuda_gdn_wmma_usable(const ggml_tensor * dst) {
@@ -1291,8 +1294,13 @@ bool ggml_cuda_gdn_wmma_usable(const ggml_tensor * dst) {
     static const bool tc_on = !getenv("GGML_CUDA_GDN_TC") || atoi(getenv("GGML_CUDA_GDN_TC")) != 0;
     const bool arch_ok = tc_on && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA;
 #endif
-    return arch_ok && min_tokens > 0 && v->ne[2] >= min_tokens &&
-           v->ne[0] == GW_S && q->ne[0] == GW_S && v->ne[1] == GW_HV && q->ne[1] == GW_HK && k->ne[1] == GW_HK &&
+#ifdef GGML_USE_HIP
+    const bool hv_ok = v->ne[1] == GW_HV || v->ne[1] == 32;   // Qwen3.8, Qwen4-35B-A3B
+#else
+    const bool hv_ok = v->ne[1] == GW_HV;
+#endif
+    return arch_ok && min_tokens > 0 && v->ne[2] >= min_tokens && hv_ok &&
+           v->ne[0] == GW_S && q->ne[0] == GW_S && q->ne[1] == GW_HK && k->ne[1] == GW_HK &&
            v->ne[3] == 1 && q->ne[3] == 1 && g->ne[0] == 1 &&               // one sequence, a scalar gate (not KDA)
            ggml_get_op_params_i32(dst, 0) <= 1 &&                           // no snapshots
            // a deferred commit (ggml_gated_delta_net_set_replay) only when the batch is longer than a window: the
@@ -1308,8 +1316,15 @@ bool ggml_cuda_gdn_wmma_usable(const ggml_tensor * dst) {
 void ggml_cuda_gdn_wmma_launch(const ggml_cuda_gdn_wmma_args & a, cudaStream_t stream) {
 #ifdef GGML_USE_HIP
     const int64_t nch = (a.T + GW_CK - 1) / GW_CK;
-    gdn_wmma_prep<<<dim3(GW_HK, (unsigned) nch), 32 * GW_VPK, 0, stream>>>(a, (_Float16 *) a.scratch);
-    gdn_wmma_scan<<<GW_HV, GW_NW * 32, 0, stream>>>(a, (const unsigned *) a.scratch);
+    // 48 value heads (Qwen3.8) or 32 (Qwen4-35B-A3B), 16 key heads of 128
+    if (a.hv == 32) {
+        gdn_wmma_prep<32><<<dim3(GW_HK, (unsigned) nch), 32 * (32 / GW_HK), 0, stream>>>(a, (_Float16 *) a.scratch);
+        gdn_wmma_scan<32><<<32, GW_NW * 32, 0, stream>>>(a, (const unsigned *) a.scratch);
+    } else {
+        GGML_ASSERT(a.hv == GW_HV);
+        gdn_wmma_prep<GW_HV><<<dim3(GW_HK, (unsigned) nch), 32 * GW_VPK, 0, stream>>>(a, (_Float16 *) a.scratch);
+        gdn_wmma_scan<GW_HV><<<GW_HV, GW_NW * 32, 0, stream>>>(a, (const unsigned *) a.scratch);
+    }
     CUDA_CHECK(cudaGetLastError());
 #elif !defined(GGML_USE_MUSA)
     if (g2_active()) {

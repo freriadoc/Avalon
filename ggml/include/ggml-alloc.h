@@ -61,6 +61,13 @@ GGML_API void ggml_gallocr_reserve_n_size(
     const int * node_buffer_ids,
     const int * leaf_buffer_ids,
     size_t * sizes);
+// the same, each buffer's peak of live bytes instead (what the graph needs at most, whatever its placement in chunks)
+GGML_API void ggml_gallocr_reserve_n_live(
+    ggml_gallocr_t galloc,
+    struct ggml_cgraph * graph,
+    const int * node_buffer_ids,
+    const int * leaf_buffer_ids,
+    size_t * sizes);
 GGML_API bool ggml_gallocr_reserve_n(
     ggml_gallocr_t galloc,
     struct ggml_cgraph * graph,
@@ -85,6 +92,8 @@ GGML_API uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc);
 GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
+// the part of it borrowed from a MoE cache (its chunks allocated outside the cache left out)
+GGML_API size_t ggml_gallocr_get_lent_size(ggml_gallocr_t galloc, int buffer_id);
 
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
