@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Avalon installer (Linux, ROCm): checks the machine, builds llama-server for the detected GPU, downloads a model with
-# its MTP draft head (and, for Qwen3.8, Unsloth's vision projector), verifies every file against its SHA-256 on Hugging
+# its MTP draft head and Unsloth's vision projector, verifies every file against its SHA-256 on Hugging
 # Face and installs an `avalon-server` launcher. Two models: Qwen3.8-Flash-Next (~89 GiB) and Qwen4-35B-A3B (~39 GiB).
 #
 #   curl -fsSL https://raw.githubusercontent.com/freriadoc/Avalon/main/install.sh | bash
@@ -64,8 +64,9 @@ case "$AVALON_MODEL" in
         SPEC="--spec-type draft-mtp --spec-draft-n-max 2 -ubd 1024"
         # the cache takes experts of 256 KiB and more (Qwen4's down projections are ~0.7 MiB): the measured setting
         ENVS="export GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=\${GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB:-256}"
-        # no vision projector: not tried with Avalon yet
-        MMPROJ_REPO=; MMPROJ=
+        # the vision projector: the Avalon GGUF has none, Unsloth's works with it as it is (docs/vision.md)
+        MMPROJ_REPO=unsloth/Qwen4-35B-A3B-GGUF
+        MMPROJ=mmproj-F16.gguf
         ;;
     *) fail "AVALON_MODEL=$AVALON_MODEL: qwen3.8 or qwen4" ;;
 esac
