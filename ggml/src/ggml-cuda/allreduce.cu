@@ -491,7 +491,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         return nullptr;
     }
     ggml_cuda_set_device(p->devices[0]);
-    if (cudaMemset(p->arrival.dev, 0, arrival_bytes) != cudaSuccess) {
+    if (ggml_cuda_memset_now(p->arrival.dev, 0, arrival_bytes) != cudaSuccess) {
         GGML_LOG_ERROR("%s: cudaMemset for arrival ring failed (%zu bytes)\n",
                        __func__, arrival_bytes);
         ggml_cuda_ar_pipeline_free(p);

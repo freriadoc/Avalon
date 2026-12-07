@@ -7,8 +7,12 @@
 **16 GB of RAM is enough:** the 89 GiB model runs at ~49 tokens/s with 16 GB and ~88 with 32 GB, thanks to Avalon's own
 RAM cache of experts ([below](#the-ram-cache-of-experts)).
 
-Avalon is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) built for one model,
-[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (512 experts, 10 active, 48 layers), on one
+**Qwen4-35B-A3B: up to 151 tokens/s and 6,258 t/s prefill on the same RX 7900 XT, 120 t/s and 4,031 t/s on a 12 GB
+RTX 4070, up to 250k of context, with a hybrid 5-bit quant closer to BF16 than UD-Q4_K_XL** ([below](#qwen4-35b-a3b)).
+
+Avalon is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) built first for
+[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (512 experts, 10 active, 48 layers), now also for
+Qwen4-35B-A3B, on one
 consumer GPU with the experts in system RAM. It is not tuned on a flagship machine: every number below comes from a
 desktop most people would call old.
 
@@ -343,12 +347,48 @@ the stock GGUFs with their [#100](https://github.com/freriadoc/Avalon/pull/100) 
 tensors at load, bilboquet's `qwen4` pre-tokenizer) and has three more expert types from
 ik_llama.cpp (IQ4_K, IQ5_K, IQ6_K) with FP16 prompt kernels at Qwen4's shape. Our own quantization (experts IQ4_K /
 IQ5_K, IQ5_K / IQ6_K on the edge layers) is closer to BF16 than Strata's Balanced package on Strata's own test (top-1
-92.37 % against 91.71 – 91.87 %, KL 0.063 against 0.068):
+92.39 % against 91.71 %, KL 0.062 against 0.068, table below):
 [freriadoc/Qwen4-35B-A3B-Avalon-GGUF](https://huggingface.co/freriadoc/Qwen4-35B-A3B-Avalon-GGUF), installed by
-`AVALON_MODEL=qwen4` (or the installer's question). On the RX 7900 XT
-(PCIe 3.0, DDR4), with ggml-org's MTP head and `--spec-draft-n-max 2` (Qwen4's head drafts 2 tokens best): generation
-122 t/s on a short chat, 147 t/s at 32k and 123 t/s at 250k of context, prompts at 5 245 t/s (19k) to 4 952 t/s
-(250k). Thank you, ParadiceNZ, bilboquet and Mariomarquezt.
+`AVALON_MODEL=qwen4` (or the installer's question). Thank you, ParadiceNZ, bilboquet and Mariomarquezt.
+
+**Quality.** Our GGUF is a hybrid 5-bit mix (5.09 bits per expert weight): gate / up IQ4_K + down IQ5_K in layers
+4 – 33, gate / up IQ5_K + down IQ6_K in the first 4 and last 6 layers; attention, SSM and the shared expert in Q8_0
+(some tensors BF16), the per-layer embedding table in Q5_1. Against the BF16 model on Strata's `quant_quality` set
+(5 × 1,000 tokens: code, docs, English, multilingual, agent):
+
+| quant | bits / expert weight | top-1 agreement | mean KL | KL p99 |
+|---|---|---|---|---|
+| **Avalon hybrid 5-bit** | 5.09 | **92.39 %** | **0.0621** | **1.03** |
+| Strata Balanced | 4.85 | 91.71 % | 0.0676 | 1.15 |
+| Unsloth UD-Q4_K_XL | 5.32 | 91.27 % | 0.0723 | 1.31 |
+| ggml-org Q4_K | 4.50 | 90.67 % | 0.0917 | 1.57 |
+
+**Speed**, ggml-org's MTP head (Q8_0) with `--spec-draft-n-max 2` (Qwen4's head drafts 2 tokens best), greedy, 512
+tokens after the prompt, no prompt cache, medians of 3 runs, one server per run:
+
+| machine | | short chat | 19k | 32k | 65k | 131k | 250k |
+|---|---|---|---|---|---|---|---|
+| **RX 7900 XT 20 GB**, Ryzen 7 3800XT, DDR4-3200, PCIe 3.0, ROCm 10.2, `-ub 32768` (Dec 7) | generation | 136.9 t/s | 149.7 t/s | 149.2 t/s | — | 135.4 t/s | 127.7 t/s |
+| | prefill | — | 6,227 t/s | 6,183 t/s | — | 6,028 t/s | 5,820 t/s |
+| **RTX 4070 12 GB** (rented), EPYC 7F52, PCIe 4.0, CUDA 12.8, `-ub 16384` (Dec 7) | generation | 109.6 t/s | 119.8 t/s | 118.3 t/s | 112.2 t/s | 108.1 t/s | 94.5 t/s |
+| | prefill | — | 3,947 t/s | 4,031 t/s | 3,923 t/s | 3,753 t/s | 3,489 t/s |
+
+Best single values: 151.4 t/s generation and 6,258 t/s prefill on the 7900 XT; 120.4 t/s and 4,031 t/s on the 4070
+(peak VRAM 11.0 GiB, 262k context). On the 12 GB card, `-ub 32768` does not load yet (the load-time reservation
+takes the full ubatch's compute buffer): use `-ub 16384`.
+
+Same RTX 4070, against [Strata](https://github.com/Niko1221/Strata) 0.2.28 from its main branch at `209be8e` (strata-q4-lite engine 0.1.75.1) with its Balanced package (its MTP
+draft on with 2 tokens, same prompts, one run; Strata has no `ignore_eos`, so a few of its answers stop before 512
+tokens):
+
+| | short chat | 19k | 32k | 65k | 131k | 250k |
+|---|---|---|---|---|---|---|
+| Avalon generation | **109.6 t/s** | **119.8 t/s** | **118.3 t/s** | **112.2 t/s** | **108.1 t/s** | **94.5 t/s** |
+| Strata Balanced generation | 28.8 t/s | 36.5 t/s | 33.9 t/s | 31.6 t/s | 34.9 t/s | 32.3 t/s |
+| Avalon prefill | — | **3,947 t/s** | **4,031 t/s** | **3,923 t/s** | **3,753 t/s** | **3,489 t/s** |
+| Strata Balanced prefill | — | 480 t/s | 466 t/s | 448 t/s | 427 t/s | 394 t/s |
+
+A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
 
 ## Limits
 
