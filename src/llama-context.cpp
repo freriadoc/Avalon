@@ -2561,8 +2561,13 @@ bool llama_context::stage_buffers(uint32_t n_rows) {
     // a prefill's: the whole ubatch, taken from the MoE caches (the compute buffers' types: borrowed while a cache lends
     // them); else a few rows. Each is 2 x 372 MiB at -ub 9536: kept for good, it took that much from each device's cache,
     // and the generation (4 rows at most) lost ~11 % of the experts the second device's cache held
-    constexpr uint32_t n_small = 64;
-    const uint32_t want = n_rows > n_small ? cparams.n_ubatch : n_small;
+    // one size class: the largest ubatch any context of this pipeline can build. The stage child
+    // keeps the pre-collapse n_ubatch (stage_ub_half) while the parent's is shrunk by the boot-time
+    // reserve retry, and with LLAMA_STAGES_FULL_UBATCH_FROM it can build stage_ub_full graphs: size
+    // for the largest of the three, not for the parent's cparams.n_ubatch (f6 fleet runs 08/12:
+    // qwen4exp stage_out 512 rows < res_hc 1024, stage graph vs parent-sized buffer)
+    (void) n_rows;
+    const uint32_t want = std::max(std::max(cparams.n_ubatch, stage_ub_half), stage_ub_full);
     if (want == stage_rows) {
         return true;
     }

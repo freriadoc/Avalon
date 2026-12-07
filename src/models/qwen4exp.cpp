@@ -795,6 +795,11 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             ggml_build_forward_expand(gf, res_hc);
             return;
         }
+        if (ggml_nelements(cparams.stage_out) < ggml_nelements(res_hc)) {
+            fprintf(stderr, "%s: stage_out %lld elems (%u rows) < res_hc %lld elems (ubatch %d tokens, n_ubatch %u, hc %d)\n",
+                    __func__, (long long) ggml_nelements(cparams.stage_out), (unsigned) cparams.stage_out->ne[1],
+                    (long long) ggml_nelements(res_hc), n_tokens, cparams.n_ubatch, hc);
+        }
         GGML_ASSERT(ggml_nelements(cparams.stage_out) >= ggml_nelements(res_hc));
         ggml_tensor * out = ggml_view_3d(ctx0, cparams.stage_out, n_embd, hc, n_tokens,
                 n_embd*ggml_element_size(cparams.stage_out), n_embd*hc*ggml_element_size(cparams.stage_out), 0);
