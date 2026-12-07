@@ -10749,8 +10749,9 @@ static bool moe_split_copy_by_kernel() {
 }
 
 static bool moe_split_enabled() {
-#if defined(_WIN32)
-    // off by default: on Windows the GPU can hang in k_moe_split_wait until the driver resets it (TDR)
+#if defined(_WIN32) || defined(GGML_USE_HIP)
+    // off by default: on Windows (TDR) and HIP/ROCm (shared SDMA ring ABBA deadlock with fill_stream)
+    // the GPU can hang in k_moe_split_wait; opt in explicitly via GGML_CUDA_MOE_SPLIT=1
     static const bool enabled = getenv("GGML_CUDA_MOE_SPLIT") && atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
 #else
     static const bool enabled = !getenv("GGML_CUDA_MOE_SPLIT") || atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
