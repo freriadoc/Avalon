@@ -8418,7 +8418,16 @@ bool ggml_cuda_host_rows_node(ggml_backend_cuda_context & ctx, ggml_tensor * nod
     if (!g_rows_ticket) {
         ggml_cuda_set_device(ctx.device);
         CUDA_CHECK(cudaMalloc((void **) &g_rows_ticket, sizeof(uint32_t)));
-        CUDA_CHECK(cudaMemset(g_rows_ticket, 0, sizeof(uint32_t)));
+        // zeroed before the kernel reads it: on its stream when launched now; a cudaMemset alone ran on the legacy stream,
+        // unordered with the context's (non-blocking) one, and the kernel could read the bytes a freed buffer left there,
+        // then wait for that batch forever (UD-Q4_K_XL in quant_quality's warm-up: k_host_rows_wait resident, the host's
+        // batch written, 7 Dec.). In a capture, not a node of the graph (each replay would zero it): done and waited for now
+        if (now) {
+            CUDA_CHECK(cudaMemsetAsync(g_rows_ticket, 0, sizeof(uint32_t), ctx.stream()));
+        } else {
+            CUDA_CHECK(cudaMemset(g_rows_ticket, 0, sizeof(uint32_t)));
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        }
         g_rows_ticket_device = ctx.device;
         MOE_CACHE_LOG("[moe-cache] CUDA%d host rows: ticket allocated%s\n", ctx.device, now ? "" : " during a capture");
     }
