@@ -589,7 +589,7 @@ llama_context::llama_context(
         }
         const bool tp_is_mtp = (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && llama_tp_draft_on() &&
                                 llama_tp_draft_model_path() && llama_tp_draft_model_path()[0] != '\0');
-        if (tp_on && !model.hparams.no_alloc && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
+        if (tp_on && model.arch == LLM_ARCH_QWEN4EXP && !model.hparams.no_alloc && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
                 (params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT || tp_is_mtp)) {
             llama_context_params pr = params_orig;
             pr.tp_child     = 1;
