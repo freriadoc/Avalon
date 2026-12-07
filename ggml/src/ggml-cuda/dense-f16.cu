@@ -17,6 +17,7 @@
 // each, alternated; KLD 0.00313 against a floor of 0.00322 between two runs), Qwen4's -0.6 / -0.7 % (two alternated pairs).
 
 #include "common.cuh"
+#include "qwen4-hc.cuh"
 
 #include <cstdlib>
 
@@ -313,7 +314,10 @@ void ggml_cuda_dense_f16(const ggml_tensor * src0, const ggml_tensor * src1, ggm
     GGML_ASSERT(rows > 0);
     for (int64_t r0 = 0; r0 < N; r0 += rows) {
         const int64_t n = std::min(rows, N - r0);
-        if (src0->type == GGML_TYPE_BF16) {
+        ggml_cuda_hc_repack_info hc_ri;
+        if (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_hc_repack_lookup(ggml_cuda_get_device(), src0->data, &hc_ri)) {
+            ggml_cuda_hc_dequant_rows_f16(src0->data, hc_ri, r0, n, w16, stream, res ? res->wn : nullptr, WN_GAIN);
+        } else if (src0->type == GGML_TYPE_BF16) {
             const unsigned wgrid = (unsigned) std::min<int64_t>((n*K + 255)/256, 8192);
             const uint16_t * wsrc = (const uint16_t *) ((const char *) src0->data + r0*src0->nb[1]);
             if (res) {
