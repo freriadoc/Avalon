@@ -2318,6 +2318,11 @@ static struct ggml_tensor * ggml_mul_impl(
         struct ggml_tensor  * a,
         struct ggml_tensor  * b,
         bool                  inplace) {
+    if (!ggml_can_repeat(b, a)) {
+        fprintf(stderr, "MUL_SHAPES a=[%lld,%lld,%lld,%lld] '%s' b=[%lld,%lld,%lld,%lld] '%s'\n",
+                (long long)a->ne[0], (long long)a->ne[1], (long long)a->ne[2], (long long)a->ne[3], a->name,
+                (long long)b->ne[0], (long long)b->ne[1], (long long)b->ne[2], (long long)b->ne[3], b->name);
+    }
     GGML_ASSERT(ggml_can_repeat(b, a));
 
     struct ggml_tensor * result = inplace ? ggml_view_tensor(ctx, a) : ggml_dup_tensor(ctx, a);
@@ -5669,6 +5674,11 @@ struct ggml_tensor * ggml_flash_attn_ext(
         float                 scale,
         float                 max_bias,
         float                 logit_softcap) {
+    if (!ggml_can_mul_mat(k, q)) fprintf(stderr,
+            "FA_SHAPES k=[%d,%d,%d,%d] q=[%d,%d,%d,%d] v=[%d,%d,%d,%d]\n",
+            (int)k->ne[0], (int)k->ne[1], (int)k->ne[2], (int)k->ne[3],
+            (int)q->ne[0], (int)q->ne[1], (int)q->ne[2], (int)q->ne[3],
+            v ? (int)v->ne[0] : -1, v ? (int)v->ne[1] : -1, v ? (int)v->ne[2] : -1, v ? (int)v->ne[3] : -1);
     GGML_ASSERT(ggml_can_mul_mat(k, q));
     // TODO: check if vT can be multiplied by (k*qT)
 
