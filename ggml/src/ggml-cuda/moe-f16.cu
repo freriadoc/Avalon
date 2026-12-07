@@ -686,7 +686,8 @@ static __global__ void k_moe_f16_combine16(const moe_f16_pieces D, const float *
 // A token's rows are summed in the order of its slots within a pass, the passes in their order
 template <bool H16>
 static __global__ void k_moe_f16_combine_part(const moe_f16_pieces D, const float * __restrict__ w, const int32_t * __restrict__ inv,
-        const int lo, const int hi, const bool first, float * __restrict__ out, const int64_t out_stride, const int n_used, const int n) {
+        const int lo, const int hi, const bool first, float * __restrict__ out, const int64_t out_stride, const int n_used, const int n,
+        const int32_t * __restrict__ row_idx) {
     const int t = blockIdx.x;
     float wk[16];
     const char * rk[16];
@@ -694,7 +695,10 @@ static __global__ void k_moe_f16_combine_part(const moe_f16_pieces D, const floa
     for (int k = 0; k < n_used; k++) {
         const int r = inv[t*n_used + k];
         if (r >= lo && r < hi) {
-            const int rr = r - lo;
+            const int rr = row_idx ? row_idx[r] : (r - lo);
+            if (rr < 0) {
+                continue;
+            }
             const int pc = (rr >= D.row0[1]) + (rr >= D.row0[2]) + (rr >= D.row0[3]) + (rr >= D.row0[4]);
             wk[m] = w[t*n_used + k];
             rk[m] = (const char *) D.p[pc] + (int64_t) (rr - D.row0[pc])*n*(H16 ? 2 : 4);
@@ -736,6 +740,19 @@ static __global__ void k_moe_f16_pass_rows(int32_t * __restrict__ idx, const int
         idx[r] = r - base;
     }
 }
+
+static __global__ void k_moe_f16_mask_rows(int32_t * __restrict__ idx, const int32_t * __restrict__ bounds,
+        const uint8_t * __restrict__ skip_expert) {
+    const int e = blockIdx.x;
+    if (!skip_expert[e]) {
+        return;
+    }
+    const int r0 = bounds[e];
+    const int r1 = bounds[e + 1];
+    for (int r = r0 + threadIdx.x; r < r1; r += blockDim.x) {
+        idx[r] = -1;
+    }
+}
 #endif // defined(MOE_F16_HIP)
 
 // GGML_CUDA_MOE_DOWN_PASSES=N (2): down's separate rows are combined in N passes over the experts, each expert launched
@@ -745,7 +762,8 @@ int ggml_cuda_moe_f16_down_passes() {
     return n;
 }
 
-void ggml_cuda_moe_f16_pass_rows(int32_t * idx, const int64_t rows, const int32_t * starts, const int n_starts, cudaStream_t stream) {
+void ggml_cuda_moe_f16_pass_rows(int32_t * idx, const int64_t rows, const int32_t * starts, const int n_starts, cudaStream_t stream,
+        const int32_t * bounds_dev, const uint8_t * skip_expert_dev, const int n_expert) {
 #if defined(MOE_F16_HIP)
     GGML_ASSERT(n_starts >= 1 && n_starts <= 16 && rows <= INT32_MAX);
     moe_f16_pass_starts P = {};
@@ -754,16 +772,19 @@ void ggml_cuda_moe_f16_pass_rows(int32_t * idx, const int64_t rows, const int32_
         P.start[i] = starts[i];
     }
     k_moe_f16_pass_rows<<<(unsigned) std::min<int64_t>((rows + 255)/256, 1024), 256, 0, stream>>>(idx, (int) rows, P);
+    if (bounds_dev && skip_expert_dev && n_expert > 0) {
+        k_moe_f16_mask_rows<<<(unsigned) n_expert, 256, 0, stream>>>(idx, bounds_dev, skip_expert_dev);
+    }
     CUDA_CHECK(cudaGetLastError());
 #else
-    GGML_UNUSED_VARS(idx, rows, starts, n_starts, stream);
+    GGML_UNUSED_VARS(idx, rows, starts, n_starts, stream, bounds_dev, skip_expert_dev, n_expert);
 #endif // defined(MOE_F16_HIP)
 }
 
 // the rows lo .. hi - 1 (by expert) of down, held from row 0 of the pieces, into out: written (first) or added
 void ggml_cuda_moe_f16_combine_part(float * const * pieces, const int64_t * piece_rows, const float * w, const int32_t * inv, const int64_t lo,
         const int64_t hi, const bool first, const int64_t n_tok, const int n_used, const int64_t n, float * out, const int64_t out_stride,
-        cudaStream_t stream) {
+        cudaStream_t stream, const int32_t * row_idx) {
 #if defined(MOE_F16_HIP)
     GGML_ASSERT(n_used >= 1 && n_used <= 16 && n % 4 == 0 && n_tok*n_used <= INT32_MAX);
     moe_f16_pieces D;
@@ -774,15 +795,15 @@ void ggml_cuda_moe_f16_combine_part(float * const * pieces, const int64_t * piec
         D.row0[i] = (int) std::min<int64_t>(row0, INT32_MAX);
         row0 += piece_rows[i];
     }
-    GGML_ASSERT(row0 >= hi - lo);
+    GGML_ASSERT(row_idx != nullptr || row0 >= hi - lo);
     if (ggml_cuda_moe_f16_rows16()) {
-        k_moe_f16_combine_part<true><<<(unsigned) n_tok, 256, 0, stream>>>(D, w, inv, (int) lo, (int) hi, first, out, out_stride, n_used, (int) n);
+        k_moe_f16_combine_part<true><<<(unsigned) n_tok, 256, 0, stream>>>(D, w, inv, (int) lo, (int) hi, first, out, out_stride, n_used, (int) n, row_idx);
     } else {
-        k_moe_f16_combine_part<false><<<(unsigned) n_tok, 256, 0, stream>>>(D, w, inv, (int) lo, (int) hi, first, out, out_stride, n_used, (int) n);
+        k_moe_f16_combine_part<false><<<(unsigned) n_tok, 256, 0, stream>>>(D, w, inv, (int) lo, (int) hi, first, out, out_stride, n_used, (int) n, row_idx);
     }
     CUDA_CHECK(cudaGetLastError());
 #else
-    GGML_UNUSED_VARS(pieces, piece_rows, w, inv, lo, hi, first, n_tok, n_used, n, out, out_stride, stream);
+    GGML_UNUSED_VARS(pieces, piece_rows, w, inv, lo, hi, first, n_tok, n_used, n, out, out_stride, stream, row_idx);
 #endif // defined(MOE_F16_HIP)
 }
 

@@ -1856,7 +1856,8 @@ int ggml_cuda_moe_block_grouped_xe(ggml_backend_cuda_context & ctx, const ggml_c
         std::function<bool(const std::vector<int32_t> &, const int32_t *, const std::vector<int32_t> &, bool, std::vector<uint8_t> &)> * plan = nullptr,
         std::function<void(float * const *, const int64_t *, int64_t, int64_t, cudaStream_t)> * cpu_rows = nullptr,
         std::function<bool()> * waiting = nullptr,
-        std::vector<std::array<cudaEvent_t, 2>> * group_ev = nullptr);
+        std::vector<std::array<cudaEvent_t, 2>> * group_ev = nullptr,
+        const uint8_t * skip_expert = nullptr);
 // GGML_CUDA_MOE_GROUPED_STREAMS=2: the grouped block's groups alternate between two streams (2), else one (1); with two
 // the hooks run on the group's stream (*group_stream) and a group's done event covers that stream's groups only
 int ggml_cuda_moe_grouped_streams();

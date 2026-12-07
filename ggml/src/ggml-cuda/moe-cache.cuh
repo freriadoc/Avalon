@@ -53,8 +53,13 @@ bool ggml_cuda_moe_hosted_wait(void * stream, void * event, int device);
 void ggml_cuda_moe_split_capture_begin(int device, const void * owner);
 void ggml_cuda_moe_split_capture_end(int device, const void * owner);
 void ggml_cuda_moe_split_graph_launch(int device, const void * owner);
+void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream, bool nosplit = false, bool guest_only = false);
+bool ggml_cuda_moe_nosplit_variant(int device);
 // a hosted MoE block exists (its kernels may wait for the host)
 bool ggml_cuda_moe_hosted_active();   // cudaStream_t, cudaEvent_t, the stream's device
+// pinned-range registry (ggml_backend_cuda_set_tensor[_2d]_async bounces DMA that crosses a registration's end)
+void ggml_cuda_pinned_range_add(const void * ptr, size_t size);
+void ggml_cuda_pinned_range_del(const void * ptr);
 #if defined(GGML_USE_HIP)
 // a copy from pageable host memory by a kernel through a pinned bounce buffer (the compute engine, never
 // the SDMA ring's staging, whose one lane a prefill's expert copies can hold for good): false when the
