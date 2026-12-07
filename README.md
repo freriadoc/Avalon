@@ -377,7 +377,7 @@ Best single values: 151.4 t/s generation and 6,258 t/s prefill on the 7900 XT; 1
 (peak VRAM 11.0 GiB, 262k context). On the 12 GB card, `-ub 32768` does not load yet (the load-time reservation
 takes the full ubatch's compute buffer): use `-ub 16384`.
 
-Same RTX 4070, against [Strata](https://github.com/Niko1221/Strata) (engine 0.1.75.2) with its Balanced package (its MTP
+Same RTX 4070, against [Strata](https://github.com/Niko1221/Strata) 0.2.28 from its main branch at `209be8e` (strata-q4-lite engine 0.1.75.1) with its Balanced package (its MTP
 draft on with 2 tokens, same prompts, one run; Strata has no `ignore_eos`, so a few of its answers stop before 512
 tokens):
 
