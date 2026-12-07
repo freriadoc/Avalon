@@ -361,6 +361,9 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        // tensor-parallel decode: the rank this model instance loads (-1 = off)
+        int32_t tp_rank;
+        int32_t tp_nranks;
     };
 
     struct llama_sampler_seq_config {
@@ -447,6 +450,9 @@ extern "C" {
         int32_t stage_il0;
         int32_t stage_il1;
         int32_t stage_device;
+
+        // internal: tensor-parallel child context marker, set by llama_context itself
+        int32_t tp_child;
     };
 
     struct llama_model_tensor_override {
@@ -547,6 +553,19 @@ extern "C" {
     LLAMA_API struct llama_model * llama_model_load_from_file(
                              const char * path_model,
               struct llama_model_params   params);
+
+    // tensor-parallel helpers: model path & buffer overrides stashed for the rank-1 load
+    LLAMA_API void        llama_tp_set_model_path(const char * path);
+    LLAMA_API const char * llama_tp_model_path(void);
+    LLAMA_API int          llama_tp_get_rank(void);
+    LLAMA_API void        llama_tp_slots_reset(void);
+    LLAMA_API void        llama_tp_set_buft_overrides(const struct llama_model_tensor_buft_override * o);
+    LLAMA_API const struct llama_model_tensor_buft_override * llama_tp_buft_overrides(void);
+    LLAMA_API bool        llama_tp_draft_on(void);
+    LLAMA_API void        llama_tp_set_draft_model_path(const char * path);
+    LLAMA_API const char * llama_tp_draft_model_path(void);
+    LLAMA_API void        llama_tp_set_draft_buft_overrides(const struct llama_model_tensor_buft_override * o);
+    LLAMA_API const struct llama_model_tensor_buft_override * llama_tp_draft_buft_overrides(void);
 
     // Load a model from an open FILE pointer
     // The GGUF is read from the current position, so it can be embedded in a larger file
@@ -1211,6 +1230,13 @@ extern "C" {
     // Negative indices can be used to access logits in reverse order, -1 is the last logit.
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
+
+    // A summary of the logits of the ith token, when the context made one instead of copying the row (tensor-parallel
+    // vocab split, LLAMA_TP_VOCAB_TOPK): *n candidates, sorted by logit then id; every other token has a logit <= *thresh;
+    // the row's maximum, its first index (LLAMA_TOKEN_NULL: every logit -inf or NaN) and its log-sum-exp. Call it before
+    // llama_get_logits_ith(), which copies the full row. false: no summary (the full row is the only form).
+    LLAMA_API bool llama_get_logits_topk_ith(struct llama_context * ctx, int32_t i, const llama_token ** ids, const float ** logits,
+                                             int32_t * n, float * thresh, llama_token * argmax, float * max_logit, float * lse);
 
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,

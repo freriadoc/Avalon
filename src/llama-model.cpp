@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-tp.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -2059,6 +2060,75 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // tensor-parallel: slice the loaded tensors down to this rank, then localize the hparams
+    int tp_rank_p   = params.tp_rank;
+    int tp_nranks_p = params.tp_nranks;
+    if (tp_rank_p < 0 && !params.load_mtp && getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0) {
+        // the primary model is rank 0: the flag reaches it through the environment,
+        // since model_params are assembled by the common path without TP plumbing
+        tp_rank_p   = 0;
+        tp_nranks_p = 2;
+    }
+    if (tp_rank_p >= 0 && arch == LLM_ARCH_QWEN4EXP) {
+        std::string tp_err;
+        if (!llama_tp_post_load(*this, ml, tp_rank_p, tp_nranks_p, tp_err)) {
+            throw std::runtime_error(format("tensor-parallel load failed: %s", tp_err.c_str()));
+        }
+        LLAMA_LOG_INFO("%s: tensor-parallel: rank %d of %d - heads %u/%u, gdn %u/%u, shexp %u\n",
+                __func__, tp_rank_p, tp_nranks_p, hparams.n_head(0), hparams.n_head_kv(0),
+                hparams.ssm_n_group, hparams.ssm_dt_rank, hparams.n_ff_shexp);
+
+        // Compact GPU model buffer(s) after in-place TP slicing so the freed ~1.3 GiB/card
+        // goes straight into each GPU's MoE expert cache pool.
+        if (!ml.no_alloc && (!getenv("LLAMA_TP_COMPACT_VRAM") || atoi(getenv("LLAMA_TP_COMPACT_VRAM")) != 0)) {
+            for (auto & [ctx_ptr, bufs] : pimpl->ctxs_bufs) {
+                if (bufs.size() != 1) continue;
+                ggml_backend_buffer_t old_buf = bufs[0].get();
+                if (!old_buf || ggml_backend_buffer_is_host(old_buf)) continue;
+                const size_t old_size = ggml_backend_buffer_get_size(old_buf);
+                const size_t align    = std::max<size_t>(ggml_backend_buffer_get_alignment(old_buf), 64);
+                std::vector<ggml_tensor *> tensors;
+                bool has_views = false;
+                size_t compact_size = 0;
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(old_buf);
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
+                    if (t->buffer != old_buf) continue;
+                    if (t->view_src != nullptr || t->extra != nullptr) { has_views = true; break; }
+                    compact_size = (compact_size + align - 1) & ~(align - 1);
+                    compact_size += ggml_backend_buft_get_alloc_size(buft, t);
+                    tensors.push_back(t);
+                }
+                compact_size = (compact_size + align - 1) & ~(align - 1);
+                if (!has_views && !tensors.empty() && compact_size + (64u << 20) < old_size) {
+                    ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(buft, compact_size);
+                    if (new_buf) {
+                        ggml_backend_buffer_set_usage(new_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                        uint8_t * new_base = (uint8_t *) ggml_backend_buffer_get_base(new_buf);
+                        std::vector<uint8_t> tmp;
+                        size_t off = 0;
+                        for (ggml_tensor * t : tensors) {
+                            off = (off + align - 1) & ~(align - 1);
+                            const size_t nb = ggml_nbytes(t);
+                            const size_t as = ggml_backend_buft_get_alloc_size(buft, t);
+                            if (tmp.size() < nb) tmp.resize(nb);
+                            ggml_backend_tensor_get(t, tmp.data(), 0, nb);
+                            t->buffer = new_buf;
+                            t->data   = new_base + off;
+                            ggml_backend_buffer_init_tensor(new_buf, t);
+                            ggml_backend_tensor_set(t, tmp.data(), 0, nb);
+                            off += as;
+                        }
+                        LLAMA_LOG_INFO("%s: tensor-parallel: compacted %s model buffer %.2f MiB -> %.2f MiB (saved %.2f MiB, %zu tensors)\n",
+                                __func__, ggml_backend_buffer_name(new_buf),
+                                old_size / 1048576.0, compact_size / 1048576.0,
+                                (old_size - compact_size) / 1048576.0, tensors.size());
+                        bufs[0].reset(new_buf);
+                    }
+                }
+            }
+        }
+    }
+
     // The PLE table in RAM: read once now, in order, with O_DIRECT into anonymous memory at its mapped address
     // (llama_mmap::make_resident), so that a prefill's rows no longer wait on the page cache or the disk (rows read at
     // random through MADV_WILLNEED: GPU idle 2.3 - 3.6 s per ubatch where the page cache held ~10 of its 35.8 GiB).
@@ -2067,7 +2137,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // arena's margin (GGML_CUDA_MOE_ARENA_MARGIN_MB, 4096: one for what comes between this and the arena's decision, the
     // draft and the context, one for after it). Never in part: its rows are hashed, so a part in RAM serves as many
     // reads as the same bytes of page cache would. Else the rows stay mapped and prefetched as before
-    if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd) && per_layer_tok_embd->data) {
+    if (per_layer_tok_embd && per_layer_tok_embd->data && tp_rank_p > 0) {
+        const size_t ple = ggml_nbytes(per_layer_tok_embd);
+        if (void * shared_ple = llama_tp_share_ple_get(ple)) {
+            per_layer_tok_embd->data = shared_ple;
+            can_prefetch.erase(per_layer_tok_embd);
+            LLAMA_LOG_INFO("%s: PLE table in RAM: shared from TP rank 0 (%.0f MiB, 0 extra RAM)\n",
+                    __func__, ple / (1024.0 * 1024.0));
+        }
+    } else if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd) && per_layer_tok_embd->data) {
         const size_t ple = ggml_nbytes(per_layer_tok_embd);
         // the other weights' bytes in host memory, their ranges merged: a packed layer's gate, up and down are views
         // of one region, each spanning nearly all of it (summed, 146 272 MiB for 49 743 MiB of experts)
@@ -2105,6 +2183,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             // the two pages at its ends stay mapped (shared with the neighbours): their rows need no prefetch to speak of
             if (got + 2 * 65536 >= ple) {
                 can_prefetch.erase(per_layer_tok_embd);
+            }
+            if (tp_rank_p == 0 && got > 0) {
+                llama_tp_share_ple_set(per_layer_tok_embd->data, ple);
             }
             // DIAGNOSTIC (LLAMA_PLE_RAM_VERIFY=1): the table compared with the file, read again through the page cache
             if (getenv("LLAMA_PLE_RAM_VERIFY") && atoi(getenv("LLAMA_PLE_RAM_VERIFY")) != 0) {
@@ -3137,6 +3218,8 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.tp_rank                     =*/ -1,
+        /*.tp_nranks                   =*/ 2,
     };
 
     return result;

@@ -1330,6 +1330,11 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
+    static const bool tp_on_env_fit = getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0;
+    if (tp_on_env_fit) {
+        mparams.tp_rank   = 0;
+        mparams.tp_nranks = 2;
+    }
     if (params.fit_params) {
         COM_TRC("%s", "fitting params to device memory ...\n");
         COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
@@ -1364,6 +1369,14 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
     }
 
+    // tensor-parallel: the main model is rank 0 of 2; llama_context loads rank 1
+    static const bool tp_on_env = getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0;
+    if (tp_on_env) {
+        mparams.tp_rank   = 0;
+        mparams.tp_nranks = 2;
+        llama_tp_set_model_path(params.model.path.c_str());
+        llama_tp_set_buft_overrides(params.tensor_buft_overrides.empty() ? nullptr : params.tensor_buft_overrides.data());
+    }
     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
     if (model == NULL) {
         return;

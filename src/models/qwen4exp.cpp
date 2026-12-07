@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-tp.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -666,7 +667,11 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = stage_last ? build_inp_out_ids() : nullptr;
+    const bool tp_rank1_vsplit = llama_tp_get_rank() == 1 && n_outputs > 0 &&
+        model.output != nullptr && model.output->ne[1] * 2 == (int64_t) model.vocab.n_tokens();
+    const bool need_out_ids = stage_last &&
+        !(llama_tp_get_rank() == 1 && !tp_rank1_vsplit && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked);
+    ggml_tensor * inp_out_ids = need_out_ids ? build_inp_out_ids() : nullptr;
 
     ggml_tensor * res_hc = nullptr;
     if (stage_first) {
@@ -755,9 +760,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         }
 
         if (hparams.is_recr(il)) {
-            cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+            cur = llama_tp_wrap(ctx0, build_layer_attn_linear(inp->get_recr(), cur, il), ubatch.n_tokens);
         } else {
-            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
+            cur = llama_tp_wrap(ctx0, build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il), ubatch.n_tokens);
         }
 
         if (crop_last) {
@@ -811,6 +816,28 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         return;
     }
 
+    // TP rank 1: rank 0 owns the head, logits, samplers, and MTP draft,
+    // except when vocab-split is active (rank 1 computes the upper half of logits).
+    if (llama_tp_get_rank() == 1) {
+        if (!tp_rank1_vsplit) {
+            ggml_build_forward_expand(gf, res_hc);
+            return;
+        }
+        if (crop_after_nextn(inp_out_ids)) {
+            res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+            res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+            res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+        }
+        ggml_tensor * cur = build_hc_mix(res_hc,
+                model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+                nullptr, nullptr, -1);
+        cur = build_lora_mm(model.output, cur, model.output_s);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
+
     // the MTP head reads the hc-wide residual, before the final mixer
     res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
     cb(res->t_h_nextn, "h_nextn", -1);
@@ -839,6 +866,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_graph_params & params) :
     graph(model, params, no_build{}) {
+    tp_draft = !(llama_tp_draft_on() && llama_tp_get_rank() >= 0 && !hparams.no_alloc);
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
     ASSERT_EMBD_OR_TOKEN(ubatch);
 
@@ -973,7 +1001,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
         return;
     }
 
-    cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
+    cur    = tp_draft ? build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il)
+                      : llama_tp_wrap(ctx0, build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il), ubatch.n_tokens);
     res_hc = build_hc_combine(res_hc, cur, inject, il);
 
     // only the output rows go through the FFN when nothing reads the others (the attention above has
@@ -1014,7 +1043,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
         ggml_set_input(cur);
     }
 
-    if (model.d2t) {
+    if (model.d2t && (tp_draft || !llama_tp_vocab_split_on())) {
         // cut head: scatter its logits to the target vocabulary, -inf elsewhere
         const int64_t n_draft_vocab = cur->ne[0];
         const int64_t n_outputs     = cur->ne[1];
@@ -2297,6 +2326,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         cb(ffn_shexp, "ffn_shexp_gated", il);
     }
 
+    // tensor-parallel: when disjoint expert split is disabled, routed experts run only on rank 0
+    // so rank 1 contributes its sliced shared expert; with disjoint expert split, both ranks run
+    // their disjoint expert subsets and sum partial results in the exchange below.
+    // LLAMA_TP_BOTH_FFN=1 (bisect): rank 1 also runs routed experts.
+    static const bool both_ffn = getenv("LLAMA_TP_BOTH_FFN") && atoi(getenv("LLAMA_TP_BOTH_FFN")) != 0;
+    const bool tp_disjoint = llama_tp_expert_split_on();
+    if (llama_tp_get_rank() == 1 && !tp_draft && !both_ffn && !tp_disjoint) {
+        if (ffn_shexp) {
+            cur = ffn_shexp;
+        }
+        cb(cur, "ffn_out", il);
+        if (cur->ne[1] > 0) {
+            cur = llama_tp_wrap(ctx0, cur, ubatch.n_tokens);
+        }
+        return cur;
+    }
+
     moe_interleave = ffn_shexp;
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
@@ -2321,6 +2367,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         cb(cur, "ffn_out", il);
     } else {
         cur = moe_out;
+    }
+
+    // tensor-parallel: sum both ranks' FFN outputs (skip when cropped to zero rows)
+    if (!tp_draft && cur->ne[1] > 0) {
+        cur = llama_tp_wrap(ctx0, cur, ubatch.n_tokens);
     }
 
     return cur;

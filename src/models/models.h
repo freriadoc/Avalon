@@ -2584,6 +2584,9 @@ struct llama_model_qwen4exp : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
 
     struct graph : public llm_build_delta_net_base {
+        // true while building the MTP draft graph: no cross-rank exchange runs there unless LLAMA_TP_DRAFT=1
+        bool tp_draft = false;
+
         graph(const llama_model & model, const llm_graph_params & params);
     protected:
         // the helpers alone, graph_mtp builds its own body
