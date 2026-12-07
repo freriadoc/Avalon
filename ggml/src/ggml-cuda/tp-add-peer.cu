@@ -554,7 +554,11 @@ static __global__ void tp_exchange_spin_kernel(
     __shared__ uint32_t s_mine;
     __shared__ int      s_ok;
     if (tid == 0) {
+#if defined(GGML_USE_HIP)
+        s_mine = __hip_atomic_load(&seq[self_idx * n_max + r], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) + 1;
+#else
         s_mine = ((volatile uint32_t *) seq)[self_idx * n_max + r] + 1;
+#endif
         s_ok   = 1;
     }
     __syncthreads();
@@ -604,7 +608,17 @@ static __global__ void tp_exchange_spin_kernel(
         uint32_t * peer_seq_p = &seq[(1 - self_idx) * n_max + r];
         const uint64_t t0 = tp_gpu_clock();
         uint32_t peer = 0;
-        while (true) {
+        uint32_t iters = 0;
+#if defined(GGML_USE_HIP)
+        if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            s_ok = 0;
+        }
+#else
+        if (*(volatile uint32_t *) &hdr->err != 0u) {
+            s_ok = 0;
+        }
+#endif
+        while (s_ok) {
 #if defined(GGML_USE_HIP)
             peer = __hip_atomic_load(peer_seq_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
@@ -613,17 +627,30 @@ static __global__ void tp_exchange_spin_kernel(
             if ((int32_t) (peer - mine) >= 0) {
                 break;
             }
-            const uint64_t now_t = tp_gpu_clock();
-            if (now_t > t0 && (now_t - t0) > wait_ticks) {
-                s_ok = 0;
-                if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
-                    hdr->rank = self_idx;
-                    hdr->row  = row;
-                    hdr->mine = mine;
-                    hdr->peer = peer;
-                    __threadfence_system();
+            if ((++iters & 15u) == 0u) {
+#if defined(GGML_USE_HIP)
+                if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                    s_ok = 0;
+                    break;
                 }
-                break;
+#else
+                if (*(volatile uint32_t *) &hdr->err != 0u) {
+                    s_ok = 0;
+                    break;
+                }
+#endif
+                const uint64_t now_t = tp_gpu_clock();
+                if (now_t > t0 && (now_t - t0) > wait_ticks) {
+                    s_ok = 0;
+                    if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
+                        hdr->rank = self_idx;
+                        hdr->row  = row;
+                        hdr->mine = mine;
+                        hdr->peer = peer;
+                        __threadfence_system();
+                    }
+                    break;
+                }
             }
 #if defined(GGML_USE_HIP)
             __builtin_amdgcn_s_sleep(1);
@@ -805,7 +832,11 @@ static __global__ void tp_exchange_spin_1blk_kernel(
     __shared__ uint32_t s_mine[32];
     __shared__ int      s_ok;
     if (tid < n_tokens) {
+#if defined(GGML_USE_HIP)
+        s_mine[tid] = __hip_atomic_load(&seq[self_idx * n_max + tid], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) + 1;
+#else
         s_mine[tid] = ((volatile uint32_t *) seq)[self_idx * n_max + tid] + 1;
+#endif
     }
     if (tid == 0) {
         s_ok = 1;
@@ -885,7 +916,16 @@ static __global__ void tp_exchange_spin_1blk_kernel(
         const uint64_t t0 = tp_gpu_clock();
         uint32_t iters = 0;
         int next_r = 0;
-        while (next_r < n_tokens) {
+#if defined(GGML_USE_HIP)
+        if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            s_ok = 0;
+        }
+#else
+        if (*(volatile uint32_t *) &hdr->err != 0u) {
+            s_ok = 0;
+        }
+#endif
+        while (s_ok && next_r < n_tokens) {
             uint32_t * peer_seq_r = &seq[(1 - self_idx) * n_max + next_r];
             const uint32_t mine_r = s_mine[next_r];
 #if defined(GGML_USE_HIP)
@@ -898,6 +938,17 @@ static __global__ void tp_exchange_spin_1blk_kernel(
                 continue;
             }
             if ((++iters & 15u) == 0u) {
+#if defined(GGML_USE_HIP)
+                if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                    s_ok = 0;
+                    break;
+                }
+#else
+                if (*(volatile uint32_t *) &hdr->err != 0u) {
+                    s_ok = 0;
+                    break;
+                }
+#endif
                 const uint64_t now_t = tp_gpu_clock();
                 if (now_t > t0 && (now_t - t0) > wait_ticks) {
                     s_ok = 0;
@@ -1034,7 +1085,11 @@ static __global__ void tp_exchange_spin_1blk_q8_kernel(
     __shared__ uint32_t s_mine[32];
     __shared__ int      s_ok;
     if (tid < n_tokens) {
+#if defined(GGML_USE_HIP)
+        s_mine[tid] = __hip_atomic_load(&seq[self_idx * n_max + tid], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) + (PHASE == 2 ? 0u : 1u);
+#else
         s_mine[tid] = ((volatile uint32_t *) seq)[self_idx * n_max + tid] + (PHASE == 2 ? 0u : 1u);
+#endif
     }
     if (tid == 0) {
         s_ok = PHASE == 2 ? ok_in : 1;
@@ -1104,7 +1159,18 @@ static __global__ void tp_exchange_spin_1blk_q8_kernel(
         const uint64_t t0 = tp_gpu_clock();
         uint32_t iters = 0;
         int next_r = 0;
-        while (PHASE == 0 && next_r < n_tokens) {
+        if (PHASE == 0) {
+#if defined(GGML_USE_HIP)
+            if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                s_ok = 0;
+            }
+#else
+            if (*(volatile uint32_t *) &hdr->err != 0u) {
+                s_ok = 0;
+            }
+#endif
+        }
+        while (PHASE == 0 && s_ok && next_r < n_tokens) {
             uint32_t * peer_seq_r = &seq[(1 - self_idx) * n_max + next_r];
             const uint32_t mine_r = s_mine[next_r];
 #if defined(GGML_USE_HIP)
@@ -1117,6 +1183,17 @@ static __global__ void tp_exchange_spin_1blk_q8_kernel(
                 continue;
             }
             if ((++iters & 15u) == 0u) {
+#if defined(GGML_USE_HIP)
+                if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                    s_ok = 0;
+                    break;
+                }
+#else
+                if (*(volatile uint32_t *) &hdr->err != 0u) {
+                    s_ok = 0;
+                    break;
+                }
+#endif
                 const uint64_t now_t = tp_gpu_clock();
                 if (now_t > t0 && (now_t - t0) > wait_ticks) {
                     s_ok = 0;
@@ -1434,6 +1511,10 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 const uint64_t t0 = tp_now_ms();
                 bool ok = true;
                 while (g_tp_eager_seq[1 - self_idx].load(std::memory_order_acquire) < mine) {
+                    if (__atomic_load_n(&tp_hdr_ptr()->err, __ATOMIC_ACQUIRE) != 0u) {
+                        ok = false;
+                        break;
+                    }
                     if (tp_now_ms() - t0 > timeout_ms) {
                         ok = false;
                         tp_hdr * h = tp_hdr_ptr();
@@ -1490,6 +1571,14 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                     }
                 }
             }
+            // Synchronize dedicated prefill SDMA copy streams so ROCclr releases both hardware SDMA
+            // engines back to the pool (avoiding starving moe_cache_worker's polled fill_stream onto
+            // ROCr's shared copy ring on subsequent hosted MoE steps).
+            static const bool fulldup_sync = !getenv("GGML_TP_PREFILL_FULLDUP") || atoi(getenv("GGML_TP_PREFILL_FULLDUP")) != 0;
+            CUDA_CHECK(cudaStreamSynchronize(g_tp_d2h_stream[self_idx]));
+            if (fulldup_sync) {
+                CUDA_CHECK(cudaStreamSynchronize(g_tp_h2d_stream[self_idx]));
+            }
             return;
         }
         if (sdma_ok) {
@@ -1542,6 +1631,10 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 const uint64_t wait_t0_us = ta ? tp_now_us() : 0;
                 bool ok = true;
                 while (g_tp_eager_seq[1 - self_idx].load(std::memory_order_acquire) < mine) {
+                    if (__atomic_load_n(&tp_hdr_ptr()->err, __ATOMIC_ACQUIRE) != 0u) {
+                        ok = false;
+                        break;
+                    }
                     if (tp_now_ms() - t0 > timeout_ms) {
                         ok = false;
                         tp_hdr * h = tp_hdr_ptr();

@@ -1397,7 +1397,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 }
 
 #if defined(GGML_USE_HIP)
-static bool ggml_cuda_host_copy_by_kernel(void * dst, const void * src, size_t size, bool to_host, cudaStream_t stream);
+static bool ggml_cuda_host_copy_by_kernel(void * dst, const void * src, size_t size, bool to_host, cudaStream_t stream, bool force = false);
 #endif
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
@@ -3928,15 +3928,21 @@ static void * ggml_cuda_pinned_device_ptr(const void * host) {
     return (char *) attr.devicePointer + ((const char *) host - (const char *) attr.hostPointer);
 }
 // true when the copy was queued; to_host: dst is the host side, else src
-static bool ggml_cuda_host_copy_by_kernel(void * dst, const void * src, size_t size, bool to_host, cudaStream_t stream) {
-    if (size <= ggml_cuda_host_copy_kernel_min) {
+// force: bypass the 16 KiB threshold (used when split_wait_queued is true so small copies like 1-token
+// t_h_nextn (10 KiB) or GDN conv_state (~12 KiB) never enter ROCr's shared SDMA ring behind k_moe_split_wait).
+static bool ggml_cuda_host_copy_by_kernel(void * dst, const void * src, size_t size, bool to_host, cudaStream_t stream, bool force) {
+    if (size == 0) {
+        return true;
+    }
+    if (!force && size <= ggml_cuda_host_copy_kernel_min) {
         return false;
     }
     void * dev = ggml_cuda_pinned_device_ptr(to_host ? dst : src);
     if (!dev) {
         return false;
     }
-    k_ggml_cuda_host_copy<<<ggml_cuda_host_copy_blocks(), 256, 0, stream>>>(
+    const int nblocks = size <= ggml_cuda_host_copy_kernel_min ? 1 : ggml_cuda_host_copy_blocks();
+    k_ggml_cuda_host_copy<<<nblocks, 256, 0, stream>>>(
         to_host ? (const char *) src : (const char *) dev, to_host ? (char *) dev : (char *) dst, size);
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -3955,20 +3961,25 @@ static __global__ void k_ggml_cuda_host_copy_rows(const char * __restrict__ src,
 }
 
 static bool ggml_cuda_host_copy_rows_by_kernel(char * dst, size_t dpitch, const void * src, size_t spitch,
-                                               size_t width, size_t height, cudaStream_t stream) {
-    if (width * height <= ggml_cuda_host_copy_kernel_min) {
+                                               size_t width, size_t height, cudaStream_t stream, bool force = false) {
+    const size_t total = width * height;
+    if (total == 0) {
+        return true;
+    }
+    if (!force && total <= ggml_cuda_host_copy_kernel_min) {
         return false;
     }
     void * dev = ggml_cuda_pinned_device_ptr(src);
     if (!dev) {
         return false;
     }
+    const int nblocks = total <= ggml_cuda_host_copy_kernel_min ? 1 : ggml_cuda_host_copy_blocks();
     const bool flat = height <= 1 || (dpitch == width && spitch == width);
     if (flat) {
-        k_ggml_cuda_host_copy<<<ggml_cuda_host_copy_blocks(), 256, 0, stream>>>(
-            (const char *) dev, dst, width * height);
+        k_ggml_cuda_host_copy<<<nblocks, 256, 0, stream>>>(
+            (const char *) dev, dst, total);
     } else {
-        k_ggml_cuda_host_copy_rows<<<ggml_cuda_host_copy_blocks(), 256, 0, stream>>>(
+        k_ggml_cuda_host_copy_rows<<<nblocks, 256, 0, stream>>>(
             (const char *) dev, dst, width, spitch, dpitch, height);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -4373,7 +4384,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     // SDMA ring), else the DMA engine, faster; a pageable source by the bounce buffer (ROCclr would stage it on the ring)
     ggml_cuda_set_device(cuda_ctx->device);   // the kernel paths launch on this device's stream
     if ((cuda_ctx->split_wait_queued &&
-         ggml_cuda_host_copy_by_kernel((char *) tensor->data + offset, data, size, false, cuda_ctx->stream())) ||
+         ggml_cuda_host_copy_by_kernel((char *) tensor->data + offset, data, size, false, cuda_ctx->stream(), true)) ||
         ggml_cuda_host_copy_bounce((char *) tensor->data + offset, 0, (const char *) data, 0, size, 1,
                                    cuda_ctx->stream())) {
         return;
@@ -4398,7 +4409,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     ggml_cuda_h2d_wait_pending(cuda_ctx);
 #if defined(GGML_USE_HIP)
     if (cuda_ctx->split_wait_queued &&
-        ggml_cuda_host_copy_by_kernel(data, (const char *) tensor->data + offset, size, true, cuda_ctx->stream())) {
+        ggml_cuda_host_copy_by_kernel(data, (const char *) tensor->data + offset, size, true, cuda_ctx->stream(), true)) {
         return;
     }
 #endif
@@ -4429,7 +4440,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_cuda_set_device(cuda_ctx->device);   // the kernel paths launch on this device's stream
     if ((cuda_ctx->split_wait_queued &&
          ggml_cuda_host_copy_rows_by_kernel((char *) tensor->data + offset, stride_tensor, data, stride_data,
-                                            size, n_copies, cuda_ctx->stream())) ||
+                                            size, n_copies, cuda_ctx->stream(), true)) ||
         ggml_cuda_host_copy_bounce((char *) tensor->data + offset, stride_tensor, (const char *) data, stride_data,
                                    size, n_copies, cuda_ctx->stream())) {
         return;
@@ -4480,7 +4491,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         ggml_cuda_set_device(cuda_ctx_dst->device);
 #if defined(GGML_USE_HIP)
         if (!cuda_ctx_dst->split_wait_queued ||
-            !ggml_cuda_host_copy_by_kernel(dst->data, src->data, ggml_nbytes(dst), false, cuda_ctx_dst->stream()))
+            !ggml_cuda_host_copy_by_kernel(dst->data, src->data, ggml_nbytes(dst), false, cuda_ctx_dst->stream(), true))
 #endif
         CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyHostToDevice, cuda_ctx_dst->stream()));
         return true;

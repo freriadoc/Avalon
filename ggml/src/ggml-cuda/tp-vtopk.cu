@@ -261,7 +261,26 @@ static __global__ void __launch_bounds__(VTK_THREADS) k_vtopk(
         o->kth       = (sparse && n_c <= k_want) ? -INFINITY : xr[s_id[k_out - 1]];
         o->n         = (int32_t) k_out;
     }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+    }
 }
+
+#if defined(GGML_USE_HIP)
+// Kernel-based 2D row copy from device copy buffer to mapped pinned host memory so vtopk_fetch
+// never enqueues an SDMA packet behind a hosted MoE graph (k_moe_split_wait ABBA deadlock).
+static __global__ void k_vtopk_fetch_rows(const float * __restrict__ src, float * __restrict__ dst,
+                                          int64_t ncols, int64_t dst_stride, int32_t n_rows) {
+    const int64_t total = (int64_t) n_rows * ncols;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const int64_t r = idx / ncols;
+        const int64_t c = idx - r * ncols;
+        dst[r * dst_stride + c] = src[idx];
+    }
+}
+#endif
 
 
 namespace {
@@ -270,8 +289,9 @@ struct vtk_dev_state {
     bool                  failed   = false;
     int64_t               ncols    = 0;      // the row length the copy buffer holds
     float               * copy     = nullptr;
-    ggml_cuda_vtopk_row * d_out    = nullptr;
-    ggml_cuda_vtopk_row * h_out    = nullptr;
+    ggml_cuda_vtopk_row * d_out     = nullptr;
+    ggml_cuda_vtopk_row * h_out     = nullptr;
+    ggml_cuda_vtopk_row * h_out_dev = nullptr;
 };
 }
 
@@ -316,12 +336,20 @@ bool ggml_backend_cuda_vtopk_reserve(ggml_backend_t backend, int64_t ncols) {
     vtk_device_guard dg(ctx->device);
     const size_t n_copy = (size_t) GGML_CUDA_VTOPK_MAX_ROWS * (size_t) ncols;
     float * copy = nullptr;
-    ggml_cuda_vtopk_row * d_out = nullptr;
-    ggml_cuda_vtopk_row * h_out = nullptr;
+    ggml_cuda_vtopk_row * d_out     = nullptr;
+    ggml_cuda_vtopk_row * h_out     = nullptr;
+    ggml_cuda_vtopk_row * h_out_dev = nullptr;
     const size_t out_bytes = GGML_CUDA_VTOPK_MAX_ROWS * sizeof(ggml_cuda_vtopk_row);
+#if defined(GGML_USE_HIP)
+    const bool host_ok =
+        hipHostMalloc((void **) &h_out, out_bytes, hipHostMallocMapped | hipHostMallocPortable | hipHostMallocCoherent) == hipSuccess &&
+        hipHostGetDevicePointer((void **) &h_out_dev, h_out, 0) == hipSuccess;
+#else
+    const bool host_ok = cudaMallocHost((void **) &h_out, out_bytes) == cudaSuccess;
+#endif
     if (cudaMalloc((void **) &copy, n_copy * sizeof(float)) != cudaSuccess ||
         cudaMalloc((void **) &d_out, out_bytes) != cudaSuccess ||
-        cudaMallocHost((void **) &h_out, out_bytes) != cudaSuccess) {
+        !host_ok) {
         (void) cudaGetLastError();
         if (copy)  { (void) cudaFree(copy); }
         if (d_out) { (void) cudaFree(d_out); }
@@ -334,10 +362,11 @@ bool ggml_backend_cuda_vtopk_reserve(ggml_backend_t backend, int64_t ncols) {
     if (st.copy)  { (void) cudaFree(st.copy); }
     if (st.d_out) { (void) cudaFree(st.d_out); }
     if (st.h_out) { (void) cudaFreeHost(st.h_out); }
-    st.copy     = copy;
-    st.d_out    = d_out;
-    st.h_out    = h_out;
-    st.ncols    = ncols;
+    st.copy      = copy;
+    st.d_out     = d_out;
+    st.h_out     = h_out;
+    st.h_out_dev = h_out_dev;
+    st.ncols     = ncols;
     st.reserved = true;
     GGML_LOG_INFO("%s: device %d: vocab top-k K=%d, %d rows x %lld logits (%.1f MiB)\n", __func__, ctx->device,
             GGML_CUDA_VTOPK_K, GGML_CUDA_VTOPK_MAX_ROWS, (long long) ncols, n_copy * sizeof(float) / 1048576.0);
@@ -362,11 +391,23 @@ const ggml_cuda_vtopk_row * ggml_backend_cuda_vtopk_async(ggml_backend_t backend
     }
     vtk_device_guard dg(ctx->device);
     cudaStream_t stream = ctx->stream();
-    k_vtopk<<<n_rows, VTK_THREADS, 0, stream>>>((const float *) t->data, t->ne[0], (int64_t) (t->nb[1] / sizeof(float)),
-                                                 st->copy, id_off, st->d_out);
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaMemcpyAsync(st->h_out, st->d_out, (size_t) n_rows * sizeof(ggml_cuda_vtopk_row), cudaMemcpyDeviceToHost,
-                               stream));
+#if defined(GGML_USE_HIP)
+    if (st->h_out_dev) {
+        // Write the small top-K summary directly to mapped host memory from the kernel so we NEVER enqueue
+        // an SDMA D2H copy on ctx->stream() behind a hosted MoE graph (prevents ROCr SDMA-ring ABBA deadlock
+        // with moe_cache_worker's fill_stream when k_moe_split_wait is waiting for a moved expert).
+        k_vtopk<<<n_rows, VTK_THREADS, 0, stream>>>((const float *) t->data, t->ne[0], (int64_t) (t->nb[1] / sizeof(float)),
+                                                     st->copy, id_off, st->h_out_dev);
+        CUDA_CHECK(cudaGetLastError());
+    } else
+#endif
+    {
+        k_vtopk<<<n_rows, VTK_THREADS, 0, stream>>>((const float *) t->data, t->ne[0], (int64_t) (t->nb[1] / sizeof(float)),
+                                                     st->copy, id_off, st->d_out);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpyAsync(st->h_out, st->d_out, (size_t) n_rows * sizeof(ggml_cuda_vtopk_row), cudaMemcpyDeviceToHost,
+                                   stream));
+    }
     return st->h_out;   // rows of t->ne[0] logits each, packed at that stride in the copy (see _fetch)
 }
 
@@ -385,6 +426,18 @@ bool ggml_backend_cuda_vtopk_fetch(ggml_backend_t backend, int32_t n_rows, int64
     }
     vtk_device_guard dg(ctx->device);
     cudaStream_t stream = ctx->stream();
+#if defined(GGML_USE_HIP)
+    if (ctx->split_wait_queued) {
+        hipPointerAttribute_t attr;
+        if (hipPointerGetAttributes(&attr, dst) == hipSuccess && attr.type == hipMemoryTypeHost && attr.devicePointer) {
+            float * dst_dev = (float *) ((char *) attr.devicePointer + ((const char *) dst - (const char *) attr.hostPointer));
+            k_vtopk_fetch_rows<<<64, 256, 0, stream>>>(st->copy, dst_dev, ncols, dst_stride, n_rows);
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+        (void) hipGetLastError();
+    }
+#endif
     // the kernel packs row r at r * ncols (its own row length)
     CUDA_CHECK(cudaMemcpy2DAsync(dst, (size_t) dst_stride * sizeof(float), st->copy, (size_t) ncols * sizeof(float),
                                  (size_t) ncols * sizeof(float), (size_t) n_rows, cudaMemcpyDeviceToHost, stream));

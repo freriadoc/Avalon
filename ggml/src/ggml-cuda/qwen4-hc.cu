@@ -1120,7 +1120,11 @@ static __device__ __forceinline__ void qwen4_hc_tp_stage(const ggml_cuda_tp_xarg
     uint32_t * seq = x.seq;
     if (threadIdx.x == 0) {
         // read before this workgroup counts itself: the row's flag moves only after all hc counted
+#if defined(GGML_USE_HIP)
+        s_mine = __hip_atomic_load(&seq[x.self_idx * x.n_max + t], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) + 1;
+#else
         s_mine = ((volatile uint32_t *) seq)[x.self_idx * x.n_max + t] + 1;
+#endif
         s_ok   = 1;
     }
     __syncthreads();
@@ -1158,12 +1162,19 @@ static __device__ __forceinline__ void qwen4_hc_tp_stage(const ggml_cuda_tp_xarg
         uint32_t * peer_seq = &seq[(1 - x.self_idx) * x.n_max + t];
         const uint64_t t0 = (uint64_t) wall_clock64();
         uint32_t iters = 0;
-        while (true) {
+        if (__hip_atomic_load(&x.hdr[0], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            s_ok = 0;
+        }
+        while (s_ok) {
             const uint32_t peer = __hip_atomic_load(peer_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
             if ((int32_t) (peer - mine) >= 0) {
                 break;
             }
             if ((++iters & 15u) == 0u) {
+                if (__hip_atomic_load(&x.hdr[0], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                    s_ok = 0;
+                    break;
+                }
                 const uint64_t now_t = (uint64_t) wall_clock64();
                 if (now_t > t0 && (now_t - t0) > x.wait_ticks) {
                     s_ok = 0;

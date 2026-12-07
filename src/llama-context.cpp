@@ -5388,7 +5388,7 @@ static constexpr uint32_t io_magic = 0xaf143cd8;
 // the backend that holds them (a snapshot inside a decode: ordered after the ubatch that wrote them, before the next)
 class llama_io_write_snapshot : public llama_io_write_i {
 public:
-    llama_io_write_snapshot(uint8_t * p, size_t len, const std::vector<ggml_backend_ptr> & backends) :
+    llama_io_write_snapshot(uint8_t * p, size_t len, const std::vector<ggml_backend_t> & backends) :
         ptr(p), buf_size(len), backends(backends) {}
 
     void write(const void * src, size_t size) override {
@@ -5408,9 +5408,9 @@ public:
         ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
         ggml_backend_t backend = nullptr;
         if (buf && !ggml_backend_buffer_is_host(buf)) {
-            for (const auto & b : backends) {
-                if (ggml_backend_get_default_buffer_type(b.get()) == ggml_backend_buffer_get_type(buf)) {
-                    backend = b.get();
+            for (ggml_backend_t b : backends) {
+                if (ggml_backend_get_default_buffer_type(b) == ggml_backend_buffer_get_type(buf)) {
+                    backend = b;
                     break;
                 }
             }
@@ -5433,7 +5433,7 @@ private:
     uint8_t * ptr;
     size_t buf_size = 0;
     size_t size_written = 0;
-    const std::vector<ggml_backend_ptr> & backends;
+    const std::vector<ggml_backend_t> & backends;
 };
 
 void llama_context::set_seq_snapshots(llama_seq_id seq_id, const llama_pos * pos, int32_t n_pos, llama_state_seq_flags flags) {
@@ -5480,6 +5480,9 @@ void llama_context::seq_snapshots_capture(const llama_ubatch & ubatch) {
             continue;
         }
         if (!sn.buf || ggml_backend_buffer_get_size(sn.buf.get()) < size) {
+            if (sn.buf) {
+                synchronize();   // hipHostFree/cudaFreeHost must not run while compute streams are active
+            }
             ggml_backend_buffer_type_t buft = nullptr;
             for (const auto & b : backends) {
                 ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
@@ -5487,12 +5490,20 @@ void llama_context::seq_snapshots_capture(const llama_ubatch & ubatch) {
                     break;
                 }
             }
+            sn.buf.reset();
             sn.buf.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size));
             if (!sn.buf) {
                 continue;
             }
         }
-        llama_io_write_snapshot io((uint8_t *) ggml_backend_buffer_get_base(sn.buf.get()), size, backends);
+        // Include child/peer backends (TP rank 1, pipeline stage 0) so their device tensors also use
+        // stream-ordered async D2H copies instead of racing on ggml_cuda_once_stream while compute is in flight.
+        std::vector<ggml_backend_t> snap_backends;
+        snap_backends.reserve(backends.size() + (tp_rank1 ? tp_rank1->backends.size() : 0) + (stage_first ? stage_first->backends.size() : 0));
+        for (const auto & b : backends) { snap_backends.push_back(b.get()); }
+        if (tp_rank1)    { for (const auto & b : tp_rank1->backends)    { snap_backends.push_back(b.get()); } }
+        if (stage_first) { for (const auto & b : stage_first->backends) { snap_backends.push_back(b.get()); } }
+        llama_io_write_snapshot io((uint8_t *) ggml_backend_buffer_get_base(sn.buf.get()), size, snap_backends);
         try {
             io.write(&io_magic, sizeof(io_magic));
             io.write(&snap_seq, sizeof(snap_seq));
@@ -5521,13 +5532,23 @@ size_t llama_context::state_seq_capture(llama_seq_id seq_id, llama_state_seq_fla
         }
         // a state grows by a few MiB from a request to the next: room for it, so that the pinned buffer is allocated
         // once (freeing one synchronizes every stream)
+        if (capture_buf) {
+            synchronize();   // hipHostFree/cudaFreeHost must not run while compute streams are active
+        }
         capture_buf.reset();
         capture_buf.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size + size / 16));
         if (!capture_buf) {
             return 0;
         }
     }
-    llama_io_write_snapshot io((uint8_t *) ggml_backend_buffer_get_base(capture_buf.get()), size, backends);
+    // Include child/peer backends (TP rank 1, pipeline stage 0) so their device tensors also use
+    // stream-ordered async D2H copies instead of racing on ggml_cuda_once_stream while compute is in flight.
+    std::vector<ggml_backend_t> cap_backends;
+    cap_backends.reserve(backends.size() + (tp_rank1 ? tp_rank1->backends.size() : 0) + (stage_first ? stage_first->backends.size() : 0));
+    for (const auto & b : backends) { cap_backends.push_back(b.get()); }
+    if (tp_rank1)    { for (const auto & b : tp_rank1->backends)    { cap_backends.push_back(b.get()); } }
+    if (stage_first) { for (const auto & b : stage_first->backends) { cap_backends.push_back(b.get()); } }
+    llama_io_write_snapshot io((uint8_t *) ggml_backend_buffer_get_base(capture_buf.get()), size, cap_backends);
     try {
         io.write(&io_magic, sizeof(io_magic));
         io.write(&seq_id, sizeof(seq_id));
