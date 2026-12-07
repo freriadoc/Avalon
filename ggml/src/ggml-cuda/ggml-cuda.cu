@@ -8810,7 +8810,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         if (cudaMalloc((void **) &cuda_ctx->q8_1_reuse.buf, size) == cudaSuccess &&
                 cudaMalloc((void **) &cuda_ctx->q8_1_out.buf, size) == cudaSuccess &&
                 cudaMalloc((void **) &cuda_ctx->q8_1_out.count, size / sizeof(block_q8_1) * sizeof(unsigned)) == cudaSuccess &&
-                cudaMemset(cuda_ctx->q8_1_out.count, 0, size / sizeof(block_q8_1) * sizeof(unsigned)) == cudaSuccess) {
+                ggml_cuda_memset_now(cuda_ctx->q8_1_out.count, 0, size / sizeof(block_q8_1) * sizeof(unsigned)) == cudaSuccess) {
             cuda_ctx->q8_1_reuse.size = size;
         } else {
             (void) cudaGetLastError();
