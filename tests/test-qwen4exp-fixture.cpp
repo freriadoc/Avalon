@@ -7,7 +7,8 @@
 // aborting when CPU_REPACK split the mapping range), the packed-requires-mmap contract (NONE and
 // DIRECT_IO must be rejected), hparams/tensor-table mismatches, and decode-shape regressions
 // (host embeddings, big ubatches, quantized KV). xfail cases double as issue tripwires: #58
-// (quantized KV dup on CPU) and #79 (check_tensors on packed views).
+// (quantized KV dup on CPU; the q8_0 cell was fixed by b48f0d84f and promoted, case 12)
+// and #79 (check_tensors on packed views, as its own unreported bug).
 //
 // case 5 is the #89 #87 gate and needs a device boundary: a host-embedding batch over 256
 // tokens with every layer on the device must not abort in ggml_backend_sched_split_graph.
@@ -268,7 +269,7 @@ static const char * case_name(int c) {
         case 9: return "load with check_tensors (validates packed row data, #79 path)";
         case 10: return "load without extra buft types (CPU_REPACK off, mapping stays whole)";
         case 11: return "q4_0 KV with a 2100-token prompt (#58 matrix)";
-        case 12: return "q8_0 KV with a 2100-token prompt (#58 matrix)";
+        case 12: return "q8_0 KV with a 2100-token prompt (fixed by b48f0d84f: sparse attention reads a q8_0 V directly, no F16 dup)";
         case 13: return "greedy logits identical across two processes (determinism)";
         case 14: return "q5_1 KV with a 2100-token prompt (#58 matrix, completes the title)";
         case 15: return "4096 tokens in a single ubatch at the n_ubatch cap (#70 shape)";
@@ -283,7 +284,6 @@ static const char * xfail_reason(int c) {
         case 3: return "#58 open (Q5_0 -> F16 dup unsupported in ggml-cpu)";
         case 9: return "separate unreported bug, not the fixed #79: packed views (iq2_s over an i8 parent) fail the size check, --check-tensors unusable on packed models";
         case 11: return "#58 is broader than reported: q4_0 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
-        case 12: return "#58 is broader than reported: q8_0 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
         case 14: return "#58 as titled: q5_1 KV aborts at the same ggml-cpu/ops.cpp:571 on CPU";
     }
     return nullptr;
