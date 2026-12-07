@@ -2418,6 +2418,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 // nop
             } break;
+        case GGML_OP_TP_ADD_PEER:
+            {
+                GGML_ABORT("GGML_OP_TP_ADD_PEER is not supported on CPU");
+            }
         case GGML_OP_COUNT:
             {
                 GGML_ABORT("fatal error");

@@ -1357,6 +1357,9 @@ struct ggml_cuda_graph {
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
     bool split_wait = false;   // captured with a k_moe_split_wait (ggml_backend_cuda_context::split_wait_queued)
+    bool moe_gpu_fast = false;
+    bool moe_guest_only = false;
+    bool moe_nosplit = false;   // captured with the MOE_SPLIT kernels left out (adaptive variant)
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {
@@ -1676,6 +1679,10 @@ struct ggml_backend_cuda_context {
     // (ggml_cuda_host_copy_by_kernel); split_wait_captured: the graph being captured holds one
     bool split_wait_queued = false;
     bool split_wait_captured = false;
+    bool moe_gpu_fast_captured = false;
+    bool moe_guest_only_captured = false;
+    bool moe_nosplit = false;            // the graph variant this compute call uses (key + capture)
+    bool moe_nosplit_captured = false;   // the graph being captured left a layer's MOE_SPLIT kernels out
 
     // GET_ROWS left to the node that reads the gathered rows, which reads the source rows itself: a recurrent state
     // (gated delta net, cached ssm_conv: ggml_cuda_gdn_state_gather_of), the pooled keys of the lightning indexer
@@ -1691,6 +1698,10 @@ struct ggml_backend_cuda_context {
     // the captured graph's own rescue memory (ggml_cuda_graph::rescue_mem) while it is captured, the next of it to use
     std::vector<std::pair<void *, size_t>> * rescue_pool = nullptr;
     size_t rescue_pool_next = 0;
+    // the rescue memory of a graph evaluated without a capture (a replay-less graph, the MTP draft's after a prompt-cache
+    // restore): pooled as well, kept until the context goes, so that no rescue is ever freed after its graph. Freeing it
+    // took a cudaDeviceSynchronize, which waits on the MoE kernels that spin on flags only this thread sets: a deadlock.
+    std::vector<std::pair<void *, size_t>> rescue_mem_eager;
     // nodes another kernel computes (the shared expert's gate, in the hosted MoE block's merge): skipped
     std::unordered_set<const ggml_tensor *> absorbed;
 
