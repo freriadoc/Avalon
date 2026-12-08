@@ -702,8 +702,12 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         ggml_build_forward_expand(gf, ple_emb);
     }
 
+    // DIAGNOSTIC LLAMA_DFLASH_TAP=mix: a DFlash tap is the layer's attention input after its hc mix (SGLang PR #38642)
+    // instead of the plain mean of the streams (PR #45142, glm5_next)
+    static const bool tap_mix = getenv("LLAMA_DFLASH_TAP") && strcmp(getenv("LLAMA_DFLASH_TAP"), "mix") == 0;
     for (int il = il0; il < il1; ++il) {
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        if (tap && !tap_mix) {
             // with a tail (a DFlash draft over a sliding window), the ubatch's last rows only: the others are neither
             // computed nor kept (5 layers x 2560 floats a token: 1.6 GiB at -ub 32768, alive to the graph's end)
             ggml_tensor * src = res_hc;
@@ -742,6 +746,16 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 &inject, il);
 
         ggml_build_forward_expand(gf, cur);
+        if (tap && tap_mix) {
+            const int64_t tail = cparams.embeddings_layer_inp_tail;
+            ggml_tensor * src = cur;
+            if (tail > 0 && tail < cur->ne[1]) {
+                src = ggml_view_2d(ctx0, cur, cur->ne[0], tail, cur->nb[1], (cur->ne[1] - tail)*cur->nb[1]);
+            }
+            res->t_layer_inp[il] = ggml_cont(ctx0, src);
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
 
         // the last layer: the residual's output rows taken before the attention, so that the whole residual (128 MiB in F32
         // at 4096 tokens) dies with its mix instead of living through the indexer's scores (the plan's peak). The rows of
