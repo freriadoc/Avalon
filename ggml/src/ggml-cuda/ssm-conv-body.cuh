@@ -20,6 +20,9 @@ struct ssm_conv_cached_args {
     // long kernel: token t's row is ggml_cuda_ssm_conv_out_row(t, n_t), in dst when it is one of the batch's n_t rows
     // (dst may then be x), else in row_tail (row n_t at its start); null: row t of dst
     float * row_tail;
+    // long kernel, qk_inplace (GGML_CUDA_GDN_F16): the output in FP16, a head's 128 values in the first 256 bytes of its
+    // 512 (FP32) in the row, for the chunked gated delta rule, the one reader of q, k and v
+    bool out_f16;
 };
 
 // block (bx, s) of 128 threads, tid < 128

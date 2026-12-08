@@ -35,7 +35,15 @@ void ggml_cuda_op_ssm_conv_cached(ggml_backend_cuda_context & ctx, const float *
         const ggml_tensor * x, const ggml_tensor * w, float * dst, int64_t n_ch, int64_t n_t, int64_t n_s, bool apply_silu,
         const ggml_cuda_ssm_conv_slots & slots,
         float * qk_out = nullptr, int64_t n_qk = 0, float qk_eps = 0.0f, float qk_scale = 1.0f,
-        bool qk_dst_unused = false, float * row_tail = nullptr, bool qk_inplace = false);
+        bool qk_dst_unused = false, float * row_tail = nullptr, bool qk_inplace = false, bool out_f16 = false);
+
+// FP16 conv output (GGML_CUDA_GDN_F16): a head's 128 FP16 values take the first half of its 512-byte FP32 place for an
+// even token, the second half for an odd one (halves). Always the first half left every second 256-byte block unread:
+// the reads and writes camped on part of the memory channels (the chunked GDN's scan 16.3 against 11.9 us a chunk at
+// 32k tokens, the conv 291 against 245 ms over Qwen3.8's two 32k prefills; by head parity instead: 14.3 us)
+static __host__ __device__ inline int ggml_cuda_f16_half(const int64_t t) {
+    return (int) (t & 1) * 128;
+}
 
 // the chunks of the prompt kernel (ssm_conv_cached_long_f32), tokens: a thread keeps a chunk and the 3 tokens before it
 // in registers. 16 as since 31 Oct.; TRIAL GGML_CUDA_SSM_CONV_LONG_T=32 or 64

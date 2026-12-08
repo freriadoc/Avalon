@@ -219,6 +219,18 @@ static void ggml_cuda_op_gated_delta_net_impl(
         // scheduler's scratch (GGML_SCHED_SCRATCH_SRC) when it gave one, else pool memory
         ggml_cuda_gdn_wmma_args wa = { q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, nullptr, n_tokens,
                                        sq1, sq2, sv1, sv2, sb1, sb2, state_ids, state_row_stride };
+        // q, k and v written in FP16 by the conv (its output, their one source)
+        wa.f16 = qk_in != nullptr && ctx.conv_out_f16.count(qk_in) > 0;
+        // its output in FP16 for the gated norm after it (planned at its node: ggml_cuda_gdn_out16_plan)
+        wa.o16 = wa.f16 && ctx.gdn_o16 == dst;
+        ctx.gdn_o16      = nullptr;
+        ctx.gdn_o16_done = wa.o16 ? dst : nullptr;
+        GGML_ASSERT(!wa.f16 || (dst->src[2]->view_src == qk_in && v_tail));
+        static bool said = false;
+        if (wa.f16 && !said) {
+            said = true;
+            GGML_LOG_INFO("%s: q, k and v in FP16 from the convolution%s\n", __func__, wa.o16 ? ", output in FP16 for the gated norm" : "");
+        }
         const ggml_tensor * scratch_t = dst->src[GGML_SCHED_SCRATCH_SRC];
         wa.hv = (int) dst->src[2]->ne[1];
         const size_t        need      = ggml_cuda_gdn_wmma_scratch_size(n_tokens, wa.hv);
@@ -235,6 +247,14 @@ static void ggml_cuda_op_gated_delta_net_impl(
             const ggml_tensor * tail = ssm->src[0]->src[GGML_SCHED_SCRATCH_SRC];
             GGML_ASSERT(tail != nullptr && tail->data != nullptr && sv2 == out->ne[0]);
             wa.v_tail = (const float *) tail->data + (v_d - (const float *) out->data);
+            if (wa.f16) {   // q and k left in the tail rows too (no k_conv_qk_untail)
+                const int ck = (int) wa.v_tail_ck;
+                GGML_ASSERT(ck >= 4 && (ck & (ck - 1)) == 0);
+                wa.tail_sh  = __builtin_ctz((unsigned) ck);
+                wa.tail_l16 = (int) (3 * ((n_tokens + ck - 1) / ck) + 16);
+                wa.q_tail = (const float *) tail->data + (q_d - (const float *) out->data);
+                wa.k_tail = (const float *) tail->data + (k_d - (const float *) out->data);
+            }
         }
 #else
         GGML_ASSERT(!v_tail);
