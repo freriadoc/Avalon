@@ -796,9 +796,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             return;
         }
         if (ggml_nelements(cparams.stage_out) < ggml_nelements(res_hc)) {
-            fprintf(stderr, "%s: stage_out %lld elems (%u rows) < res_hc %lld elems (ubatch %d tokens, n_ubatch %u, hc %d)\n",
-                    __func__, (long long) ggml_nelements(cparams.stage_out), (unsigned) cparams.stage_out->ne[1],
-                    (long long) ggml_nelements(res_hc), n_tokens, cparams.n_ubatch, hc);
+            fprintf(stderr, "%s: stage_out %" PRId64 " elems (%" PRId64 " rows) < res_hc %" PRId64 " elems (ubatch %" PRId64 " tokens, n_ubatch %u, hc %" PRId64 ")\n",
+                    __func__, ggml_nelements(cparams.stage_out), cparams.stage_out->ne[1],
+                    ggml_nelements(res_hc), n_tokens, cparams.n_ubatch, hc);
         }
         GGML_ASSERT(ggml_nelements(cparams.stage_out) >= ggml_nelements(res_hc));
         ggml_tensor * out = ggml_view_3d(ctx0, cparams.stage_out, n_embd, hc, n_tokens,
