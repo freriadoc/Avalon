@@ -3132,6 +3132,12 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
     ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), ne2 *n_expert_used* ne0*ts_dst_sorted);
 
+    // the stream drained first the way ggml_backend_cuda_synchronize does it: a hosted MoE block or a host rows node (PLE)
+    // queued before this node waits for this thread, and a copy to pageable memory blocks inside the runtime without
+    // serving them (a deadlock: IQ3_S experts on RDNA2, a prompt's last 5 - 8 tokens after the cached system prompt)
+    if (!ggml_cuda_moe_hosted_wait((void *) stream, nullptr, ctx.device)) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
     std::vector<char> ids_host(ggml_nbytes(ids));
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));

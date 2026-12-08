@@ -10027,6 +10027,23 @@ static bool moe_split_enabled() {
 #if defined(_WIN32)
     // off by default: on Windows the GPU can hang in k_moe_split_wait until the driver resets it (TDR)
     static const bool enabled = getenv("GGML_CUDA_MOE_SPLIT") && atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
+#elif defined(GGML_USE_HIP)
+    // off by default with GPU_MAX_HW_QUEUES < 3 too (RDNA2's setting against the first-launch stall, Avalon#15): the
+    // streams then share a hardware queue, and k_moe_split_wait spinning on the compute stream holds back the moved
+    // expert's copy it waits for (RX 6800, IQ3_S experts: the GPU busy for good at the first or third prompt, 4 of 5
+    // starts; 0 of 8 with 4 queues or with SPLIT off). GGML_CUDA_MOE_SPLIT=1 / 0 forces it
+    static const bool enabled = [] {
+        if (getenv("GGML_CUDA_MOE_SPLIT")) {
+            return atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
+        }
+        const char * q = getenv("GPU_MAX_HW_QUEUES");
+        if (q && atoi(q) > 0 && atoi(q) < 3) {
+            GGML_LOG_WARN("[moe-cache] SPLIT off: GPU_MAX_HW_QUEUES=%s shares a hardware queue between the streams "
+                          "(GGML_CUDA_MOE_SPLIT=1 forces it)\n", q);
+            return false;
+        }
+        return true;
+    }();
 #else
     static const bool enabled = !getenv("GGML_CUDA_MOE_SPLIT") || atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
 #endif
