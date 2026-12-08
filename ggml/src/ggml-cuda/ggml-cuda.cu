@@ -1145,15 +1145,41 @@ static __global__ void k_ggml_cuda_h2d_scatter(
     }
 }
 
-// GGML_CUDA_H2D_ASYNC (default on): a flushed batch is not waited for on the host. The batch's staging is a
-// ring of GGML_CUDA_H2D_SLOTS slots (a slot is reused once its scatter's event completed), and the next graph of the
-// thread on that device waits for the scatter's event on its own stream (ggml_cuda_h2d_wait_pending) before it starts.
-// Every other reader of the inputs runs on the once stream, after the scatter, as before. 0: one slot, host sync.
-static constexpr int GGML_CUDA_H2D_SLOTS = 4;
-static bool ggml_cuda_h2d_async() {
-    static const bool on = !getenv("GGML_CUDA_H2D_ASYNC") || atoi(getenv("GGML_CUDA_H2D_ASYNC")) != 0;
-    return on;
+// The asynchronous host-to-device paths below (GGML_CUDA_H2D_ASYNC, GGML_CUDA_SET_SMALL) default on only where they
+// were validated, RDNA3; elsewhere the synchronous paths, unless the variable says 1. On an RX 6800 XT (gfx1030, ROCm
+// 7.14.1, Qwen4-35B-A3B Q4_K, -ub 2048, a 24.5k prompt) either one on faulted in quantize_mmq_q8_1 (memory aperture
+// violation) at the second request; with either off, 46 of 46 requests passed (PR #111)
+static bool ggml_cuda_async_h2d_default(const char * var, int device) {
+    const char * e = getenv(var);
+    if (e) {
+        return atoi(e) != 0;
+    }
+    if (device < 0 || device >= ggml_cuda_info().device_count) {
+        return false;
+    }
+    return GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc);
 }
+
+// GGML_CUDA_H2D_ASYNC (default on RDNA3, see ggml_cuda_async_h2d_default): a flushed batch is not waited for on the
+// host. The batch's staging is a ring of GGML_CUDA_H2D_SLOTS slots (a slot is reused once its scatter's event
+// completed), and each backend's stream on that device waits for the scatter's event (ggml_cuda_h2d_wait_pending)
+// before its next graph or copy. A copy outside the backends' streams (ggml_backend_cuda_buffer_cpy_tensor) waits on
+// the host (ggml_cuda_h2d_sync_pending); the once stream's readers run after the scatter. 0: one slot, host sync.
+static constexpr int GGML_CUDA_H2D_SLOTS = 4;
+static bool ggml_cuda_h2d_async(int device) {
+    static bool on[GGML_CUDA_MAX_DEVICES];
+    static std::once_flag once;
+    std::call_once(once, [] {
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+            on[d] = ggml_cuda_async_h2d_default("GGML_CUDA_H2D_ASYNC", d);
+        }
+    });
+    return device >= 0 && device < GGML_CUDA_MAX_DEVICES && on[device];
+}
+
+// the streams that waited for the device's last scatter: every one must before it reads the inputs (one wait per
+// stream and flush; more streams than this just wait again)
+static constexpr int GGML_CUDA_H2D_WAITERS = 8;
 
 struct ggml_cuda_h2d_batch_state {
     int    depth = 0;
@@ -1167,7 +1193,9 @@ struct ggml_cuda_h2d_batch_state {
     cudaEvent_t ev[GGML_CUDA_MAX_DEVICES][GGML_CUDA_H2D_SLOTS]        = {};
     bool        ev_used[GGML_CUDA_MAX_DEVICES][GGML_CUDA_H2D_SLOTS]   = {};
     int         slot[GGML_CUDA_MAX_DEVICES]                           = {};
-    cudaEvent_t pending[GGML_CUDA_MAX_DEVICES]                        = {};   // the last scatter not waited for
+    cudaEvent_t pending[GGML_CUDA_MAX_DEVICES]                        = {};   // the last scatter
+    cudaStream_t waited[GGML_CUDA_MAX_DEVICES][GGML_CUDA_H2D_WAITERS] = {};   // the streams that waited for it
+    int          n_waited[GGML_CUDA_MAX_DEVICES]                      = {};
 };
 static thread_local ggml_cuda_h2d_batch_state g_h2d_batch;
 
@@ -1180,7 +1208,7 @@ static bool ggml_cuda_h2d_batch_ensure(int device) {
     }
     ggml_cuda_set_device(device);
     const size_t total = GGML_CUDA_H2D_DESC_BYTES + GGML_CUDA_H2D_STAGE_BYTES;
-    const int n_slots = ggml_cuda_h2d_async() ? GGML_CUDA_H2D_SLOTS : 1;
+    const int n_slots = ggml_cuda_h2d_async(device) ? GGML_CUDA_H2D_SLOTS : 1;
     for (int s = 0; s < n_slots; ++s) {
         void * h = nullptr;
         void * d = nullptr;
@@ -1231,10 +1259,11 @@ static void ggml_cuda_h2d_batch_flush_dev(int device) {
         n);
     CUDA_CHECK(cudaGetLastError());
     const int s = g_h2d_batch.slot[device];
-    if (ggml_cuda_h2d_async() && g_h2d_batch.ev[device][s]) {
+    if (ggml_cuda_h2d_async(device) && g_h2d_batch.ev[device][s]) {
         CUDA_CHECK(cudaEventRecord(g_h2d_batch.ev[device][s], st));
         g_h2d_batch.ev_used[device][s] = true;
         g_h2d_batch.pending[device]    = g_h2d_batch.ev[device][s];
+        g_h2d_batch.n_waited[device]   = 0;
         // the next slot, once the scatter that last read it is done (four flushes ago: long since, as a rule)
         const int s1 = (s + 1) % GGML_CUDA_H2D_SLOTS;
         if (g_h2d_batch.ev_used[device][s1]) {
@@ -1250,12 +1279,39 @@ static void ggml_cuda_h2d_batch_flush_dev(int device) {
     g_h2d_batch.used[device] = 0;
 }
 
-// before work on the device's compute stream that may read inputs of this thread's last flush (a graph)
+// before work on a backend's stream that may read (or overwrite) inputs of this thread's batch: the batch still queued
+// is flushed, and the stream waits for the last scatter. Each stream waits on its own: the event was taken by the first
+// stream alone before, and another backend on the device (the prefetch backend's, a second context's) then ran without
+// it, on inputs the scatter had not written yet
 static void ggml_cuda_h2d_wait_pending(ggml_backend_cuda_context * ctx) {
-    cudaEvent_t & ev = g_h2d_batch.pending[ctx->device];
-    if (ev) {
-        CUDA_CHECK(cudaStreamWaitEvent(ctx->stream(), ev, 0));
-        ev = nullptr;
+    const int dev = ctx->device;
+    if (g_h2d_batch.n_descs[dev] > 0) {
+        ggml_cuda_h2d_batch_flush_dev(dev);
+    }
+    cudaEvent_t ev = g_h2d_batch.pending[dev];
+    if (!ev) {
+        return;
+    }
+    cudaStream_t st = ctx->stream();
+    int & n = g_h2d_batch.n_waited[dev];
+    for (int i = 0; i < n; ++i) {
+        if (g_h2d_batch.waited[dev][i] == st) {
+            return;
+        }
+    }
+    CUDA_CHECK(cudaStreamWaitEvent(st, ev, 0));
+    if (n < GGML_CUDA_H2D_WAITERS) {
+        g_h2d_batch.waited[dev][n++] = st;
+    }
+}
+
+// before a copy outside the backends' streams (cudaStreamPerThread, a peer hop's stream): the host waits for the scatter
+static void ggml_cuda_h2d_sync_pending(int dev) {
+    if (g_h2d_batch.n_descs[dev] > 0) {
+        ggml_cuda_h2d_batch_flush_dev(dev);
+    }
+    if (g_h2d_batch.pending[dev]) {
+        CUDA_CHECK(cudaEventSynchronize(g_h2d_batch.pending[dev]));
     }
 }
 
@@ -1403,8 +1459,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
-        ggml_cuda_h2d_batch_flush_dev(src_ctx->device);
-        ggml_cuda_h2d_batch_flush_dev(dst_ctx->device);
+        // the copy runs on no backend's stream: the scatter of the batch (written inputs, GGML_CUDA_H2D_ASYNC) first
+        ggml_cuda_h2d_sync_pending(src_ctx->device);
+        ggml_cuda_h2d_sync_pending(dst_ctx->device);
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
@@ -4268,9 +4325,9 @@ static void ggml_cuda_bounce_pinned_copy(ggml_backend_cuda_context * cuda_ctx, c
     }
 }
 
-// GGML_CUDA_SET_SMALL (default on; 0 disables): an asynchronous set of a few bytes (e.g. indexer cell positions
-// before a decode graph) as a kernel with the bytes in its arguments on the compute stream: stream-ordered, no
-// host sync, and no host buffer that must outlive the call.
+// GGML_CUDA_SET_SMALL (default on RDNA3, see ggml_cuda_async_h2d_default; 0 disables, 1 enables): an asynchronous set
+// of a few bytes (e.g. indexer cell positions before a decode graph) as a kernel with the bytes in its arguments on the
+// compute stream: stream-ordered, no host sync, and no host buffer that must outlive the call.
 #define GGML_CUDA_SET_SMALL_MAX 256
 struct ggml_cuda_set_small_payload {
     uint8_t b[GGML_CUDA_SET_SMALL_MAX];
@@ -4280,9 +4337,15 @@ static __global__ void k_ggml_cuda_set_small(uint8_t * __restrict__ dst, const g
         dst[i] = p.b[i];
     }
 }
-static bool ggml_cuda_set_small_on() {
-    static const bool on = !getenv("GGML_CUDA_SET_SMALL") || atoi(getenv("GGML_CUDA_SET_SMALL")) != 0;
-    return on;
+static bool ggml_cuda_set_small_on(int device) {
+    static bool on[GGML_CUDA_MAX_DEVICES];
+    static std::once_flag once;
+    std::call_once(once, [] {
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+            on[d] = ggml_cuda_async_h2d_default("GGML_CUDA_SET_SMALL", d);
+        }
+    });
+    return device >= 0 && device < GGML_CUDA_MAX_DEVICES && on[device];
 }
 // up to GGML_CUDA_SET_RING_MAX bytes: through a ring of pinned, mapped slots read by a copy kernel on the compute stream
 // (the slot's event, recorded after the kernel, guards its reuse: eight copies ago, done as a rule)
@@ -4361,7 +4424,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
         return;
     }
 
-    if (size > 0 && size <= GGML_CUDA_SET_RING_MAX && ggml_cuda_set_small_on()) {
+    if (size > 0 && size <= GGML_CUDA_SET_RING_MAX && ggml_cuda_set_small_on(cuda_ctx->device)) {
         cudaStreamCaptureStatus cs0 = cudaStreamCaptureStatusNone;
         ggml_cuda_set_device(cuda_ctx->device);
         if (cudaStreamIsCapturing(cuda_ctx->stream(), &cs0) == cudaSuccess && cs0 == cudaStreamCaptureStatusNone) {
