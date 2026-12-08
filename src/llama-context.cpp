@@ -379,6 +379,22 @@ llama_context::llama_context(
     cparams.fused_dsv4_hc_post = true;
     cparams.auto_fhc           = true;
 
+    // A batch and a ubatch of 4096 tokens or more take LLAMA_UBATCH_SLACK (128) tokens more than asked: a prompt a little
+    // above a multiple of the ubatch went in one ubatch more, each paying a full ubatch's fixed cost (the dense weights
+    // and the experts read again): 32 814 tokens at -ub 32768, 16 405 + 16 405 instead of one ubatch, +0.25 s (Qwen4-35B-A3B,
+    // RX 7900 XT). With the slack the server's equal cut (server-context.cpp) takes up to 32 896 in one ubatch; ~10 MiB
+    // more compute buffer, lent by the expert cache. Not with pipeline stages (their own ubatch). 0: as asked
+    {
+        static const uint32_t slack = getenv("LLAMA_UBATCH_SLACK") ? (uint32_t) std::max(0, atoi(getenv("LLAMA_UBATCH_SLACK"))) : 128;
+        const uint32_t n_ub_req = params.n_ubatch == 0 ? params.n_batch : params.n_ubatch;
+        if (slack > 0 && stage_ub_half == 0 && params.n_batch >= 4096) {
+            if (n_ub_req >= 4096 && n_ub_req <= params.n_batch) {
+                params.n_ubatch = n_ub_req + slack;
+            }
+            params.n_batch += slack;
+        }
+    }
+
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
