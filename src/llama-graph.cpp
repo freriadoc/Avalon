@@ -3001,6 +3001,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     if (n_pad > 0) {
         q       = ggml_pad(ctx0, q, 0, 0, n_pad, 0);
         kq_mask = kq_mask ? ggml_pad(ctx0, kq_mask, 0, n_pad, 0, 0) : nullptr;
+        if (kq_mask && kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1) {
+            // the padded per-token mask [n_kv, rows*n_stream, 1, 1] reinterpreted per stream: stream s row r
+            // reads the visibility of its own token s*rows + r, the same mapping as the split below; the
+            // softmax broadcasts the mask per stream too when flash attention is off
+            kq_mask = ggml_reshape_4d(ctx0, kq_mask, kq_mask->ne[0], (n_tok_rows + n_pad)/n_stream, 1, n_stream);
+        }
     }
 
     // the stream dim steps over one stream's worth of dim-2 (tokens): (ne[2]/n_stream) rows of stride nb[2].
@@ -3018,11 +3024,6 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     if (use_flash_attn) {
         GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
 
-        if (n_pad > 0 && kq_mask && kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1) {
-            // the padded per-token mask [n_kv, rows*n_stream, 1, 1] reinterpreted per stream: stream s row r
-            // reads the visibility of its own token s*rows + r, the same mapping as the split below
-            kq_mask = ggml_reshape_4d(ctx0, kq_mask, kq_mask->ne[0], (n_tok_rows + n_pad)/n_stream, 1, n_stream);
-        }
 
         if (v_trans) {
             v = ggml_transpose(ctx0, v);
