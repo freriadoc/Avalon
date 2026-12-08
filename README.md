@@ -213,13 +213,14 @@ launcher, `avalon-server-qwen3.8` and `avalon-server-qwen4`; `avalon-server` sta
 `AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below), `AVALON_DRAFT_VOCAB`; see the top
 of `install.sh`.
 
-MTP draft vocabulary (Qwen4-35B-A3B): the draft proposes only the tokens of a list, its LM head cut to them at load
+MTP draft vocabulary: the draft proposes only the tokens of a list, its LM head cut to them at load
 (`--spec-draft-vocab`, FR-Spec), so a smaller list makes each draft step faster. The installer asks which languages the
-answers will be in: `auto` (the default: the computer's languages at each start, Strata's rule), `cjk` (English, code,
-Chinese, Japanese, Korean), `latin` (English, code, German, Spanish, French, Polish...), `fr`, `cyrillic`, `arabic`,
-`en` or `full` (every token). `AVALON_DRAFT_VOCAB=<list>` overrides it at install and at each start. The lists are
-Strata's ([data/draft-vocab](data/draft-vocab/README.md)). Qwen3.8-Flash-Next keeps its MTP head with its own LM head
-cut to 65,536 tokens (with Strata's lists it drafted ~3 % less in English).
+answers will be in: `auto` (the default: the computer's languages at each start), `en-fr` (English, code, French),
+`cjk` (English, code, Chinese, Japanese, Korean), `latin` (English, code, German, Spanish, French, Polish...), `fr`,
+`cyrillic`, `arabic`, `en` or `full` (every token). `auto` follows Strata's rule, except that English, French and no
+locale take `en-fr`. `AVALON_DRAFT_VOCAB=<list>` overrides it at install and at each start. `en-fr` is drluoto's
+FR-Spec list with Strata's French tokens, the others are Strata's ([data/draft-vocab](data/draft-vocab/README.md)).
+Qwen3.8-Flash-Next with `en-fr`, against its former MTP head (drluoto's list alone): English equal, French +11 %.
 
 Kernel memory settings: the experts fill most of the RAM and are registered with the GPU driver; when the kernel
 compacts memory it moves their pages and the driver stops the GPU until it has remapped them (steps of 0.5 - 2.5 s).
@@ -428,6 +429,8 @@ A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
   MTP head support.
 - [Strata](https://github.com/Niko1221/Strata) (Niko1221): the expert ranking format, the preload idea, and the MTP
   draft vocabularies by language with their choice by the computer's languages (`data/draft-vocab`, MIT).
+- [drluoto / Vitronia](https://github.com/drluoto/llama.cpp/tree/frspec-qwen4exp-strix): the FR-Spec token frequency
+  map and list behind `data/draft-vocab/en-fr.bin` (MIT).
 - [Unsloth](https://huggingface.co/unsloth): the MTP head we requantized.
 - [ISTA-DASLab](https://huggingface.co/ISTA-DASLab), [AtomicChat](https://huggingface.co/AtomicChat),
   [drluoto / Vitronia](https://huggingface.co/drluoto): the quantizations and the FR-Spec token list our GGUF files are

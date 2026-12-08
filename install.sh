@@ -11,7 +11,7 @@
 # ~/.local/bin), AMDGPU_TARGETS (skip the
 # detection), SKIP_MODEL=1 (build only), SKIP_VISION=1 (no vision projector: text only), FORCE=1 (go on past a failed
 # check), JOBS (build jobs, default nproc), AVALON_TUNE=1 (write the kernel memory settings, sudo), AVALON_DRAFT_VOCAB
-# (Qwen4: the MTP draft's vocabulary, data/draft-vocab: auto, cjk, latin, fr, cyrillic, arabic, en or full; asked in a terminal,
+# (the MTP draft's vocabulary, data/draft-vocab: auto, en-fr, cjk, latin, fr, cyrillic, arabic, en or full; asked in a terminal,
 # auto otherwise; also read by the launcher at each start).
 set -euo pipefail
 
@@ -47,13 +47,12 @@ case "$AVALON_MODEL" in
         HF_REPO=freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF
         MODEL_GIB=89; DISK_GIB=98
         MAIN_GGUF=Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf
-        # the MTP head is in the model's repository, with its own LM head cut to 65,536 tokens (FR-Spec): no choice of
-        # the draft vocabulary (Strata's lists, through the head without an LM head of its own, drafted ~3 % less in
-        # English, 8 Dec.)
-        MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf
-        VOCAB_CHOICE=0
-        # the repository's files not downloaded: that head without its LM head (--spec-draft-vocab)
-        SKIP_FILES="MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-nohead.gguf"
+        # the MTP head is in the model's repository, without an LM head of its own: it takes the target's, cut to the
+        # draft vocabulary at load
+        MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-nohead.gguf
+        # the repository's files not downloaded: the former MTP head (with its own LM head cut to 65,536 tokens), for
+        # older launchers
+        SKIP_FILES="MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf"
         SPEC="--spec-type ngram-simple,draft-mtp -ubd 256"
         ENVS=
         # the vision projector: the Avalon GGUF has none, Unsloth's works with it as it is (docs/vision.md)
@@ -69,7 +68,6 @@ case "$AVALON_MODEL" in
         # head cut to the draft vocabulary at load), in the model's repository; a draft of 2 tokens: Avalon's default (a
         # variable length up to 4) is ~10 % slower with this head
         MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen4-35B-A3B-shared-Q8_0.gguf
-        VOCAB_CHOICE=1
         SKIP_FILES=
         SPEC="--spec-type draft-mtp --spec-draft-n-max 2 -ubd 1024"
         # the cache takes experts of 256 KiB and more (Qwen4's down projections are ~0.7 MiB): the measured setting
@@ -85,12 +83,15 @@ echo "model: $MODEL_NAME ($HF_REPO)"
 # The MTP draft's vocabulary: the draft proposes only the tokens of a list (data/draft-vocab, Strata's lists), its LM head
 # cut to them at load (--spec-draft-vocab): a smaller head is faster, a token outside it is never drafted.
 # draft_vocab_script and draft_vocab_auto: Strata's choice by the computer's languages (strata_control/drafting.py,
-# script_of_language and vocab_for_languages), the launcher's `auto`.
-draft_vocab_script() {   # a locale or language tag (fr_FR.UTF-8, sr_RS@latin, zh-Hans) -> cjk, cyrillic, arabic, latin or nothing
+# script_of_language and vocab_for_languages), the launcher's `auto`; but French and English (and no locale) take en-fr,
+# drluoto's FR-Spec list with Strata's French tokens: Strata's lists, built on a smaller English base, drafted ~3 % less
+# in English on Qwen3.8 (8 Dec.).
+draft_vocab_script() {   # a locale or language tag (fr_FR.UTF-8, sr_RS@latin, zh-Hans) -> cjk, cyrillic, arabic, en-fr, latin or nothing
     local t=${1,,} m= l r
     case "$t" in ''|c|posix|c.*|posix.*) return ;; esac
     case "$t" in *@*) m=${t#*@}; t=${t%%@*} ;; esac
     t=${t%%.*}; t=${t//_/-}; l=${t%%-*}; r="-${t#"$l"}-"
+    [ "$l" = fr ] && { echo en-fr; return; }
     case "$r" in *-hans-*|*-hant-*|*-hani-*|*-jpan-*|*-kore-*|*-hang-*|*-hira-*|*-kana-*|*-bopo-*) echo cjk; return ;; esac
     case " zh ja ko yue cmn wuu hak nan gan lzh " in *" $l "*) echo cjk; return ;; esac
     case "$r@$m" in
@@ -104,36 +105,35 @@ draft_vocab_script() {   # a locale or language tag (fr_FR.UTF-8, sr_RS@latin, z
         *" $l "*) echo latin ;;
     esac
 }
-draft_vocab_auto() {   # any Chinese, Japanese or Korean locale keeps cjk; else the first other script's list; else cjk
+draft_vocab_auto() {   # any Chinese, Japanese or Korean locale keeps cjk; else the first other script's list; else en-fr
     local lg=${LANGUAGE:-} t s first=
     for t in ${lg//:/ } ${LC_ALL:-} ${LC_MESSAGES:-} ${LANG:-} ${LC_CTYPE:-} ${LC_TIME:-} ${LC_NUMERIC:-} ${LC_MONETARY:-}; do
         s=$(draft_vocab_script "$t")
         [ "$s" = cjk ] && { echo cjk; return; }
         [ -z "$first" ] && first=$s
     done
-    echo "${first:-cjk}"
+    echo "${first:-en-fr}"
 }
-VOCABS="auto cjk latin fr cyrillic arabic en full"
-if [ "$VOCAB_CHOICE" = 1 ] && [ -z "${AVALON_DRAFT_VOCAB:-}" ] && [ "${SKIP_MODEL:-0}" != 1 ] && { exec 3</dev/tty; } 2>/dev/null; then
+VOCABS="auto en-fr cjk latin fr cyrillic arabic en full"
+if [ -z "${AVALON_DRAFT_VOCAB:-}" ] && [ "${SKIP_MODEL:-0}" != 1 ] && { exec 3</dev/tty; } 2>/dev/null; then
     printf '\033[1mWhich languages will the answers be in?\033[0m (the MTP draft proposes only the tokens of a list)\n'
     printf '  1) auto      from this computer'"'"'s languages, at each start (now: %s)\n' "$(draft_vocab_auto)"
-    printf '  2) cjk       English, code, Chinese, Japanese, Korean (106k tokens)\n'
-    printf '  3) latin     English, code, German, Spanish, French, Polish... (62k)\n'
-    printf '  4) fr        English, code, French (46k)\n'
-    printf '  5) cyrillic  English, code, Russian, Ukrainian... (59k)\n'
-    printf '  6) arabic    English, code, Arabic (49k)\n'
-    printf '  7) en        English and code (41k)\n'
-    printf '  8) full      every token (no list: a slower draft)\n'
+    printf '  2) en-fr     English, code, French (70k tokens)\n'
+    printf '  3) cjk       English, code, Chinese, Japanese, Korean (106k)\n'
+    printf '  4) latin     English, code, German, Spanish, French, Polish... (62k)\n'
+    printf '  5) fr        English, code, French (46k, Strata'"'"'s smaller English base)\n'
+    printf '  6) cyrillic  English, code, Russian, Ukrainian... (59k)\n'
+    printf '  7) arabic    English, code, Arabic (49k)\n'
+    printf '  8) en        English and code (41k)\n'
+    printf '  9) full      every token (no list: a slower draft)\n'
     printf 'Choice [1]: '
     read -r choice <&3 || choice=
     exec 3<&-
-    case "$choice" in [1-8]) AVALON_DRAFT_VOCAB=$(echo $VOCABS | cut -d' ' -f"$choice") ;; *) AVALON_DRAFT_VOCAB=$choice ;; esac
+    case "$choice" in [1-9]) AVALON_DRAFT_VOCAB=$(echo $VOCABS | cut -d' ' -f"$choice") ;; *) AVALON_DRAFT_VOCAB=$choice ;; esac
 fi
-if [ "$VOCAB_CHOICE" = 1 ]; then
-    AVALON_DRAFT_VOCAB=${AVALON_DRAFT_VOCAB:-auto}
-    case " $VOCABS " in *" $AVALON_DRAFT_VOCAB "*) ;; *) fail "AVALON_DRAFT_VOCAB=$AVALON_DRAFT_VOCAB: one of $VOCABS" ;; esac
-    echo "MTP draft vocabulary: $AVALON_DRAFT_VOCAB"
-fi
+AVALON_DRAFT_VOCAB=${AVALON_DRAFT_VOCAB:-auto}
+case " $VOCABS " in *" $AVALON_DRAFT_VOCAB "*) ;; *) fail "AVALON_DRAFT_VOCAB=$AVALON_DRAFT_VOCAB: one of $VOCABS" ;; esac
+echo "MTP draft vocabulary: $AVALON_DRAFT_VOCAB"
 
 # ---------------------------------------------------------------------------------------------------------------------
 say "Checking the machine"
@@ -349,10 +349,7 @@ cat <<EOF
 #!/usr/bin/env bash
 # Avalon: $MODEL_NAME with MTP, 256k context, OpenAI-compatible API on http://\${HOST:-127.0.0.1}:\${PORT:-8080}
 # Extra arguments go to llama-server (e.g. -c 65536 for a smaller context).
-EOF
-if [ "$VOCAB_CHOICE" = 1 ]; then
-cat <<EOF
-# AVALON_DRAFT_VOCAB=auto|cjk|latin|fr|cyrillic|arabic|en|full: the MTP draft's vocabulary (installed: $AVALON_DRAFT_VOCAB)
+# AVALON_DRAFT_VOCAB=auto|en-fr|cjk|latin|fr|cyrillic|arabic|en|full: the MTP draft's vocabulary (installed: $AVALON_DRAFT_VOCAB)
 EOF
 declare -f draft_vocab_script draft_vocab_auto
 cat <<EOF
@@ -364,11 +361,6 @@ if [ "\$VOCAB" != full ]; then
     DRAFT_VOCAB=(--spec-draft-vocab "$AVALON_DIR/data/draft-vocab/\$VOCAB.bin")
 fi
 echo "MTP draft vocabulary: \$VOCAB" >&2
-EOF
-else
-    echo "DRAFT_VOCAB=()"
-fi
-cat <<EOF
 # Images: the vision projector when it is there, its encoder on the CPU (its VRAM stays with the expert cache)
 cd "$MODEL_DIR"
 $ENVS
