@@ -293,8 +293,8 @@ so far, the cost from the step's clock and the experts it runs on the CPU. Again
 kinds of text (Spec-Bench's six, essays in English and French, a code rewrite, a code edit): +5.2% on average, the worst
 −0.2%; +4 – 6% on the server's short answers. `LLAMA_MTP_ADAPT=0` drafts `--spec-draft-n-max` tokens every step, as
 before (2 was the advice).
-Images: Unsloth's vision projector, downloaded by the installer and loaded by `avalon-server`, see
-[docs/vision.md](docs/vision.md).
+Images: a vision projector (Unsloth's for Qwen3.8, ggml-org's Q8_0 for Qwen4), downloaded by the installer and loaded by
+`avalon-server`, see [docs/vision.md](docs/vision.md).
 On NVIDIA, backend sampling is on by default: the target's argmax runs on the GPU instead of over 248k logits on the
 CPU, 6% faster per step on the RTX 4090 (neutral on the RX 7900 XT, where it stays off; `-bs` / `-no-bs` force it).
 
