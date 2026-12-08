@@ -26,6 +26,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <map>
 #include <unordered_map>
 
 //
@@ -2242,6 +2243,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 __func__, ubatch.n_tokens, ut_t[1] ? "" : ", graph reused", ut_after_us ? (ut_t[0] - ut_after_us) / 1e3 : 0.0,
                 ut_t[1] ? ms(0, 1) : ms(0, 3), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5), ms(5, 6), ms(6, 7));
         ut_after_us = ut_t[7];
+        // DIAGNOSTIC LLAMA_UBATCH_TIMING=2: the graph's nodes by op (count, output MiB), to compare two configurations
+        if (atoi(getenv("LLAMA_UBATCH_TIMING")) == 2) {
+            ggml_cgraph * g = res->get_gf();
+            std::map<std::string, std::pair<int, double>> h;
+            for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
+                const ggml_tensor * t = ggml_graph_node(g, i);
+                auto & e = h[ggml_op_desc(t)];
+                e.first++;
+                e.second += ggml_nbytes(t) / 1048576.0;
+            }
+            std::string line;
+            for (const auto & [k, v] : h) {
+                line += " " + k + "=" + std::to_string(v.first) + "/" + std::to_string((int) v.second);
+            }
+            LLAMA_LOG_INFO("%s: ubatch graph (%u tokens): %d nodes:%s\n", __func__, ubatch.n_tokens, ggml_graph_n_nodes(g), line.c_str());
+        }
     }
 
     return ret == GGML_STATUS_SUCCESS ? res : nullptr;
