@@ -4891,6 +4891,12 @@ private:
 };
 
 void llama_context::set_seq_snapshots(llama_seq_id seq_id, const llama_pos * pos, int32_t n_pos, llama_state_seq_flags flags) {
+    // the pinned buffers seq_snapshots_capture outgrew, freed here between two decodes, after a synchronize: the server
+    // does not synchronize a batch without outputs, and freeing a pinned buffer waits for every stream (#106)
+    if (!snap_bufs_outgrown.empty()) {
+        synchronize();
+        snap_bufs_outgrown.clear();
+    }
     // the pinned buffers are kept for the next requests, also through a clear (n_pos = 0, after each prompt batch):
     // allocating one costs ~0.6 ms per MiB (112.6 MiB: 64 - 72 ms per prompt on the main thread, GPU idle)
     std::vector<ggml_backend_buffer_ptr> & bufs = snap_bufs;
@@ -4941,7 +4947,13 @@ void llama_context::seq_snapshots_capture(const llama_ubatch & ubatch) {
                     break;
                 }
             }
-            sn.buf.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size));
+            // never freed here, inside the decode: hipHostFree waits for every stream, and the ubatch just queued may
+            // wait for this very thread (the hosted MoE), the server then hangs with the request never started (#106).
+            // Kept until the next set_seq_snapshots; the new one with room, as state_seq_capture's
+            if (sn.buf) {
+                snap_bufs_outgrown.push_back(std::move(sn.buf));
+            }
+            sn.buf.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size + size / 16));
             if (!sn.buf) {
                 continue;
             }
@@ -4974,7 +4986,11 @@ size_t llama_context::state_seq_capture(llama_seq_id seq_id, llama_state_seq_fla
             }
         }
         // a state grows by a few MiB from a request to the next: room for it, so that the pinned buffer is allocated
-        // once (freeing one synchronizes every stream)
+        // once (freeing one synchronizes every stream); when it is outgrown, the work queued is waited for first, so
+        // that the free never waits on a ubatch that waits for this thread (#106)
+        if (capture_buf) {
+            synchronize();
+        }
         capture_buf.reset();
         capture_buf.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size + size / 16));
         if (!capture_buf) {
