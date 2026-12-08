@@ -4281,6 +4281,17 @@ void llm_graph_context::build_sampling() const {
             assert(sampler->iface->backend_apply);
             sampler->iface->backend_apply(sampler, ctx0, gf, &data);
 
+            // with several samplers, outputs whether the chain has a row or not: a graph rebuilt for other sequences has
+            // the same shape, the allocator keeps its plan, and a chain without a row in that plan had lent the place of
+            // its candidates to the next chain (its logits read as token ids by the MTP draft at 4 slots)
+            if (samplers.size() > 1) {
+                for (ggml_tensor * t : { data.sampled, data.probs, data.logits, data.candidates }) {
+                    if (t != nullptr) {
+                        ggml_set_output(t);
+                    }
+                }
+            }
+
             if (data.sampled != nullptr) {
                 if (active) {
                     res->t_sampled[row] = data.sampled;
