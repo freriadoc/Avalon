@@ -2223,6 +2223,13 @@ int ggml_cuda_try_fuse_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * c
 }
 
 
+// the tests of ggml_cuda_qwen4_hc_prepare_repack and qwen4_hc_ensure_repack_k2 on one weight
+bool ggml_cuda_qwen4_hc_may_repack(const ggml_tensor * w) {
+    static const bool disabled = getenv("GGML_CUDA_DISABLE_QWEN4_HC") != nullptr;
+    return !disabled && (qwen4_hc_repack_mask() & 1) != 0 && qwen4_hc_dp4a_mode() >= 1 && qwen4_hc_tensor_repackable(w) &&
+        w->ne[0] % (16 * QK8_0) == 0;
+}
+
 void ggml_cuda_qwen4_hc_prepare_repack(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
     static const bool disabled = getenv("GGML_CUDA_DISABLE_QWEN4_HC") != nullptr;
     if (disabled || !qwen4_hc_repack_enabled() || qwen4_hc_dp4a_mode() < 1) {

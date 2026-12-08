@@ -60,4 +60,7 @@ void ggml_cuda_hc_dequant_rows_f16(const void * data, const ggml_cuda_hc_repack_
         int64_t r0, int64_t n_rows, void * out_f16, cudaStream_t stream,
         const float * wn = nullptr, float wn_gain = 1.0f);
 void ggml_cuda_qwen4_hc_prepare_repack(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
+// whether the weight w of a hyper-connection's down is (or will be, at the first small batch) repacked: MMQ cannot read
+// it then, so no product of it reads a q8_1 image of its activation
+bool ggml_cuda_qwen4_hc_may_repack(const ggml_tensor * w);
 void ggml_cuda_qwen4_hc_repack_release(int device, const void * base, size_t size);

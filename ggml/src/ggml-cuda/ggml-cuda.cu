@@ -6552,6 +6552,21 @@ static bool ggml_cuda_hc_down16(ggml_backend_cuda_context * cuda_ctx, const ggml
     return true;
 }
 
+// Whether a product of the streams `mul` from `first` on, other than the inject, has a repacked weight
+// (GGML_CUDA_QWEN4_HC_REPACK). ggml_cuda_mul_mat decodes such a weight and reads the activation from memory, not from
+// the q8_1 image: unless the FP16 down takes the product (ggml_cuda_hc_down16), the streams must be written.
+// Left unwritten, prompt batches of 256 to about 560 tokens multiplied whatever their memory held
+static bool ggml_cuda_hc_down_repacked(const ggml_cgraph * cgraph, const int first, const ggml_tensor * mul, const int k_inject) {
+    for (int k = first; k < cgraph->n_nodes; k++) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        if (k != k_inject && n->op == GGML_OP_MUL_MAT && n->src[1] && n->src[1]->view_src == mul &&
+                ggml_cuda_qwen4_hc_may_repack(n->src[0])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // The down of unwritten normalized streams (ggml_cuda_hc_down16 said yes) without their FP16 image either
 // (GGML_CUDA_HC_DOWN_RES=0: the image): the product reads the streams the norm read (res: F32, or FP16 when res16; ns
 // streams contiguous in a token, tokens tok_bytes apart), times the norm's scale as it stages them, the norm's weights w
@@ -7980,8 +7995,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_cuda_img img = ggml_cuda_f16_image_target(*cuda_ctx, cgraph, i, mul, &img_mm, node->src[0]->ne[0] % 128 == 0, &img_small);
                 bool lazy = ggml_cuda_hc_xn_lazy_ok(cuda_ctx, cgraph, i + 2, mul, k, img, img_mm) && node->src[0]->ne[1] == 4;
                 const bool down16 = lazy && ggml_cuda_hc_down16(cuda_ctx, cgraph, i + 2, mul, k, &img);
-                if (img_small && !down16) {
-                    img  = {};      // no room for the q8_1 image: the streams in F32, the products convert them
+                if (!down16 && (img_small || ggml_cuda_hc_down_repacked(cgraph, i + 2, mul, k))) {
+                    img  = {};      // no room for the q8_1 image, or no reader of it: the streams in F32
                     lazy = false;
                 }
                 if ((mul->flags & GGML_TENSOR_FLAG_HALF) && !lazy) {
@@ -8120,8 +8135,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 const bool forced = force_n >= 0 && post->ne[2] > 256 && site_n++ == force_n;
                 bool lazy = !forced && ggml_cuda_hc_xn_lazy_ok(cuda_ctx, cgraph, i + 6, mul, k, img, img_mm) && post->ne[1] == 4;
                 const bool down16 = lazy && ggml_cuda_hc_down16(cuda_ctx, cgraph, i + 6, mul, k, &img);
-                if (img_small && !down16) {
-                    img  = {};      // no room for the q8_1 image: the streams in F32, the products convert them
+                if (!down16 && (img_small || ggml_cuda_hc_down_repacked(cgraph, i + 6, mul, k))) {
+                    img  = {};      // no room for the q8_1 image, or no reader of it: the streams in F32
                     lazy = false;
                 }
                 // the residual as the previous producer wrote it; the combined streams FP16 when their readers are known
@@ -9533,6 +9548,20 @@ static bool ggml_cuda_hc_producer_pattern(const ggml_cgraph * cgraph, const int 
 
 static ggml_tensor * ggml_cuda_hc_gate_planned(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i);
 
+// whether the batched Q8_0 product `down` does without its activation in memory, as far as the plan can tell: MMQ reads
+// the q8_1 image, except of a repacked weight (ggml_cuda_hc_down_repacked), which the FP16 down alone can take. That one
+// needs its rows and a scratch for the whole weight in FP16, and the planned scratch is never grown past the q8_1 image
+static bool ggml_cuda_hc_down_planned(const ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * down) {
+    if (!ggml_cuda_qwen4_hc_may_repack(down->src[0])) {
+        return true;
+    }
+    static const bool down16 = !getenv("GGML_CUDA_HC_DOWN16") || atoi(getenv("GGML_CUDA_HC_DOWN16")) != 0;
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    int64_t key[GGML_CUDA_MMQ_SCRATCH_KEY];
+    return down16 && ggml_cuda_dense_f16_image_applies(cc, down->src[0], down->src[1], down) &&
+        ggml_cuda_mul_mat_scratch_size(down, cuda_ctx->device, key) >= (size_t) down->src[0]->ne[0]*down->src[0]->ne[1]*sizeof(half);
+}
+
 // whether the readers of the normalized streams `mul` from `first` on are, as far as the plan can tell, those that leave
 // them unwritten (ggml_cuda_hc_xn_lazy_ok): the inject at k_inject, batched Q8_0 products, and one mix, which its gate's
 // kernel takes
@@ -9548,7 +9577,7 @@ static bool ggml_cuda_hc_mix_planned(const ggml_backend_cuda_context * cuda_ctx,
         if (j == k_inject || ggml_cuda_is_view_or_noop(n) || !reads) {
             continue;
         }
-        if (n->op == GGML_OP_MUL_MAT && n->src[0]->type == GGML_TYPE_Q8_0 && n->ne[1] > 8) {
+        if (n->op == GGML_OP_MUL_MAT && n->src[0]->type == GGML_TYPE_Q8_0 && n->ne[1] > 8 && ggml_cuda_hc_down_planned(cuda_ctx, n)) {
             continue;
         }
         // a BF16 down that reads the FP16 image (the only product then, ggml_cuda_hc_bf16_down)
