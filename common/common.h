@@ -342,6 +342,8 @@ struct common_params_speculative_draft {
 
     common_params_model mparams;
 
+    std::string vocab_path; // MTP: the draft's tokens (int32 ids), its LM head cut to them at load (--spec-draft-vocab)
+
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 

@@ -3899,6 +3899,29 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->model.reset(model_dft);
 
+        if (spec_mtp && !params.speculative.draft.vocab_path.empty()) {
+            const std::string & vpath = params.speculative.draft.vocab_path;
+            std::ifstream vf(vpath, std::ios::binary);
+            std::vector<int32_t> ids;
+            if (vf) {
+                vf.seekg(0, std::ios::end);
+                ids.resize((size_t) vf.tellg() / sizeof(int32_t));
+                vf.seekg(0);
+                vf.read((char *) ids.data(), (std::streamsize) (ids.size() * sizeof(int32_t)));
+            }
+            if (!vf || ids.empty()) {
+                LOG_ERR("%s: cannot read the draft vocabulary '%s'\n", __func__, vpath.c_str());
+                return;
+            }
+            if (!llama_model_cut_mtp_head(model_dft, model_tgt, ids.data(), ids.size())) {
+                LOG_ERR("%s: cannot cut the MTP draft head to '%s'\n", __func__, vpath.c_str());
+                return;
+            }
+            LOG_INF("%s: MTP draft vocabulary '%s': %zu tokens\n", __func__, vpath.c_str(), ids.size());
+        } else if (!params.speculative.draft.vocab_path.empty()) {
+            LOG_WRN("%s: --spec-draft-vocab applies to an MTP draft only: ignored\n", __func__);
+        }
+
         if (spec_mtp && !llama_model_share_mtp_io(model_dft, model_tgt)) {
             LOG_ERR("%s: the MTP draft model '%s' lacks tensors the target cannot provide\n", __func__, model_path.c_str());
             return;

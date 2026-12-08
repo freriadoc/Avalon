@@ -153,3 +153,6 @@ a.out.*
 
 AGENTS.local.md
 .pi/SYSTEM.md
+
+# MTP draft vocabularies (token lists, data/draft-vocab/README.md)
+!/data/draft-vocab/*.bin

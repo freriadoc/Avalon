@@ -210,7 +210,15 @@ command of [Run](#run). Two models: **Qwen3.8-Flash-Next** (~89 GiB, the referen
 **[Qwen4-35B-A3B](#qwen4-35b-a3b)** (~39 GiB, with ggml-org's MTP head, measured with 64 GB of RAM). Each gets its own
 launcher, `avalon-server-qwen3.8` and `avalon-server-qwen4`; `avalon-server` starts the one installed last. Settings
 (environment): `AVALON_MODEL=qwen3.8` or `qwen4` (no question asked), `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`,
-`AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below); see the top of `install.sh`.
+`AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below), `AVALON_DRAFT_VOCAB`; see the top
+of `install.sh`.
+
+MTP draft vocabulary: the draft proposes only the tokens of a list, its LM head cut to them at load
+(`--spec-draft-vocab`, FR-Spec), so a smaller list makes each draft step faster. The installer asks which languages the
+answers will be in: `auto` (the default: the computer's languages at each start, Strata's rule), `cjk` (English, code,
+Chinese, Japanese, Korean), `latin` (English, code, German, Spanish, French, Polish...), `fr`, `cyrillic`, `arabic`,
+`en` or `full` (every token). `AVALON_DRAFT_VOCAB=<list>` overrides it at install and at each start. The lists are
+Strata's ([data/draft-vocab](data/draft-vocab/README.md)).
 
 Kernel memory settings: the experts fill most of the RAM and are registered with the GPU driver; when the kernel
 compacts memory it moves their pages and the driver stops the GPU until it has remapped them (steps of 0.5 - 2.5 s).
@@ -417,7 +425,8 @@ A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
   ([#93](https://github.com/freriadoc/Avalon/issues/93), #94 – #98).
 - [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) (Iwan Kawrakow): the IQ3_K and IQ3_KS types, the shared
   MTP head support.
-- [Strata](https://github.com/Niko1221/Strata) (Niko1221): the expert ranking format and the preload idea.
+- [Strata](https://github.com/Niko1221/Strata) (Niko1221): the expert ranking format, the preload idea, and the MTP
+  draft vocabularies by language with their choice by the computer's languages (`data/draft-vocab`, MIT).
 - [Unsloth](https://huggingface.co/unsloth): the MTP head we requantized.
 - [ISTA-DASLab](https://huggingface.co/ISTA-DASLab), [AtomicChat](https://huggingface.co/AtomicChat),
   [drluoto / Vitronia](https://huggingface.co/drluoto): the quantizations and the FR-Spec token list our GGUF files are

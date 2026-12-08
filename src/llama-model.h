@@ -776,6 +776,12 @@ struct llama_model {
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // llama_model_cut_mtp_head: an LM head cut to ids (sorted, unique) and its d2t map, in a buffer the model owns
+    bool cut_mtp_head(const llama_model & target, const std::vector<int64_t> & ids);
+
+    // GGML_CUDA_DRAFT_HEAD_SCREEN: the 2-bit screening copy of a cut MTP head (output with d2t) on a CUDA / HIP device
+    void prepare_head_screen() const;
+
     // total number of parameters in the model
     uint64_t n_elements() const;
 

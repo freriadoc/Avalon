@@ -10,7 +10,9 @@
 # tree, default ~/Avalon), MODEL_DIR (default ~/Avalon-models/<the model's repository>), BIN_DIR (launcher, default
 # ~/.local/bin), AMDGPU_TARGETS (skip the
 # detection), SKIP_MODEL=1 (build only), SKIP_VISION=1 (no vision projector: text only), FORCE=1 (go on past a failed
-# check), JOBS (build jobs, default nproc), AVALON_TUNE=1 (write the kernel memory settings, sudo).
+# check), JOBS (build jobs, default nproc), AVALON_TUNE=1 (write the kernel memory settings, sudo), AVALON_DRAFT_VOCAB
+# (the MTP draft's vocabulary, data/draft-vocab: auto, cjk, latin, fr, cyrillic, arabic, en or full; asked in a terminal,
+# auto otherwise; also read by the launcher at each start).
 set -euo pipefail
 
 REPO_URL=https://github.com/freriadoc/Avalon
@@ -45,8 +47,9 @@ case "$AVALON_MODEL" in
         HF_REPO=freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF
         MODEL_GIB=89; DISK_GIB=98
         MAIN_GGUF=Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf
-        # the MTP head is in the model's repository
-        MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf
+        # the MTP head is in the model's repository, without an LM head of its own: it takes the target's, cut to the
+        # draft vocabulary at load
+        MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-nohead.gguf
         SPEC="--spec-type ngram-simple,draft-mtp -ubd 256"
         ENVS=
         # the vision projector: the Avalon GGUF has none, Unsloth's works with it as it is (docs/vision.md)
@@ -58,9 +61,10 @@ case "$AVALON_MODEL" in
         HF_REPO=freriadoc/Qwen4-35B-A3B-Avalon-GGUF
         MODEL_GIB=39; DISK_GIB=44
         MAIN_GGUF=Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf
-        # ggml-org's Q8_0 MTP head (its BF16 one aborts at load); a draft of 2 tokens: Avalon's default (a variable
-        # length up to 4) is ~10 % slower with this head
-        MTP_REPO=ggml-org/Qwen4-35B-A3B-GGUF; MTP_GGUF=mtp-Qwen4-35B-A3B-Q8_0.gguf
+        # ggml-org's Q8_0 MTP head (its BF16 one aborts at load) without its embeddings and LM head (the target's, the LM
+        # head cut to the draft vocabulary at load), in the model's repository; a draft of 2 tokens: Avalon's default (a
+        # variable length up to 4) is ~10 % slower with this head
+        MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen4-35B-A3B-shared-Q8_0.gguf
         SPEC="--spec-type draft-mtp --spec-draft-n-max 2 -ubd 1024"
         # the cache takes experts of 256 KiB and more (Qwen4's down projections are ~0.7 MiB): the measured setting
         ENVS="export GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=\${GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB:-256}"
@@ -71,6 +75,57 @@ case "$AVALON_MODEL" in
 esac
 MODEL_DIR=${MODEL_DIR:-$HOME/Avalon-models/${HF_REPO#*/}}
 echo "model: $MODEL_NAME ($HF_REPO)"
+
+# The MTP draft's vocabulary: the draft proposes only the tokens of a list (data/draft-vocab, Strata's lists), its LM head
+# cut to them at load (--spec-draft-vocab): a smaller head is faster, a token outside it is never drafted.
+# draft_vocab_script and draft_vocab_auto: Strata's choice by the computer's languages (strata_control/drafting.py,
+# script_of_language and vocab_for_languages), the launcher's `auto`.
+draft_vocab_script() {   # a locale or language tag (fr_FR.UTF-8, sr_RS@latin, zh-Hans) -> cjk, cyrillic, arabic, latin or nothing
+    local t=${1,,} m= l r
+    case "$t" in ''|c|posix|c.*|posix.*) return ;; esac
+    case "$t" in *@*) m=${t#*@}; t=${t%%@*} ;; esac
+    t=${t%%.*}; t=${t//_/-}; l=${t%%-*}; r="-${t#"$l"}-"
+    case "$r" in *-hans-*|*-hant-*|*-hani-*|*-jpan-*|*-kore-*|*-hang-*|*-hira-*|*-kana-*|*-bopo-*) echo cjk; return ;; esac
+    case " zh ja ko yue cmn wuu hak nan gan lzh " in *" $l "*) echo cjk; return ;; esac
+    case "$r@$m" in
+        *-cyrl-*|*@cyrillic) echo cyrillic; return ;;
+        *-arab-*|*@arabic) echo arabic; return ;;
+        *-latn-*|*@latin) [ "$l" = en ] || echo latin; return ;;
+    esac
+    case " ru uk be bg mk sr kk ky tg mn tt ba cv ce os sah ab av kv udm " in *" $l "*) echo cyrillic; return ;; esac
+    case " ar fa ur ps sd ckb ug prs " in *" $l "*) echo arabic; return ;; esac
+    case " de fr es pt it nl pl cs sk sl hr bs ro hu sv da nb nn no fi et lv lt tr vi id ms ca gl eu af sq is ga cy mt fil tl sw lb fo gd br oc rm eo la uz az tk hsb dsb ast an co fy sc se smn nds wa ln zu xh st tn yo ig ha so mg haw mi sm to " in
+        *" $l "*) echo latin ;;
+    esac
+}
+draft_vocab_auto() {   # any Chinese, Japanese or Korean locale keeps cjk; else the first other script's list; else cjk
+    local lg=${LANGUAGE:-} t s first=
+    for t in ${lg//:/ } ${LC_ALL:-} ${LC_MESSAGES:-} ${LANG:-} ${LC_CTYPE:-} ${LC_TIME:-} ${LC_NUMERIC:-} ${LC_MONETARY:-}; do
+        s=$(draft_vocab_script "$t")
+        [ "$s" = cjk ] && { echo cjk; return; }
+        [ -z "$first" ] && first=$s
+    done
+    echo "${first:-cjk}"
+}
+VOCABS="auto cjk latin fr cyrillic arabic en full"
+if [ -z "${AVALON_DRAFT_VOCAB:-}" ] && [ "${SKIP_MODEL:-0}" != 1 ] && { exec 3</dev/tty; } 2>/dev/null; then
+    printf '\033[1mWhich languages will the answers be in?\033[0m (the MTP draft proposes only the tokens of a list)\n'
+    printf '  1) auto      from this computer'"'"'s languages, at each start (now: %s)\n' "$(draft_vocab_auto)"
+    printf '  2) cjk       English, code, Chinese, Japanese, Korean (106k tokens)\n'
+    printf '  3) latin     English, code, German, Spanish, French, Polish... (62k)\n'
+    printf '  4) fr        English, code, French (46k)\n'
+    printf '  5) cyrillic  English, code, Russian, Ukrainian... (59k)\n'
+    printf '  6) arabic    English, code, Arabic (49k)\n'
+    printf '  7) en        English and code (41k)\n'
+    printf '  8) full      every token (no list: a slower draft)\n'
+    printf 'Choice [1]: '
+    read -r choice <&3 || choice=
+    exec 3<&-
+    case "$choice" in [1-8]) AVALON_DRAFT_VOCAB=$(echo $VOCABS | cut -d' ' -f"$choice") ;; *) AVALON_DRAFT_VOCAB=$choice ;; esac
+fi
+AVALON_DRAFT_VOCAB=${AVALON_DRAFT_VOCAB:-auto}
+case " $VOCABS " in *" $AVALON_DRAFT_VOCAB "*) ;; *) fail "AVALON_DRAFT_VOCAB=$AVALON_DRAFT_VOCAB: one of $VOCABS" ;; esac
+echo "MTP draft vocabulary: $AVALON_DRAFT_VOCAB"
 
 # ---------------------------------------------------------------------------------------------------------------------
 say "Checking the machine"
@@ -278,10 +333,23 @@ VISION_LINE=
 say "Installing the launcher $BIN_DIR/$LAUNCHER (and avalon-server, the model installed last)"
 
 mkdir -p "$BIN_DIR"
-cat > "$BIN_DIR/$LAUNCHER" <<EOF
+{
+cat <<EOF
 #!/usr/bin/env bash
 # Avalon: $MODEL_NAME with MTP, 256k context, OpenAI-compatible API on http://\${HOST:-127.0.0.1}:\${PORT:-8080}
 # Extra arguments go to llama-server (e.g. -c 65536 for a smaller context).
+# AVALON_DRAFT_VOCAB=auto|cjk|latin|fr|cyrillic|arabic|en|full: the MTP draft's vocabulary (installed: $AVALON_DRAFT_VOCAB)
+EOF
+declare -f draft_vocab_script draft_vocab_auto
+cat <<EOF
+VOCAB=\${AVALON_DRAFT_VOCAB:-$AVALON_DRAFT_VOCAB}
+[ "\$VOCAB" = auto ] && VOCAB=\$(draft_vocab_auto)
+DRAFT_VOCAB=()
+if [ "\$VOCAB" != full ]; then
+    [ -f "$AVALON_DIR/data/draft-vocab/\$VOCAB.bin" ] || { echo "AVALON_DRAFT_VOCAB=\$VOCAB: no $AVALON_DIR/data/draft-vocab/\$VOCAB.bin" >&2; exit 1; }
+    DRAFT_VOCAB=(--spec-draft-vocab "$AVALON_DIR/data/draft-vocab/\$VOCAB.bin")
+fi
+echo "MTP draft vocabulary: \$VOCAB" >&2
 # Images: the vision projector when it is there, its encoder on the CPU (its VRAM stays with the expert cache)
 cd "$MODEL_DIR"
 $ENVS
@@ -293,10 +361,11 @@ RUN=()
 systemd-run --user --scope -q -p MemorySwapMax=0 true 2>/dev/null && RUN=(systemd-run --user --scope -q -p MemorySwapMax=0)
 exec "\${RUN[@]}" "$SERVER" -m $MAIN_GGUF \\
   -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \\
-  -md $MTP_GGUF $SPEC \\
+  -md $MTP_GGUF $SPEC "\${DRAFT_VOCAB[@]}" \\
   -ctkd q8_0 -ctvd q8_0 "\${VISION[@]}" \\
   --host "\${HOST:-127.0.0.1}" --port "\${PORT:-8080}" "\$@"
 EOF
+} > "$BIN_DIR/$LAUNCHER"
 chmod +x "$BIN_DIR/$LAUNCHER"
 ln -sf "$LAUNCHER" "$BIN_DIR/avalon-server"
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) warn "$BIN_DIR is not in your PATH" ;; esac
