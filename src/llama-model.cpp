@@ -3220,6 +3220,15 @@ int32_t llama_model_n_swa(const llama_model * model) {
 }
 
 
+struct ggml_tensor * llama_model_get_tensor_by_name(const llama_model * model, const char * name) {
+    for (const auto & [n, t] : model->tensors_by_name) {
+        if (n == name) {
+            return t;
+        }
+    }
+    return nullptr;
+}
+
 int32_t llama_model_swa_window_all(const llama_model * model) {
     const auto & hp = model->hparams;
     if (hp.swa_type != LLAMA_SWA_TYPE_STANDARD || hp.n_swa == 0 || llama_model_n_swa(model) == 0) {

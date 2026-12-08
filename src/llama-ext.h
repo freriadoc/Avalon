@@ -236,6 +236,11 @@ LLAMA_API bool    llama_set_dflash_feat_from(struct llama_context * ctx, struct 
                                              uint32_t n_layers, int32_t row0, int32_t n_rows);
 // the window of a model whose every layer attends over a standard sliding window, 0 otherwise
 LLAMA_API int32_t llama_model_swa_window_all(const struct llama_model * model);
+// a model's tensor by its GGUF name (NULL: none)
+LLAMA_API struct ggml_tensor * llama_model_get_tensor_by_name(const struct llama_model * model, const char * name);
+// the input of layer lid of the last decode, left on the device (one ubatch holding the whole batch): its data (rows of
+// n_embd floats), the batch row of its row 0 and its row count; NULL when the last decode did not leave it there
+LLAMA_API const float * llama_get_layer_inp_dev(struct llama_context * ctx, uint32_t lid, int64_t * row0, int64_t * n_rows);
 
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 

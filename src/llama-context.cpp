@@ -6112,6 +6112,11 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
     ctx->set_embeddings_layer_inp(lid, value);
 }
 
+const float * llama_get_layer_inp_dev(llama_context * ctx, uint32_t lid, int64_t * row0, int64_t * n_rows) {
+    ctx->synchronize();
+    return ctx->get_layer_inp_dev(lid, row0, n_rows);
+}
+
 void llama_set_embeddings_layer_inp_tail(llama_context * ctx, uint32_t n_tail) {
     ctx->set_embeddings_layer_inp_tail(n_tail);
 }

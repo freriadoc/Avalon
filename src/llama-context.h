@@ -91,6 +91,14 @@ struct llama_context {
 
     float * get_embeddings_layer_inp(uint32_t lid);
     int32_t get_embeddings_layer_inp_first() const { return (int32_t) embd_layer_inp_first; }
+    const float * get_layer_inp_dev(uint32_t lid, int64_t * row0, int64_t * n_rows) const {
+        if (lid >= layer_inp_dev.size() || !layer_inp_dev[lid]) {
+            return nullptr;
+        }
+        if (row0)   { *row0   = layer_inp_dev_row0; }
+        if (n_rows) { *n_rows = layer_inp_dev_rows; }
+        return (const float *) layer_inp_dev[lid]->data;
+    }
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
