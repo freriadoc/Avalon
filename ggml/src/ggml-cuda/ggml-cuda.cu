@@ -327,6 +327,36 @@ __attribute__((constructor)) static void ggml_hip_set_hw_queues() {
     // against 20.43 / 20.36 ms a pass)
     const char * sx = getenv("GGML_CUDA_MOE_SHEXP_STREAM");
     const char * hw_queues = sx && atoi(sx) != 0 ? "3" : "7";
+#ifndef _WIN32
+    // RDNA2 (gfx103x) opens 3 compute queues past the cap instead of 1: an RX 6700 XT (gfx1031, ROCm 7.13) reached 9 at load
+    // and 10 after the first long prompt under the cap of 7, the runlist oversubscribed and requests hung (1 of 6 cycles);
+    // a cap of 5 kept it at 8 queues, nothing hung, prefill and generation faster (Avalon#102). The GPUs read once from KFD's
+    // topology, before the HIP runtime starts: a cap of 5 as soon as one of them is gfx103x
+    if (!(sx && atoi(sx) != 0)) {
+        for (int node = 0; node < 64; node++) {
+            char path[96];
+            snprintf(path, sizeof(path), "/sys/class/kfd/kfd/topology/nodes/%d/properties", node);
+            FILE * f = fopen(path, "r");
+            if (!f) {
+                break;
+            }
+            char key[64];
+            unsigned long long value = 0;
+            bool rdna2 = false;
+            while (fscanf(f, "%63s %llu", key, &value) == 2) {
+                if (strcmp(key, "gfx_target_version") == 0) {
+                    rdna2 = value >= 100300 && value < 100400;
+                    break;
+                }
+            }
+            fclose(f);
+            if (rdna2) {
+                hw_queues = "5";
+                break;
+            }
+        }
+    }
+#endif
 #ifdef _WIN32
     const auto set_default = [](const char * name, const char * value) {
         if (!getenv(name)) {
