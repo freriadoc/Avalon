@@ -11,7 +11,7 @@
 # ~/.local/bin), AMDGPU_TARGETS (skip the
 # detection), SKIP_MODEL=1 (build only), SKIP_VISION=1 (no vision projector: text only), FORCE=1 (go on past a failed
 # check), JOBS (build jobs, default nproc), AVALON_TUNE=1 (write the kernel memory settings, sudo), AVALON_DRAFT_VOCAB
-# (the MTP draft's vocabulary, data/draft-vocab: auto, cjk, latin, fr, cyrillic, arabic, en or full; asked in a terminal,
+# (Qwen4: the MTP draft's vocabulary, data/draft-vocab: auto, cjk, latin, fr, cyrillic, arabic, en or full; asked in a terminal,
 # auto otherwise; also read by the launcher at each start).
 set -euo pipefail
 
@@ -47,9 +47,13 @@ case "$AVALON_MODEL" in
         HF_REPO=freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF
         MODEL_GIB=89; DISK_GIB=98
         MAIN_GGUF=Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf
-        # the MTP head is in the model's repository, without an LM head of its own: it takes the target's, cut to the
-        # draft vocabulary at load
-        MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-nohead.gguf
+        # the MTP head is in the model's repository, with its own LM head cut to 65,536 tokens (FR-Spec): no choice of
+        # the draft vocabulary (Strata's lists, through the head without an LM head of its own, drafted ~3 % less in
+        # English, 8 Dec.)
+        MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf
+        VOCAB_CHOICE=0
+        # the repository's files not downloaded: that head without its LM head (--spec-draft-vocab)
+        SKIP_FILES="MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-nohead.gguf"
         SPEC="--spec-type ngram-simple,draft-mtp -ubd 256"
         ENVS=
         # the vision projector: the Avalon GGUF has none, Unsloth's works with it as it is (docs/vision.md)
@@ -65,6 +69,8 @@ case "$AVALON_MODEL" in
         # head cut to the draft vocabulary at load), in the model's repository; a draft of 2 tokens: Avalon's default (a
         # variable length up to 4) is ~10 % slower with this head
         MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen4-35B-A3B-shared-Q8_0.gguf
+        VOCAB_CHOICE=1
+        SKIP_FILES=
         SPEC="--spec-type draft-mtp --spec-draft-n-max 2 -ubd 1024"
         # the cache takes experts of 256 KiB and more (Qwen4's down projections are ~0.7 MiB): the measured setting
         ENVS="export GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=\${GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB:-256}"
@@ -108,7 +114,7 @@ draft_vocab_auto() {   # any Chinese, Japanese or Korean locale keeps cjk; else 
     echo "${first:-cjk}"
 }
 VOCABS="auto cjk latin fr cyrillic arabic en full"
-if [ -z "${AVALON_DRAFT_VOCAB:-}" ] && [ "${SKIP_MODEL:-0}" != 1 ] && { exec 3</dev/tty; } 2>/dev/null; then
+if [ "$VOCAB_CHOICE" = 1 ] && [ -z "${AVALON_DRAFT_VOCAB:-}" ] && [ "${SKIP_MODEL:-0}" != 1 ] && { exec 3</dev/tty; } 2>/dev/null; then
     printf '\033[1mWhich languages will the answers be in?\033[0m (the MTP draft proposes only the tokens of a list)\n'
     printf '  1) auto      from this computer'"'"'s languages, at each start (now: %s)\n' "$(draft_vocab_auto)"
     printf '  2) cjk       English, code, Chinese, Japanese, Korean (106k tokens)\n'
@@ -123,9 +129,11 @@ if [ -z "${AVALON_DRAFT_VOCAB:-}" ] && [ "${SKIP_MODEL:-0}" != 1 ] && { exec 3</
     exec 3<&-
     case "$choice" in [1-8]) AVALON_DRAFT_VOCAB=$(echo $VOCABS | cut -d' ' -f"$choice") ;; *) AVALON_DRAFT_VOCAB=$choice ;; esac
 fi
-AVALON_DRAFT_VOCAB=${AVALON_DRAFT_VOCAB:-auto}
-case " $VOCABS " in *" $AVALON_DRAFT_VOCAB "*) ;; *) fail "AVALON_DRAFT_VOCAB=$AVALON_DRAFT_VOCAB: one of $VOCABS" ;; esac
-echo "MTP draft vocabulary: $AVALON_DRAFT_VOCAB"
+if [ "$VOCAB_CHOICE" = 1 ]; then
+    AVALON_DRAFT_VOCAB=${AVALON_DRAFT_VOCAB:-auto}
+    case " $VOCABS " in *" $AVALON_DRAFT_VOCAB "*) ;; *) fail "AVALON_DRAFT_VOCAB=$AVALON_DRAFT_VOCAB: one of $VOCABS" ;; esac
+    echo "MTP draft vocabulary: $AVALON_DRAFT_VOCAB"
+fi
 
 # ---------------------------------------------------------------------------------------------------------------------
 say "Checking the machine"
@@ -231,15 +239,18 @@ if [ "${SKIP_MODEL:-0}" != 1 ]; then
     VENV=$AVALON_DIR/.venv
     [ -x "$VENV/bin/python" ] || python3 -m venv "$VENV" || fail "python3 -m venv failed (Debian / Ubuntu: apt install python3-venv)"
     "$VENV/bin/pip" install -q --upgrade "huggingface_hub>=0.34"
-    "$VENV/bin/hf" download "$HF_REPO" --local-dir "$MODEL_DIR" --exclude '*.jpg' --exclude '*.md'
+    EXCLUDES=(--exclude '*.jpg' --exclude '*.md')
+    for f in $SKIP_FILES; do EXCLUDES+=(--exclude "$f"); done
+    "$VENV/bin/hf" download "$HF_REPO" --local-dir "$MODEL_DIR" "${EXCLUDES[@]}"
 
     say "Verifying the SHA-256 of every file"
-    "$VENV/bin/python" - "$HF_REPO" "$MODEL_DIR" <<'EOF'
+    "$VENV/bin/python" - "$HF_REPO" "$MODEL_DIR" "$SKIP_FILES" <<'EOF'
 import hashlib, json, os, sys, urllib.request
 from concurrent.futures import ThreadPoolExecutor
-repo, root = sys.argv[1], sys.argv[2]
+repo, root, skip = sys.argv[1], sys.argv[2], set(sys.argv[3].split())
 tree = json.load(urllib.request.urlopen(f"https://huggingface.co/api/models/{repo}/tree/main?recursive=true"))
-files = [(f["path"], f["lfs"]["oid"], f["size"]) for f in tree if f["type"] == "file" and f.get("lfs") and not f["path"].endswith(".jpg")]
+files = [(f["path"], f["lfs"]["oid"], f["size"]) for f in tree
+         if f["type"] == "file" and f.get("lfs") and not f["path"].endswith(".jpg") and f["path"] not in skip]
 done_path = os.path.join(root, ".avalon-verified")
 done = set(open(done_path).read().split()) if os.path.exists(done_path) else set()
 def check(item):
@@ -338,6 +349,9 @@ cat <<EOF
 #!/usr/bin/env bash
 # Avalon: $MODEL_NAME with MTP, 256k context, OpenAI-compatible API on http://\${HOST:-127.0.0.1}:\${PORT:-8080}
 # Extra arguments go to llama-server (e.g. -c 65536 for a smaller context).
+EOF
+if [ "$VOCAB_CHOICE" = 1 ]; then
+cat <<EOF
 # AVALON_DRAFT_VOCAB=auto|cjk|latin|fr|cyrillic|arabic|en|full: the MTP draft's vocabulary (installed: $AVALON_DRAFT_VOCAB)
 EOF
 declare -f draft_vocab_script draft_vocab_auto
@@ -350,6 +364,11 @@ if [ "\$VOCAB" != full ]; then
     DRAFT_VOCAB=(--spec-draft-vocab "$AVALON_DIR/data/draft-vocab/\$VOCAB.bin")
 fi
 echo "MTP draft vocabulary: \$VOCAB" >&2
+EOF
+else
+    echo "DRAFT_VOCAB=()"
+fi
+cat <<EOF
 # Images: the vision projector when it is there, its encoder on the CPU (its VRAM stays with the expert cache)
 cd "$MODEL_DIR"
 $ENVS

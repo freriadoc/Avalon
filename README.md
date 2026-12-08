@@ -213,12 +213,13 @@ launcher, `avalon-server-qwen3.8` and `avalon-server-qwen4`; `avalon-server` sta
 `AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below), `AVALON_DRAFT_VOCAB`; see the top
 of `install.sh`.
 
-MTP draft vocabulary: the draft proposes only the tokens of a list, its LM head cut to them at load
+MTP draft vocabulary (Qwen4-35B-A3B): the draft proposes only the tokens of a list, its LM head cut to them at load
 (`--spec-draft-vocab`, FR-Spec), so a smaller list makes each draft step faster. The installer asks which languages the
 answers will be in: `auto` (the default: the computer's languages at each start, Strata's rule), `cjk` (English, code,
 Chinese, Japanese, Korean), `latin` (English, code, German, Spanish, French, Polish...), `fr`, `cyrillic`, `arabic`,
 `en` or `full` (every token). `AVALON_DRAFT_VOCAB=<list>` overrides it at install and at each start. The lists are
-Strata's ([data/draft-vocab](data/draft-vocab/README.md)).
+Strata's ([data/draft-vocab](data/draft-vocab/README.md)). Qwen3.8-Flash-Next keeps its MTP head with its own LM head
+cut to 65,536 tokens (with Strata's lists it drafted ~3 % less in English).
 
 Kernel memory settings: the experts fill most of the RAM and are registered with the GPU driver; when the kernel
 compacts memory it moves their pages and the driver stops the GPU until it has remapped them (steps of 0.5 - 2.5 s).
