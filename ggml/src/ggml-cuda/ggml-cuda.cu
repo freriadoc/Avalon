@@ -41,6 +41,7 @@
 #include "ggml-cuda/mk.cuh"
 #include "ggml-cuda/gdn-wmma.cuh"
 #include "ggml-cuda/norm.cuh"
+#include "ggml-cuda/gdn-ab.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
@@ -2767,7 +2768,8 @@ static int ggml_cuda_f16_image_kind(const ggml_tensor * mm, const ggml_tensor * 
     const int cc = ggml_cuda_info().devices[device].cc;
     switch (ggml_cuda_mul_mat_get_path(src0, src1, mm, device)) {
         case GGML_CUDA_MM_CUBLAS: {
-            if (ggml_cuda_dense_f16_applies(cc, src0, src1, mm)) {
+            // the gate products of the gated delta net read the F32 activation themselves (gdn-ab.cu)
+            if (ggml_cuda_dense_f16_applies(cc, src0, src1, mm) || ggml_cuda_gdn_ab_applies(cc, mm)) {
                 return -1;
             }
             const ggml_type t = ggml_cuda_cublas_compute_type(src0, src1, mm, cc);
@@ -6261,6 +6263,32 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    // the gated delta net's gate products of a prompt batch, beta then alpha of the same activation (views in between):
+    // one kernel that reads the activation once (gdn-ab.cu), in place of two hipBLASLt products and its BF16 conversion
+    if (node->op == GGML_OP_MUL_MAT && ggml_cuda_gdn_ab_applies(ggml_cuda_info().devices[cuda_ctx->device].cc, node)) {
+        int j = i + 1;
+        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            j++;
+        }
+        ggml_tensor * other = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+        const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+            const char * pa = (const char *) a->data, * pb = (const char *) b->data;
+            return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
+        };
+        if (other && other->op == GGML_OP_MUL_MAT && other->src[1] == node->src[1] &&
+                (other->flags & GGML_TENSOR_FLAG_COMPUTE) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                ggml_cuda_gdn_ab_applies(ggml_cuda_info().devices[cuda_ctx->device].cc, other) &&
+                !overlaps(node, node->src[1]) && !overlaps(other, node->src[1]) && !overlaps(node, other)) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                GGML_LOG_INFO("%s: the gated delta net's gate products in one kernel (%s, %s)\n", __func__, node->src[0]->name, other->src[0]->name);
+            }
+            ggml_cuda_gdn_ab(*cuda_ctx, node, other);
+            return j - i;
+        }
+    }
 
     // the mean of groups of gathered rows, as qwen4exp's indexer pools a block's raw keys (build_qsa_sel): GET_ROWS,
     // RESHAPE [n, n_group, n_out], CONT of the first VIEW [n, n_out], an ADD per following VIEW, SCALE; one kernel
