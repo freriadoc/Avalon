@@ -2319,9 +2319,9 @@ static struct ggml_tensor * ggml_mul_impl(
         struct ggml_tensor  * b,
         bool                  inplace) {
     if (!ggml_can_repeat(b, a)) {
-        fprintf(stderr, "MUL_SHAPES a=[%lld,%lld,%lld,%lld] '%s' b=[%lld,%lld,%lld,%lld] '%s'\n",
-                (long long)a->ne[0], (long long)a->ne[1], (long long)a->ne[2], (long long)a->ne[3], a->name,
-                (long long)b->ne[0], (long long)b->ne[1], (long long)b->ne[2], (long long)b->ne[3], b->name);
+        GGML_LOG_ERROR("%s: can_repeat(b, a) failed: a=[%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "] '%s' b=[%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "] '%s'\n",
+                __func__, a->ne[0], a->ne[1], a->ne[2], a->ne[3], a->name,
+                b->ne[0], b->ne[1], b->ne[2], b->ne[3], b->name);
     }
     GGML_ASSERT(ggml_can_repeat(b, a));
 
@@ -5674,11 +5674,10 @@ struct ggml_tensor * ggml_flash_attn_ext(
         float                 scale,
         float                 max_bias,
         float                 logit_softcap) {
-    if (!ggml_can_mul_mat(k, q)) fprintf(stderr,
-            "FA_SHAPES k=[%d,%d,%d,%d] q=[%d,%d,%d,%d] v=[%d,%d,%d,%d]\n",
-            (int)k->ne[0], (int)k->ne[1], (int)k->ne[2], (int)k->ne[3],
-            (int)q->ne[0], (int)q->ne[1], (int)q->ne[2], (int)q->ne[3],
-            v ? (int)v->ne[0] : -1, v ? (int)v->ne[1] : -1, v ? (int)v->ne[2] : -1, v ? (int)v->ne[3] : -1);
+    if (!ggml_can_mul_mat(k, q)) GGML_LOG_ERROR("%s: can_mul_mat(k, q) failed: k=[%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "] q=[%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "] v=[%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "]\n",
+            __func__, k->ne[0], k->ne[1], k->ne[2], k->ne[3],
+            q->ne[0], q->ne[1], q->ne[2], q->ne[3],
+            v ? v->ne[0] : -1, v ? v->ne[1] : -1, v ? v->ne[2] : -1, v ? v->ne[3] : -1);
     GGML_ASSERT(ggml_can_mul_mat(k, q));
     // TODO: check if vT can be multiplied by (k*qT)
 
