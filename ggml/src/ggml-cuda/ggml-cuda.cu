@@ -8376,6 +8376,9 @@ static void ggml_cuda_elided_release(ggml_backend_cuda_context * cuda_ctx) {
         }
         if (!r.pooled) {
             if (!sync) {
+                // a hosted MoE block launched outside a capture may still wait for its mailbox: served here first,
+                // a plain device wait would never end (4 slots, a prompt's last ubatch with other slots decoding)
+                (void) ggml_cuda_moe_hosted_wait((void *) cuda_ctx->stream(), nullptr, cuda_ctx->device);
                 CUDA_CHECK(cudaDeviceSynchronize());
                 sync = true;
             }
