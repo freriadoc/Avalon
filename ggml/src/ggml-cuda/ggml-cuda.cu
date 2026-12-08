@@ -4630,7 +4630,7 @@ static bool ggml_cuda_match_conv_cached(const ggml_cgraph * cgraph, int ci, ggml
     }
     int nodes[32] = { ci };
     int n_nodes = 1;
-    int outs[8];
+    int outs[GGML_CUDA_SSM_CONV_CACHED_MAX_SLOTS + 1];   // a copy per slot, and the conv (or its SiLU)
     int n_outs = 0;
     m = {};
     for (int k = ci + 1; k < cgraph->n_nodes && n_nodes < 30; k++) {
