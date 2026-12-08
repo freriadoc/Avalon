@@ -64,6 +64,19 @@ static const qwen4exp_host_rows_procs & qwen4exp_host_rows() {
     return procs;
 }
 
+// the rows written by the host are waited for by a node of the GPU backend, which computes it only if the layers that read
+// the rows are on the GPU: with them on the CPU (-ngl 0, or --fit leaving them there on a 16 GB card), the CPU computed the
+// node from a buffer nobody wrote, the GPU never read a slot, and the host waited forever for a free slot 16 batches later
+// (#110: the first request never answered)
+static bool qwen4exp_ple_on_device(const llama_model & model) {
+    for (const auto & layer : model.layers) {
+        if (layer.ple_value && (!layer.ple_value->buffer || ggml_backend_buffer_is_host(layer.ple_value->buffer))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // the token embeddings of a host-gathered batch (see above)
 class llm_graph_input_qwen4exp_tok_host : public llm_graph_input_i {
 public:
@@ -600,6 +613,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                            qwen4exp_host_table(model.per_layer_tok_embd) &&
                            // the GPU backend waits for the rows, the hosted MoE serves its mailboxes (at most 64 routed rows)
                            qwen4exp_host_rows().buffer && n_tokens * hparams.n_expert_used() <= 64 &&
+                           qwen4exp_ple_on_device(model) &&
                            qwen4exp_host_rows().buffer((size_t) hparams.ple_head_dim * hparams.ple_n_heads * n_tokens * sizeof(float));
 
     // a stage of a prefill pipeline (llama_cparams::stage_il0 / stage_il1): only the layers [il0, il1)
