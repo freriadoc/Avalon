@@ -4053,7 +4053,17 @@ static std::mutex g_ram_plan_mu;   // taken after a session's mu, never before
 // first graph (moe_cache_host_experts), then set by each card's decision (moe_cache_experts_fit).
 static std::atomic<int> g_experts_all_in_ram{-1};
 
+// a card whose cache reserved no zone for the ring (8 GiB at 262k: a 556 MiB slab, no zone of 450 MiB in it): the
+// scheduler hosted the prompt's blocks for a ring that never came, and each one fell back to a copy of its whole layer
+// into pool memory (ggml_cuda_moe_block_grouped_host): an illegal access on an RTX 3060 Ti, Qwen4-35B-A3B at -ub 4096.
+// Set by the zone's setup (moe_cache_setup_zone), before the prompt's first graph: no ring then, the path of
+// GGML_CUDA_MOE_RING_PREFILL=0
+static std::atomic<bool> g_ring_no_zone{false};
+
 static bool moe_cache_ring_usable() {
+    if (g_ring_no_zone.load(std::memory_order_relaxed)) {
+        return false;
+    }
     // GGML_CUDA_MOE_RING_ARENA=0: no ring with a part of the experts in the arena (the prefetch reads them, 66182c6a1);
     // by default the ring reads them through the arena itself (ggml_cuda_moe_ring_block)
     static const bool ring_arena = !getenv("GGML_CUDA_MOE_RING_ARENA") || atoi(getenv("GGML_CUDA_MOE_RING_ARENA")) != 0;
@@ -5801,6 +5811,15 @@ static size_t moe_cache_zone_bytes(const moe_cache_session & session) {
     return env_bytes;
 }
 
+// the zones reserved for the prefetch, the prefill ring's when it is on: none, no ring (g_ring_no_zone)
+static void moe_cache_ring_zone_count(const moe_cache_device & device, int zones) {
+    static const bool ring_prefill = getenv("GGML_CUDA_MOE_RING_PREFILL") && atoi(getenv("GGML_CUDA_MOE_RING_PREFILL")) > 0;
+    if (ring_prefill && zones == 0 && !g_ring_no_zone.exchange(true)) {
+        GGML_LOG_WARN("[moe-cache] CUDA%d: no zone for the prefill ring, the prompt's experts take the hosted path\n",
+                device.physical);
+    }
+}
+
 // Mark the tail of the first n_zones eligible pools as lendable: one prefetch slot each,
 // so that a prefill evicts a little of every expert type rather than a lot of one.
 // Nothing else changes: until lent, the zone is ordinary cache.
@@ -5853,6 +5872,7 @@ static void moe_cache_setup_zone(moe_cache_device & device, size_t zone_bytes, i
                     device.physical, zones, n_zones, zones == 1 ? ", the prefill ring takes it alone" :
                     zones < 2 ? ", the prefetch will not borrow (the slab lends it all)" : "");
         }
+        moe_cache_ring_zone_count(device, zones);
         return;
     }
     // the pools that can lend, and the entries of one slot in each
@@ -5941,6 +5961,7 @@ static void moe_cache_setup_zone(moe_cache_device & device, size_t zone_bytes, i
                 device.physical, equipped, n_zones,
                 equipped < 2 ? ", the prefetch will not borrow" : "");
     }
+    moe_cache_ring_zone_count(device, equipped);
 }
 
 
