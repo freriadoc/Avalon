@@ -293,6 +293,10 @@ void llama_memory_hybrid::set_kv_lent_from(uint32_t rows) {
     mem_attn->set_kv_lent_from(rows);
 }
 
+void llama_memory_hybrid::write_taken_kv_rows() {
+    mem_attn->write_taken_kv_rows();
+}
+
 uint32_t llama_memory_hybrid_context::get_kv_rows() const {
     return ctx_attn ? ctx_attn->get_kv_rows() : 0;
 }

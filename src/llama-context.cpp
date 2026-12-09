@@ -120,6 +120,7 @@ struct llama_memory_stage_pair : public llama_memory_i {
 
     void get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const override { own->get_lendable_kv(out); }
     void set_kv_lent_from(uint32_t rows) override { own->set_kv_lent_from(rows); }
+    void write_taken_kv_rows() override { own->write_taken_kv_rows(); }
     void sync_device(ggml_backend_sched_t sched) override { own->sync_device(sched); }
 
     bool seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override {
@@ -2571,6 +2572,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (mctx && mctx->get_kv_rows() > 0) {
         kv_lent_from_update();
         ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), (int64_t) mctx->get_kv_rows() + std::max<int64_t>(0, kv_rows_ahead));
+        if (memory) {
+            memory->write_taken_kv_rows();
+        }
     }
     if (ut) { ut_t[5] = ggml_time_us(); }
 

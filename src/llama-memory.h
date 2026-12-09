@@ -119,6 +119,9 @@ struct llama_memory_i {
     virtual void get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const { (void) out; }
     virtual void set_kv_lent_from(uint32_t rows) { (void) rows; }
     virtual uint32_t get_kv_lent_from() const { return 0; }
+    // with a lendable tail, the writes held back until the graph's rows belong to the KV again: called before each graph,
+    // after those rows have been taken back from the cache
+    virtual void write_taken_kv_rows() {}
 
     // device copies of host state that graphs read (qwen4exp: the cells' positions), brought up to date on the backend
     // that runs the graph, in its order: called before each graph, after its inputs are set
