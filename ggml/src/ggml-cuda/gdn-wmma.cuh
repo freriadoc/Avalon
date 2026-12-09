@@ -24,10 +24,21 @@ struct ggml_cuda_gdn_wmma_args {
     int64_t         v_tail_ck;   // the conv's chunks, tokens (ggml_cuda_ssm_conv_long_t)
     const float *   v_tail;      // v's row v_tail_T (the rows past the batch's are in a block apart)
     int             hv = 48;     // value heads: 48 (Qwen3.8) or 32 (Qwen4-35B-A3B, HIP only)
+    // q, k and v in FP16 (the conv's output, ggml_cuda_gdn_f16): a head's values in a half of its FP32 place, by token
+    // (ggml_cuda_f16_half), the pointers and strides above unchanged (floats)
+    bool            f16 = false;
+    // with f16: q and k also read through the row tail (the conv leaves their rows there, no k_conv_qk_untail)
+    const float *   q_tail = nullptr;
+    const float *   k_tail = nullptr;
+    int             tail_sh  = 0;   // with f16: log2 of v_tail_ck (a power of 2)
+    int             tail_l16 = 0;   // with f16: row - t of the batch's last 16 tokens, 3 * chunks + 16
+    bool            o16 = false;    // with f16: dst's rows (a value head of a token) in FP16, compact (the first half of dst)
 };
 
 // the scratch the chunked kernels need for a prompt batch of T tokens (T and P of every chunk and value head, hv of them)
 size_t ggml_cuda_gdn_wmma_scratch_size(int64_t T, int64_t hv);
 // whether the chunked kernels take this node (RDNA3, the Qwen3.8 or Qwen4-35B-A3B shape, a long batch of one sequence)
 bool   ggml_cuda_gdn_wmma_usable(const ggml_tensor * dst);
+// whether a conv output read only by the chunked kernels may be written in FP16 for them (chunks of 64, GGML_CUDA_GDN_F16)
+bool   ggml_cuda_gdn_f16();
 void   ggml_cuda_gdn_wmma_launch(const ggml_cuda_gdn_wmma_args & a, cudaStream_t stream);

@@ -10746,6 +10746,23 @@ static bool moe_split_enabled() {
     // off by default: on Windows (TDR) and HIP/ROCm (shared SDMA ring ABBA deadlock with fill_stream)
     // the GPU can hang in k_moe_split_wait; opt in explicitly via GGML_CUDA_MOE_SPLIT=1
     static const bool enabled = getenv("GGML_CUDA_MOE_SPLIT") && atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
+#elif defined(GGML_USE_HIP)
+    // off by default with GPU_MAX_HW_QUEUES < 3 too (RDNA2's setting against the first-launch stall, Avalon#15): the
+    // streams then share a hardware queue, and k_moe_split_wait spinning on the compute stream holds back the moved
+    // expert's copy it waits for (RX 6800, IQ3_S experts: the GPU busy for good at the first or third prompt, 4 of 5
+    // starts; 0 of 8 with 4 queues or with SPLIT off). GGML_CUDA_MOE_SPLIT=1 / 0 forces it
+    static const bool enabled = [] {
+        if (getenv("GGML_CUDA_MOE_SPLIT")) {
+            return atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
+        }
+        const char * q = getenv("GPU_MAX_HW_QUEUES");
+        if (q && atoi(q) > 0 && atoi(q) < 3) {
+            GGML_LOG_WARN("[moe-cache] SPLIT off: GPU_MAX_HW_QUEUES=%s shares a hardware queue between the streams "
+                          "(GGML_CUDA_MOE_SPLIT=1 forces it)\n", q);
+            return false;
+        }
+        return true;
+    }();
 #else
     static const bool enabled = !getenv("GGML_CUDA_MOE_SPLIT") || atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
 #endif
@@ -14752,7 +14769,8 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         const bool scored = !prof.empty() && moe_cache_layer_number(w[0]->name, L) && L >= 0 && (size_t) (L + 1) * n_expert <= prof.size();
         for (int64_t g = 0; g < n_groups; g++) {
             const size_t first = early_order.size();
-            for (int64_t e = g*G; e < std::min<int64_t>((g + 1)*G, n_expert - 1); e++) {
+            const int64_t e_end = (g + 1)*G < n_expert - 1 ? (g + 1)*G : n_expert - 1;
+            for (int64_t e = g*G; e < e_end; e++) {
                 if (!xe[0][e]) {
                     early_order.push_back(e);
                 }
@@ -15189,7 +15207,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                         done += n;
                         a8.clear(); ex.clear(); src.clear(); at.clear();
                     }
-                    __atomic_store_n((int32_t *) rp->h_flag, (int32_t) std::min<int64_t>(bound, INT32_MAX), __ATOMIC_RELEASE);
+                    __atomic_store_n((int32_t *) rp->h_flag, bound < INT32_MAX ? (int32_t) bound : INT32_MAX, __ATOMIC_RELEASE);
                     rp->cpu.advance_to(bound);
                 };
                 size_t pass = 0, i = 0;

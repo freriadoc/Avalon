@@ -3257,6 +3257,120 @@ bool llama_model_share_mtp_io(llama_model * draft, const llama_model * target) {
     return take(draft->tok_embd, target->tok_embd, "token embeddings") && take(draft->output, target->output, "LM head");
 }
 
+bool llama_model::cut_mtp_head(const llama_model & target, const std::vector<int64_t> & ids) {
+    const int64_t n_embd  = hparams.n_embd;
+    const int64_t n_vocab = vocab.n_tokens();
+    const int64_t n_cut   = (int64_t) ids.size();
+
+    // the rows come from a whole LM head: the draft's own (a file's head cut already is not whole), else the target's
+    const auto whole = [&](const ggml_tensor * t) {
+        return t != nullptr && t->buffer != nullptr && t->ne[0] == n_embd && t->ne[1] == n_vocab && ggml_is_contiguous(t);
+    };
+    const ggml_tensor * src = d2t == nullptr && whole(output) ? output : target.output;
+    if (n_cut == 0 || !whole(src)) {
+        LLAMA_LOG_ERROR("%s: no whole LM head to cut the MTP draft head from\n", __func__);
+        return false;
+    }
+    if (d2t != nullptr) {
+        LLAMA_LOG_WARN("%s: the draft file's own cut LM head (%lld tokens) stays loaded but unused: a shared file "
+                "(without one) saves its memory\n", __func__, (long long) d2t->ne[0]);
+    } else if (src == output) {
+        LLAMA_LOG_WARN("%s: the draft file's own whole LM head stays loaded: a shared file (without one) saves its memory\n",
+                __func__);
+    }
+
+    ggml_init_params params = { 2 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx { ggml_init(params) };
+    ggml_tensor * out = ggml_new_tensor_2d(ctx.get(), src->type, n_embd, n_cut);
+    ggml_tensor * map = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_cut);
+    ggml_set_name(out, "output.weight");
+    ggml_set_name(map, "d2t");
+
+    // the device that holds the whole head holds the cut one
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buf) {
+        LLAMA_LOG_ERROR("%s: failed to allocate the cut MTP draft head (%s)\n", __func__, ggml_backend_buft_name(buft));
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    // stream the whole head through a window of host memory, keep the listed rows, write them out in order
+    const size_t row  = src->nb[1];
+    const int64_t win = std::max<int64_t>(1, (int64_t) ((32u << 20) / row));
+    std::vector<uint8_t> in_rows((size_t) win * row), out_rows((size_t) win * row);
+    int64_t k = 0, n_out = 0, out_first = 0;
+    for (int64_t r0 = 0; r0 < n_vocab && k < n_cut; r0 += win) {
+        const int64_t r1 = std::min(n_vocab, r0 + win);
+        if (ids[k] >= r1) {
+            continue;
+        }
+        ggml_backend_tensor_get(src, in_rows.data(), (size_t) r0 * row, (size_t) (r1 - r0) * row);
+        for (; k < n_cut && ids[k] < r1; ++k) {
+            memcpy(out_rows.data() + (size_t) n_out * row, in_rows.data() + (size_t) (ids[k] - r0) * row, row);
+            if (++n_out == win) {
+                ggml_backend_tensor_set(out, out_rows.data(), (size_t) out_first * row, (size_t) n_out * row);
+                out_first += n_out;
+                n_out = 0;
+            }
+        }
+    }
+    if (n_out > 0) {
+        ggml_backend_tensor_set(out, out_rows.data(), (size_t) out_first * row, (size_t) n_out * row);
+    }
+    ggml_backend_tensor_set(map, ids.data(), 0, ggml_nbytes(map));
+
+    output = out;
+    d2t    = map;
+    LLAMA_LOG_INFO("%s: MTP draft head over %lld of %lld tokens (d2t), cut from the %s's LM head: %.2f MiB on %s\n",
+            __func__, (long long) n_cut, (long long) n_vocab, src == target.output ? "target" : "draft",
+            ggml_backend_buffer_get_size(buf.get()) / 1024.0 / 1024.0, ggml_backend_buffer_name(buf.get()));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::vector<ggml_backend_buffer_ptr>{});
+    pimpl->ctxs_bufs.back().second.emplace_back(std::move(buf));
+    return true;
+}
+
+// GGML_CUDA_DRAFT_HEAD_SCREEN (ggml-cuda, head-screen.cuh): an MTP draft's cut LM head (with d2t) gets the 2-bit copy
+// that screens its rows, built once its weights are on the device: before a context sizes the MoE cache on the free
+// VRAM (the server loads the draft before the cache is sized). Nothing when the variable is off or another backend
+// holds the head. Also called after llama_model_cut_mtp_head, for a head cut at load.
+void llama_model::prepare_head_screen() const {
+    const ggml_tensor * w = output;
+    if (d2t == nullptr || w == nullptr || w->buffer == nullptr || w->data == nullptr ||
+            ggml_backend_buffer_is_host(w->buffer)) {
+        return;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return;
+    }
+    auto * prepare = (bool (*)(const ggml_tensor *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head_screen_prepare");
+    if (prepare != nullptr) {
+        prepare(w);
+    }
+}
+
+bool llama_model_cut_mtp_head(llama_model * draft, const llama_model * target, const int32_t * ids, size_t n_ids) {
+    const int64_t n_vocab = draft->vocab.n_tokens();
+    std::vector<int64_t> sorted;
+    sorted.reserve(n_ids);
+    for (size_t i = 0; i < n_ids; ++i) {
+        if (ids[i] < 0 || ids[i] >= n_vocab) {
+            LLAMA_LOG_ERROR("%s: token id %d out of the vocabulary (%lld tokens)\n", __func__, ids[i], (long long) n_vocab);
+            return false;
+        }
+        sorted.push_back(ids[i]);
+    }
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    if (!draft->cut_mtp_head(*target, sorted)) {
+        return false;
+    }
+    draft->prepare_head_screen();
+    return true;
+}
+
 int32_t llama_model_n_ctx_train(const llama_model * model) {
     return model->hparams.n_ctx_train;
 }
@@ -3302,6 +3416,15 @@ int32_t llama_model_n_swa(const llama_model * model) {
     return model->hparams.n_swa;
 }
 
+
+struct ggml_tensor * llama_model_get_tensor_by_name(const llama_model * model, const char * name) {
+    for (const auto & [n, t] : model->tensors_by_name) {
+        if (n == name) {
+            return t;
+        }
+    }
+    return nullptr;
+}
 
 int32_t llama_model_swa_window_all(const llama_model * model) {
     const auto & hp = model->hparams;

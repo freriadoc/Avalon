@@ -595,6 +595,13 @@ extern "C" {
     // taken (no target tensor, other shape); true when nothing is missing.
     LLAMA_API bool llama_model_share_mtp_io(struct llama_model * draft, const struct llama_model * target);
 
+    // An MTP draft head computes its draft logits over the n_ids tokens of ids alone (FR-Spec: a cut LM head and its d2t
+    // map, as a file may carry them): their rows are copied from the draft's own LM head when it is whole, else from the
+    // target's, into a buffer of the same type, before llama_model_share_mtp_io. ids are token ids, in any order,
+    // duplicates dropped. Returns false (the draft unchanged) when an id is out of range or no whole LM head exists.
+    LLAMA_API bool llama_model_cut_mtp_head(struct llama_model * draft, const struct llama_model * target,
+                                            const int32_t * ids, size_t n_ids);
+
     LLAMA_API struct llama_context * llama_init_from_model(
                      struct llama_model * model,
             struct llama_context_params   params);

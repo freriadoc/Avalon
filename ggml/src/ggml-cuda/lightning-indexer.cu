@@ -893,17 +893,52 @@ static __device__ __forceinline__ void li_topk_compact(uint2 * __restrict__ c, c
     }
 }
 
+// smin[p]: the least position >= 0 of the keys of passes p.. (128 keys a pass), INT_MAX for none: a block of queries
+// stops at the first pass whose smin is past its last query's (lightning_indexer_topk_f16). One block of 1024 threads
+static __global__ void __launch_bounds__(1024) lightning_indexer_pass_smin(const int32_t * __restrict__ cpos, const int64_t n_kv,
+        const int n_pass, int32_t * __restrict__ smin) {
+    __shared__ int32_t s[1024];
+    int32_t carry = INT_MAX;
+    // from the last chunk of 1024 passes to the first, a suffix minimum within each
+    for (int c0 = ((n_pass - 1)/1024)*1024; c0 >= 0; c0 -= 1024) {
+        const int p = c0 + (int) threadIdx.x;
+        int32_t m = INT_MAX;
+        if (p < n_pass) {
+            const int64_t e = min((int64_t) (p + 1)*128, n_kv);
+            for (int64_t i = (int64_t) p*128; i < e; i++) {
+                const int32_t v = cpos[i];
+                m = v >= 0 && v < m ? v : m;
+            }
+        }
+        s[threadIdx.x] = m;
+        __syncthreads();
+        for (int d = 1; d < 1024; d <<= 1) {
+            const int32_t o = threadIdx.x + d < 1024 ? s[threadIdx.x + d] : INT_MAX;
+            __syncthreads();
+            s[threadIdx.x] = min(s[threadIdx.x], o);
+            __syncthreads();
+        }
+        if (p < n_pass) {
+            smin[p] = min(s[threadIdx.x], carry);
+        }
+        carry = min(carry, s[0]);
+        __syncthreads();
+    }
+}
+
 template <bool K16>
 static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
         const float * Q, const char * K, const float * W, int32_t * dst, uint2 * __restrict__ cand,
         const int64_t n_batch, const int64_t n_kv, const int k_top,
         const size_t nbq1, const size_t nbq2, const size_t nbk2, const size_t nbw1,
-        const int32_t * __restrict__ k_idx, const int32_t * __restrict__ cpos, const int32_t * __restrict__ tpos) {
+        const int32_t * __restrict__ k_idx, const int32_t * __restrict__ cpos, const int32_t * __restrict__ tpos,
+        const int32_t * __restrict__ smin) {
     constexpr int NH = 4, QLD = 136, TOK = 32, KT = 128;
     __shared__ __align__(32) _Float16 qs[NH*TOK*QLD];
     __shared__ float ws[NH][TOK];
     __shared__ __align__(16) float sc[TOK][KT + 4];
     __shared__ int vis;
+    __shared__ int32_t s_last;
     __shared__ int s_cnt[TOK];
     __shared__ int64_t s_thr[TOK];
     const int lane = threadIdx.x, wave = threadIdx.y, tid = wave*32 + lane;
@@ -939,6 +974,11 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
     }
     if (tid == 0) {
         vis = 0;
+        s_last = -1;
+    }
+    __syncthreads();
+    if (tid < TOK && start_batch + tid < n_batch) {
+        atomicMax(&s_last, tpos[start_batch + tid]);
     }
     __syncthreads();
 
@@ -961,6 +1001,11 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
     const int n_pass = (int) ((n_kv + KT - 1)/KT);
 #pragma unroll 1
     for (int kp = 0; kp < n_pass; kp++) {
+        // no key of this pass or a later one visible to the block's queries: their keys, all masked, are only candidates
+        // at the lowest score in key order while no cut happened, written as such below (the same selection)
+        if (smin && smin[kp] > s_last) {
+            break;
+        }
         const int64_t base = (int64_t) kp*KT;
         const bool whole = o_batch < n_batch && base + o_c + 16 <= n_kv;
         li_f8 mk[2];
@@ -1105,8 +1150,11 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
         }
         int32_t * d_idx = dst + (start_batch + r)*k_top;
         float   * d_sc  = (float *) (dst + n_batch*k_top) + (start_batch + r)*k_top;
+        // past the candidates (the block stopped before its last passes): their masked keys in key order, as the passes
+        // appended every key while the token had no threshold (n the keys of the passes done, < k_top only then)
+        const bool uncut = s_thr[r] < 0;
         for (int j = lane; j < k_top; j += 32) {
-            const uint2 v = j < n ? c[j] : make_uint2(li_float_to_ord(-INFINITY), 0u);
+            const uint2 v = j < n ? c[j] : make_uint2(li_float_to_ord(-INFINITY), uncut ? (uint32_t) j : 0u);
             d_idx[j] = (int32_t) v.y;
             d_sc[j]  = li_ord_to_float(v.x);
         }
@@ -1183,10 +1231,20 @@ static void ggml_cuda_lightning_indexer_topk(ggml_backend_cuda_context & ctx, gg
     } else {
         cand = cand_alloc.alloc((size_t) n_batch*LI_TOPK_CAP);
     }
+    // the passes' suffix minima of the keys' positions (lightning_indexer_pass_smin): a block of queries stops at the
+    // first pass it cannot see (the last ~ubatch / depth of the passes masked). GGML_CUDA_INDEXER_STOP=0: every pass
+    static const bool stop_on = !getenv("GGML_CUDA_INDEXER_STOP") || atoi(getenv("GGML_CUDA_INDEXER_STOP")) != 0;
+    const int n_pass = (int) ((n_kv + 127)/128);
+    ggml_cuda_pool_alloc<int32_t> smin_alloc(ctx.pool());
+    int32_t * smin = nullptr;
+    if (stop_on) {
+        smin = smin_alloc.alloc(n_pass);
+        lightning_indexer_pass_smin<<<1, 1024, 0, ctx.stream()>>>(cpos, n_kv, n_pass, smin);
+    }
     const dim3 block(32, 8);
     const dim3 grid(1, (unsigned) ((n_batch + LIGHTNING_INDEXER_F16_TOK - 1)/LIGHTNING_INDEXER_F16_TOK), 1);
 #define LI_TOPK(K16) lightning_indexer_topk_f16<K16><<<grid, block, 0, ctx.stream()>>>((const float *) q->data, (const char *) k->data, \
-        (const float *) w->data, (int32_t *) dst->data, cand, n_batch, n_kv, k_top, q->nb[1], q->nb[2], k->nb[2], w->nb[1], k_idx, cpos, tpos)
+        (const float *) w->data, (int32_t *) dst->data, cand, n_batch, n_kv, k_top, q->nb[1], q->nb[2], k->nb[2], w->nb[1], k_idx, cpos, tpos, smin)
     if (k->type == GGML_TYPE_F16) {
         LI_TOPK(true);
     } else {

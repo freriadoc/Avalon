@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Avalon installer (Linux, ROCm): checks the machine, builds llama-server for the detected GPU, downloads a model with
-# its MTP draft head (and, for Qwen3.8, Unsloth's vision projector), verifies every file against its SHA-256 on Hugging
+# its MTP draft head and a vision projector, verifies every file against its SHA-256 on Hugging
 # Face and installs an `avalon-server` launcher. Two models: Qwen3.8-Flash-Next (~89 GiB) and Qwen4-35B-A3B (~39 GiB).
 #
 #   curl -fsSL https://raw.githubusercontent.com/freriadoc/Avalon/main/install.sh | bash
@@ -10,7 +10,10 @@
 # tree, default ~/Avalon), MODEL_DIR (default ~/Avalon-models/<the model's repository>), BIN_DIR (launcher, default
 # ~/.local/bin), AMDGPU_TARGETS (skip the
 # detection), SKIP_MODEL=1 (build only), SKIP_VISION=1 (no vision projector: text only), FORCE=1 (go on past a failed
-# check), JOBS (build jobs, default nproc), AVALON_TUNE=1 (write the kernel memory settings, sudo).
+# check), JOBS (build jobs, default nproc), AVALON_TUNE=1 (write the kernel memory settings, sudo), AVALON_DRAFT_VOCAB
+# (the MTP draft's vocabulary, data/draft-vocab: auto, en-fr, cjk, latin, fr, cyrillic, arabic, en or full; asked in a terminal,
+# auto otherwise; also read by the launcher at each start), SKIP_LANGFIX=1 (Qwen4: not the language-fix LoRA, an option of
+# the launcher, AVALON_LANGFIX).
 set -euo pipefail
 
 REPO_URL=https://github.com/freriadoc/Avalon
@@ -45,32 +48,102 @@ case "$AVALON_MODEL" in
         HF_REPO=freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF
         MODEL_GIB=89; DISK_GIB=98
         MAIN_GGUF=Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf
-        # the MTP head is in the model's repository
-        MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf
+        # the MTP head is in the model's repository, without an LM head of its own: it takes the target's, cut to the
+        # draft vocabulary at load
+        MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-nohead.gguf
+        # the repository's files not downloaded: the former MTP head (with its own LM head cut to 65,536 tokens), for
+        # older launchers
+        SKIP_FILES="MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf"
         SPEC="--spec-type ngram-simple,draft-mtp -ubd 256"
         ENVS=
         # the vision projector: the Avalon GGUF has none, Unsloth's works with it as it is (docs/vision.md)
         MMPROJ_REPO=unsloth/Qwen3.8-Flash-Next-GGUF
         MMPROJ=mmproj-F16.gguf
+        LORA_REPO=; LORA=
         ;;
     qwen4)
         MODEL_NAME=Qwen4-35B-A3B
         HF_REPO=freriadoc/Qwen4-35B-A3B-Avalon-GGUF
         MODEL_GIB=39; DISK_GIB=44
         MAIN_GGUF=Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf
-        # ggml-org's Q8_0 MTP head (its BF16 one aborts at load); a draft of 2 tokens: Avalon's default (a variable
-        # length up to 4) is ~10 % slower with this head
-        MTP_REPO=ggml-org/Qwen4-35B-A3B-GGUF; MTP_GGUF=mtp-Qwen4-35B-A3B-Q8_0.gguf
+        # ggml-org's Q8_0 MTP head (its BF16 one aborts at load) without its embeddings and LM head (the target's, the LM
+        # head cut to the draft vocabulary at load), in the model's repository; a draft of 2 tokens: Avalon's default (a
+        # variable length up to 4) is ~10 % slower with this head
+        MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen4-35B-A3B-shared-Q8_0.gguf
+        SKIP_FILES=
         SPEC="--spec-type draft-mtp --spec-draft-n-max 2 -ubd 1024"
         # the cache takes experts of 256 KiB and more (Qwen4's down projections are ~0.7 MiB): the measured setting
         ENVS="export GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=\${GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB:-256}"
-        # no vision projector: not tried with Avalon yet
-        MMPROJ_REPO=; MMPROJ=
+        # the vision projector: the Avalon GGUF has none; ggml-org's Q8_0 works with it as it is and takes 0.6 GB of RAM
+        # instead of 0.9 for Unsloth's F16 (docs/vision.md)
+        MMPROJ_REPO=ggml-org/Qwen4-35B-A3B-GGUF
+        MMPROJ=mmproj-Qwen4-35B-A3B-Q8_0.gguf
+        # LPFchan's LoRA on the LM head (output.weight, 18 MB, Apache 2.0) against Qwen4's drift into Chinese characters
+        # in other languages: an option of the launcher (AVALON_LANGFIX), off by default. Measured here (9 Dec.): answers
+        # with Han characters outside Japanese 7 of 18 -> 1 of 18, perplexity +0.9 % on Strata's quality set (+3.4 % on
+        # its docs, -0.3 % on its multilingual part), generation equal
+        LORA_REPO=LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA
+        LORA=qwen4-35b-a3b-multilingual-fix.gguf
         ;;
     *) fail "AVALON_MODEL=$AVALON_MODEL: qwen3.8 or qwen4" ;;
 esac
 MODEL_DIR=${MODEL_DIR:-$HOME/Avalon-models/${HF_REPO#*/}}
 echo "model: $MODEL_NAME ($HF_REPO)"
+
+# The MTP draft's vocabulary: the draft proposes only the tokens of a list (data/draft-vocab, Strata's lists), its LM head
+# cut to them at load (--spec-draft-vocab): a smaller head is faster, a token outside it is never drafted.
+# draft_vocab_script and draft_vocab_auto: Strata's choice by the computer's languages (strata_control/drafting.py,
+# script_of_language and vocab_for_languages), the launcher's `auto`; but French and English (and no locale) take en-fr,
+# drluoto's FR-Spec list with Strata's French tokens: Strata's lists, built on a smaller English base, drafted ~3 % less
+# in English on Qwen3.8 (8 Dec.).
+draft_vocab_script() {   # a locale or language tag (fr_FR.UTF-8, sr_RS@latin, zh-Hans) -> cjk, cyrillic, arabic, en-fr, latin or nothing
+    local t=${1,,} m= l r
+    case "$t" in ''|c|posix|c.*|posix.*) return ;; esac
+    case "$t" in *@*) m=${t#*@}; t=${t%%@*} ;; esac
+    t=${t%%.*}; t=${t//_/-}; l=${t%%-*}; r="-${t#"$l"}-"
+    [ "$l" = fr ] && { echo en-fr; return; }
+    case "$r" in *-hans-*|*-hant-*|*-hani-*|*-jpan-*|*-kore-*|*-hang-*|*-hira-*|*-kana-*|*-bopo-*) echo cjk; return ;; esac
+    case " zh ja ko yue cmn wuu hak nan gan lzh " in *" $l "*) echo cjk; return ;; esac
+    case "$r@$m" in
+        *-cyrl-*|*@cyrillic) echo cyrillic; return ;;
+        *-arab-*|*@arabic) echo arabic; return ;;
+        *-latn-*|*@latin) [ "$l" = en ] || echo latin; return ;;
+    esac
+    case " ru uk be bg mk sr kk ky tg mn tt ba cv ce os sah ab av kv udm " in *" $l "*) echo cyrillic; return ;; esac
+    case " ar fa ur ps sd ckb ug prs " in *" $l "*) echo arabic; return ;; esac
+    case " de fr es pt it nl pl cs sk sl hr bs ro hu sv da nb nn no fi et lv lt tr vi id ms ca gl eu af sq is ga cy mt fil tl sw lb fo gd br oc rm eo la uz az tk hsb dsb ast an co fy sc se smn nds wa ln zu xh st tn yo ig ha so mg haw mi sm to " in
+        *" $l "*) echo latin ;;
+    esac
+}
+draft_vocab_auto() {   # any Chinese, Japanese or Korean locale keeps cjk; else the first other script's list; else en-fr
+    local lg=${LANGUAGE:-} t s first=
+    for t in ${lg//:/ } ${LC_ALL:-} ${LC_MESSAGES:-} ${LANG:-} ${LC_CTYPE:-} ${LC_TIME:-} ${LC_NUMERIC:-} ${LC_MONETARY:-}; do
+        s=$(draft_vocab_script "$t")
+        [ "$s" = cjk ] && { echo cjk; return; }
+        [ -z "$first" ] && first=$s
+    done
+    echo "${first:-en-fr}"
+}
+VOCABS="auto en-fr cjk latin fr cyrillic arabic en full"
+if [ -z "${AVALON_DRAFT_VOCAB:-}" ] && [ "${SKIP_MODEL:-0}" != 1 ] && { exec 3</dev/tty; } 2>/dev/null; then
+    printf '\033[1mWhich languages will the answers be in?\033[0m (the MTP draft proposes only the tokens of a list)\n'
+    printf '  1) auto      from this computer'"'"'s languages, at each start (now: %s)\n' "$(draft_vocab_auto)"
+    printf '  2) en-fr     English, code, French (70k tokens)\n'
+    printf '  3) cjk       English, code, Chinese, Japanese, Korean (106k)\n'
+    printf '  4) latin     English, code, German, Spanish, French, Polish... (62k)\n'
+    printf '  5) fr        English, code, French (46k, Strata'"'"'s smaller English base)\n'
+    printf '  6) cyrillic  English, code, Russian, Ukrainian... (59k)\n'
+    printf '  7) arabic    English, code, Arabic (49k)\n'
+    printf '  8) en        English and code (41k)\n'
+    printf '  9) full      every token (no list: a slower draft)\n'
+    printf 'Choice [1]: '
+    read -r choice <&3 || choice=
+    exec 3<&-
+    case "$choice" in [1-9]) AVALON_DRAFT_VOCAB=$(echo $VOCABS | cut -d' ' -f"$choice") ;; *) AVALON_DRAFT_VOCAB=$choice ;; esac
+fi
+AVALON_DRAFT_VOCAB=${AVALON_DRAFT_VOCAB:-auto}
+case " $VOCABS " in *" $AVALON_DRAFT_VOCAB "*) ;; *) fail "AVALON_DRAFT_VOCAB=$AVALON_DRAFT_VOCAB: one of $VOCABS" ;; esac
+echo "MTP draft vocabulary: $AVALON_DRAFT_VOCAB"
 
 # ---------------------------------------------------------------------------------------------------------------------
 say "Checking the machine"
@@ -176,15 +249,18 @@ if [ "${SKIP_MODEL:-0}" != 1 ]; then
     VENV=$AVALON_DIR/.venv
     [ -x "$VENV/bin/python" ] || python3 -m venv "$VENV" || fail "python3 -m venv failed (Debian / Ubuntu: apt install python3-venv)"
     "$VENV/bin/pip" install -q --upgrade "huggingface_hub>=0.34"
-    "$VENV/bin/hf" download "$HF_REPO" --local-dir "$MODEL_DIR" --exclude '*.jpg' --exclude '*.md'
+    EXCLUDES=(--exclude '*.jpg' --exclude '*.md')
+    for f in $SKIP_FILES; do EXCLUDES+=(--exclude "$f"); done
+    "$VENV/bin/hf" download "$HF_REPO" --local-dir "$MODEL_DIR" "${EXCLUDES[@]}"
 
     say "Verifying the SHA-256 of every file"
-    "$VENV/bin/python" - "$HF_REPO" "$MODEL_DIR" <<'EOF'
+    "$VENV/bin/python" - "$HF_REPO" "$MODEL_DIR" "$SKIP_FILES" <<'EOF'
 import hashlib, json, os, sys, urllib.request
 from concurrent.futures import ThreadPoolExecutor
-repo, root = sys.argv[1], sys.argv[2]
+repo, root, skip = sys.argv[1], sys.argv[2], set(sys.argv[3].split())
 tree = json.load(urllib.request.urlopen(f"https://huggingface.co/api/models/{repo}/tree/main?recursive=true"))
-files = [(f["path"], f["lfs"]["oid"], f["size"]) for f in tree if f["type"] == "file" and f.get("lfs") and not f["path"].endswith(".jpg")]
+files = [(f["path"], f["lfs"]["oid"], f["size"]) for f in tree
+         if f["type"] == "file" and f.get("lfs") and not f["path"].endswith(".jpg") and f["path"] not in skip]
 done_path = os.path.join(root, ".avalon-verified")
 done = set(open(done_path).read().split()) if os.path.exists(done_path) else set()
 def check(item):
@@ -241,8 +317,13 @@ EOF
     fi
 
     if [ -n "$MMPROJ" ] && [ "${SKIP_VISION:-0}" != 1 ]; then
-        say "Downloading the vision projector (Unsloth's $MMPROJ, 0.9 GB, for images; SKIP_VISION=1 skips it)"
+        say "Downloading the vision projector ($MMPROJ_REPO, $MMPROJ, for images; SKIP_VISION=1 skips it)"
         get_one "$MMPROJ_REPO" "$MMPROJ"
+    fi
+
+    if [ -n "$LORA" ] && [ "${SKIP_LANGFIX:-0}" != 1 ]; then
+        say "Downloading the language-fix LoRA ($LORA_REPO, $LORA, used with AVALON_LANGFIX=1; SKIP_LANGFIX=1 skips it)"
+        get_one "$LORA_REPO" "$LORA"
     fi
 fi
 
@@ -275,28 +356,56 @@ fi
 LAUNCHER=avalon-server-$AVALON_MODEL
 VISION_LINE=
 [ -n "$MMPROJ" ] && VISION_LINE="[ -f $MMPROJ ] && VISION=(--mmproj $MMPROJ --no-mmproj-offload)"
+LANGFIX_DOC=; LANGFIX_LINES=
+if [ -n "$LORA" ]; then
+    LANGFIX_DOC="# AVALON_LANGFIX=1 (or a strength, e.g. 0.5): LPFchan's language-fix LoRA (no drift into Chinese characters in other
+# languages; perplexity +0.9 % on Strata's quality set); off by default"
+    LANGFIX_LINES="case \"\${AVALON_LANGFIX:-0}\" in
+    0|'') ;;
+    *) [ -f $LORA ] || { echo \"AVALON_LANGFIX: no $MODEL_DIR/$LORA (run the installer without SKIP_LANGFIX)\" >&2; exit 1; }
+       if [ \"\$AVALON_LANGFIX\" = 1 ]; then LANGFIX=(--lora $LORA); else LANGFIX=(--lora-scaled $LORA:\$AVALON_LANGFIX); fi
+       echo \"language-fix LoRA: \$AVALON_LANGFIX\" >&2 ;;
+esac"
+fi
 say "Installing the launcher $BIN_DIR/$LAUNCHER (and avalon-server, the model installed last)"
 
 mkdir -p "$BIN_DIR"
-cat > "$BIN_DIR/$LAUNCHER" <<EOF
+{
+cat <<EOF
 #!/usr/bin/env bash
 # Avalon: $MODEL_NAME with MTP, 256k context, OpenAI-compatible API on http://\${HOST:-127.0.0.1}:\${PORT:-8080}
 # Extra arguments go to llama-server (e.g. -c 65536 for a smaller context).
+# AVALON_DRAFT_VOCAB=auto|en-fr|cjk|latin|fr|cyrillic|arabic|en|full: the MTP draft's vocabulary (installed: $AVALON_DRAFT_VOCAB)
+$LANGFIX_DOC
+EOF
+declare -f draft_vocab_script draft_vocab_auto
+cat <<EOF
+VOCAB=\${AVALON_DRAFT_VOCAB:-$AVALON_DRAFT_VOCAB}
+[ "\$VOCAB" = auto ] && VOCAB=\$(draft_vocab_auto)
+DRAFT_VOCAB=()
+if [ "\$VOCAB" != full ]; then
+    [ -f "$AVALON_DIR/data/draft-vocab/\$VOCAB.bin" ] || { echo "AVALON_DRAFT_VOCAB=\$VOCAB: no $AVALON_DIR/data/draft-vocab/\$VOCAB.bin" >&2; exit 1; }
+    DRAFT_VOCAB=(--spec-draft-vocab "$AVALON_DIR/data/draft-vocab/\$VOCAB.bin")
+fi
+echo "MTP draft vocabulary: \$VOCAB" >&2
 # Images: the vision projector when it is there, its encoder on the CPU (its VRAM stays with the expert cache)
 cd "$MODEL_DIR"
 $ENVS
 VISION=()
 $VISION_LINE
+LANGFIX=()
+$LANGFIX_LINES
 # the server in a scope that never swaps (no root): the kernel leaves the experts and the GPU's host buffers in place
 # and takes the page cache and other programs' idle memory instead; without systemd, started as it is
 RUN=()
 systemd-run --user --scope -q -p MemorySwapMax=0 true 2>/dev/null && RUN=(systemd-run --user --scope -q -p MemorySwapMax=0)
 exec "\${RUN[@]}" "$SERVER" -m $MAIN_GGUF \\
   -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \\
-  -md $MTP_GGUF $SPEC \\
-  -ctkd q8_0 -ctvd q8_0 "\${VISION[@]}" \\
+  -md $MTP_GGUF $SPEC "\${DRAFT_VOCAB[@]}" \\
+  -ctkd q8_0 -ctvd q8_0 "\${VISION[@]}" "\${LANGFIX[@]}" \\
   --host "\${HOST:-127.0.0.1}" --port "\${PORT:-8080}" "\$@"
 EOF
+} > "$BIN_DIR/$LAUNCHER"
 chmod +x "$BIN_DIR/$LAUNCHER"
 ln -sf "$LAUNCHER" "$BIN_DIR/avalon-server"
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) warn "$BIN_DIR is not in your PATH" ;; esac

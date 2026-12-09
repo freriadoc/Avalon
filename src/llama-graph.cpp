@@ -3000,6 +3000,24 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // split the batch into streams if needed
     const auto n_stream = k->ne[3];
 
+    // a multi-seq batch whose token count is not a multiple of the streams (the fit graph of a context with
+    // parallel > 1 and n_tokens % n_seqs != 0: 512 tokens over 6 streams) floors the split below and silently
+    // drops the tail rows, which aborts later on a mismatched tensor (qwen4exp's attn pregate [4096,510] vs
+    // its gate [4096,512]) or loses tokens: pad the queries so every stream gets the same row count and crop
+    // the padded rows off the output; the padded mask rows are visible, which only the cropped outputs read
+    const int64_t n_tok_rows = q->ne[2];
+    const int64_t n_pad      = n_stream > 1 ? (n_stream - n_tok_rows % n_stream) % n_stream : 0;
+    if (n_pad > 0) {
+        q       = ggml_pad(ctx0, q, 0, 0, n_pad, 0);
+        kq_mask = kq_mask ? ggml_pad(ctx0, kq_mask, 0, n_pad, 0, 0) : nullptr;
+        if (kq_mask && kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1) {
+            // the padded per-token mask [n_kv, rows*n_stream, 1, 1] reinterpreted per stream: stream s row r
+            // reads the visibility of its own token s*rows + r, the same mapping as the split below; the
+            // softmax broadcasts the mask per stream too when flash attention is off
+            kq_mask = ggml_reshape_4d(ctx0, kq_mask, kq_mask->ne[0], (n_tok_rows + n_pad)/n_stream, 1, n_stream);
+        }
+    }
+
     // the stream dim steps over one stream's worth of dim-2 (tokens): (ne[2]/n_stream) rows of stride nb[2].
     // q->nb[3]/n_stream only equals that for a contiguous q; nope-only MLA (glm5-next) passes a permuted
     // q_absorbed where nb[3] != ne[2]*nb[2], so using nb[3] read another head's queries for streams s >= 1.
@@ -3014,6 +3032,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     if (use_flash_attn) {
         GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
+
 
         if (v_trans) {
             v = ggml_transpose(ctx0, v);
@@ -3118,6 +3137,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             // all nodes between the KV store and the attention output are run on the CPU
             ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
         }
+    }
+
+    if (n_pad > 0) {
+        // the reshape above is contiguous, so this view drops exactly the padded rows
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tok_rows, cur->nb[1], 0);
     }
 
     ggml_build_forward_expand(gf, cur);

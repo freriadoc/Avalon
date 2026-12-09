@@ -329,6 +329,711 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan(const ggml_cuda_gdn_
         }
     }
 }
+
+// ---- GGML_CUDA_GDN_C64=1: chunks of 64 tokens, the structure of Radiance's gfx11 kernels (libr3d's
+// r3dh_gdn_kkt_solve.hip and r3dh_gdn_chunk_scan.hip, Apache 2.0, StillDeadcode and the Radiance contributors, ported
+// there from libhalo and libr4d): FP16 operands read from our FP32 q, k and v by strides, our gate summed by the prep,
+// our transposed state, our value heads interleaved by HK. Per chunk and value head, g_t the gate's sum from the
+// chunk's start to t:
+//   A = (I + strict_lower(beta_i e^{g_i - g_j} k_i.k_j))^-1                  (the prep, a block per chunk and key head)
+//   U = K S, W = beta (V - e^g U), V' = A W, o = scale (e^g Q S + tril(e^{g_i - g_j} Q K^T) V'),
+//   S = e^{g_last} S + (e^{g_last - g} K)^T V'                     (the scan, a block per value head and 64 columns)
+// Every decay formed is e^x with x <= 0. The longer chunk is the point: a quarter of the serial steps of the 16-token
+// kernels above, each with more independent WMMAs a wave.
+
+constexpr int G6_BT = 64;    // tokens per chunk
+constexpr int G6_BV = 64;    // value columns per scan block
+constexpr int G6_KP = 136;   // FP16 row pitch of the [.][128] buffers (272 B, 16-byte aligned rows)
+constexpr int G6_AP = 72;    // FP16 row pitch of the [.][64] buffers (144 B)
+constexpr int G6_TP = 40;    // FP16 row pitch of the prep's 32 x 32 intermediate (80 B)
+
+// the scratch: A of (chunk, value head), FP16 row-major, at halves (chunk * HV + vh) * 4096; then the gate's sums, FP32,
+// at floats (chunk * HV + vh) * 64 from byte g6_a_bytes
+static __host__ __device__ inline size_t g6_a_bytes(int64_t nch, int hv) { return (size_t) nch * hv * G6_BT * G6_BT * 2; }
+
+// An accumulator tile (lane l: rows 2e + hi, column lo) -> rows 8 hi .. 8 hi + 7 of column lo, FP16, as four words of
+// two rows: this lane's pairs, and its partner's (lane l ^ 16) fetched across by permlanex16 (the value each lane sends
+// is the one its partner needs).
+static __device__ __forceinline__ uint4 g6_pack(const gw_f8 v, const gw_sel_t ps, const int hi) {
+    unsigned p[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const gw_h2 h = {(_Float16) v[2 * i], (_Float16) v[2 * i + 1]};   // rows 4i + hi, 4i + 2 + hi
+        p[i] = __builtin_bit_cast(unsigned, h);
+    }
+    const unsigned k0 = hi ? p[2] : p[0], k1 = hi ? p[3] : p[1];
+    unsigned s0 = hi ? p[0] : p[2], s1 = hi ? p[1] : p[3];
+#ifdef GDN_WMMA_DEVICE
+    s0 = __builtin_amdgcn_permlanex16(s0, s0, 0x76543210u, 0xfedcba98u, false, false);
+    s1 = __builtin_amdgcn_permlanex16(s1, s1, 0x76543210u, 0xfedcba98u, false, false);
+#endif
+    return make_uint4(__builtin_amdgcn_perm(s0, k0, ps.even), __builtin_amdgcn_perm(s0, k0, ps.odd),
+                      __builtin_amdgcn_perm(s1, k1, ps.even), __builtin_amdgcn_perm(s1, k1, ps.odd));
+}
+// the same exchange in FP32: rows 8 hi .. 8 hi + 7 of column lo
+static __device__ __forceinline__ void g6_pack32(const gw_f8 v, const int hi, float out[8]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float keep = hi ? v[i + 4] : v[i];
+        float       got  = hi ? v[i] : v[i + 4];
+#ifdef GDN_WMMA_DEVICE
+        const unsigned gu = __float_as_uint(got);
+        got = __uint_as_float(__builtin_amdgcn_permlanex16(gu, gu, 0x76543210u, 0xfedcba98u, false, false));
+#endif
+        out[2 * i]     = hi ? got : keep;
+        out[2 * i + 1] = hi ? keep : got;
+    }
+}
+// a B operand read from a transposed source: lane lo takes column base + lo, rows kbase .. kbase + 15
+static __device__ __forceinline__ gw_h16 g6_ldT(const _Float16 * src, int pitch, int base, int kbase, int lo) {
+    gw_h16 r;
+#pragma unroll
+    for (int e = 0; e < 16; ++e) {
+        r[e] = src[(kbase + e) * pitch + base + lo];
+    }
+    return r;
+}
+static __device__ __forceinline__ void g6_st(_Float16 * dst, const uint4 x) { *reinterpret_cast<uint4 *>(dst) = x; }
+
+// (mt, nt) of the upper tile ti of a 4 x 4 tiling, mt <= nt
+static __device__ __forceinline__ void g6_tile(int ti, int & mt, int & nt) {
+    int m = 0, n = ti;
+    while (n >= 4 - m) {
+        n -= 4 - m;
+        ++m;
+    }
+    mt = m;
+    nt = n + m;
+}
+
+// gw_v_row without branches, in 32-bit arithmetic (ggml_cuda_ssm_conv_out_row's 64-bit t % ck is a software division),
+// the two bases selected as integers (a select of the pointers went through scratch)
+static __device__ __forceinline__ const float * g6_row(const ggml_cuda_gdn_wmma_args & a, const int64_t t64, const float * main_,
+                                                       const float * tail_, const int64_t stride) {
+    const int  t = (int) t64, nt = (int) a.v_tail_T, ck = (int) a.v_tail_ck;
+    const bool tail = nt > 0;
+    const int  ckk  = tail ? ck : 1;
+    const int  q    = t / ckk, p = t - q * ckk;
+    const int  row  = !tail ? t
+                    : t >= nt - 16 ? nt + 3 * ((nt + ckk - 1) / ckk) + (t - (nt - 16))
+                    : p >= ckk - 3 ? nt + 3 * q + (p - (ckk - 3))
+                    : t;
+    const bool    in   = !tail || row < nt;
+    const uint64_t base = in ? (uint64_t) (uintptr_t) main_ : (uint64_t) (uintptr_t) tail_;
+    const int64_t  r    = in ? row : row - nt;
+    return reinterpret_cast<const float *>((uintptr_t) (base + (uint64_t) (r * stride) * sizeof(float)));
+}
+static __device__ __forceinline__ const float * g6_v_row(const ggml_cuda_gdn_wmma_args & a, const int64_t t64) {
+    return g6_row(a, t64, a.v, a.v_tail, a.sv2);
+}
+// FP16 (the conv's output, a.f16): q, k and v all through the row tail; chunks of the conv a power of 2 (shifts), the
+// offset of the last 16 tokens from the host. x: in the batch's rows, y: the row there or in the tail
+static __device__ __forceinline__ int2 g6_ri(const ggml_cuda_gdn_wmma_args & a, const int t) {
+    const int nt = (int) a.v_tail_T, ck = 1 << a.tail_sh;
+    const int q = t >> a.tail_sh, p = t & (ck - 1);
+    const int row = t >= nt - 16 ? t + a.tail_l16 : p >= ck - 3 ? nt + 3 * q + (p - (ck - 3)) : t;
+    const bool in = row < nt;
+    return make_int2(in, in ? row : row - nt);
+}
+static __device__ __forceinline__ const float * g6_at(const float * main_, const float * tail_, const int2 ri, const int64_t stride) {
+    const uint64_t base = ri.x ? (uint64_t) (uintptr_t) main_ : (uint64_t) (uintptr_t) tail_;
+    return reinterpret_cast<const float *>((uintptr_t) (base + (uint64_t) ((int64_t) ri.y * stride) * sizeof(float)));
+}
+// token t's FP16 values of the head whose FP32 place is at p: the half of the place ggml_cuda_f16_half gives
+static __device__ __forceinline__ const _Float16 * g6_h(const float * p, const int64_t t) {
+    return reinterpret_cast<const _Float16 *>(p) + ggml_cuda_f16_half(t);
+}
+template <bool F16>
+static __device__ __forceinline__ const float * g6_q_row(const ggml_cuda_gdn_wmma_args & a, const int64_t t) {
+    if constexpr (F16) {
+        return g6_at(a.q, a.q_tail, g6_ri(a, (int) t), a.sq2);
+    } else {
+        return a.q + t * a.sq2;
+    }
+}
+template <bool F16>
+static __device__ __forceinline__ const float * g6_k_row(const ggml_cuda_gdn_wmma_args & a, const int64_t t) {
+    if constexpr (F16) {
+        return g6_at(a.k, a.k_tail, g6_ri(a, (int) t), a.sq2);
+    } else {
+        return a.k + t * a.sq2;
+    }
+}
+template <bool F16>
+static __device__ __forceinline__ const float * g6_vr(const ggml_cuda_gdn_wmma_args & a, const int64_t t) {
+    if constexpr (F16) {
+        return g6_at(a.v, a.v_tail, g6_ri(a, (int) t), a.sv2);
+    } else {
+        return g6_v_row(a, t);
+    }
+}
+
+// The prep: a block per (chunk, key head), 4 waves. The chunk's k in FP16 to LDS, the Gram K K^T once (its 10 upper
+// tiles), then per value head of the key head: the gate's sums (to the scratch too), A's strict lower half, its inverse
+// blocked 16 -> 32 -> 64 (FP32 forward substitution on the diagonal blocks, WMMA merges by
+// [[P, 0], [R, Q]]^-1 = [[P^-1, 0], [-Q^-1 R P^-1, Q^-1]]), written out. Rows past the end: k 0, gate 0, beta 0.
+template <int HV, bool F16 = false>
+__global__ void __launch_bounds__(128) gdn_c64_prep(const ggml_cuda_gdn_wmma_args a, char * __restrict__ scr, const int64_t nch) {
+    __shared__ __attribute__((aligned(16))) _Float16 sk[G6_BT * G6_KP];
+    __shared__ __attribute__((aligned(16))) _Float16 sA[G6_BT * G6_AP];
+    __shared__ __attribute__((aligned(16))) _Float16 sT[32 * G6_TP];
+    __shared__ float sg[G6_BT], sb[G6_BT];
+    const int ch = blockIdx.x, qh = blockIdx.y, tid = threadIdx.x, w = tid >> 5, l = tid & 31, lo = l & 15, hi = l >> 4;
+    const gw_sel_t ps = gw_sel(hi);
+    const int64_t t0 = (int64_t) ch * G6_BT;
+    const int rows = (int) min((int64_t) G6_BT, a.T - t0);
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {   // k: 64 rows of 16 units of 8
+        const int idx = tid + 128 * u, r = idx >> 4, c = (idx & 15) * 8;
+        const int64_t tk = t0 + min(r, rows - 1);
+        const float * kp = g6_k_row<F16>(a, tk) + qh * a.sq1;
+        if constexpr (F16) {
+            const uint4 x = *reinterpret_cast<const uint4 *>(g6_h(kp, tk) + c);
+            *reinterpret_cast<uint4 *>(&sk[r * G6_KP + c]) = r < rows ? x : make_uint4(0, 0, 0, 0);
+        } else {
+            const gw_f4 x0 = *reinterpret_cast<const gw_f4 *>(kp + c), x1 = *reinterpret_cast<const gw_f4 *>(kp + c + 4);
+            gw_h8 h;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                h[i]     = (_Float16) (r < rows ? x0[i] : 0.0f);
+                h[i + 4] = (_Float16) (r < rows ? x1[i] : 0.0f);
+            }
+            *reinterpret_cast<uint4 *>(&sk[r * G6_KP + c]) = __builtin_bit_cast(uint4, h);
+        }
+    }
+    for (int i = tid; i < G6_BT * G6_AP / 8; i += 128) {   // the upper tiles stay 0 for every head
+        reinterpret_cast<uint4 *>(sA)[i] = make_uint4(0, 0, 0, 0);
+    }
+    gw_lds_barrier();
+    constexpr int NT = 10, MAXT = 3;
+    gw_f8 P[MAXT];
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        P[t] = gw_f8{};
+        const int ti = w + 4 * t;
+        if (ti < NT) {
+            int mt, nt;
+            g6_tile(ti, mt, nt);
+#pragma unroll
+            for (int s = 0; s < GW_S / 16; ++s) {
+                P[t] = gw_mma(gw_ld(sk + (mt * 16 + lo) * G6_KP + 16 * s), gw_ld(sk + (nt * 16 + lo) * G6_KP + 16 * s), P[t]);
+            }
+        }
+    }
+    for (int hh = 0; hh < HV / GW_HK; ++hh) {
+        const int vh = qh + hh * GW_HK;
+        if (w == 0) {   // lane l: tokens 2l, 2l + 1
+            const int ta = 2 * l, tb = ta + 1;
+            const float g0 = ta < rows ? a.g[(t0 + ta) * a.sb2 + vh * a.sb1] : 0.0f;
+            const float g1 = tb < rows ? a.g[(t0 + tb) * a.sb2 + vh * a.sb1] : 0.0f;
+            const float b0 = ta < rows ? a.beta[(t0 + ta) * a.sb2 + vh * a.sb1] : 0.0f;
+            const float b1 = tb < rows ? a.beta[(t0 + tb) * a.sb2 + vh * a.sb1] : 0.0f;
+            float s = g0 + g1;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const float u = __shfl_up(s, o, 32);
+                if (l >= o) {
+                    s += u;
+                }
+            }
+            const float ga = s - g1;
+            sg[ta] = ga;
+            sg[tb] = s;
+            sb[ta] = b0;
+            sb[tb] = b1;
+            float * gout = reinterpret_cast<float *>(scr + g6_a_bytes(nch, HV)) + ((int64_t) ch * HV + vh) * G6_BT;
+            *reinterpret_cast<float2 *>(gout + ta) = make_float2(ga, s);
+        }
+        gw_lds_barrier();
+        // the Gram's tile (mt, nt) holds k_m.k_n (m = mt 16 + 2e + hi, n = nt 16 + lo): A[i = n][j = m] for i > j, one
+        // row of A a lane after the exchange; padding is masked to e^-inf, never 0 x inf
+#pragma unroll
+        for (int t = 0; t < MAXT; ++t) {
+            const int ti = w + 4 * t;
+            if (ti < NT) {
+                int mt, nt;
+                g6_tile(ti, mt, nt);
+                const int i = nt * 16 + lo;
+                const bool live = i < rows;
+                const float bi = live ? sb[i] : 0.0f, gi = live ? sg[i] : 0.0f;
+                gw_f8 vv;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int j = mt * 16 + 2 * e + hi;
+                    const float d = (live && i > j && j < rows) ? gi - sg[j] : -INFINITY;
+                    vv[e] = bi * __expf(d) * P[t][e];
+                }
+                g6_st(&sA[i * G6_AP + mt * 16 + 8 * hi], g6_pack(vv, ps, hi));
+            }
+        }
+        gw_lds_barrier();
+        {   // wave w: the diagonal block w, D = (I + N)^-1 row by row, lane lo its column lo
+            const int b0 = w * 16;
+            float d[16];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                float acc = 0.0f;
+#pragma unroll
+                for (int j = 0; j < i; ++j) {
+                    acc = fmaf((float) sA[(b0 + i) * G6_AP + b0 + j], d[j], acc);
+                }
+                d[i] = (lo == i ? 1.0f : 0.0f) - acc;
+            }
+            if (l < 16) {
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    sA[(b0 + i) * G6_AP + b0 + lo] = (_Float16) d[i];
+                }
+            }
+        }
+        gw_lds_barrier();
+        if (w < 2) {   // the 32-merges: M10 = -D1 A10 D0
+            const int r0 = w * 32;
+            const gw_f8 X = gw_mma(gw_ld(sA + (r0 + 16 + lo) * G6_AP + r0), g6_ldT(sA, G6_AP, r0, r0, lo), gw_f8{});
+            g6_st(&sT[(w * 16 + lo) * G6_TP + 8 * hi], g6_pack(X, ps, hi));   // X^T
+            gw_lds_wait();
+            const gw_f8 Y = gw_mma(gw_ld(sT + (w * 16 + lo) * G6_TP), gw_ld(sA + (r0 + 16 + lo) * G6_AP + r0 + 16), gw_f8{});
+            g6_st(&sA[(r0 + 16 + lo) * G6_AP + r0 + 8 * hi], g6_pack(-Y, ps, hi));   // (D1 X)^T packed: rows of M10
+        }
+        gw_lds_barrier();
+        {   // the 64-merge, M[32:, :32] = -Q^-1 (R P^-1): wave w the tile (w >> 1, w & 1) of Y = R P^-1, to sT transposed
+            const int mt = w >> 1, nt = w & 1;
+            gw_f8 Y = {};
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                Y = gw_mma(gw_ld(sA + (32 + mt * 16 + lo) * G6_AP + 16 * s), g6_ldT(sA, G6_AP, nt * 16, 16 * s, lo), Y);
+            }
+            g6_st(&sT[(nt * 16 + lo) * G6_TP + mt * 16 + 8 * hi], g6_pack(Y, ps, hi));
+        }
+        gw_lds_barrier();
+        {
+            const int mt = w >> 1, nt = w & 1;
+            gw_f8 Z = {};
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                Z = gw_mma(gw_ld(sT + (nt * 16 + lo) * G6_TP + 16 * s), gw_ld(sA + (32 + mt * 16 + lo) * G6_AP + 32 + 16 * s), Z);
+            }
+            g6_st(&sA[(32 + mt * 16 + lo) * G6_AP + nt * 16 + 8 * hi], g6_pack(-Z, ps, hi));
+        }
+        gw_lds_barrier();
+        {
+            _Float16 * out = reinterpret_cast<_Float16 *>(scr) + ((int64_t) ch * HV + vh) * (G6_BT * G6_BT);
+            for (int i = tid; i < G6_BT * 8; i += 128) {
+                const int r = i >> 3, c = (i & 7) * 8;
+                *reinterpret_cast<uint4 *>(out + r * G6_BT + c) = *reinterpret_cast<const uint4 *>(&sA[r * G6_AP + c]);
+            }
+        }
+        if (hh + 1 < HV / GW_HK) {
+            gw_lds_barrier();
+        }
+    }
+}
+
+// The scan's shared memory (64.5 KB, two blocks a WGP): q lives in A and W's space during the main loop, the FP16 state
+// in KT's until the state update; D holds V [token][v] at staging, then V' [v][token].
+struct g6_smem {
+    _Float16 k[G6_BT * G6_KP];
+    union {
+        struct {
+            _Float16 A[G6_BT * G6_AP];   // sA [token i][token j]
+            _Float16 W[G6_BV * G6_AP];   // W [v][token]
+        } aw;
+        _Float16 q[G6_BT * G6_KP];
+    } u1;
+    union {
+        _Float16 S[G6_BV * G6_KP];   // the state [v][k]
+        _Float16 KT[GW_S * G6_AP];   // (e^{g_last - g} K)^T [k][token]
+    } u2;
+    _Float16 D[G6_BV * G6_AP];
+    float ge[G6_BT], gv[G6_BT], gg[G6_BT], bt[G6_BT];
+};
+static_assert(sizeof(g6_smem) <= 65536, "the scan's LDS");
+static_assert(sizeof(g6_smem) >= sizeof(float) * G6_BV * (GW_S + 4), "the FP32 state tile overlays the LDS");
+
+// A thread's k and q (4 units of 8 a row of 128: rows idx >> 4) and v (2 units of 8 a row of 64) of a chunk, FP32;
+// F16 (the conv's FP16 output, a.f16): the same units, 8 halves each
+template <bool F16> struct g6_in_t {
+    gw_f4 k[8], q[8], v[4];
+};
+template <> struct g6_in_t<true> {
+    uint4 k[4], q[4], v[2];
+};
+template <bool F16 = false, bool LK = true, bool LQV = true>
+static __device__ __forceinline__ void g6_load(g6_in_t<F16> & in, const ggml_cuda_gdn_wmma_args & a, int64_t c0, int rows, int vh,
+                                               int qh, int v0) {
+    const int tid = threadIdx.x;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int idx = tid + 256 * u, r = idx >> 4, c = (idx & 15) * 8;
+        const int64_t tt = c0 + min(r, rows - 1);
+        const float * kp = g6_k_row<F16>(a, tt) + qh * a.sq1;
+        const float * qp = g6_q_row<F16>(a, tt) + qh * a.sq1;
+        if constexpr (F16) {
+            if (LK) {
+                in.k[u] = *reinterpret_cast<const uint4 *>(g6_h(kp, tt) + c);
+            }
+            if (LQV) {
+                in.q[u] = *reinterpret_cast<const uint4 *>(g6_h(qp, tt) + c);
+            }
+        } else {
+            if (LK) {
+                in.k[2 * u]     = *reinterpret_cast<const gw_f4 *>(kp + c);
+                in.k[2 * u + 1] = *reinterpret_cast<const gw_f4 *>(kp + c + 4);
+            }
+            if (LQV) {
+                in.q[2 * u]     = *reinterpret_cast<const gw_f4 *>(qp + c);
+                in.q[2 * u + 1] = *reinterpret_cast<const gw_f4 *>(qp + c + 4);
+            }
+        }
+    }
+#pragma unroll
+    for (int u = 0; u < 2 * LQV; ++u) {
+        const int idx = tid + 256 * u, r = idx >> 3, c = (idx & 7) * 8;
+        const int64_t tv = c0 + min(r, rows - 1);
+        const float * vp = g6_vr<F16>(a, tv) + vh * a.sv1;
+        if constexpr (F16) {
+            in.v[u] = *reinterpret_cast<const uint4 *>(g6_h(vp, tv) + v0 + c);
+        } else {
+            in.v[2 * u]     = *reinterpret_cast<const gw_f4 *>(vp + v0 + c);
+            in.v[2 * u + 1] = *reinterpret_cast<const gw_f4 *>(vp + v0 + c + 4);
+        }
+    }
+}
+// a chunk's k, q (64 rows of 4 lines of 128 B, 2 in FP16) and v lines (64 rows of 2, 1 in FP16) into the cache, a word each
+template <bool F16 = false>
+static __device__ __forceinline__ unsigned g6_touch(const ggml_cuda_gdn_wmma_args & a, int64_t c0, int vh, int qh, int v0) {
+    constexpr int LQ = F16 ? 2 : 4, LV = F16 ? 1 : 2, N = 64 * (2 * LQ + LV);
+    unsigned r = 0u;
+#pragma unroll
+    for (int u = 0; u < (N + 255) / 256; ++u) {
+        const int idx = threadIdx.x + 256 * u;
+        if (idx >= N) {
+            break;
+        }
+        const int row = idx < 128 * LQ ? (idx % (64 * LQ)) / LQ : (idx - 128 * LQ) / LV;
+        if (c0 + row >= a.T) {
+            continue;
+        }
+        const float * place = idx < 64 * LQ  ? g6_k_row<F16>(a, c0 + row) + a.sq1 * qh
+                            : idx < 128 * LQ ? g6_q_row<F16>(a, c0 + row) + a.sq1 * qh
+                                             : g6_vr<F16>(a, c0 + row) + vh * a.sv1;
+        const float * p = place + (F16 ? ggml_cuda_f16_half(c0 + row) / 2 : 0) +
+                          (idx < 128 * LQ ? 32 * (idx % LQ) : F16 ? v0 / 2 : v0 + 32 * (idx & 1));
+        r ^= __float_as_uint(*p);
+    }
+    return r;
+}
+static __device__ __forceinline__ gw_h8 g6_h8(const gw_f4 x0, const gw_f4 x1, bool ok) {
+    gw_h8 h;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        h[i]     = (_Float16) (ok ? x0[i] : 0.0f);
+        h[i + 4] = (_Float16) (ok ? x1[i] : 0.0f);
+    }
+    return h;
+}
+static __device__ __forceinline__ uint4 g6_u4(const g6_in_t<false> & in, int which, int u, bool ok) {
+    const gw_f4 * x = which == 0 ? in.k : which == 1 ? in.q : in.v;
+    return __builtin_bit_cast(uint4, g6_h8(x[2 * u], x[2 * u + 1], ok));
+}
+static __device__ __forceinline__ uint4 g6_u4(const g6_in_t<true> & in, int which, int u, bool ok) {
+    const uint4 x = which == 0 ? in.k[u] : which == 1 ? in.q[u] : in.v[u];
+    return ok ? x : make_uint4(0, 0, 0, 0);
+}
+// rows past the end staged as 0 (k, q and v: no padding row reaches a live one)
+template <bool LK = true, bool LQV = true, bool F16>
+static __device__ __forceinline__ void g6_stage(g6_smem & s, const g6_in_t<F16> & in, int rows) {
+    const int tid = threadIdx.x;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int idx = tid + 256 * u, r = idx >> 4, c = (idx & 15) * 8;
+        if (LK) {
+            *reinterpret_cast<uint4 *>(&s.k[r * G6_KP + c]) = g6_u4(in, 0, u, r < rows);
+        }
+        if (LQV) {
+            *reinterpret_cast<uint4 *>(&s.u1.q[r * G6_KP + c]) = g6_u4(in, 1, u, r < rows);
+        }
+    }
+#pragma unroll
+    for (int u = 0; u < 2 * LQV; ++u) {
+        const int idx = tid + 256 * u, r = idx >> 3, c = (idx & 7) * 8;
+        *reinterpret_cast<uint4 *>(&s.D[r * G6_AP + c]) = g6_u4(in, 2, u, r < rows);
+    }
+}
+
+// U = K S, O^T = S Q^T and P^T = K Q^T on the wave's token tile mt and value / key tiles ntb, ntb + 1; NP of the P^T
+// tiles at or below the diagonal
+template <int NP>
+static __device__ __forceinline__ void g6_main(const g6_smem & s, int mt, int ntb, int lo, gw_f8 u[2], gw_f8 O[2], gw_f8 p[2]) {
+    const _Float16 * pk = s.k + (mt * 16 + lo) * G6_KP;
+    const _Float16 * pq = s.u1.q + (mt * 16 + lo) * G6_KP;
+    const _Float16 * pS = s.u2.S + (ntb * 16 + lo) * G6_KP;
+    const _Float16 * pn = s.k + (ntb * 16 + lo) * G6_KP;
+#pragma unroll
+    for (int sk = 0; sk < GW_S / 16; ++sk) {
+        const gw_h16 ak = gw_ld(pk + 16 * sk), aq = gw_ld(pq + 16 * sk);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const gw_h16 b = gw_ld(pS + i * 16 * G6_KP + 16 * sk);
+            u[i] = gw_mma(ak, b, u[i]);
+            O[i] = gw_mma(b, aq, O[i]);
+            if (i < NP) {
+                p[i] = gw_mma(gw_ld(pn + i * 16 * G6_KP + 16 * sk), aq, p[i]);
+            }
+        }
+    }
+}
+
+// The scan: a block per (value head, 64 columns), 8 waves; wave w the token tile mt and the value tiles ntb, ntb + 1
+// (the triangular work balanced as in Radiance), and the state's tiles k (kt0, kt0 + 1) x v (vt0, vt0 + 1), FP32 in its
+// accumulators (C[k][v]). Per chunk: stage it; barrier (1); the main loop; barrier (1b), before W and sA overwrite q;
+// barrier (2); V' = A W (A from the prep), KT; barrier (3); o written out; the state update; barrier (4).
+template <int HV, int PF, bool F16 = false>
+__global__ void __launch_bounds__(256) gdn_c64_scan(const ggml_cuda_gdn_wmma_args a, const char * __restrict__ scr, const int64_t nch) {
+    __shared__ __attribute__((aligned(16))) g6_smem s;
+    const int vh = blockIdx.x >> 1, v0 = (blockIdx.x & 1) * G6_BV, qh = vh % GW_HK;
+    const int tid = threadIdx.x, w = tid >> 5, l = tid & 31, lo = l & 15, hi = l >> 4;
+    const gw_sel_t ps = gw_sel(hi);
+    const int mt = (w >> 1) ^ (w >> 2), ntb = ((w ^ (w >> 2)) & 1) * 2;
+    const int kt0 = (w >> 1) * 2, vt0 = (w & 1) * 2;
+    const int64_t T = a.T;
+    const _Float16 * Ag = reinterpret_cast<const _Float16 *>(scr);
+    const float * gcs = reinterpret_cast<const float *>(scr + g6_a_bytes(nch, HV));
+    const float scale = rsqrtf((float) GW_S), lgs = __logf(scale);
+
+    // our state, [v][k] a value head, through an FP32 tile in LDS: coalesced rows in, the accumulator layout out
+    float (*F)[GW_S + 4] = reinterpret_cast<float (*)[GW_S + 4]>(&s);
+    {
+        const float * p = a.state + (a.state_ids ? (int64_t) a.state_ids[0] * a.state_row_stride : 0) +
+                          (int64_t) vh * GW_S * GW_S + (int64_t) v0 * GW_S;
+#pragma unroll
+        for (int u = 0; u < G6_BV / 8; ++u) {
+            const int r = w + 8 * u;
+            *reinterpret_cast<gw_f4 *>(&F[r][4 * l]) = *reinterpret_cast<const gw_f4 *>(p + r * GW_S + 4 * l);
+        }
+    }
+    gw_lds_barrier();
+    gw_f8 St[4];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            St[t][e] = F[(vt0 + t % 2) * 16 + lo][(kt0 + t / 2) * 16 + 2 * e + hi];
+        }
+    }
+    gw_lds_barrier();
+
+    g6_in_t<F16> cur = {};
+    if constexpr (PF != 0) {
+        g6_load<F16>(cur, a, 0, (int) min((int64_t) G6_BT, T), vh, qh, v0);
+    }
+    unsigned touched = 0;
+    for (int64_t ch = 0; ch < nch; ++ch) {
+        const int64_t c0 = ch * G6_BT;
+        const int rows = (int) min((int64_t) G6_BT, T - c0), lim = rows - 1;
+        const float * gch = gcs + (ch * HV + vh) * G6_BT;
+        const float gl = gch[lim];
+        float ggr = 0.0f, btr = 0.0f;
+        if (tid < G6_BT && tid < rows) {
+            ggr = gch[tid];
+            btr = a.beta[(c0 + tid) * a.sb2 + vh * a.sb1];
+        }
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {   // the state as FP16 [v][k]
+            g6_st(&s.u2.S[((vt0 + t % 2) * 16 + lo) * G6_KP + (kt0 + t / 2) * 16 + 8 * hi], g6_pack(St[t], ps, hi));
+        }
+        if constexpr (PF == 0) {
+            g6_load<F16>(cur, a, c0, rows, vh, qh, v0);
+        }
+        g6_stage(s, cur, rows);
+        if (tid < G6_BT) {   // a padding row: g_last (its scores stay finite), gs 0, beta 0
+            const bool ok = tid < rows;
+            s.bt[tid] = btr;
+            s.ge[tid] = __expf(ggr);
+            s.gg[tid] = ok ? ggr : gl;
+            s.gv[tid] = ok ? __expf(gl - ggr) : 0.0f;
+        }
+        gw_lds_barrier();   // (1)
+        if constexpr (PF == 0) {   // the next chunk's lines into the cache, the value consumed a chunk later
+            __asm__ volatile("" ::"v"(touched));
+            touched = g6_touch<F16>(a, c0 + G6_BT, vh, qh, v0);
+        }
+
+        gw_f8 O[2] = {}, u[2] = {}, p[2] = {};
+        {
+            const int np = __builtin_amdgcn_readfirstlane(min(max(mt - ntb + 1, 0), 2));
+            if (np == 2) {
+                g6_main<2>(s, mt, ntb, lo, u, O, p);
+            } else if (np == 1) {
+                g6_main<1>(s, mt, ntb, lo, u, O, p);
+            } else {
+                g6_main<0>(s, mt, ntb, lo, u, O, p);
+            }
+        }
+        {
+            const float f = scale * s.ge[mt * 16 + lo];   // O^T's column is the token
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                O[i] *= f;
+            }
+        }
+        gw_h16 af[4];   // A's rows mt 16 + lo, from the prep (issued here, consumed after barrier (2))
+        {
+            const _Float16 * ap = Ag + (ch * HV + vh) * (G6_BT * G6_BT) + (mt * 16 + lo) * G6_BT;
+#pragma unroll
+            for (int sk = 0; sk < 4; ++sk) {
+                const uint4 x0 = *reinterpret_cast<const uint4 *>(ap + 16 * sk), x1 = *reinterpret_cast<const uint4 *>(ap + 16 * sk + 8);
+                const uint4 xx[2] = {x0, x1};
+                af[sk] = __builtin_bit_cast(gw_h16, xx);
+            }
+        }
+        gw_f8 wa[2], sa[2];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {   // W = beta (V - e^g U): u's rows are tokens mt 16 + 2e + hi
+            const int tk = mt * 16 + 2 * e + hi;
+            const float f = s.bt[tk], g = s.ge[tk];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                wa[i][e] = f * ((float) s.D[tk * G6_AP + (ntb + i) * 16 + lo] - g * u[i][e]);
+            }
+        }
+        {   // sA = scale e^{g_i - g_j} tril(P): P^T's rows are keys j, its column the token ii; the exp taken, then masked
+            const int ii = mt * 16 + lo;
+            const float gis = s.gg[ii] + lgs;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int j = (ntb + i) * 16 + 2 * e + hi;
+                    const float x = p[i][e] * __expf(gis - s.gg[j]);
+                    sa[i][e] = j <= ii ? x : 0.0f;
+                }
+            }
+        }
+        gw_lds_barrier();   // (1b)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            g6_st(&s.u1.aw.W[((ntb + i) * 16 + lo) * G6_AP + mt * 16 + 8 * hi], g6_pack(wa[i], ps, hi));
+            g6_st(&s.u1.aw.A[(mt * 16 + lo) * G6_AP + (ntb + i) * 16 + 8 * hi], g6_pack(sa[i], ps, hi));
+        }
+        gw_lds_barrier();   // (2)
+        {   // V' = A W (A lower triangular), to D as [v][token]
+            gw_f8 d[2] = {};
+#pragma unroll
+            for (int sk = 0; sk < 4; ++sk) {
+                if (sk <= mt) {
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        d[i] = gw_mma(af[sk], gw_ld(s.u1.aw.W + ((ntb + i) * 16 + lo) * G6_AP + 16 * sk), d[i]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                g6_st(&s.D[((ntb + i) * 16 + lo) * G6_AP + mt * 16 + 8 * hi], g6_pack(d[i], ps, hi));
+            }
+        }
+        if constexpr (PF == 2) {   // the next chunk, issued where most registers are free: half a chunk to land
+            if (ch + 1 < nch) {
+                g6_load<F16>(cur, a, c0 + G6_BT, (int) min((int64_t) G6_BT, T - c0 - G6_BT), vh, qh, v0);
+            }
+        }
+        {   // KT = (gs K)^T: lane l the tokens 2l, 2l + 1, 8 k columns twice
+            const int ta = 2 * l;
+            const float f0 = s.gv[ta], f1 = s.gv[ta + 1];
+#pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int c = (it * 8 + w) * 8;
+                const gw_h8 x = *reinterpret_cast<const gw_h8 *>(&s.k[ta * G6_KP + c]);
+                const gw_h8 y = *reinterpret_cast<const gw_h8 *>(&s.k[(ta + 1) * G6_KP + c]);
+#pragma unroll
+                for (int h = 0; h < 8; ++h) {
+                    const gw_h2 pr = {(_Float16) ((float) x[h] * f0), (_Float16) ((float) y[h] * f1)};
+                    *reinterpret_cast<gw_h2 *>(&s.u2.KT[(c + h) * G6_AP + ta]) = pr;
+                }
+            }
+        }
+        gw_lds_barrier();   // (3)
+#pragma unroll
+        for (int sk = 0; sk < 4; ++sk) {   // O^T += V'^T sA^T (sA masked to j <= i)
+            if (sk <= mt) {
+                const gw_h16 b = gw_ld(s.u1.aw.A + (mt * 16 + lo) * G6_AP + 16 * sk);
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    O[i] = gw_mma(gw_ld(s.D + ((ntb + i) * 16 + lo) * G6_AP + 16 * sk), b, O[i]);
+                }
+            }
+        }
+        {   // O^T's rows are v: the exchange gives a lane 8 consecutive v of its token (taken by the whole wave)
+            const int tok = mt * 16 + lo;
+            float ov[2][8];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                g6_pack32(O[i], hi, ov[i]);
+            }
+            if (tok < rows && F16 && a.o16) {   // the gated norm's input in FP16 (ggml_cuda_gdn_out16_plan)
+                _Float16 * op = reinterpret_cast<_Float16 *>(a.dst) + ((c0 + tok) * HV + vh) * GW_S + v0;   // compact
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    gw_h8 h;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        h[e] = (_Float16) ov[i][e];
+                    }
+                    *reinterpret_cast<uint4 *>(op + (ntb + i) * 16 + 8 * hi) = __builtin_bit_cast(uint4, h);
+                }
+            } else if (tok < rows) {
+                float * op = a.dst + ((c0 + tok) * HV + vh) * GW_S + v0;
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    *reinterpret_cast<gw_f4 *>(op + (ntb + i) * 16 + 8 * hi)     = gw_f4{ov[i][0], ov[i][1], ov[i][2], ov[i][3]};
+                    *reinterpret_cast<gw_f4 *>(op + (ntb + i) * 16 + 8 * hi + 4) = gw_f4{ov[i][4], ov[i][5], ov[i][6], ov[i][7]};
+                }
+            }
+        }
+        {   // S = e^{g_last} S + KT V'
+            const float ec = __expf(gl);
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                St[t] *= ec;
+            }
+#pragma unroll 2
+            for (int sk = 0; sk < 4; ++sk) {
+                gw_h16 bv[2];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    bv[j] = gw_ld(s.D + ((vt0 + j) * 16 + lo) * G6_AP + 16 * sk);
+                }
+#pragma unroll
+                for (int ki = 0; ki < 2; ++ki) {
+                    const gw_h16 ak = gw_ld(s.u2.KT + ((kt0 + ki) * 16 + lo) * G6_AP + 16 * sk);
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        St[ki * 2 + j] = gw_mma(ak, bv[j], St[ki * 2 + j]);
+                    }
+                }
+            }
+        }
+        gw_lds_barrier();   // (4)
+    }
+    __asm__ volatile("" ::"v"(touched));
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            F[(vt0 + t % 2) * 16 + lo][(kt0 + t / 2) * 16 + 2 * e + hi] = St[t][e];
+        }
+    }
+    gw_lds_barrier();
+    {
+        float * p = a.state_out + (int64_t) vh * GW_S * GW_S + (int64_t) v0 * GW_S;
+#pragma unroll
+        for (int u = 0; u < G6_BV / 8; ++u) {
+            const int r = w + 8 * u;
+            *reinterpret_cast<gw_f4 *>(p + r * GW_S + 4 * l) = *reinterpret_cast<const gw_f4 *>(&F[r][4 * l]);
+        }
+    }
+}
 #endif // GGML_USE_HIP
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -1264,10 +1969,24 @@ static bool g2_active() {
 }
 #endif // !GGML_USE_HIP && !GGML_USE_MUSA
 
+#ifdef GGML_USE_HIP
+// GGML_CUDA_GDN_C64=1: the chunks of 64 tokens (Radiance's structure)
+static bool g6_on() {
+    static const bool on = getenv("GGML_CUDA_GDN_C64") && atoi(getenv("GGML_CUDA_GDN_C64")) != 0;
+    return on;
+}
+#endif
+
 size_t ggml_cuda_gdn_wmma_scratch_size(int64_t T, int64_t hv) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (g2_active()) {   // one super-block's, whatever T
         return g2_scratch_bytes(g2_nimg(g2_nps(g2_np()), g2_npo(g2_np())));
+    }
+#endif
+#ifdef GGML_USE_HIP
+    if (g6_on()) {   // A (FP16) and the gate's sums (FP32) of every chunk of 64 and value head
+        const int64_t nch = (T + G6_BT - 1) / G6_BT;
+        return g6_a_bytes(nch, (int) hv) + (size_t) nch * hv * G6_BT * sizeof(float);
     }
 #endif
     return (size_t) ((T + GW_CK - 1) / GW_CK) * hv * (2 * GW_CK * GW_CK) * sizeof(uint16_t);
@@ -1313,8 +2032,39 @@ bool ggml_cuda_gdn_wmma_usable(const ggml_tensor * dst) {
 #endif // GGML_USE_HIP
 }
 
+#ifdef GGML_USE_HIP
+template <int HV, bool F16>
+static void g6_launch(const ggml_cuda_gdn_wmma_args & a, const int64_t n6, cudaStream_t stream) {
+    gdn_c64_prep<HV, F16><<<dim3((unsigned) n6, GW_HK), 128, 0, stream>>>(a, (char *) a.scratch, n6);
+    // FP32 inputs: a chunk loaded at its top, its lines touched a chunk ahead (PF 0; a chunk ahead in registers spills);
+    // FP16: the next chunk loaded halfway through this one (PF 2, no spill)
+    gdn_c64_scan<HV, F16 ? 2 : 0, F16><<<HV * 2, 256, 0, stream>>>(a, (const char *) a.scratch, n6);
+}
+#endif // GGML_USE_HIP
+
+bool ggml_cuda_gdn_f16() {
+#ifdef GGML_USE_HIP
+    static const bool on = g6_on() && getenv("GGML_CUDA_GDN_F16") && atoi(getenv("GGML_CUDA_GDN_F16")) != 0;
+    return on;
+#else
+    return false;
+#endif
+}
+
 void ggml_cuda_gdn_wmma_launch(const ggml_cuda_gdn_wmma_args & a, cudaStream_t stream) {
 #ifdef GGML_USE_HIP
+    if (g6_on()) {
+        const int64_t n6 = (a.T + G6_BT - 1) / G6_BT;
+        if (a.hv == 32) {
+            a.f16 ? g6_launch<32, true>(a, n6, stream) : g6_launch<32, false>(a, n6, stream);
+        } else {
+            GGML_ASSERT(a.hv == GW_HV);
+            a.f16 ? g6_launch<GW_HV, true>(a, n6, stream) : g6_launch<GW_HV, false>(a, n6, stream);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    GGML_ASSERT(!a.f16);
     const int64_t nch = (a.T + GW_CK - 1) / GW_CK;
     // 48 value heads (Qwen3.8) or 32 (Qwen4-35B-A3B), 16 key heads of 128
     if (a.hv == 32) {

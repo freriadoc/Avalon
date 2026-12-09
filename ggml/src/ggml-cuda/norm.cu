@@ -1098,6 +1098,67 @@ static __global__ void rms_norm_mul_sigmoid_gate_f32(const rms_norm_gate_args a,
     rms_norm_mul_sigmoid_gate_body<block_size, has_img>(a, blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.x, img);
 }
 
+// the same with a GDN's output in FP16 (ggml_cuda_gdn_out16_plan): x and the result compact FP16 (row r at r * 128
+// halves), a wave 4 rows (4 values a lane), every load issued first: a wave reads all of its rows before it writes (out
+// may alias x exactly, never gate)
+static __global__ void __launch_bounds__(256) rms_norm_mul_sigmoid_gate_h16(const rms_norm_gate_args a) {
+    constexpr int RW = 4;
+    const int r0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * RW, lane = threadIdx.x & 31, nr = a.nrows * a.nchannels;
+    const float4 wv = reinterpret_cast<const float4 *>(a.w)[lane];
+    uint2  xh[RW];
+    float4 gv[RW];
+#pragma unroll
+    for (int k = 0; k < RW; k++) {
+        const int r = min(r0 + k, nr - 1), row = r % a.nrows, channel = r / a.nrows;
+        xh[k] = reinterpret_cast<const uint2 *>(reinterpret_cast<const half *>(a.x) + (int64_t) r * 128)[lane];
+        gv[k] = reinterpret_cast<const float4 *>(a.gate + channel*a.sg2 + row*a.sg1)[lane];
+    }
+#pragma unroll
+    for (int k = 0; k < RW; k++) {
+        half2 x01, x23;   // memcpy, not __builtin_bit_cast: CUDA's half2 is not trivially copyable
+        memcpy(&x01, &xh[k].x, sizeof(x01));
+        memcpy(&x23, &xh[k].y, sizeof(x23));
+        const float  xi[4] = { __low2float(x01), __high2float(x01), __low2float(x23), __high2float(x23) };
+        const float  gi[4] = { gv[k].x, gv[k].y, gv[k].z, gv[k].w }, wi[4] = { wv.x, wv.y, wv.z, wv.w };
+        float sq = xi[0]*xi[0] + xi[1]*xi[1] + xi[2]*xi[2] + xi[3]*xi[3];
+        sq = warp_reduce_sum<32>(sq);
+        const float scale = rsqrtf(sq / 128 + a.eps);
+        float v[4];
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            v[e] = scale * xi[e] * wi[e] * (1.0f / (1.0f + expf(-gi[e])));
+        }
+        if (r0 + k >= nr) {
+            break;
+        }
+        half * d = reinterpret_cast<half *>(a.dst) + (int64_t) (r0 + k) * 128;
+        const half2 o01 = __floats2half2_rn(v[0], v[1]), o23 = __floats2half2_rn(v[2], v[3]);
+        uint2 o;
+        memcpy(&o.x, &o01, sizeof(o.x));
+        memcpy(&o.y, &o23, sizeof(o.y));
+        reinterpret_cast<uint2 *>(d)[lane] = o;
+    }
+}
+
+void ggml_cuda_op_rms_norm_mul_sigmoid_gate_h16(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm,
+        const ggml_tensor * w, const ggml_tensor * gate, ggml_tensor * dst) {
+    const ggml_tensor * x = rms_norm->src[0];
+    GGML_ASSERT(x->ne[0] == 128);
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    rms_norm_gate_args a = {};
+    a.x = (const float *) x->data; a.w = (const float *) w->data; a.gate = (const float *) gate->data; a.dst = (float *) dst->data;
+    a.ncols = 128; a.eps = eps;
+    a.sg1 = gate->nb[1] / sizeof(float); a.sg2 = gate->nb[2] / sizeof(float); a.sg3 = gate->nb[3] / sizeof(float);
+    a.nrows = (int) x->ne[1]; a.nchannels = (int) x->ne[2]; a.nsamples = (int) x->ne[3];
+    ggml_cuda_mk_direct(ctx.mk, ctx.stream());
+    GGML_ASSERT(x->ne[3] == 1 && gate->nb[0] == sizeof(float) && gate->nb[1] % 16 == 0 &&
+                (uintptr_t) x->data % 16 == 0 && (uintptr_t) gate->data % 16 == 0 && (uintptr_t) w->data % 16 == 0 &&
+                ggml_is_contiguous(dst));
+    const int64_t nr = x->ne[1] * x->ne[2];
+    rms_norm_mul_sigmoid_gate_h16<<<(unsigned) ((nr + 31) / 32), 256, 0, ctx.stream()>>>(a);
+}
+
 void ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm,
         const ggml_tensor * w, const ggml_tensor * gate, ggml_tensor * dst, void * dst_q8_1, ggml_cuda_img img, bool dst_unused) {
     const ggml_tensor * x = rms_norm->src[0];

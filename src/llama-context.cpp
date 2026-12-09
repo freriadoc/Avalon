@@ -29,6 +29,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <map>
 #include <unordered_map>
 
 static std::unique_ptr<llama_model>   g_tp_rank1_model;       // rank-1 target model, owned once per process
@@ -393,6 +394,22 @@ llama_context::llama_context(
     cparams.fused_dsv4_hc_comb = true;
     cparams.fused_dsv4_hc_post = true;
     cparams.auto_fhc           = true;
+
+    // A batch and a ubatch of 4096 tokens or more take LLAMA_UBATCH_SLACK (128) tokens more than asked: a prompt a little
+    // above a multiple of the ubatch went in one ubatch more, each paying a full ubatch's fixed cost (the dense weights
+    // and the experts read again): 32 814 tokens at -ub 32768, 16 405 + 16 405 instead of one ubatch, +0.25 s (Qwen4-35B-A3B,
+    // RX 7900 XT). With the slack the server's equal cut (server-context.cpp) takes up to 32 896 in one ubatch; ~10 MiB
+    // more compute buffer, lent by the expert cache. Not with pipeline stages (their own ubatch). 0: as asked
+    {
+        static const uint32_t slack = getenv("LLAMA_UBATCH_SLACK") ? (uint32_t) std::max(0, atoi(getenv("LLAMA_UBATCH_SLACK"))) : 128;
+        const uint32_t n_ub_req = params.n_ubatch == 0 ? params.n_batch : params.n_ubatch;
+        if (slack > 0 && stage_ub_half == 0 && params.n_batch >= 4096) {
+            if (n_ub_req >= 4096 && n_ub_req <= params.n_batch) {
+                params.n_ubatch = n_ub_req + slack;
+            }
+            params.n_batch += slack;
+        }
+    }
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -2590,6 +2607,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 __func__, ubatch.n_tokens, ut_t[1] ? "" : ", graph reused", ut_after_us ? (ut_t[0] - ut_after_us) / 1e3 : 0.0,
                 ut_t[1] ? ms(0, 1) : ms(0, 3), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5), ms(5, 6), ms(6, 7));
         ut_after_us = ut_t[7];
+        // DIAGNOSTIC LLAMA_UBATCH_TIMING=2: the graph's nodes by op (count, output MiB), to compare two configurations
+        if (atoi(getenv("LLAMA_UBATCH_TIMING")) == 2) {
+            ggml_cgraph * g = res->get_gf();
+            std::map<std::string, std::pair<int, double>> h;
+            for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
+                const ggml_tensor * t = ggml_graph_node(g, i);
+                auto & e = h[ggml_op_desc(t)];
+                e.first++;
+                e.second += ggml_nbytes(t) / 1048576.0;
+            }
+            std::string line;
+            for (const auto & [k, v] : h) {
+                line += " " + k + "=" + std::to_string(v.first) + "/" + std::to_string((int) v.second);
+            }
+            LLAMA_LOG_INFO("%s: ubatch graph (%u tokens): %d nodes:%s\n", __func__, ubatch.n_tokens, ggml_graph_n_nodes(g), line.c_str());
+        }
     }
 
     return ret == GGML_STATUS_SUCCESS ? res : nullptr;
@@ -5441,6 +5474,12 @@ private:
 };
 
 void llama_context::set_seq_snapshots(llama_seq_id seq_id, const llama_pos * pos, int32_t n_pos, llama_state_seq_flags flags) {
+    // the pinned buffers seq_snapshots_capture outgrew, freed here between two decodes, after a synchronize: the server
+    // does not synchronize a batch without outputs, and freeing a pinned buffer waits for every stream (#106)
+    if (!snap_bufs_outgrown.empty()) {
+        synchronize();
+        snap_bufs_outgrown.clear();
+    }
     // the pinned buffers are kept for the next requests, also through a clear (n_pos = 0, after each prompt batch):
     // allocating one costs ~0.6 ms per MiB (112.6 MiB: 64 - 72 ms per prompt on the main thread, GPU idle)
     std::vector<ggml_backend_buffer_ptr> & bufs = snap_bufs;
@@ -5494,8 +5533,13 @@ void llama_context::seq_snapshots_capture(const llama_ubatch & ubatch) {
                     break;
                 }
             }
-            sn.buf.reset();
-            sn.buf.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size));
+            // never freed here, inside the decode: hipHostFree waits for every stream, and the ubatch just queued may
+            // wait for this very thread (the hosted MoE), the server then hangs with the request never started (#106).
+            // Kept until the next set_seq_snapshots; the new one with room, as state_seq_capture's
+            if (sn.buf) {
+                snap_bufs_outgrown.push_back(std::move(sn.buf));
+            }
+            sn.buf.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size + size / 16));
             if (!sn.buf) {
                 continue;
             }
@@ -5535,9 +5579,10 @@ size_t llama_context::state_seq_capture(llama_seq_id seq_id, llama_state_seq_fla
             }
         }
         // a state grows by a few MiB from a request to the next: room for it, so that the pinned buffer is allocated
-        // once (freeing one synchronizes every stream)
+        // once (freeing one synchronizes every stream); when it is outgrown, the work queued is waited for first, so
+        // that the free never waits on a ubatch that waits for this thread (#106)
         if (capture_buf) {
-            synchronize();   // hipHostFree/cudaFreeHost must not run while compute streams are active
+            synchronize();
         }
         capture_buf.reset();
         capture_buf.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size + size / 16));
@@ -6715,6 +6760,11 @@ bool llama_share_moe_cache(llama_context * ctx, llama_context * owner) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+const float * llama_get_layer_inp_dev(llama_context * ctx, uint32_t lid, int64_t * row0, int64_t * n_rows) {
+    ctx->synchronize();
+    return ctx->get_layer_inp_dev(lid, row0, n_rows);
 }
 
 void llama_set_embeddings_layer_inp_tail(llama_context * ctx, uint32_t n_tail) {

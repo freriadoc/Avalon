@@ -1,5 +1,11 @@
 #pragma once
 
+#include "ggml-backend.h"
+
+// DIAGNOSTIC (LLAMA_DFLASH_DUMP=1, the server sets it as the draft context's cb_eval): keeps the last DFlash noise pass's
+// inp_noise_embd, l_out-N and result_norm
+bool common_speculative_dflash_dump_cb(struct ggml_tensor * t, bool ask, void * user);
+
 #include "llama.h"
 #include "common.h"
 

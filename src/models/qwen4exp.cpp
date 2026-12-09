@@ -65,6 +65,19 @@ static const qwen4exp_host_rows_procs & qwen4exp_host_rows() {
     return procs;
 }
 
+// the rows written by the host are waited for by a node of the GPU backend, which computes it only if the layers that read
+// the rows are on the GPU: with them on the CPU (-ngl 0, or --fit leaving them there on a 16 GB card), the CPU computed the
+// node from a buffer nobody wrote, the GPU never read a slot, and the host waited forever for a free slot 16 batches later
+// (#110: the first request never answered)
+static bool qwen4exp_ple_on_device(const llama_model & model) {
+    for (const auto & layer : model.layers) {
+        if (layer.ple_value && (!layer.ple_value->buffer || ggml_backend_buffer_is_host(layer.ple_value->buffer))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // the token embeddings of a host-gathered batch (see above)
 class llm_graph_input_qwen4exp_tok_host : public llm_graph_input_i {
 public:
@@ -601,6 +614,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                            qwen4exp_host_table(model.per_layer_tok_embd) &&
                            // the GPU backend waits for the rows, the hosted MoE serves its mailboxes (at most 64 routed rows)
                            qwen4exp_host_rows().buffer && n_tokens * hparams.n_expert_used() <= 64 &&
+                           qwen4exp_ple_on_device(model) &&
                            qwen4exp_host_rows().buffer((size_t) hparams.ple_head_dim * hparams.ple_n_heads * n_tokens * sizeof(float));
 
     // a stage of a prefill pipeline (llama_cparams::stage_il0 / stage_il1): only the layers [il0, il1)
@@ -707,8 +721,12 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         ggml_build_forward_expand(gf, ple_emb);
     }
 
+    // DIAGNOSTIC LLAMA_DFLASH_TAP=mix: a DFlash tap is the layer's attention input after its hc mix (SGLang PR #38642)
+    // instead of the plain mean of the streams (PR #45142, glm5_next)
+    static const bool tap_mix = getenv("LLAMA_DFLASH_TAP") && strcmp(getenv("LLAMA_DFLASH_TAP"), "mix") == 0;
     for (int il = il0; il < il1; ++il) {
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        if (tap && !tap_mix) {
             // with a tail (a DFlash draft over a sliding window), the ubatch's last rows only: the others are neither
             // computed nor kept (5 layers x 2560 floats a token: 1.6 GiB at -ub 32768, alive to the graph's end)
             ggml_tensor * src = res_hc;
@@ -747,6 +765,16 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 &inject, il);
 
         ggml_build_forward_expand(gf, cur);
+        if (tap && tap_mix) {
+            const int64_t tail = cparams.embeddings_layer_inp_tail;
+            ggml_tensor * src = cur;
+            if (tail > 0 && tail < cur->ne[1]) {
+                src = ggml_view_2d(ctx0, cur, cur->ne[0], tail, cur->nb[1], (cur->ne[1] - tail)*cur->nb[1]);
+            }
+            res->t_layer_inp[il] = ggml_cont(ctx0, src);
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
 
         // the last layer: the residual's output rows taken before the attention, so that the whole residual (128 MiB in F32
         // at 4096 tokens) dies with its mix instead of living through the indexer's scores (the plan's peak). The rows of
@@ -806,6 +834,11 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         if (!cparams.stage_out) {
             ggml_build_forward_expand(gf, res_hc);
             return;
+        }
+        if (ggml_nelements(cparams.stage_out) < ggml_nelements(res_hc)) {
+            fprintf(stderr, "%s: stage_out %" PRId64 " elems (%" PRId64 " rows) < res_hc %" PRId64 " elems (ubatch %" PRId64 " tokens, n_ubatch %u, hc %" PRId64 ")\n",
+                    __func__, ggml_nelements(cparams.stage_out), cparams.stage_out->ne[1],
+                    ggml_nelements(res_hc), n_tokens, cparams.n_ubatch, hc);
         }
         GGML_ASSERT(ggml_nelements(cparams.stage_out) >= ggml_nelements(res_hc));
         ggml_tensor * out = ggml_view_3d(ctx0, cparams.stage_out, n_embd, hc, n_tokens,

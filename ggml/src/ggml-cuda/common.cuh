@@ -1626,6 +1626,9 @@ struct ggml_backend_cuda_context {
     // the product's node and the image, until the product has run
     const ggml_tensor * x16_mm = nullptr;
     const void *        x16_p  = nullptr;
+    // a GDN whose output is written in FP16 for its gated norm (GGML_CUDA_GDN_O16): planned at its node, written by it
+    const ggml_tensor * gdn_o16      = nullptr;
+    const ggml_tensor * gdn_o16_done = nullptr;
     ggml_cuda_dense_f16_res x16_res;   // x set: no image, the product from the streams the norm read
     // the last scratch group of the previous graph given to graph_optimize (ggml_cuda_add_mmq_scratch), for a graph
     // that continues it (a prefill's gate in the split after its up, each split taking one prefetched weight)
@@ -1700,6 +1703,8 @@ struct ggml_backend_cuda_context {
     // the l2 norm of q and k (its SCALE node, GGML_TENSOR_FLAG_ELIDED) that a prompt batch's convolution wrote in the
     // q and k channels of its own output (the tensor): the gated delta net reads them there
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> conv_qk_inplace;
+    // those conv outputs written in FP16 (GGML_CUDA_GDN_F16): q, k and v for the chunked gated delta rule of 64 tokens
+    std::unordered_set<const ggml_tensor *> conv_out_f16;
     // GGML_TENSOR_FLAG_ELIDED nodes that had to be computed after all (their fusion refused at run time): device memory
     // of their own until the end of the graph, the data pointers (theirs and their views') to put back
     struct elided_rescue { void * mem; std::vector<std::pair<ggml_tensor *, void *>> saved; bool pooled = false; };

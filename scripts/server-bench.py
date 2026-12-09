@@ -103,7 +103,7 @@ def get_prompt_length(data: dict) -> int:
     return len(tokens)
 
 
-def send_prompt(data: dict) -> tuple[float, list[float]]:
+def send_prompt(data: dict) -> tuple[float, list[float], int]:
     session = data["session"]
     server_address: str = data["server_address"]
 
@@ -132,16 +132,56 @@ def send_prompt(data: dict) -> tuple[float, list[float]]:
 
     lines = []
     token_arrival_times: list[float] = []
+    usage_completion_tokens = None
+    predicted_n = None
     for line in response.iter_lines(decode_unicode=False):
         if not line.startswith(b"data: "):
             continue
         lines.append(line)
         token_arrival_times.append(time())
-    token_arrival_times = token_arrival_times[:-1]
-    if len(lines) > 1 and "timings" in json.loads(lines[-2][6:]):
-        token_arrival_times = token_arrival_times[:-1]
 
-    return (t_submit, token_arrival_times)
+        try:
+            event = json.loads(line[6:])
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(event, dict):
+            continue
+
+        usage = event.get("usage")
+        if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
+            usage_completion_tokens = usage["completion_tokens"]
+
+        timings = event.get("timings")
+        if isinstance(timings, dict) and timings.get("predicted_n") is not None:
+            predicted_n = timings["predicted_n"]
+
+    for label, count in (("usage.completion_tokens", usage_completion_tokens), ("timings.predicted_n", predicted_n)):
+        if count is not None and (type(count) is not int or count < 0):
+            raise RuntimeError(f"Invalid {label} value from {server_address}: {count!r}")
+
+    if usage_completion_tokens is not None and predicted_n is not None and usage_completion_tokens != predicted_n:
+        raise RuntimeError(
+            f"Inconsistent completion token counts from {server_address}: "
+            f"usage.completion_tokens={usage_completion_tokens}, timings.predicted_n={predicted_n}"
+        )
+
+    n_tokens = usage_completion_tokens if usage_completion_tokens is not None else predicted_n
+    if n_tokens is None:
+        raise RuntimeError(
+            f"No completion token count received from {server_address}; "
+            "expected usage.completion_tokens or timings.predicted_n"
+        )
+
+    token_arrival_times = token_arrival_times[:-1]
+    if len(lines) > 1:
+        try:
+            last_event = json.loads(lines[-2][6:])
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            last_event = None
+        if isinstance(last_event, dict) and "timings" in last_event:
+            token_arrival_times = token_arrival_times[:-1]
+
+    return (t_submit, token_arrival_times, n_tokens)
 
 
 def benchmark(
@@ -204,7 +244,7 @@ def benchmark(
 
         logger.info("Starting the benchmark...\n")
         t0 = time()
-        results: list[tuple[float, list[float]]] = thread_map(send_prompt, data, max_workers=parallel, chunksize=1)
+        results: list[tuple[float, list[float], int]] = thread_map(send_prompt, data, max_workers=parallel, chunksize=1)
     finally:
         if server is not None and server["process"] is not None:
             server["process"].terminate()
@@ -215,10 +255,11 @@ def benchmark(
     prompt_t = []
     token_t = []
     depth_sum: int = 0
-    for pn, (t_submit, tat) in zip(prompt_n, results):
+    total_generated_tokens = 0
+    for pn, (t_submit, tat, n_tokens) in zip(prompt_n, results):
         prompt_t.append(tat[0] - t_submit)
         token_t += tat
-        n_tokens: int = len(tat)
+        total_generated_tokens += n_tokens
         depth_sum += n_tokens * pn
         depth_sum += n_tokens * (n_tokens + 1) // 2
     assert len(token_t) > 0
@@ -236,10 +277,13 @@ def benchmark(
     logger.info(f"Average prompt length:             {np.mean(prompt_n):.2f} tokens")
     logger.info(f"Average prompt latency:            {1e3 * np.mean(prompt_t):.2f} ms")
     logger.info(f"Average prompt speed:              {np.sum(prompt_n) / np.sum(prompt_t):.2f} tokens/s")
-    logger.info(f"Total generated tokens:            {token_t.shape[0]}")
-    logger.info(f"Average generation depth:          {depth_sum / token_t.shape[0]:.2f} tokens")
-    logger.info(f"Average total generation speed:    {token_t.shape[0] / token_t_last:.2f} tokens/s")
-    logger.info(f"Average generation speed per slot: {token_t.shape[0] / (parallel * token_t_last):.2f} tokens/s / slot")
+    logger.info(f"Total generated tokens:            {total_generated_tokens}")
+    if total_generated_tokens:
+        logger.info(f"Average generation depth:          {depth_sum / total_generated_tokens:.2f} tokens")
+    else:
+        logger.info("Average generation depth:          N/A (no generated tokens)")
+    logger.info(f"Average total generation speed:    {total_generated_tokens / token_t_last:.2f} tokens/s")
+    logger.info(f"Average generation speed per slot: {total_generated_tokens / (parallel * token_t_last):.2f} tokens/s / slot")
 
     if path_db is not None:
         con = sqlite3.connect(path_db)
@@ -262,13 +306,13 @@ def benchmark(
     plt.ylabel("Time to first token [ms]")
     plt.savefig("prompt_time.png", dpi=240)
 
-    bin_max = np.ceil(token_t_last) + 1
+    bin_max = int(np.ceil(token_t_last)) + 1
     plt.figure()
     plt.hist(token_t, np.linspace(0, bin_max, bin_max, endpoint=False).tolist())
     plt.xlim(0, bin_max + 1)
     plt.title(name or "")
     plt.xlabel("Time [s]")
-    plt.ylabel("Num. tokens generated per second")
+    plt.ylabel("Num. SSE events received per second")
     plt.savefig("gen_rate.png", dpi=240)
 
 

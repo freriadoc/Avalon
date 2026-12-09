@@ -3,6 +3,7 @@
 #include "common.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-backend.h"
 #include "llama.h"
 #include "log.h"
 #include "ngram-cache.h"
@@ -979,6 +980,26 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     }
 };
 
+// LLAMA_SPEC_CONF_DEPTH="d0,d1,c": Strata's draft-length rule (spec/window_rule.hpp: the drafts kept while the product of
+// their probabilities stays >= c, --draft-conf) beside our own, its threshold rising linearly from 0 at the context
+// position d0 to c at d1 (tokens): our rule alone in a short context, Strata's added in a long one. Off by default
+static double spec_conf_at(int64_t pos) {
+    static const double * cfg = [] {
+        static double v[3] = { 0.0, 0.0, 0.0 };
+        if (const char * e = getenv("LLAMA_SPEC_CONF_DEPTH")) {
+            if (sscanf(e, "%lf,%lf,%lf", &v[0], &v[1], &v[2]) != 3 || v[1] <= v[0]) {
+                v[2] = 0.0;
+            }
+            LOG_INF("spec_conf_at: Strata's threshold beside our rule, 0 at %.0f to %.2f at %.0f tokens\n", v[0], v[2], v[1]);
+        }
+        return (const double *) v;
+    }();
+    if (cfg[2] <= 0.0 || pos <= cfg[0]) {
+        return 0.0;
+    }
+    return pos >= cfg[1] ? cfg[2] : cfg[2] * (pos - cfg[0]) / (cfg[1] - cfg[0]);
+}
+
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
 // The variable draft length of the MTP draft (common_speculative_impl_draft_mtp, its comment says how and why) for a
 // draft that computes its whole block in one pass (DFlash2): the block is paid for, only each token's verification is at
@@ -1009,14 +1030,41 @@ struct draft_len_rule {
             T[k] = k <= 4 ? G0[k] : G0[4] + 2.5*(k - 4);
         }
     }
-    static float chance(float p) {
+    // acceptance by bin of the selector's probability, per draft position (1, 2, 3 and on): DFlash2's own, the drafts of
+    // one block at the same probability are worth less the further they go (0.70 / 0.52 / 0.47 at 0.8 - 0.9). 1,942
+    // windows of 4 fixed drafts recorded with LLAMA_DFLASH_STATS (tg-bench: the essay and the code rewrite after 19k, the
+    // ported drafter, the Q4_0 pack, 24 Nov.), made non-decreasing. LLAMA_DFLASH_CAL=0: the MTP's table (pooled)
+    static float chance(float p, int j) {
         static const float edge[] = { 0.3f,  0.5f,  0.7f,  0.8f,  0.9f,  0.95f, 0.99f };
-        static const float rate[] = { 0.27f, 0.33f, 0.41f, 0.51f, 0.69f, 0.73f, 0.79f, 0.96f };
+        static const float mtp[]  = { 0.27f, 0.33f, 0.41f, 0.51f, 0.69f, 0.73f, 0.79f, 0.96f };
+        static const float rate[3][8] = {
+            { 0.25f, 0.38f, 0.44f, 0.61f, 0.70f, 0.88f, 0.90f, 0.98f },
+            { 0.14f, 0.37f, 0.46f, 0.55f, 0.55f, 0.65f, 0.81f, 0.96f },
+            { 0.08f, 0.24f, 0.30f, 0.43f, 0.47f, 0.73f, 0.83f, 0.98f },
+        };
+        static const bool cal = !(getenv("LLAMA_DFLASH_CAL") && atoi(getenv("LLAMA_DFLASH_CAL")) == 0);
+        // LLAMA_DFLASH_CAL_FILE=<24 numbers>: another pack's table (positions 1, 2, 3 and on, 8 bins each)
+        static const float * tab = [] {
+            static float t[3][8];
+            const char * f = getenv("LLAMA_DFLASH_CAL_FILE");
+            FILE * fp = f ? fopen(f, "r") : nullptr;
+            if (!fp) {
+                return &rate[0][0];
+            }
+            int n = 0;
+            while (n < 24 && fscanf(fp, "%f", &t[n / 8][n % 8]) == 1) {
+                ++n;
+            }
+            fclose(fp);
+            GGML_ASSERT(n == 24 && "LLAMA_DFLASH_CAL_FILE: 24 numbers");
+            LOG_INF("draft_len_rule: the acceptance table of %s\n", f);
+            return (const float *) &t[0][0];
+        }();
         int b = 0;
         while (b < 7 && p >= edge[b]) {
             ++b;
         }
-        return rate[b];
+        return cal ? tab[std::min(j, 2) * 8 + b] : mtp[b];
     }
     void begin(int seq) {
         auto & a = st[seq];
@@ -1028,7 +1076,7 @@ struct draft_len_rule {
     // draft j (0-based) of probability p: kept or not (the first always)
     bool keep(int seq, int j, float p) {
         auto & a = st[seq];
-        const float  q  = chance(p);
+        const float  q  = chance(p, j);
         const double c  = a.c * std::min(1.0, a.s*q);
         const int    jj = std::min(j, KMAX - 2);
         const double verify_ms = std::max(0.1, scale*(T[jj + 1] - T[jj]) + cexp*a.m);
@@ -1104,6 +1152,93 @@ struct draft_len_rule {
     }
 };
 
+// LLAMA_DFLASH_PACK: the GPU drafter (ggml-cuda/dflash2.cu), made when the draft model is loaded
+// (common_speculative_init_from_params), before the target's expert cache sizes itself on the free VRAM: the drafter's
+// ~1 GiB is then left out of the cache as the weights are. The DFlash implementation, made later, takes it (g_df2_pre)
+static ggml_backend_reg_t df2_reg() {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("ROCm");
+    return reg ? reg : ggml_backend_reg_by_name("CUDA");
+}
+
+static void * df2_proc(const char * name) {
+    ggml_backend_reg_t reg = df2_reg();
+    return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
+}
+
+// a token's row of a model's embedding table as floats
+static bool df2_embd_row(const ggml_tensor * te, llama_token t, int64_t n_embd, std::vector<uint8_t> & row, float * out) {
+    const size_t rb = te->nb[1];
+    row.resize(rb);
+    ggml_backend_tensor_get(te, row.data(), (size_t) t * rb, rb);
+    if (te->type == GGML_TYPE_F32) {
+        std::memcpy(out, row.data(), (size_t) n_embd * sizeof(float));
+        return true;
+    }
+    const auto * tr = ggml_get_type_traits(te->type);
+    if (!tr->to_float) {
+        return false;
+    }
+    tr->to_float(row.data(), out, n_embd);
+    return true;
+}
+
+static void * df2_native_create(const char * pack, const llama_model * model_tgt, const llama_model * model_dft) {
+    typedef void * (*init_t)(int, const char *, const void *, int64_t, const int32_t *, int64_t, const float *, int, char *, size_t);
+    auto init = (init_t) df2_proc("ggml_backend_cuda_dflash2_init");
+    const ggml_tensor * head = llama_model_get_tensor_by_name(model_tgt, "output.weight");
+    const ggml_tensor * d2t  = llama_model_get_tensor_by_name(model_dft, "d2t");
+    const ggml_tensor * te   = llama_model_get_tensor_by_name(model_tgt, "token_embd.weight");
+    if (!init || !head || head->type != GGML_TYPE_Q8_0 || !d2t || d2t->type != GGML_TYPE_I64 || !te) {
+        LOG_ERR("%s: LLAMA_DFLASH_PACK: needs the GPU backend's drafter, the target's Q8_0 head and token table, a draft with a d2t "
+                "(a reduced vocabulary, frspec-sidecar.py)\n", __func__);
+        return nullptr;
+    }
+    std::vector<int64_t> v64(ggml_nelements(d2t));
+    ggml_backend_tensor_get(d2t, v64.data(), 0, ggml_nbytes(d2t));
+    std::vector<int32_t> vocab(v64.begin(), v64.end());
+    const int64_t n_embd = llama_model_n_embd(model_tgt);
+    std::vector<float>   mask(n_embd);
+    std::vector<uint8_t> row;
+    if (!df2_embd_row(te, llama_vocab_mask(llama_model_get_vocab(model_dft)), n_embd, row, mask.data())) {
+        LOG_ERR("%s: LLAMA_DFLASH_PACK: the target's token table cannot be read as floats\n", __func__);
+        return nullptr;
+    }
+    char err[512] = {};
+    // the block's rows attend causally among themselves when the drafter says so (Qwen4's: dflash.attention.causal)
+    char cbuf[16] = {};
+    const int causal = llama_model_meta_val_str(model_dft, "dflash.attention.causal", cbuf, sizeof(cbuf)) >= 0 && strcmp(cbuf, "true") == 0;
+    void * d = init(0, pack, head->data, (int64_t) head->nb[1], vocab.data(), (int64_t) vocab.size(), mask.data(), causal, err, sizeof(err));
+    if (!d) {
+        LOG_ERR("%s: LLAMA_DFLASH_PACK: %s\n", __func__, err);
+    }
+    return d;
+}
+
+static void * g_df2_pre = nullptr;
+
+// DIAGNOSTIC LLAMA_DFLASH_NO_TAPS=1: the target extracts no tap (the GPU drafter's rows are zeros, its drafts worthless): what
+// the extraction costs the target's prompt
+static bool df2_no_taps() {
+    static const bool v = getenv("LLAMA_DFLASH_NO_TAPS") && atoi(getenv("LLAMA_DFLASH_NO_TAPS")) != 0;
+    return v;
+}
+
+static std::map<std::string, std::vector<float>> g_df2_dump;   // the last noise pass's tensors, [rows][n_embd]
+
+bool common_speculative_dflash_dump_cb(struct ggml_tensor * t, bool ask, void * /*user*/) {
+    const char * n = t->name;
+    const bool want = strcmp(n, "inp_noise_embd") == 0 || strcmp(n, "result_norm") == 0 || strncmp(n, "l_out-", 6) == 0;
+    if (ask) {
+        return want;
+    }
+    if (want && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t)) {
+        auto & v = g_df2_dump[n];
+        v.resize(ggml_nelements(t));
+        ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+    }
+    return true;
+}
+
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
 
@@ -1112,6 +1247,228 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // LLAMA_DFLASH_ADAPT=0: the whole block always (n_max drafts); otherwise the MTP's variable length (draft_len_rule)
     bool           adapt_on = false;
     draft_len_rule adapt;
+    double         conf = 0.0;   // LLAMA_DFLASH_CONF: Strata's rule alone (our rule off)
+
+    // LLAMA_DFLASH_PACK=<a Strata DF2P pack>: the round on the GPU, Strata's drafter (ggml-cuda/dflash2.cu, found through
+    // ggml_backend_reg_get_proc_address): one graph holds the context update (the newly committed rows) and the block. ctx_dft
+    // is not run. The ring holds committed rows only: a prompt's rows go in at once (but its last, held for the first round),
+    // a verification's accepted rows with the next round (read on the target's device). One sequence
+    struct native_t {
+        void * d = nullptr;
+        void (*free_)(void *) = nullptr;
+        void (*reset)(void *) = nullptr;
+        void (*set_max)(void *, int) = nullptr;
+        bool (*ctx_host)(void *, const float *, int64_t, int64_t) = nullptr;
+        bool (*draft)(void *, const float * const *, int, int64_t, const float *, int, int64_t, int32_t, const float *, int32_t *, float *) = nullptr;
+        const ggml_tensor * tok_embd = nullptr;
+        std::vector<uint8_t> row;
+        std::vector<float>   embd;
+        int64_t pend_pos0 = -1;    // committed rows not in the ring yet: positions pend_pos0 ..., pend_n of them
+        int     pend_n    = 0;
+        bool    pend_dev  = false; // in the target's last decode, on its device (else pend_host)
+        std::vector<float> pend_host;
+        std::vector<float> taps_buf;
+        int64_t ring_hi   = 0;     // one past the highest position committed into the ring
+        // LLAMA_DFLASH_STATS=<file>: a line a verified window: its drafts' count, how many were accepted, their probabilities
+        FILE * stat_f = nullptr;
+        std::vector<float> stat_p;
+    } nat;
+
+    // a token's row of the target's embedding table, as floats
+    bool nat_embd(llama_token t, float * out) {
+        return df2_embd_row(nat.tok_embd, t, n_embd_tgt, nat.row, out);
+    }
+
+    // the taps of batch rows [r0, r1) from the target's host buffers (they hold the batch's rows from row_first on)
+    void nat_gather_host(int32_t r0, int32_t r1, int32_t row_first, std::vector<float> & out) {
+        auto * ctx_tgt = this->params.ctx_tgt;
+        const size_t tn = (size_t) target_layer_ids_n * n_embd_tgt;
+        out.resize((size_t) (r1 - r0) * tn);
+        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+            const float * layer = df2_no_taps() ? nullptr : llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
+            if (!layer) {   // LLAMA_DFLASH_NO_TAPS (diagnostic): zeros
+                for (int32_t r = r0; r < r1; ++r) {
+                    std::memset(out.data() + (size_t) (r - r0) * tn + (size_t) k * n_embd_tgt, 0, (size_t) n_embd_tgt * sizeof(float));
+                }
+                continue;
+            }
+            for (int32_t r = r0; r < r1; ++r) {
+                std::memcpy(out.data() + (size_t) (r - r0) * tn + (size_t) k * n_embd_tgt, layer + (size_t) (r - row_first) * n_embd_tgt,
+                            (size_t) n_embd_tgt * sizeof(float));
+            }
+        }
+    }
+
+    void nat_init(const char * pack, const llama_model * model_tgt, const llama_model * model_dft) {
+        nat.free_    = (void (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_free");
+        nat.reset    = (void (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_reset");
+        nat.set_max  = (void (*)(void *, int)) df2_proc("ggml_backend_cuda_dflash2_set_max_drafts");
+        nat.ctx_host = (bool (*)(void *, const float *, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_host");
+        nat.draft    = (decltype(nat.draft)) df2_proc("ggml_backend_cuda_dflash2_draft");
+        nat.tok_embd = llama_model_get_tensor_by_name(model_tgt, "token_embd.weight");
+        if (!nat.draft || !nat.tok_embd) {
+            return;
+        }
+        if (g_df2_pre) {
+            nat.d = g_df2_pre;
+            g_df2_pre = nullptr;
+        } else {
+            nat.d = df2_native_create(pack, model_tgt, model_dft);
+        }
+        if (!nat.d) {
+            return;
+        }
+        nat.set_max(nat.d, this->params.n_max);
+        LOG_INF("%s: - the round on the GPU (Strata's DFlash2 drafter, %s), up to %d drafts\n", __func__, pack, this->params.n_max);
+    }
+
+    bool nat_process(const common_batch & b) {
+        auto * ctx_tgt = this->params.ctx_tgt;
+        const int32_t n = b.size();
+        if (n <= 0 || !b.has_token()) {
+            return true;
+        }
+        const llama_pos p0 = b.tokens[0].pos[0];
+        if (p0 < nat.ring_hi) {
+            // a batch below what the ring holds: a new request or a rewind, every ring slot stale (a verification after a
+            // rejection starts at its anchor, which the ring does not hold yet: not a rewind)
+            nat.reset(nat.d);
+            nat.pend_n = 0;
+            nat.pend_pos0 = -1;
+            nat.ring_hi = 0;
+        }
+        // rows still held on the host (a prompt's last, no round since): into the ring first
+        if (nat.pend_n > 0 && !nat.pend_dev && nat.pend_pos0 + nat.pend_n <= p0) {
+            nat.ctx_host(nat.d, nat.pend_host.data(), nat.pend_n, nat.pend_pos0);
+            nat.ring_hi = std::max<int64_t>(nat.ring_hi, nat.pend_pos0 + nat.pend_n);
+        }
+        nat.pend_n = 0;
+        const int32_t row_first = llama_get_embeddings_layer_inp_first(ctx_tgt);
+        int64_t dev_row0 = 0, dev_rows = 0;
+        // DIAGNOSTIC LLAMA_DFLASH_NAT_HOST=1: a verification's rows from the target's host copy, not its device rows
+        static const bool host_only = getenv("LLAMA_DFLASH_NAT_HOST") && atoi(getenv("LLAMA_DFLASH_NAT_HOST")) != 0;
+        if (host_only && n <= 8) {
+            nat_gather_host(0, n, row_first, nat.pend_host);
+            nat.pend_pos0 = p0;
+            nat.pend_n    = n;
+            nat.pend_dev  = false;
+            return true;
+        }
+        const bool dev = n <= 8 && llama_get_layer_inp_dev(ctx_tgt, (uint32_t) target_layer_ids[0], &dev_row0, &dev_rows) && dev_row0 == 0 &&
+                         dev_rows == n;
+        if (dev) {
+            // a verification: its rows are committed by the next round, those it accepted
+            nat.pend_pos0 = p0;
+            nat.pend_n    = n;
+            nat.pend_dev  = true;
+            return true;
+        }
+        // DIAGNOSTIC / TRAINING DATA LLAMA_DFLASH_CAPTURE=<file> (with LLAMA_DFLASH_TAIL=0): each prompt batch's tokens and
+        // taps appended: int32 n, int32 pos0, int32 tokens[n], fp16 taps[n][n_taps x n_embd] (the rows the host holds)
+        static const char * cap_path = getenv("LLAMA_DFLASH_CAPTURE");
+        if (cap_path && n > 8) {
+            static FILE * cf = fopen(cap_path, "ab");
+            const int32_t a0 = std::max<int32_t>(0, row_first);
+            const int32_t m  = n - a0;
+            std::vector<float> rows;
+            nat_gather_host(a0, n, row_first, rows);
+            std::vector<ggml_fp16_t> h(rows.size());
+            ggml_fp32_to_fp16_row(rows.data(), h.data(), (int64_t) rows.size());
+            std::vector<int32_t> toks(m);
+            for (int32_t i = 0; i < m; ++i) {
+                toks[i] = b.tokens[a0 + i].id;
+            }
+            const int32_t hdr[2] = { m, (int32_t) b.tokens[a0].pos[0] };
+            fwrite(hdr, sizeof(int32_t), 2, cf);
+            fwrite(toks.data(), sizeof(int32_t), m, cf);
+            fwrite(h.data(), sizeof(ggml_fp16_t), h.size(), cf);
+            fflush(cf);
+        }
+        // a prompt's rows (its tail) into the ring, but the last: the first round's context row (LLAMA_DFLASH_NO_TAPS: none)
+        const int32_t a = df2_no_taps() ? n - 1 : std::max<int32_t>(0, row_first);
+        if (n - 1 > a) {
+            // DIAGNOSTIC LLAMA_DFLASH_NAT_TIMING=1: the gathering of the prompt's tail taps on the host
+            static const bool tm = getenv("LLAMA_DFLASH_NAT_TIMING") && atoi(getenv("LLAMA_DFLASH_NAT_TIMING")) != 0;
+            const int64_t t0 = ggml_time_us();
+            nat_gather_host(a, n - 1, row_first, nat.taps_buf);
+            if (tm) {
+                LOG_INF("dflash2 timing: gather %d rows: %.1f ms\n", n - 1 - a, (ggml_time_us() - t0) / 1e3);
+            }
+            nat.ctx_host(nat.d, nat.taps_buf.data(), n - 1 - a, b.tokens[a].pos[0]);
+            nat.ring_hi = std::max<int64_t>(nat.ring_hi, (int64_t) b.tokens[n - 2].pos[0] + 1);
+        }
+        nat_gather_host(n - 1, n, row_first, nat.pend_host);
+        nat.pend_pos0 = b.tokens[n - 1].pos[0];
+        nat.pend_n    = 1;
+        nat.pend_dev  = false;
+        return true;
+    }
+
+    void nat_draft(common_speculative_draft_params_vec & dparams) {
+        auto * ctx_tgt = this->params.ctx_tgt;
+        auto & dp = dparams[0];
+        if (!dp.drafting) {
+            return;
+        }
+        auto & result = *dp.result;
+        const int64_t apos  = dp.pos0;
+        const int     n_new = (int) (apos - nat.pend_pos0);
+        if (nat.pend_pos0 < 0 || n_new < 1 || n_new > 8 || n_new > nat.pend_n) {
+            if (adapt_on) {
+                adapt.no_draft(0);
+            }
+            return;
+        }
+        nat.embd.resize(n_embd_tgt);
+        if (!nat_embd(dp.id_last, nat.embd.data())) {
+            return;
+        }
+        int32_t drafts[7] = {};
+        float   probs[7]  = {};
+        bool ok;
+        if (nat.pend_dev) {
+            const float * layers[8] = {};
+            for (uint32_t k = 0; k < target_layer_ids_n && k < 8; ++k) {
+                layers[k] = llama_get_layer_inp_dev(ctx_tgt, (uint32_t) target_layer_ids[k], nullptr, nullptr);
+            }
+            ok = nat.draft(nat.d, layers, (int) target_layer_ids_n, 0, nullptr, n_new, nat.pend_pos0, dp.id_last, nat.embd.data(), drafts, probs);
+        } else {
+            ok = nat.draft(nat.d, nullptr, 0, 0, nat.pend_host.data(), n_new, nat.pend_pos0, dp.id_last, nat.embd.data(), drafts, probs);
+        }
+        if (ok) {
+            nat.ring_hi = std::max<int64_t>(nat.ring_hi, nat.pend_pos0 + n_new);   // committed into the ring by the round
+        }
+        nat.pend_n    = 0;
+        nat.pend_pos0 = -1;
+        if (!ok) {
+            return;
+        }
+        if (adapt_on) {
+            adapt.begin(0);
+        }
+        nat.stat_p.clear();
+        double conf_chain = 1.0;
+        const double conf_j = std::max(conf, spec_conf_at(apos));
+        for (int j = 0; j < this->params.n_max && j < 7; ++j) {
+            // LLAMA_DFLASH_CONF=<c>: Strata's rule (spec/window_rule.hpp, --draft-conf): the drafts kept while the product
+            // of their probabilities stays >= c, none if the first is below it (alone: our rule off); by depth
+            // (spec_conf_at) beside our rule
+            if (conf_j > 0.0 && (conf_chain *= probs[j]) < conf_j) {
+                break;
+            }
+            if (adapt_on && !adapt.keep(0, j, probs[j])) {
+                break;
+            }
+            result.push_back(drafts[j]);
+            nat.stat_p.push_back(probs[j]);
+        }
+        if (result.size() < (size_t) this->params.n_min) {
+            result.clear();
+        }
+        if (adapt_on && result.empty()) {
+            adapt.no_draft(0);
+        }
+    }
 
     std::vector<float> features_buf; // [n_chunk, n_embd_enc] gathered target features
 
@@ -1211,7 +1568,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         {
             const char * ad = getenv("LLAMA_DFLASH_ADAPT");
-            adapt_on = (!ad || atoi(ad) != 0) && this->params.n_max >= 2;
+            const char * cf = getenv("LLAMA_DFLASH_CONF");
+            conf = cf ? atof(cf) : 0.0;
+            adapt_on = (!ad || atoi(ad) != 0) && this->params.n_max >= 2 && conf <= 0.0;
+            if (conf > 0.0) {
+                LOG_INF("%s: - draft length by Strata's rule: the product of the drafts' probabilities >= %.2f, up to %d drafts\n",
+                        __func__, conf, this->params.n_max);
+            }
             if (adapt_on) {
                 adapt.init(n_seq);
                 LOG_INF("%s: - variable draft length (the MTP's rule), up to %d drafts\n", __func__, this->params.n_max);
@@ -1249,8 +1612,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
-        // turn on extraction of the target layers' input embeddings
-        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+        // turn on extraction of the target layers' input embeddings (DIAGNOSTIC LLAMA_DFLASH_NO_TAPS=1: off, the drafts
+        // then worthless, to measure what the extraction costs the target)
+        for (uint32_t k = 0; k < target_layer_ids_n && !df2_no_taps(); ++k) {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
         // a draft whose every layer attends over a sliding window of W positions reads the features of the last W
@@ -1269,9 +1633,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
+
+        if (const char * pack = getenv("LLAMA_DFLASH_PACK")) {
+            if (is_dflash2 && n_seq == 1) {
+                nat_init(pack, model_tgt, model_dft);
+            } else {
+                LOG_WRN("%s: LLAMA_DFLASH_PACK: a DFlash2 draft and one sequence only\n", __func__);
+            }
+        }
     }
 
     ~common_speculative_impl_draft_dflash() override {
+        if (nat.d && nat.free_) {
+            nat.free_(nat.d);
+            nat.d = nullptr;
+        }
         auto * ctx_dft = this->params.ctx_dft;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
             if (backend_chains[seq_id] == nullptr) {
@@ -1291,7 +1667,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         const int32_t N = (int32_t) prompt.size();
-        if (N <= 0) {
+        if (N <= 0 || nat.d) {
             return;
         }
 
@@ -1306,6 +1682,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool process(const common_batch & batch_in) override {
         if (batch_in.size() <= 0) {
             return true;
+        }
+        // LLAMA_DFLASH_CMP=1 (diagnostic): the llama.cpp draft runs beside the GPU drafter, their drafts compared
+        static const bool cmp = getenv("LLAMA_DFLASH_CMP") && atoi(getenv("LLAMA_DFLASH_CMP")) != 0;
+        if (nat.d) {
+            const bool ok = nat_process(batch_in);
+            if (!cmp) {
+                return ok;
+            }
         }
 
         // Target prefill may contain token IDs or multimodal embeddings. Both
@@ -1402,6 +1786,91 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        static const bool cmp = getenv("LLAMA_DFLASH_CMP") && atoi(getenv("LLAMA_DFLASH_CMP")) != 0;
+        if (nat.d && cmp) {
+            // the llama.cpp draft first (into a copy), then the GPU drafter's: their prefix in common
+            auto & dp = dparams[0];
+            llama_tokens mine;
+            llama_tokens * keep = dp.result;
+            dp.result = &mine;
+            const bool ad = adapt_on;
+            adapt_on = false;
+            draft_ref(dparams);
+            dp.result = keep;
+            adapt_on = ad;
+            // the llama.cpp draft's candidates at the first position (its lattice row 1: 16 ids, then the scores)
+            std::vector<int32_t> cand_ref;
+            if (const float * lat = llama_get_embeddings_nextn(params.ctx_dft)) {
+                for (int j = 0; j < selector_top_k; ++j) {
+                    cand_ref.push_back((int32_t) lat[(size_t) 1 * n_embd_dec + j]);
+                }
+            }
+            nat_draft(dparams);
+            {
+                static auto dbg = (int (*)(void *, int32_t *, float *)) df2_proc("ggml_backend_cuda_dflash2_debug_top");
+                int32_t tk[7 * 16]; float tv[7 * 16];
+                static int64_t n_top = 0, sum_ov = 0, n_best_in = 0;
+                if (dbg && !cand_ref.empty() && dbg(nat.d, tk, tv) > 0) {
+                    int ov = 0, best = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        ov += std::find(cand_ref.begin(), cand_ref.end(), tk[j]) != cand_ref.end();
+                        if (tv[j] > tv[best]) best = j;
+                    }
+                    n_top++; sum_ov += ov;
+                    n_best_in += std::find(cand_ref.begin(), cand_ref.end(), tk[best]) != cand_ref.end();
+                    if (n_top % 100 == 0) {
+                        LOG_INF("dflash cmp top-16 at the first position: %.1f in common, the GPU's best logit in the reference's set %.1f %%\n",
+                                (double) sum_ov / n_top, 100.0 * n_best_in / n_top);
+                    }
+                }
+            }
+            static auto dbg_rows = (bool (*)(void *, int, float *)) df2_proc("ggml_backend_cuda_dflash2_debug_rows");
+            static int n_dump = 0;
+            if (dbg_rows && !g_df2_dump.empty() && n_dump < 6) {
+                n_dump++;
+                std::vector<float> mine_rows(8 * (size_t) n_embd_dec);
+                std::string line;
+                for (int st = 0; st <= 6; ++st) {
+                    const std::string nm = st == 0 ? "inp_noise_embd" : st == 6 ? "result_norm" : "l_out-" + std::to_string(st - 1);
+                    auto it = g_df2_dump.find(nm);
+                    if (it == g_df2_dump.end() || !dbg_rows(nat.d, st, mine_rows.data())) {
+                        continue;
+                    }
+                    const int rows = (int) std::min<size_t>(8, it->second.size() / n_embd_dec);
+                    line += " " + nm + ":";
+                    for (int r = 0; r < rows; ++r) {
+                        double e = 0, b = 0;
+                        for (int k = 0; k < n_embd_dec; ++k) {
+                            const double x = mine_rows[(size_t) r * n_embd_dec + k], y = it->second[(size_t) r * n_embd_dec + k];
+                            e += (x - y) * (x - y); b += y * y;
+                        }
+                        char buf[32]; snprintf(buf, sizeof(buf), " %.3f", b > 0 ? std::sqrt(e / b) : -1.0);
+                        line += buf;
+                    }
+                }
+                LOG_INF("dflash dump round %d (rel. L2 error per row):%s\n", n_dump, line.c_str());
+            }
+            const auto & theirs = *dp.result;
+            size_t k = 0;
+            while (k < mine.size() && k < theirs.size() && mine[k] == theirs[k]) {
+                ++k;
+            }
+            static int64_t n_cmp = 0, n_first = 0, sum_k = 0;
+            n_cmp++; n_first += k > 0; sum_k += k;
+            if (n_cmp % 100 == 0) {
+                LOG_INF("dflash cmp: %lld rounds, first draft the same %.1f %%, %.2f drafts in common a round\n",
+                        (long long) n_cmp, 100.0 * n_first / n_cmp, (double) sum_k / n_cmp);
+            }
+            return;
+        }
+        if (nat.d) {
+            nat_draft(dparams);
+            return;
+        }
+        draft_ref(dparams);
+    }
+
+    void draft_ref(common_speculative_draft_params_vec & dparams) {
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
@@ -1485,6 +1954,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     result.push_back((llama_token) row[predecessor]);
                 }
 
+                // DIAGNOSTIC LLAMA_DFLASH_KEEP=k: the block computed at n_max + 1 rows, only its first k drafts kept (the
+                // acceptance of a short window from a full block, as Strata's drafter always computes 8 rows)
+                static const int keep_k = getenv("LLAMA_DFLASH_KEEP") ? atoi(getenv("LLAMA_DFLASH_KEEP")) : 0;
+                if (keep_k > 0 && result.size() > (size_t) keep_k) {
+                    result.resize(keep_k);
+                }
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
                 }
@@ -1554,6 +2029,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (nat.d && !is_other) {
+            static const char * sf = getenv("LLAMA_DFLASH_STATS");
+            if (sf && !nat.stat_f) {
+                nat.stat_f = fopen(sf, "a");
+            }
+            if (nat.stat_f && !nat.stat_p.empty()) {
+                fprintf(nat.stat_f, "%zu %u", nat.stat_p.size(), (unsigned) n_accepted);
+                for (float q : nat.stat_p) {
+                    fprintf(nat.stat_f, " %.4f", q);
+                }
+                fprintf(nat.stat_f, "\n");
+                fflush(nat.stat_f);
+            }
+            nat.stat_p.clear();
+        }
         if (adapt_on && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             if (is_other) {
                 adapt.no_draft(seq_id);
@@ -3428,6 +3918,29 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->model.reset(model_dft);
 
+        if (spec_mtp && !params.speculative.draft.vocab_path.empty()) {
+            const std::string & vpath = params.speculative.draft.vocab_path;
+            std::ifstream vf(vpath, std::ios::binary);
+            std::vector<int32_t> ids;
+            if (vf) {
+                vf.seekg(0, std::ios::end);
+                ids.resize((size_t) vf.tellg() / sizeof(int32_t));
+                vf.seekg(0);
+                vf.read((char *) ids.data(), (std::streamsize) (ids.size() * sizeof(int32_t)));
+            }
+            if (!vf || ids.empty()) {
+                LOG_ERR("%s: cannot read the draft vocabulary '%s'\n", __func__, vpath.c_str());
+                return;
+            }
+            if (!llama_model_cut_mtp_head(model_dft, model_tgt, ids.data(), ids.size())) {
+                LOG_ERR("%s: cannot cut the MTP draft head to '%s'\n", __func__, vpath.c_str());
+                return;
+            }
+            LOG_INF("%s: MTP draft vocabulary '%s': %zu tokens\n", __func__, vpath.c_str(), ids.size());
+        } else if (!params.speculative.draft.vocab_path.empty()) {
+            LOG_WRN("%s: --spec-draft-vocab applies to an MTP draft only: ignored\n", __func__);
+        }
+
         if (spec_mtp && !llama_model_share_mtp_io(model_dft, model_tgt)) {
             LOG_ERR("%s: the MTP draft model '%s' lacks tensors the target cannot provide\n", __func__, model_path.c_str());
             return;
@@ -3466,7 +3979,11 @@ llama_context * common_speculative_init_result::context() {
 }
 
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt) {
-    return std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt);
+    auto res = std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt);
+    if (const char * pack = getenv("LLAMA_DFLASH_PACK"); pack && !g_df2_pre && res->model() && llama_model_dflash_selector_top_k(res->model()) > 0) {
+        g_df2_pre = df2_native_create(pack, model_tgt, res->model());
+    }
+    return res;
 }
 
 common_speculative_output_limits common_speculative_get_output_limits(

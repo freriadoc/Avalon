@@ -210,7 +210,17 @@ command of [Run](#run). Two models: **Qwen3.8-Flash-Next** (~89 GiB, the referen
 **[Qwen4-35B-A3B](#qwen4-35b-a3b)** (~39 GiB, with ggml-org's MTP head, measured with 64 GB of RAM). Each gets its own
 launcher, `avalon-server-qwen3.8` and `avalon-server-qwen4`; `avalon-server` starts the one installed last. Settings
 (environment): `AVALON_MODEL=qwen3.8` or `qwen4` (no question asked), `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`,
-`AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below); see the top of `install.sh`.
+`AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below), `AVALON_DRAFT_VOCAB`; see the top
+of `install.sh`.
+
+MTP draft vocabulary: the draft proposes only the tokens of a list, its LM head cut to them at load
+(`--spec-draft-vocab`, FR-Spec), so a smaller list makes each draft step faster. The installer asks which languages the
+answers will be in: `auto` (the default: the computer's languages at each start), `en-fr` (English, code, French),
+`cjk` (English, code, Chinese, Japanese, Korean), `latin` (English, code, German, Spanish, French, Polish...), `fr`,
+`cyrillic`, `arabic`, `en` or `full` (every token). `auto` follows Strata's rule, except that English, French and no
+locale take `en-fr`. `AVALON_DRAFT_VOCAB=<list>` overrides it at install and at each start. `en-fr` is drluoto's
+FR-Spec list with Strata's French tokens, the others are Strata's ([data/draft-vocab](data/draft-vocab/README.md)).
+Qwen3.8-Flash-Next with `en-fr`, against its former MTP head (drluoto's list alone): English equal, French +11 %.
 
 Kernel memory settings: the experts fill most of the RAM and are registered with the GPU driver; when the kernel
 compacts memory it moves their pages and the driver stops the GPU until it has remapped them (steps of 0.5 - 2.5 s).
@@ -283,8 +293,8 @@ so far, the cost from the step's clock and the experts it runs on the CPU. Again
 kinds of text (Spec-Bench's six, essays in English and French, a code rewrite, a code edit): +5.2% on average, the worst
 −0.2%; +4 – 6% on the server's short answers. `LLAMA_MTP_ADAPT=0` drafts `--spec-draft-n-max` tokens every step, as
 before (2 was the advice).
-Images: Unsloth's vision projector, downloaded by the installer and loaded by `avalon-server`, see
-[docs/vision.md](docs/vision.md).
+Images: a vision projector (Unsloth's for Qwen3.8, ggml-org's Q8_0 for Qwen4), downloaded by the installer and loaded by
+`avalon-server`, see [docs/vision.md](docs/vision.md).
 On NVIDIA, backend sampling is on by default: the target's argmax runs on the GPU instead of over 248k logits on the
 CPU, 6% faster per step on the RTX 4090 (neutral on the RX 7900 XT, where it stays off; `-bs` / `-no-bs` force it).
 
@@ -363,6 +373,13 @@ IQ5_K, IQ5_K / IQ6_K on the edge layers) is closer to BF16 than Strata's Balance
 | Unsloth UD-Q4_K_XL | 5.32 | 91.27 % | 0.0723 | 1.31 |
 | ggml-org Q4_K | 4.50 | 90.67 % | 0.0917 | 1.57 |
 
+**Language fix (option).** Qwen4 sometimes drifts into Chinese characters when it answers in another language.
+[LPFchan's LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (Apache 2.0, 18 MB, on the LM
+head only) corrects it; the installer downloads it (`SKIP_LANGFIX=1` skips it) and `AVALON_LANGFIX=1 avalon-server`
+loads it (`AVALON_LANGFIX=0.5` for half its strength). Measured here: answers with Han characters outside Japanese,
+7 of 18 → 1 of 18 (7 languages, 3 seeds); on the quality set above, perplexity +0.9 % (+3.4 % on its docs part,
+−0.3 % on its multilingual part), so it stays off by default; generation 1.5 % slower over three answers (its text differs). Thank you, LPFchan.
+
 **Speed**, ggml-org's MTP head (Q8_0) with `--spec-draft-n-max 2` (Qwen4's head drafts 2 tokens best), greedy, 512
 tokens after the prompt, no prompt cache, medians of 3 runs, one server per run:
 
@@ -417,7 +434,10 @@ A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
   ([#93](https://github.com/freriadoc/Avalon/issues/93), #94 – #98).
 - [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) (Iwan Kawrakow): the IQ3_K and IQ3_KS types, the shared
   MTP head support.
-- [Strata](https://github.com/Niko1221/Strata) (Niko1221): the expert ranking format and the preload idea.
+- [Strata](https://github.com/Niko1221/Strata) (Niko1221): the expert ranking format, the preload idea, and the MTP
+  draft vocabularies by language with their choice by the computer's languages (`data/draft-vocab`, MIT).
+- [drluoto / Vitronia](https://github.com/drluoto/llama.cpp/tree/frspec-qwen4exp-strix): the FR-Spec token frequency
+  map and list behind `data/draft-vocab/en-fr.bin` (MIT).
 - [Unsloth](https://huggingface.co/unsloth): the MTP head we requantized.
 - [ISTA-DASLab](https://huggingface.co/ISTA-DASLab), [AtomicChat](https://huggingface.co/AtomicChat),
   [drluoto / Vitronia](https://huggingface.co/drluoto): the quantizations and the FR-Spec token list our GGUF files are
