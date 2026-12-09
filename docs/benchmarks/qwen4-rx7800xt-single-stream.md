@@ -25,6 +25,8 @@ The tuning screen kept the same target quantization, draft head, K/V precision a
 | 8,192, MTP 3 | 3,399.6 | 116.4 | Near-warm screen, about 2.5% slower than its 119.3 tok/s control |
 | 16,384, MTP 2 | — | — | Upstream process exited before the first quality reply |
 
+The exact ggml-org Q8_0 draft-head revision was not recorded. The MTP 2 versus MTP 3 result applies only to the tested setup.
+
 The exact-warm comparison reused 219,996 input tokens in both configurations. The first 12,288 screen used a changed final question, so it reused too few cached tokens for the planned match. The direct repeat used identical priming and timing prompts. Native tool calls and the deep recall task passed all four completed exact-warm arms.
 
 ## 750K capacity trial
