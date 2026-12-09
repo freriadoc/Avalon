@@ -373,6 +373,13 @@ IQ5_K, IQ5_K / IQ6_K on the edge layers) is closer to BF16 than Strata's Balance
 | Unsloth UD-Q4_K_XL | 5.32 | 91.27 % | 0.0723 | 1.31 |
 | ggml-org Q4_K | 4.50 | 90.67 % | 0.0917 | 1.57 |
 
+**Language fix (option).** Qwen4 sometimes drifts into Chinese characters when it answers in another language.
+[LPFchan's LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (Apache 2.0, 18 MB, on the LM
+head only) corrects it; the installer downloads it (`SKIP_LANGFIX=1` skips it) and `AVALON_LANGFIX=1 avalon-server`
+loads it (`AVALON_LANGFIX=0.5` for half its strength). Measured here: answers with Han characters outside Japanese,
+7 of 18 → 1 of 18 (7 languages, 3 seeds); on the quality set above, perplexity +0.9 % (+3.4 % on its docs part,
+−0.3 % on its multilingual part), so it stays off by default; generation 1.5 % slower over three answers (its text differs). Thank you, LPFchan.
+
 **Speed**, ggml-org's MTP head (Q8_0) with `--spec-draft-n-max 2` (Qwen4's head drafts 2 tokens best), greedy, 512
 tokens after the prompt, no prompt cache, medians of 3 runs, one server per run:
 

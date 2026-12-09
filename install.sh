@@ -12,7 +12,8 @@
 # detection), SKIP_MODEL=1 (build only), SKIP_VISION=1 (no vision projector: text only), FORCE=1 (go on past a failed
 # check), JOBS (build jobs, default nproc), AVALON_TUNE=1 (write the kernel memory settings, sudo), AVALON_DRAFT_VOCAB
 # (the MTP draft's vocabulary, data/draft-vocab: auto, en-fr, cjk, latin, fr, cyrillic, arabic, en or full; asked in a terminal,
-# auto otherwise; also read by the launcher at each start).
+# auto otherwise; also read by the launcher at each start), SKIP_LANGFIX=1 (Qwen4: not the language-fix LoRA, an option of
+# the launcher, AVALON_LANGFIX).
 set -euo pipefail
 
 REPO_URL=https://github.com/freriadoc/Avalon
@@ -58,6 +59,7 @@ case "$AVALON_MODEL" in
         # the vision projector: the Avalon GGUF has none, Unsloth's works with it as it is (docs/vision.md)
         MMPROJ_REPO=unsloth/Qwen3.8-Flash-Next-GGUF
         MMPROJ=mmproj-F16.gguf
+        LORA_REPO=; LORA=
         ;;
     qwen4)
         MODEL_NAME=Qwen4-35B-A3B
@@ -76,6 +78,12 @@ case "$AVALON_MODEL" in
         # instead of 0.9 for Unsloth's F16 (docs/vision.md)
         MMPROJ_REPO=ggml-org/Qwen4-35B-A3B-GGUF
         MMPROJ=mmproj-Qwen4-35B-A3B-Q8_0.gguf
+        # LPFchan's LoRA on the LM head (output.weight, 18 MB, Apache 2.0) against Qwen4's drift into Chinese characters
+        # in other languages: an option of the launcher (AVALON_LANGFIX), off by default. Measured here (9 Dec.): answers
+        # with Han characters outside Japanese 7 of 18 -> 1 of 18, perplexity +0.9 % on Strata's quality set (+3.4 % on
+        # its docs, -0.3 % on its multilingual part), generation equal
+        LORA_REPO=LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA
+        LORA=qwen4-35b-a3b-multilingual-fix.gguf
         ;;
     *) fail "AVALON_MODEL=$AVALON_MODEL: qwen3.8 or qwen4" ;;
 esac
@@ -312,6 +320,11 @@ EOF
         say "Downloading the vision projector ($MMPROJ_REPO, $MMPROJ, for images; SKIP_VISION=1 skips it)"
         get_one "$MMPROJ_REPO" "$MMPROJ"
     fi
+
+    if [ -n "$LORA" ] && [ "${SKIP_LANGFIX:-0}" != 1 ]; then
+        say "Downloading the language-fix LoRA ($LORA_REPO, $LORA, used with AVALON_LANGFIX=1; SKIP_LANGFIX=1 skips it)"
+        get_one "$LORA_REPO" "$LORA"
+    fi
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -343,6 +356,17 @@ fi
 LAUNCHER=avalon-server-$AVALON_MODEL
 VISION_LINE=
 [ -n "$MMPROJ" ] && VISION_LINE="[ -f $MMPROJ ] && VISION=(--mmproj $MMPROJ --no-mmproj-offload)"
+LANGFIX_DOC=; LANGFIX_LINES=
+if [ -n "$LORA" ]; then
+    LANGFIX_DOC="# AVALON_LANGFIX=1 (or a strength, e.g. 0.5): LPFchan's language-fix LoRA (no drift into Chinese characters in other
+# languages; perplexity +0.9 % on Strata's quality set); off by default"
+    LANGFIX_LINES="case \"\${AVALON_LANGFIX:-0}\" in
+    0|'') ;;
+    *) [ -f $LORA ] || { echo \"AVALON_LANGFIX: no $MODEL_DIR/$LORA (run the installer without SKIP_LANGFIX)\" >&2; exit 1; }
+       if [ \"\$AVALON_LANGFIX\" = 1 ]; then LANGFIX=(--lora $LORA); else LANGFIX=(--lora-scaled $LORA:\$AVALON_LANGFIX); fi
+       echo \"language-fix LoRA: \$AVALON_LANGFIX\" >&2 ;;
+esac"
+fi
 say "Installing the launcher $BIN_DIR/$LAUNCHER (and avalon-server, the model installed last)"
 
 mkdir -p "$BIN_DIR"
@@ -352,6 +376,7 @@ cat <<EOF
 # Avalon: $MODEL_NAME with MTP, 256k context, OpenAI-compatible API on http://\${HOST:-127.0.0.1}:\${PORT:-8080}
 # Extra arguments go to llama-server (e.g. -c 65536 for a smaller context).
 # AVALON_DRAFT_VOCAB=auto|en-fr|cjk|latin|fr|cyrillic|arabic|en|full: the MTP draft's vocabulary (installed: $AVALON_DRAFT_VOCAB)
+$LANGFIX_DOC
 EOF
 declare -f draft_vocab_script draft_vocab_auto
 cat <<EOF
@@ -368,6 +393,8 @@ cd "$MODEL_DIR"
 $ENVS
 VISION=()
 $VISION_LINE
+LANGFIX=()
+$LANGFIX_LINES
 # the server in a scope that never swaps (no root): the kernel leaves the experts and the GPU's host buffers in place
 # and takes the page cache and other programs' idle memory instead; without systemd, started as it is
 RUN=()
@@ -375,7 +402,7 @@ systemd-run --user --scope -q -p MemorySwapMax=0 true 2>/dev/null && RUN=(system
 exec "\${RUN[@]}" "$SERVER" -m $MAIN_GGUF \\
   -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \\
   -md $MTP_GGUF $SPEC "\${DRAFT_VOCAB[@]}" \\
-  -ctkd q8_0 -ctvd q8_0 "\${VISION[@]}" \\
+  -ctkd q8_0 -ctvd q8_0 "\${VISION[@]}" "\${LANGFIX[@]}" \\
   --host "\${HOST:-127.0.0.1}" --port "\${PORT:-8080}" "\$@"
 EOF
 } > "$BIN_DIR/$LAUNCHER"
