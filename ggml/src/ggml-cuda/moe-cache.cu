@@ -862,15 +862,12 @@ static void moe_cache_budget_remove_participant(
     state.participants = std::max(state.participants - 1, 0);
 }
 
-// NVIDIA: at 400 MiB a 19k prefill ran out of memory once in a few servers (RTX 4090, 25 Oct.: an 8 MiB stream-k
-// temporary of MMQ from the VMM pool, the card full); at 1024 none did, and the peak left the whole reserve free (no
-// growth seen at 10 Hz, so a transient: cause not found). The reserve, explicit or not, is at least 1024 there.
+// NVIDIA had a reserve of 1024 MiB at least (RTX 4090, 25 Oct.: at 400 MiB a 19k prefill ran out of memory once, an
+// 8 MiB stream-k temporary of MMQ the last straw). The cause (RTX 3060 Ti, 9 Dec.): cuBLAS's first handle loads its
+// kernels, 166 MiB taken at the prompt's first product it serves, after the cache took its budget. The handle is now
+// made before the budget (moe_cache_prepare_budget): the reserve is the same on every platform
 static size_t moe_cache_platform_reserve_bytes(size_t reserve_bytes) {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return reserve_bytes;
-#else
-    return std::max<size_t>(reserve_bytes, 1024ull * 1024 * 1024);
-#endif
 }
 
 static bool moe_cache_budget_register(moe_cache_session & session) {
@@ -2621,6 +2618,17 @@ static bool moe_cache_prepare_budget(
     device.budget_ready = true;
 
     ggml_cuda_set_device(device.logical);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // cuBLAS's first handle on a device loads its kernels (166 MiB, RTX 3060 Ti, CUDA 12.8): made here, the free memory
+    // read below counts them (a backend's own handle then costs its workspace, 8 MiB)
+    {
+        static cublasHandle_t warm[GGML_CUDA_MAX_DEVICES] = {};
+        if (device.logical >= 0 && device.logical < GGML_CUDA_MAX_DEVICES && !warm[device.logical] &&
+                cublasCreate(&warm[device.logical]) != CUBLAS_STATUS_SUCCESS) {
+            warm[device.logical] = nullptr;
+        }
+    }
+#endif
     size_t free_memory = 0;
     size_t total_memory = 0;
     cudaError_t error = cudaMemGetInfo(&free_memory, &total_memory);

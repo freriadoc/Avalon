@@ -1466,8 +1466,10 @@ struct ggml_backend_cuda_borrowed_buffer_type_context {
 static size_t ggml_backend_cuda_borrowed_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
     // the cache lends contiguous runs: ask ggml-alloc for chunks it can serve, the largest piece the device lends now
     // (the bands: all of the slab's free room, a graph's buffer in one chunk; pools apart: 1 GiB at most, see
-    // moe_cache_largest_lend), rounded down to 64 MiB, 256 MiB at least (a single larger tensor keeps a chunk of its
-    // own: ggml-alloc never splits a tensor). GGML_SCHED_BORROW_CHUNK_MB=N: N MiB at most. Chunks of 1 GiB at most
+    // moe_cache_largest_lend), rounded down to 64 MiB, 64 MiB at least (a single larger tensor keeps a chunk of its
+    // own: ggml-alloc never splits a tensor). It was 256 MiB at least: on a card whose pools lend 173 MiB at most
+    // (RTX 3060 Ti, Qwen4-35B-A3B) every chunk went to cudaMalloc, 255 MiB a prompt ubatch, 768 MiB at the reserve.
+    // GGML_SCHED_BORROW_CHUNK_MB=N: N MiB at most. Chunks of 1 GiB at most
     // with the bands lost up to 400 MiB to placement (tensors of 200 - 670 MiB at a 9536-token ubatch)
     static const size_t max_chunk = [] () -> size_t {
         const char * text = getenv("GGML_SCHED_BORROW_CHUNK_MB");
@@ -1478,7 +1480,7 @@ static size_t ggml_backend_cuda_borrowed_buffer_type_get_max_size(ggml_backend_b
     const size_t lend = ggml_moe_cache.largest_lend ? ggml_moe_cache.largest_lend(ctx->session, ctx->backend) : 0;
     if (lend > 0) {
         const size_t mib64 = (size_t) 64 << 20;
-        return std::min(max_chunk, std::max<size_t>((size_t) 256 << 20, lend / mib64 * mib64));
+        return std::min(max_chunk, std::max<size_t>(mib64, lend / mib64 * mib64));
     }
     return std::min(max_chunk, (size_t) 1 << 30);
 }
