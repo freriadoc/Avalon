@@ -1275,8 +1275,21 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         head = sinfo.idxs[s].back() + 1;
     }
 
-    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-        zero_stale_v_tail(sinfo.strm[s]);
+    // with a lendable tail, the rows after the used cells may be the MoE expert cache's entries at this point (the rows of
+    // this ubatch are taken back later, before its graph): zeroed then, by write_taken_kv_rows()
+    if (kv_lent_from == 0) {
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            zero_stale_v_tail(sinfo.strm[s]);
+        }
+    }
+}
+
+void llama_kv_cache::write_taken_kv_rows() {
+    // the group of 16 cells at the end of the used ones is within the rows the graph reads, which are the KV's now
+    if (kv_lent_from > 0) {
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            zero_stale_v_tail(s);
+        }
     }
 }
 
