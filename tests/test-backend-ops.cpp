@@ -6038,9 +6038,10 @@ struct test_qsa_select_tiles : public test_case {
     // 4: the first half of the cache masked for the odd queries (by_pos = false): their lists, in the cells' order,
     //    start with blocks of 32 cells all masked (the online softmax's first maximum is -inf there)
     const int       variant;
+    const int64_t   n_head;  // query heads per KV head (12: qwen4exp; 8: Qwen4-35B-A3B)
 
     std::string vars() override {
-        return VARS_TO_STR14(n_kv, n_top, kpool, n_t, ncols, by_pos, flash, type_K, type_V, n_head_kv, kv_perm, q_scale, tile_union, variant);
+        return VARS_TO_STR15(n_kv, n_top, kpool, n_t, ncols, by_pos, flash, type_K, type_V, n_head_kv, kv_perm, q_scale, tile_union, variant, n_head);
     }
 
     std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return flash ? "FLASH_ATTN_QSA_TILES" : "QSA_SELECT_TILES"; }
@@ -6055,10 +6056,11 @@ struct test_qsa_select_tiles : public test_case {
 
     test_qsa_select_tiles(int64_t n_kv = 4096, int64_t n_top = 64, int64_t kpool = 4, int64_t n_t = 37, int64_t ncols = 16,
             bool by_pos = true, bool flash = false, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16,
-            int64_t n_head_kv = 1, bool kv_perm = false, float q_scale = 1.0f, float tile_union = 0.0f, int variant = 0)
+            int64_t n_head_kv = 1, bool kv_perm = false, float q_scale = 1.0f, float tile_union = 0.0f, int variant = 0,
+            int64_t n_head = 12)
         : n_kv(n_kv), n_top(n_top), kpool(kpool), n_t(n_t), ncols(ncols), by_pos(by_pos), flash(flash),
           type_K(type_K), type_V(type_V), n_head_kv(n_head_kv), kv_perm(kv_perm), q_scale(q_scale), tile_union(tile_union),
-          variant(variant) {}
+          variant(variant), n_head(n_head) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_sel = n_top*kpool + kpool - 1;
@@ -6081,7 +6083,7 @@ struct test_qsa_select_tiles : public test_case {
         if (!flash) {
             return m;
         }
-        const int64_t d = 256, n_head = 12;
+        const int64_t d = 256;
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, n_t, n_head*n_head_kv, 1);
         // kv_perm: the KV cache's layout, the heads of a cell adjacent (a permuted view, as the model passes them)
         ggml_tensor * k = kv_perm ? ggml_new_tensor_4d(ctx, type_K, d, n_head_kv, n_kv, 1) : ggml_new_tensor_4d(ctx, type_K, d, n_kv, n_head_kv, 1);
@@ -14159,6 +14161,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, false, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 2));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, true,  true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 3));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, false, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 4));
+    // the same with 8 query heads per KV head (Qwen4-35B-A3B): a short list, full lists up to 64 queries, a cache that is
+    // not a multiple of 32, queries in the middle of the context
+    test_cases.emplace_back(new test_qsa_select_tiles(4096, 25, 4, 37, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 0, 8));
+    test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 0, 8));
+    test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 64, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 0, 8));
+    test_cases.emplace_back(new test_qsa_select_tiles(4100, 64, 4, 17, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 0, 8));
+    test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 3, 8));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, false, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {12, 1}, 65536, 200, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 2048));
 
