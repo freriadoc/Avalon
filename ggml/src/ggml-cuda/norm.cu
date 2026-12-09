@@ -1095,7 +1095,9 @@ static __global__ void __launch_bounds__(256) rms_norm_mul_sigmoid_gate_h16(cons
     }
 #pragma unroll
     for (int k = 0; k < RW; k++) {
-        const half2  x01 = __builtin_bit_cast(half2, xh[k].x), x23 = __builtin_bit_cast(half2, xh[k].y);
+        half2 x01, x23;   // memcpy, not __builtin_bit_cast: CUDA's half2 is not trivially copyable
+        memcpy(&x01, &xh[k].x, sizeof(x01));
+        memcpy(&x23, &xh[k].y, sizeof(x23));
         const float  xi[4] = { __low2float(x01), __high2float(x01), __low2float(x23), __high2float(x23) };
         const float  gi[4] = { gv[k].x, gv[k].y, gv[k].z, gv[k].w }, wi[4] = { wv.x, wv.y, wv.z, wv.w };
         float sq = xi[0]*xi[0] + xi[1]*xi[1] + xi[2]*xi[2] + xi[3]*xi[3];
@@ -1111,7 +1113,10 @@ static __global__ void __launch_bounds__(256) rms_norm_mul_sigmoid_gate_h16(cons
         }
         half * d = reinterpret_cast<half *>(a.dst) + (int64_t) (r0 + k) * 128;
         const half2 o01 = __floats2half2_rn(v[0], v[1]), o23 = __floats2half2_rn(v[2], v[3]);
-        reinterpret_cast<uint2 *>(d)[lane] = make_uint2(__builtin_bit_cast(unsigned, o01), __builtin_bit_cast(unsigned, o23));
+        uint2 o;
+        memcpy(&o.x, &o01, sizeof(o.x));
+        memcpy(&o.y, &o23, sizeof(o.y));
+        reinterpret_cast<uint2 *>(d)[lane] = o;
     }
 }
 

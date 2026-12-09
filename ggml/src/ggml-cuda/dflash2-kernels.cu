@@ -1947,7 +1947,7 @@ bool df2_dev_is_sm80_plus(int dev) {
             (void) cudaGetLastError();
             return false;
         }
-        if (strata::cc_major_of(major) < 8) return false;
+        if (major < 8) return false;
         cudaFuncAttributes fa{};
         // REVIEW-NV S3: ptxVersion too - a compute_75 PTX JIT-compiled for an sm_80 card reports binaryVersion 80 but holds the (void) stubs
         if (cudaFuncGetAttributes(&fa, attn_part_tc_kernel<false>) != cudaSuccess || fa.binaryVersion < 80 || fa.ptxVersion < 80) {
