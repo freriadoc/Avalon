@@ -14072,6 +14072,27 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     cudaStream_t stream = ctx.stream();
     const int64_t n_embd = layer->n_embd;
     const int64_t n_ff = layer->n_ff;
+    // the previous pass's deferred admissions land here, on the host, before the first deferring layer is queued: waited
+    // for in that layer's plan instead, its entry kernel already spins on the device, and under ROCm 10.2 the fill
+    // stream's internal barrier (ROCclr closes a batch every DEBUG_CLR_MAX_BATCH_SIZE = 1000 commands with a marker on
+    // the stream's compute queue) can wait behind that kernel on a hardware queue they share: the copy never ends
+    // (RX 6800 XT, GPU_MAX_HW_QUEUES=2: an image batch, then a text batch with no draft between). The plan's wait stays,
+    // and finds nothing left. GGML_CUDA_MOE_DEFER_DRAIN=0: the wait in the plan only, as before
+    static const bool defer_drain = !getenv("GGML_CUDA_MOE_DEFER_DRAIN") || atoi(getenv("GGML_CUDA_MOE_DEFER_DRAIN")) != 0;
+    if (defer_drain && session.config.defer) {
+        std::unique_lock<std::mutex> lock(session.mu);
+        if (layer->layer_number >= 0 && layer->layer_number == device->main_first) {
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
+                session.idle_cv.wait(lock, [&] {   // the plan's condition (moe_hosted_plan)
+                    return ((!device->inflight || device->inflight_rewarm) &&
+                            std::all_of(device->queue.begin(), device->queue.end(), [](const moe_cache_job & j) { return j.rewarm; })) ||
+                        session.stopping || device->dead.load();
+                });
+            }
+            (void) cudaGetLastError();
+        }
+    }
     // EXPERT SPLIT: the other cards, before the first block's activations are published (they read the F32 ones)
     if (moe_cache_expert_split() && session.devices.size() > 1 && st->split_cards.empty()) {
         moe_split_cards_create(session, *st, *device, n_embd, n_ff, layer->n_used);
