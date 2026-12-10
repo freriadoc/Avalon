@@ -14473,11 +14473,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_gated_delta_net_replay(4, 32, 1, 8, 2, 1, false, false)); // a longer ubatch: no defer
-    // a prompt batch of Qwen3.8's shape after a deferred window: the prefix replayed, then the chunked kernels
+    // a prompt batch of Qwen3.8's (and Qwen4-35B-A3B's) shape after a deferred window: the prefix replayed, then the chunked kernels
     for (int n_prefix : { 0, 3 }) {
         for (bool gather : { false, true }) {
             for (int64_t n_tok : { 129, 2048, 2085 }) {
                 test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 3, n_tok, n_prefix, n_prefix % 2, false, false, gather));
+                // Qwen4-35B-A3B's (32 value heads)
+                test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2, n_tok, n_prefix, n_prefix % 2, false, false, gather));
             }
         }
     }
@@ -14512,7 +14514,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 3));
     }
     // Qwen4-35B-A3B's shape (16 key heads, 32 value heads)
-    for (int64_t n : { 129, 191, 257, 2048, 4500 }) {
+    for (int64_t n : { 129, 191, 257, 513, 2048, 2049, 4500 }) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 2));
     }
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 127, 2));
@@ -15171,8 +15173,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Qwen3.8's shape, a prompt batch of 2048 and of 9536 tokens (the chunked kernels on RDNA3 and CUDA)
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 2048, 1, 3));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 9536, 1, 3));
-    // Qwen4-35B-A3B's shape, a prompt batch of 8192 tokens
-    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 8192, 1, 2));
+    // Qwen4-35B-A3B's shape (32 value heads), prompt batches of 512 to 8192 tokens
+    for (int64_t n : { 512, 2048, 4096, 8192 }) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 2));
+    }
     // Small model configs (fewer heads = less GPU occupancy for autoregressive)
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 64, 1));   // 4h PP-64
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 256, 1));  // 4h PP-256

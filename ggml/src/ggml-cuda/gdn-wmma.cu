@@ -1324,16 +1324,16 @@ struct g2_scratch {
     uint16_t * tp;   // [NB][HV][nimg][CH][CH]
     float    * te;   // [NB][HV] 2^-et
 };
-static size_t g2_scratch_bytes(int nimg) {
-    return (size_t) G2_NB * GW_HV * G2_CH * sizeof(float4) + (size_t) G2_NB * GW_HK * nimg * G2_CH * GW_S * 2 +
-           (size_t) G2_NB * GW_HV * nimg * G2_CH * G2_CH * 2 + (size_t) G2_NB * GW_HV * sizeof(float);
+static size_t g2_scratch_bytes(int nimg, int hv) {
+    return (size_t) G2_NB * hv * G2_CH * sizeof(float4) + (size_t) G2_NB * GW_HK * nimg * G2_CH * GW_S * 2 +
+           (size_t) G2_NB * hv * nimg * G2_CH * G2_CH * 2 + (size_t) G2_NB * hv * sizeof(float);
 }
-static g2_scratch g2_carve(void * p, int nimg) {
+static g2_scratch g2_carve(void * p, int nimg, int hv) {
     g2_scratch r;
     unsigned char * b = (unsigned char *) p;
-    r.sc = (float4 *) b;   b += (size_t) G2_NB * GW_HV * G2_CH * sizeof(float4);
+    r.sc = (float4 *) b;   b += (size_t) G2_NB * hv * G2_CH * sizeof(float4);
     r.kq = (uint16_t *) b; b += (size_t) G2_NB * GW_HK * nimg * G2_CH * GW_S * 2;
-    r.tp = (uint16_t *) b; b += (size_t) G2_NB * GW_HV * nimg * G2_CH * G2_CH * 2;
+    r.tp = (uint16_t *) b; b += (size_t) G2_NB * hv * nimg * G2_CH * G2_CH * 2;
     r.te = (float *) b;
     return r;
 }
@@ -1540,14 +1540,16 @@ static __device__ __forceinline__ void g2_update_state(float (&s)[16][4], const 
 
 // The prep, a block per (chunk of the super-block, key head), 256 threads: the k and q images (to shared memory, hi and
 // lo, and to the scratch, the ones the scan reads), the Gram products k_t.k_i and q_t.k_i on three FP16 passes
-// (FP32-level whatever NP: T = (I + A)^-1 amplifies their error), then warps 0..2 (value heads qh + j HK) A, T by forward
-// substitution (a lane per column) and T's images x 2^et, warps 3..5 P x 2^8 and the token scalars.
+// (FP32-level whatever NP: T = (I + A)^-1 amplifies their error), then warps 0..VPK-1 (value heads qh + j HK, VPK = HV /
+// HK: 3 for Qwen3.8, 2 for Qwen4-35B-A3B) A, T by forward substitution (a lane per column) and T's images x 2^et, warps
+// VPK..2 VPK-1 P x 2^8 and the token scalars.
 constexpr size_t G2_PREP_SMEM = (size_t) 4 * G2_CH * G2_KP * 2 + 2 * G2_CH * G2_GP * 4;
-static_assert(GW_VPK * G2_CH * G2_GP * 4 <= 4 * G2_CH * G2_KP * 2, "A fits where the images were");
+static_assert(GW_VPK * G2_CH * G2_GP * 4 <= 4 * G2_CH * G2_KP * 2, "A fits where the images were");   // VPK <= 3
 
-template <int NPS, int NPO>
+template <int NPS, int NPO, int HV>
 __global__ void __launch_bounds__(256) gdn_tc2_prep(const ggml_cuda_gdn_wmma_args a, const g2_scratch sp, const int64_t t0) {
 #ifdef GDN_TC2_DEVICE
+    constexpr int VPK = HV / GW_HK;   // value heads of a key head: 3 (Qwen3.8) or 2 (Qwen4-35B-A3B), warps 2 VPK.. idle
     constexpr int NIMG = g2_nimg(NPS, NPO);
     extern __shared__ __align__(16) float g2_psm[];
     uint16_t * im  = reinterpret_cast<uint16_t *>(g2_psm);   // [4][CH][KP] k hi, k lo, q hi, q lo (x 2^8)
@@ -1557,8 +1559,8 @@ __global__ void __launch_bounds__(256) gdn_tc2_prep(const ggml_cuda_gdn_wmma_arg
     const int qh = blockIdx.y, ch = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int64_t tb = t0 + (int64_t) ch * G2_CH;
     const int n = (int) min((int64_t) G2_CH, a.T - tb);
-    const int j = warp % GW_VPK, vh = qh + j * GW_HK, i = lane;
-    const bool pv = warp < 2 * GW_VPK && i < n;   // past the end: gate 0, beta 0
+    const int j = warp % VPK, vh = qh + j * GW_HK, i = lane;
+    const bool pv = warp < 2 * VPK && i < n;   // past the end: gate 0, beta 0
     const float b = pv ? a.beta[(tb + i) * a.sb2 + vh * a.sb1] : 0.0f;
     float gam     = pv ? a.g   [(tb + i) * a.sb2 + vh * a.sb1] : 0.0f;
     {
@@ -1610,7 +1612,7 @@ __global__ void __launch_bounds__(256) gdn_tc2_prep(const ggml_cuda_gdn_wmma_arg
         }
     }
     __syncthreads();
-    if (warp >= 2 * GW_VPK) {
+    if (warp >= 2 * VPK) {
         return;
     }
 #pragma unroll
@@ -1620,8 +1622,8 @@ __global__ void __launch_bounds__(256) gdn_tc2_prep(const ggml_cuda_gdn_wmma_arg
             gam += u;
         }
     }
-    uint16_t * tpb = sp.tp + ((size_t) ch * GW_HV + vh) * NIMG * G2_CH * G2_CH;
-    if (warp >= GW_VPK) {   // P = exp(gamma_t - gamma_i) q_t.k_i (i <= t) x 2^8; the scalars
+    uint16_t * tpb = sp.tp + ((size_t) ch * HV + vh) * NIMG * G2_CH * G2_CH;
+    if (warp >= VPK) {   // P = exp(gamma_t - gamma_i) q_t.k_i (i <= t) x 2^8; the scalars
         uint16_t * Ph = tpb + G2_CH * G2_CH;
         uint16_t * Pl = tpb + g2_qlo(NPS, NPO) * G2_CH * G2_CH;
 #pragma unroll
@@ -1635,7 +1637,7 @@ __global__ void __launch_bounds__(256) gdn_tc2_prep(const ggml_cuda_gdn_wmma_arg
             }
         }
         const float gL = __shfl_sync(0xffffffffu, gam, G2_CH - 1);
-        sp.sc[((size_t) ch * GW_HV + vh) * G2_CH + i] = make_float4(b, expf(gam), expf(gL - gam), gam);
+        sp.sc[((size_t) ch * HV + vh) * G2_CH + i] = make_float4(b, expf(gam), expf(gL - gam), gam);
         return;
     }
     float * A = sa + j * G2_CH * G2_GP;
@@ -1676,7 +1678,7 @@ __global__ void __launch_bounds__(256) gdn_tc2_prep(const ggml_cuda_gdn_wmma_arg
         }
     }
     if (i == 0) {
-        sp.te[(size_t) ch * GW_HV + vh] = g2_pow2(-et);
+        sp.te[(size_t) ch * HV + vh] = g2_pow2(-et);
     }
 #else
     GGML_UNUSED_VARS(a, sp, t0);
@@ -1705,7 +1707,7 @@ struct g2_plan {
 // 16 S^T accumulator tiles a lane; per chunk: (a) X^T = S0^T K^T, QS^T = S0^T Q^T; (b) Y^T = beta (V^T - e X^T);
 // (c) D^T = Y^T T^T; (d) o^T = e QS^T + D^T P^T (written out); (e) S^T = eL S0^T + (f D^T) K. Every operand is scaled to
 // [2^14, 2^15) by a power of two (exact), so its FP16 images stay in range (and the low halves normal).
-template <int NPS, int NPO, int NTL>
+template <int NPS, int NPO, int NTL, int HV>
 __global__ void __launch_bounds__(g2_plan<NPS, NPO, NTL>::NT, 1) gdn_tc2_scan(const ggml_cuda_gdn_wmma_args a, const g2_scratch sp,
         const int64_t t0, const int nch, const bool first) {
 #ifdef GDN_TC2_DEVICE
@@ -1731,10 +1733,10 @@ __global__ void __launch_bounds__(g2_plan<NPS, NPO, NTL>::NT, 1) gdn_tc2_scan(co
                 g2_cp16(skq + ((b * NIMG + m) * G2_CH + t) * G2_KP + r, img + (m * G2_CH + t) * GW_S + r);
             }
             if (tid < G2_CH) {
-                g2_cp16(ssc + b * G2_CH + tid, sp.sc + ((size_t) ch * GW_HV + vh) * G2_CH + tid);
+                g2_cp16(ssc + b * G2_CH + tid, sp.sc + ((size_t) ch * HV + vh) * G2_CH + tid);
             }
             if (tid == 0) {
-                g2_cp4(ste + b, sp.te + (size_t) ch * GW_HV + vh);
+                g2_cp4(ste + b, sp.te + (size_t) ch * HV + vh);
             }
         }
         if (parts & 2) {
@@ -1747,7 +1749,7 @@ __global__ void __launch_bounds__(g2_plan<NPS, NPO, NTL>::NT, 1) gdn_tc2_scan(co
                     *reinterpret_cast<float4 *>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 }
             }
-            const uint16_t * tpg = sp.tp + ((size_t) ch * GW_HV + vh) * NIMG * G2_CH * G2_CH;
+            const uint16_t * tpg = sp.tp + ((size_t) ch * HV + vh) * NIMG * G2_CH * G2_CH;
             for (int pc = tid; pc < NIMG * G2_CH * G2_CH / 8; pc += NT) {
                 const int m = pc / (G2_CH * G2_CH / 8), t = (pc % (G2_CH * G2_CH / 8)) / (G2_CH / 8), i = (pc % (G2_CH / 8)) * 8;
                 g2_cp16(stp + ((bv * NIMG + m) * G2_CH + t) * G2_PP + i, tpg + (m * G2_CH + t) * G2_CH + i);
@@ -1860,7 +1862,7 @@ __global__ void __launch_bounds__(g2_plan<NPS, NPO, NTL>::NT, 1) gdn_tc2_scan(co
             for (int q = 0; q < 4; ++q) {
                 const int t = 8 * nt + 2 * tig + (q & 1);
                 if (t < n) {
-                    a.dst[((c_t0 + t) * GW_HV + vh) * GW_S + ca + gid + 8 * (q >> 1)] = (ot[nt][q] * sOi) * out_scale;
+                    a.dst[((c_t0 + t) * HV + vh) * GW_S + ca + gid + 8 * (q >> 1)] = (ot[nt][q] * sOi) * out_scale;
                 }
             }
         }
@@ -1918,20 +1920,20 @@ static int g2_np() {
 static int g2_nps(int np) { return np == 1 ? 1 : 3; }
 static int g2_npo(int np) { return np == 3 ? 3 : 1; }
 
-template <int NPS, int NPO, int NTL>
+template <int NPS, int NPO, int NTL, int HV>
 static void g2_run(const ggml_cuda_gdn_wmma_args & a, cudaStream_t stream) {
     using P = g2_plan<NPS, NPO, NTL>;
     static bool attr[GGML_CUDA_MAX_DEVICES] = {};
     const int dev = ggml_cuda_get_device();
     if (!attr[dev]) {
-        CUDA_CHECK(cudaFuncSetAttribute(gdn_tc2_scan<NPS, NPO, NTL>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) P::SMEM));
+        CUDA_CHECK(cudaFuncSetAttribute(gdn_tc2_scan<NPS, NPO, NTL, HV>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) P::SMEM));
         attr[dev] = true;
     }
-    const g2_scratch sp = g2_carve(a.scratch, P::NIMG);
+    const g2_scratch sp = g2_carve(a.scratch, P::NIMG, HV);
     for (int64_t t0 = 0; t0 < a.T; t0 += G2_SB) {
         const int nch = (int) ((std::min<int64_t>(G2_SB, a.T - t0) + G2_CH - 1) / G2_CH);
-        gdn_tc2_prep<NPS, NPO><<<dim3((unsigned) nch, GW_HK), 256, G2_PREP_SMEM, stream>>>(a, sp, t0);
-        gdn_tc2_scan<NPS, NPO, NTL><<<GW_HV * NTL, P::NT, P::SMEM, stream>>>(a, sp, t0, nch, t0 == 0);
+        gdn_tc2_prep<NPS, NPO, HV><<<dim3((unsigned) nch, GW_HK), 256, G2_PREP_SMEM, stream>>>(a, sp, t0);
+        gdn_tc2_scan<NPS, NPO, NTL, HV><<<HV * NTL, P::NT, P::SMEM, stream>>>(a, sp, t0, nch, t0 == 0);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1940,13 +1942,13 @@ static void g2_run(const ggml_cuda_gdn_wmma_args & a, cudaStream_t stream) {
 } // namespace
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-// the value tiles of a head for the TC2 scan: two when the card holds the 2 x 48 blocks in one wave
-static int g2_tiles() {
+// the value tiles of a head for the TC2 scan: two when the card holds the 2 x hv blocks in one wave
+static int g2_tiles(int hv) {
     static const int forced = getenv("GGML_CUDA_GDN_TC2_TILES") ? atoi(getenv("GGML_CUDA_GDN_TC2_TILES")) : 0;
     if (forced > 0) {
         return forced >= 2 ? 2 : 1;
     }
-    return ggml_cuda_info().devices[ggml_cuda_get_device()].nsm >= 2 * GW_HV ? 2 : 1;
+    return ggml_cuda_info().devices[ggml_cuda_get_device()].nsm >= 2 * hv ? 2 : 1;
 }
 static size_t g2_smem(int np, int tiles) {
     switch (np * 10 + tiles) {
@@ -1958,14 +1960,14 @@ static size_t g2_smem(int np, int tiles) {
         default: return g2_plan<3, 3, 2>::SMEM;
     }
 }
-// GGML_CUDA_GDN_TC2 asked, an sm_80 card with the shared memory of the plan
-static bool g2_active() {
+// GGML_CUDA_GDN_TC2 asked, an sm_80 card with the shared memory of the plan (hv: 48 or 32 value heads)
+static bool g2_active(int hv) {
     const int np = g2_np();
     if (np == 0) {
         return false;
     }
     const auto & info = ggml_cuda_info().devices[ggml_cuda_get_device()];
-    return GGML_CUDA_CC_IS_NVIDIA(info.cc) && info.cc >= GGML_CUDA_CC_AMPERE && info.smpbo >= g2_smem(np, g2_tiles());
+    return GGML_CUDA_CC_IS_NVIDIA(info.cc) && info.cc >= GGML_CUDA_CC_AMPERE && info.smpbo >= g2_smem(np, g2_tiles(hv));
 }
 #endif // !GGML_USE_HIP && !GGML_USE_MUSA
 
@@ -1979,8 +1981,8 @@ static bool g6_on() {
 
 size_t ggml_cuda_gdn_wmma_scratch_size(int64_t T, int64_t hv) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (g2_active()) {   // one super-block's, whatever T
-        return g2_scratch_bytes(g2_nimg(g2_nps(g2_np()), g2_npo(g2_np())));
+    if (g2_active((int) hv)) {   // one super-block's, whatever T
+        return g2_scratch_bytes(g2_nimg(g2_nps(g2_np()), g2_npo(g2_np())), (int) hv);
     }
 #endif
 #ifdef GGML_USE_HIP
@@ -2016,7 +2018,8 @@ bool ggml_cuda_gdn_wmma_usable(const ggml_tensor * dst) {
 #ifdef GGML_USE_HIP
     const bool hv_ok = v->ne[1] == GW_HV || v->ne[1] == 32;   // Qwen3.8, Qwen4-35B-A3B
 #else
-    const bool hv_ok = v->ne[1] == GW_HV;
+    // 32 value heads (Qwen4-35B-A3B): TC2 (sm_80 and later), not the sm_70 kernels below
+    const bool hv_ok = v->ne[1] == GW_HV || (v->ne[1] == 32 && tc_on && g2_active(32));
 #endif
     return arch_ok && min_tokens > 0 && v->ne[2] >= min_tokens && hv_ok &&
            v->ne[0] == GW_S && q->ne[0] == GW_S && q->ne[1] == GW_HK && k->ne[1] == GW_HK &&
@@ -2077,16 +2080,28 @@ void ggml_cuda_gdn_wmma_launch(const ggml_cuda_gdn_wmma_args & a, cudaStream_t s
     }
     CUDA_CHECK(cudaGetLastError());
 #elif !defined(GGML_USE_MUSA)
-    if (g2_active()) {
-        switch (g2_np() * 10 + g2_tiles()) {
-            case 11: g2_run<1, 1, 1>(a, stream); return;
-            case 12: g2_run<1, 1, 2>(a, stream); return;
-            case 21: g2_run<3, 1, 1>(a, stream); return;
-            case 22: g2_run<3, 1, 2>(a, stream); return;
-            case 31: g2_run<3, 3, 1>(a, stream); return;
-            default: g2_run<3, 3, 2>(a, stream); return;
+    if (g2_active(a.hv)) {
+        if (a.hv == 32) {
+            switch (g2_np() * 10 + g2_tiles(32)) {
+                case 11: g2_run<1, 1, 1, 32>(a, stream); return;
+                case 12: g2_run<1, 1, 2, 32>(a, stream); return;
+                case 21: g2_run<3, 1, 1, 32>(a, stream); return;
+                case 22: g2_run<3, 1, 2, 32>(a, stream); return;
+                case 31: g2_run<3, 3, 1, 32>(a, stream); return;
+                default: g2_run<3, 3, 2, 32>(a, stream); return;
+            }
+        }
+        GGML_ASSERT(a.hv == GW_HV);
+        switch (g2_np() * 10 + g2_tiles(GW_HV)) {
+            case 11: g2_run<1, 1, 1, GW_HV>(a, stream); return;
+            case 12: g2_run<1, 1, 2, GW_HV>(a, stream); return;
+            case 21: g2_run<3, 1, 1, GW_HV>(a, stream); return;
+            case 22: g2_run<3, 1, 2, GW_HV>(a, stream); return;
+            case 31: g2_run<3, 3, 1, GW_HV>(a, stream); return;
+            default: g2_run<3, 3, 2, GW_HV>(a, stream); return;
         }
     }
+    GGML_ASSERT(a.hv == GW_HV);
     const int64_t nch = (a.T + GW_CK - 1) / GW_CK;
     gdn_tc_prep_cuda<<<dim3(GW_HK, (unsigned) nch), GW_CK * GW_CK, 0, stream>>>(a, (__half *) a.scratch);
     gdn_tc_scan_cuda<<<GW_HV, GW_NW * 32, 0, stream>>>(a, (const __half *) a.scratch);

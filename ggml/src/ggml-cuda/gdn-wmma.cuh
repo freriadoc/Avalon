@@ -23,7 +23,7 @@ struct ggml_cuda_gdn_wmma_args {
     int64_t         v_tail_T;
     int64_t         v_tail_ck;   // the conv's chunks, tokens (ggml_cuda_ssm_conv_long_t)
     const float *   v_tail;      // v's row v_tail_T (the rows past the batch's are in a block apart)
-    int             hv = 48;     // value heads: 48 (Qwen3.8) or 32 (Qwen4-35B-A3B, HIP only)
+    int             hv = 48;     // value heads: 48 (Qwen3.8) or 32 (Qwen4-35B-A3B: HIP, or CUDA TC2 on sm_80 and later)
     // q, k and v in FP16 (the conv's output, ggml_cuda_gdn_f16): a head's values in a half of its FP32 place, by token
     // (ggml_cuda_f16_half), the pointers and strides above unchanged (floats)
     bool            f16 = false;
