@@ -248,6 +248,119 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
     return err;
 }
 
+// The out-of-memory spare: device memory held back when the expert cache is sized and handed to an allocation that
+// fails. Taking it frees nothing and waits for nothing, so it works in the middle of a prompt and in a graph capture.
+// Three blocks (1/8, 1/8, 3/4), each given once and then freed like any other buffer.
+// GGML_CUDA_OOM_SPARE_MB: its size, 512 under LLAMA_TP and 0 (none) otherwise
+static constexpr int ggml_cuda_oom_spare_blocks = 3;
+struct ggml_cuda_oom_spare_block {
+    void * ptr  = nullptr;
+    size_t size = 0;
+};
+static std::mutex g_oom_spare_mu;
+static bool g_oom_spare_asked[GGML_CUDA_MAX_DEVICES] = {};
+static ggml_cuda_oom_spare_block g_oom_spare[GGML_CUDA_MAX_DEVICES][ggml_cuda_oom_spare_blocks];
+
+void ggml_cuda_oom_spare_hold(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_oom_spare_mu);
+    if (g_oom_spare_asked[device]) {
+        return;
+    }
+    g_oom_spare_asked[device] = true;
+
+    const char * env = getenv("GGML_CUDA_OOM_SPARE_MB");
+    const char * tp  = getenv("LLAMA_TP");
+    const long long mb = env && *env ? atoll(env) : (tp && atoi(tp) != 0 ? 512 : 0);
+    if (mb < 8) {
+        return;
+    }
+    const size_t total = (size_t) mb << 20;
+    const size_t sizes[ggml_cuda_oom_spare_blocks] = { total / 8, total / 8, total - 2 * (total / 8) };
+    size_t held = 0;
+    for (int i = 0; i < ggml_cuda_oom_spare_blocks; ++i) {
+        void * ptr = nullptr;
+        if (ggml_cuda_device_malloc(&ptr, sizes[i], device) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        g_oom_spare[device][i] = { ptr, sizes[i] };
+        held += sizes[i];
+    }
+    fprintf(stderr, "ggml_cuda: CUDA%d holds %zu MiB back for an allocation that would fail (GGML_CUDA_OOM_SPARE_MB)\n",
+            device, held >> 20);
+}
+
+// the smallest block of the spare that holds 'need' bytes, or nullptr
+static void * ggml_cuda_oom_spare_take(int device, size_t need, size_t * size) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_oom_spare_mu);
+    ggml_cuda_oom_spare_block * best = nullptr;
+    for (auto & b : g_oom_spare[device]) {
+        if (b.ptr && b.size >= need && (!best || b.size < best->size)) {
+            best = &b;
+        }
+    }
+    if (!best) {
+        fprintf(stderr, "ggml_cuda: CUDA%d: no block of the spare holds %.1f MiB\n", device, need / 1048576.0);
+        return nullptr;
+    }
+    void * ptr = best->ptr;
+    *size = best->size;
+    *best = {};
+    size_t left = 0;
+    for (const auto & b : g_oom_spare[device]) {
+        left += b.size;
+    }
+    fprintf(stderr, "ggml_cuda: CUDA%d: %zu MiB of the spare given to it, %zu MiB left\n", device, *size >> 20, left >> 20);
+    return ptr;
+}
+
+// an allocation failed: said on stderr (the server's log drops the library's INFO and DEBUG lines)
+static void ggml_cuda_oom_report(int device, const char * who, size_t need, size_t pool_bytes) {
+    fprintf(stderr, "ggml_cuda: out of memory: %s on CUDA%d wants %.1f MiB (its pool holds %.1f MiB); free:", who, device,
+            need / 1048576.0, pool_bytes / 1048576.0);
+    const int n_devices = ggml_cuda_info().device_count;
+    for (int i = 0; i < n_devices; ++i) {
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        ggml_cuda_set_device(i);
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+            fprintf(stderr, " CUDA%d %.0f of %.0f MiB", i, free_bytes / 1048576.0, total_bytes / 1048576.0);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    fprintf(stderr, "\n");
+    fflush(stderr);
+    ggml_cuda_set_device(device);
+}
+
+// DIAGNOSTIC GGML_CUDA_OOM_INJECT=N: the N-th new buffer of each device's pool after its spare is held fails once, to
+// exercise the path above
+static bool ggml_cuda_oom_injected(int device) {
+    static const long long at = getenv("GGML_CUDA_OOM_INJECT") ? atoll(getenv("GGML_CUDA_OOM_INJECT")) : 0;
+    if (at <= 0 || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_oom_spare_mu);
+        if (!g_oom_spare_asked[device]) {
+            return false;
+        }
+    }
+    static std::atomic<long long> n_new[GGML_CUDA_MAX_DEVICES];
+    if (n_new[device].fetch_add(1) + 1 != at) {
+        return false;
+    }
+    fprintf(stderr, "ggml_cuda: CUDA%d: allocation failure injected (GGML_CUDA_OOM_INJECT)\n", device);
+    return true;
+}
+
 #if defined(GGML_USE_HIP)
 static int ggml_cuda_parse_id(const char * devName) {
     // A list of possible Target IDs can be found under the rocclr/clr repo in device.cpp
@@ -685,12 +798,24 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         size_t look_ahead_size = (size_t) (1.05 * size);
         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
         ggml_cuda_set_device(device);
-        cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
+        cudaError_t err = ggml_cuda_oom_injected(device) ? cudaErrorMemoryAllocation
+                                                         : ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
         if (err == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
-            const size_t cached_bytes = pool_size;
-            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: alloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying\n",
-                           device, look_ahead_size/1024.0/1024.0, cached_bytes/1024.0/1024.0);
+            ggml_cuda_oom_report(device, "the buffer pool", look_ahead_size, pool_size);
+            size_t spare_size = 0;
+            if (void * spare = ggml_cuda_oom_spare_take(device, look_ahead_size, &spare_size)) {
+                *actual_size = spare_size;
+                pool_size += spare_size;
+                return spare;
+            }
+            // the MoE kernels waiting on the host are on other streams: a plain device wait would never end, so their
+            // blocks are served first (not in a capture, where nothing is launched)
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(ctx.stream(), &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
+                (void) ggml_cuda_moe_hosted_wait((void *) ctx.stream(), nullptr, device);
+                ggml_cuda_set_device(device);
+            }
             CUDA_CHECK(cudaDeviceSynchronize());
             clear_pool();
             invalidate_cuda_graphs();
@@ -702,9 +827,8 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                     err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
                 }
             }
-            if (err == cudaSuccess) {
-                GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
-            }
+            fprintf(stderr, "ggml_cuda: CUDA%d: the buffer pool's allocation %s after its own buffers were flushed\n", device,
+                    err == cudaSuccess ? "succeeded" : "still failed");
         }
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
@@ -8944,6 +9068,22 @@ bool ggml_cuda_elided_rescued(ggml_backend_cuda_context * cuda_ctx, const ggml_t
     return false;
 }
 
+// a rescue's memory: from the spare when the card is full
+static void * ggml_cuda_rescue_malloc(int device, size_t need) {
+    void * ptr = nullptr;
+    const cudaError_t err = cudaMalloc(&ptr, need);
+    if (err == cudaErrorMemoryAllocation) {
+        (void) cudaGetLastError();
+        ggml_cuda_oom_report(device, "an elided node's rescue", need, 0);
+        size_t spare_size = 0;
+        if (void * spare = ggml_cuda_oom_spare_take(device, need, &spare_size)) {
+            return spare;
+        }
+    }
+    CUDA_CHECK(err);
+    return ptr;
+}
+
 void ggml_cuda_elided_rescue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
     if (ggml_cuda_elided_rescued(cuda_ctx, node)) {
@@ -8962,13 +9102,13 @@ void ggml_cuda_elided_rescue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph *
         if (cuda_ctx->rescue_pool_next < pool->size()) {
             r.mem = (*pool)[cuda_ctx->rescue_pool_next++].first;
         } else {
-            CUDA_CHECK(cudaMalloc(&r.mem, need));
+            r.mem = ggml_cuda_rescue_malloc(cuda_ctx->device, need);
             pool->push_back({ r.mem, need });
             cuda_ctx->rescue_pool_next = pool->size();
         }
         r.pooled = true;
     } else {
-        CUDA_CHECK(cudaMalloc(&r.mem, ggml_nbytes(node)));
+        r.mem = ggml_cuda_rescue_malloc(cuda_ctx->device, ggml_nbytes(node));
     }
     r.saved.push_back({ node, node->data });
     node->data = r.mem;

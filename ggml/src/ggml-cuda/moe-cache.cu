@@ -2649,6 +2649,7 @@ static bool moe_cache_prepare_budget(
     device.budget_ready = true;
 
     ggml_cuda_set_device(device.logical);
+    ggml_cuda_oom_spare_hold(device.logical);   // before the free memory is read: the cache is sized without it
     size_t free_memory = 0;
     size_t total_memory = 0;
     cudaError_t error = cudaMemGetInfo(&free_memory, &total_memory);
@@ -5867,8 +5868,7 @@ static size_t moe_cache_trim_session(
         if (pool_ptr->zone_lent) {
             // the prefetch is using part of a slab: freeing it now would pull the
             // memory from under the running prefill
-            MOE_CACHE_LOG("[moe-cache] CUDA%d trim refused: a zone is lent to the prefetch\n",
-                    selected->physical);
+            fprintf(stderr, "[moe-cache] CUDA%d trim refused: a zone is lent to the prefetch\n", selected->physical);
             return 0;
         }
     }
@@ -5896,7 +5896,7 @@ static size_t moe_cache_trim_session(
     moe_cache_budget_unregister(*selected);
 
     if (freed > 0) {
-        MOE_CACHE_LOG("[moe-cache] CUDA%d trimmed %zu MiB after a cache failure or allocator pressure\n",
+        fprintf(stderr, "[moe-cache] CUDA%d trimmed %zu MiB after a cache failure or allocator pressure\n",
                 physical_device, freed >> 20);
     }
     return freed;
@@ -5911,6 +5911,12 @@ extern "C" size_t ggml_moe_cache_trim(int device) {
         return 0;
     }
     const int physical_device = info.devices[device].physical_device;
+    // TP EXPERT SPLIT: which experts a rank computes is decided in the cache's paths; a card left without its cache would
+    // not skip its peer's, and the sum of the two would count them twice. Better to fail and be restarted
+    if (moe_tp_expert_split()) {
+        fprintf(stderr, "[moe-cache] CUDA%d trim refused: the cache holds the TP expert split\n", physical_device);
+        return 0;
+    }
     size_t freed = 0;
     std::lock_guard<std::mutex> registry_lock(g_registry_mu);
     for (moe_cache_session * session : g_sessions) {

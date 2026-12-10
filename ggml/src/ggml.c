@@ -214,6 +214,8 @@ void ggml_print_backtrace(void) {
             "-ex", "set style enabled on",
             "-ex", attach,
             "-ex", "bt -frame-info source-and-location",
+            // then every thread: the one that aborts is often only the one that gave up waiting for another
+            "-ex", "thread apply all bt 16",
             "-ex", "detach",
             "-ex", "quit",
             (char *) NULL);
