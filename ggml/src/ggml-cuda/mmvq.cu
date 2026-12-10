@@ -480,7 +480,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
             case 6:
             case 7:
             case 8:
-                return 2;
+                return halve_iters ? 4 : 2; // halve_iters: a long K loop (Q8_0, see mul_mat_vec_q_switch_ncols_dst)
             default:
                 return 1;
         }
@@ -2636,6 +2636,35 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return;
     }
 
+    // 5 - 8 columns: 2 warps a block (4 below 5 columns).  Q8_0 on NVIDIA: 4 warps for a long K loop over few rows (16
+    // trips or more at 2 warps, i.e. K >= 8192, and 512 rows at most: the hyper-connection down products, 10240 x 320 and
+    // 8192 x 256): a grid of a few hundred 2-warp blocks, each walking a long row, waits on memory latency (RTX 5060 Ti,
+    // 10240 x 320: 4 columns 12.4 us, 5 columns 17.3 with 2 warps, 13.3 with 4).  Shorter rows lose with 4 warps (K
+    // 2560 - 6144: up to +12 % at 8 columns), and so do more rows (the same products grouped by the _multi path, 1280
+    // rows: +1 to +13 %).  HIP keeps its tables (RDNA / GCN), unchanged.
+    const auto launch_cols = [&](auto c_tag) {
+        constexpr int c_ncols_dst = decltype(c_tag)::value;
+        if constexpr (type == GGML_TYPE_Q8_0) {
+            if (GGML_CUDA_CC_IS_NVIDIA(cc) && table_id == MMVQ_PARAMETERS_GENERIC && nrows_x <= 512 &&
+                    nchannels_dst == 1 && nsamples_dst == 1 &&
+                    blocks_per_row_x >= 16 * calc_nwarps(type, c_ncols_dst, table_id) * blocks_per_iter_1warp) {
+                const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst,
+                                                                            warp_size, table_id, false, true);
+                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, true, nt_w>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd,
+                     stride_row_x, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y,
+                     stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                     dims.first, dims.second, 0, ids_stride, stream);
+                return;
+            }
+        }
+        const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size,
+                                                                    table_id);
+        mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, nt_w>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd,
+             stride_row_x, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y,
+             stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+             dims.first, dims.second, 0, ids_stride, stream);
+    };
+
     switch (ncols_dst) {
         case 1: {
             // static, else MSVC lambda capture breaks the constexpr uses below
@@ -2692,38 +2721,18 @@ static void mul_mat_vec_q_switch_ncols_dst(
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                  dims.first, dims.second, 0, ids_stride, stream);
         } break;
-        case 5: {
-            constexpr int c_ncols_dst = 5;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, nt_w>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 6: {
-            constexpr int c_ncols_dst = 6;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, nt_w>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 7: {
-            constexpr int c_ncols_dst = 7;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, nt_w>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 8: {
-            constexpr int c_ncols_dst = 8;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, nt_w>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
+        case 5:
+            launch_cols(std::integral_constant<int, 5>{});
+            break;
+        case 6:
+            launch_cols(std::integral_constant<int, 6>{});
+            break;
+        case 7:
+            launch_cols(std::integral_constant<int, 7>{});
+            break;
+        case 8:
+            launch_cols(std::integral_constant<int, 8>{});
+            break;
         default:
             GGML_ABORT("fatal error");
     }
