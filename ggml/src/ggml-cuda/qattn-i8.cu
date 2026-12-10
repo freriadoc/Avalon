@@ -362,6 +362,9 @@ static __global__ void k_qattn_i8(const qattn_args a) {
 #define QATTN_F16_DEVICE 1
 #endif
 
+// HIP only (the kernels below are empty elsewhere): nvcc of CUDA 13 refuses _Float16 in a device function's signature
+// ("C++23 extended floating-point, not supported in device code")
+#if defined(GGML_USE_HIP)
 typedef _Float16 qattn_h16 __attribute__((ext_vector_type(16)));
 typedef _Float16 qattn_h2  __attribute__((ext_vector_type(2)));
 typedef float    qattn_f8  __attribute__((ext_vector_type(8)));
@@ -374,6 +377,7 @@ static __device__ __forceinline__ qattn_f8 qattn_wmma(const qattn_h16 a, const q
     return c;
 #endif // defined(QATTN_F16_DEVICE)
 }
+#endif // defined(GGML_USE_HIP)
 
 struct qattn_f16_smem {
     float   part[4][16][33];   // q.k of each wave's 64 values: [wave][head][cell]
