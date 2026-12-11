@@ -8730,6 +8730,7 @@ static __device__ void moe_plan_copy(const volatile uint64_t * m_plan, uint64_t 
 
 static __global__ void k_moe_hosted_enter(const float * act, float * h_act, block_q8_0 * h_act8, int64_t n_act,
                                           const float * tk_logits, float * tk_weights, float tk_clamp, float tk_scale,
+                                          int tk_n_expert,
                                           int32_t * ids, int64_t ids_nb1, int32_t * h_ids, int n_used, int n_tokens,
                                           uint32_t * d_seq, uint32_t * d_expect, volatile moe_hosted_mailbox * mail,
                                           uint32_t slot, const volatile uint32_t * flag,
@@ -8864,10 +8865,17 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
             config.use_sqrt_softplus = false;
             config.with_norm         = true;
             config.delayed_softmax   = false;
-            topk_moe_warp<TOPK_MOE_HOSTED_N_EXPERT, false, true>(warp < n_tokens,
-                tk_logits + (int64_t) TOPK_MOE_HOSTED_N_EXPERT * t, tk_weights + (int64_t) n_used * t,
-                (int32_t *) ((char *) ids + (int64_t) t * ids_nb1), nullptr, n_used, tk_clamp, tk_scale, config,
-                threadIdx.x % WARP_SIZE);
+            if (tk_n_expert == 256) {   // GGML_CUDA_MOE_ROUTER_256 (the same for every thread: one barrier either way)
+                topk_moe_warp<256, false, true>(warp < n_tokens,
+                    tk_logits + (int64_t) 256 * t, tk_weights + (int64_t) n_used * t,
+                    (int32_t *) ((char *) ids + (int64_t) t * ids_nb1), nullptr, n_used, tk_clamp, tk_scale, config,
+                    threadIdx.x % WARP_SIZE);
+            } else {
+                topk_moe_warp<TOPK_MOE_HOSTED_N_EXPERT, false, true>(warp < n_tokens,
+                    tk_logits + (int64_t) TOPK_MOE_HOSTED_N_EXPERT * t, tk_weights + (int64_t) n_used * t,
+                    (int32_t *) ((char *) ids + (int64_t) t * ids_nb1), nullptr, n_used, tk_clamp, tk_scale, config,
+                    threadIdx.x % WARP_SIZE);
+            }
             __syncthreads();
             for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
                 const int tt = i / n_used;
@@ -14218,9 +14226,18 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     // second stream; the same bytes as quantize_row_q8_1_cuda)
     block_q8_1 * d_act8 = (block_q8_1 *) ggml_cuda_q8_1_claim(ctx, (const float *) act->data, n_embd, n_embd,
                                          n_tokens * n_embd, n_tokens * n_embd, padded_embd, n_tokens, 1, 1, side4);
+    if (tk && tp.n_expert == 256) {   // GGML_CUDA_MOE_ROUTER_256: say once that the path is taken (a silent no-op reads as "no gain")
+        static bool said = false;
+        if (!said) {
+            said = true;
+            GGML_LOG_INFO("%s: 256 experts: top-k in the entry kernel, router %s (GGML_CUDA_MOE_ROUTER_256)\n", __func__,
+                          rta.x ? "in it too" : "by its own kernel");
+        }
+    }
     k_moe_hosted_enter<<<MOE_HOSTED_ENTER_BLOCKS + (rta.x ? rta.nrows : 0), 256, 0, stream>>>((const float *) act->data,
                                               moe_hosted_act_f32() || !st->split_cards.empty() ? layer->m_act : nullptr, layer->m_act8, (int64_t) n_tokens * n_embd,
                                               tk ? tp.logits : nullptr, tk ? tp.weights : nullptr, tp.clamp, tp.scale,
+                                              tk ? tp.n_expert : TOPK_MOE_HOSTED_N_EXPERT,
                                               (int32_t *) ids->data, ids->nb[1], layer->m_ids, n_used, n_tokens,
                                               st->d_seq, layer->d_expect, st->m_mail, (uint32_t) slot, layer->m_flags,
                                               layer->m_plan, layer->d_plan, 3 * rows, g_tl_m, rta,
