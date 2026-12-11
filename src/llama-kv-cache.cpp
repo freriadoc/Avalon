@@ -2318,7 +2318,34 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         }
 
         state_write_meta(io, cr, seq_id);
+
+        // single sequence, rows not transposed: tell an incremental writer which position each data row holds
+        const bool kv_rows = seq_id != -1 && !v_trans && io.wants_kv_rows();
+        if (kv_rows) {
+            // per row: the position and the cell ext (2D position and token, what the mask and the data depend on). The
+            // seq ids are left out: the data of a row does not depend on which sequence id its cell carries
+            std::vector<int32_t>  pos;
+            std::vector<uint8_t>  ext;
+            std::vector<uint64_t> ext_off(1, 0);
+            for (const auto & range : cr.data) {
+                for (uint32_t i = range.first; i < range.second; ++i) {
+                    pos.push_back(cells.pos_get(i));
+                    if (has_cell_ext()) {
+                        const llama_kv_cell_ext e = cells.ext_get(i);
+                        const uint8_t * p = (const uint8_t *) &e;
+                        ext.insert(ext.end(), p, p + sizeof(e));
+                    }
+                    ext_off.push_back(ext.size());
+                }
+            }
+            io.kv_rows_begin(pos.data(), ext.data(), ext_off.data(), (uint32_t) pos.size());
+        }
+
         state_write_data(io, cr);
+
+        if (kv_rows) {
+            io.kv_rows_end();
+        }
     }
 }
 

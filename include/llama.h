@@ -989,6 +989,44 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // [Avalon] Sequence state as a folder on disk, streamed between the context and the files in bounded chunks (the
+    // state is never held whole in RAM). Small metadata goes to <dir>/manifest (written last, by rename); tensor data
+    // goes to one segment file per tensor. When <dir> already holds a save whose tokens share a prefix with tokens, the
+    // KV cache rows of that prefix are kept on disk and only the rows after it are written (append, or truncate and
+    // append); everything else (recurrent state, headers) is rewritten. Pass tokens = NULL to always write in full.
+    // Returns the size of the state (as llama_state_seq_get_size_ext), 0 on failure (the folder is then invalid).
+    // flags must not contain LLAMA_STATE_SEQ_FLAGS_ON_DEVICE.
+    enum llama_state_dir_mode {
+        LLAMA_STATE_DIR_FULL           = 0,
+        LLAMA_STATE_DIR_APPEND         = 1,
+        LLAMA_STATE_DIR_TRUNCATE_APPEND = 2,
+    };
+
+    struct llama_state_dir_stats {
+        size_t bytes_total;     // size of the state
+        size_t bytes_written;   // bytes written to disk by this save (segments + manifest)
+        int32_t mode;           // enum llama_state_dir_mode
+        char   reason[160];     // why the save was not incremental (empty if it was, or if there was no earlier save)
+    };
+
+    LLAMA_API size_t llama_state_seq_save_dir(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                      const char * dir,
+               const llama_token * tokens,
+                          size_t   n_tokens,
+           llama_state_seq_flags   flags,
+    struct llama_state_dir_stats * stats);
+
+    // Load a folder written by llama_state_seq_save_dir into dest_seq_id. Returns the size of the state, 0 on failure
+    // (missing/corrupt manifest, short segment file, or a state that does not fit the context; the sequence is then
+    // left empty or untouched).
+    LLAMA_API size_t llama_state_seq_load_dir(
+            struct llama_context * ctx,
+                    llama_seq_id   dest_seq_id,
+                      const char * dir,
+           llama_state_seq_flags   flags);
+
     // Snapshots of a sequence's state inside the next llama_decode: the state once every token of the sequence before
     // pos[i] is processed, as llama_state_seq_get_data_ext(flags) would return it between two calls. The decode ends a
     // ubatch at each pos (single-sequence batches; equal ubatches in between), so the caller no longer ends its batch
