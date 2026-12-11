@@ -5731,7 +5731,7 @@ static bool ggml_cuda_router_defer_ok(const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * w = node->src[0];
     const ggml_tensor * y = node->src[1];
     const int64_t k = w->ne[0];
-    if (w->type != GGML_TYPE_BF16 || w->ne[1] != TOPK_MOE_HOSTED_N_EXPERT || w->ne[2] != 1 || w->ne[3] != 1 ||
+    if (w->type != GGML_TYPE_BF16 || !topk_moe_hosted_n_expert_ok(w->ne[1]) || w->ne[2] != 1 || w->ne[3] != 1 ||
             !ggml_is_contiguous(w) || !w->buffer || !ggml_backend_buft_is_cuda(w->buffer->buft) ||
             y->type != GGML_TYPE_F32 || y->ne[0] != k || y->ne[1] < 1 || y->ne[1] > 8 || y->ne[2] != 1 || y->ne[3] != 1 ||
             y->nb[0] != sizeof(float) || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) ||
