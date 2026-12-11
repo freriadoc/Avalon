@@ -51,9 +51,24 @@ static const char * mode_str(int m) {
 
 static size_t save(llama_context * ctx, const std::string & dir, const std::vector<llama_token> & toks, llama_state_dir_stats & st, bool with_tokens = true) {
     const size_t n = llama_state_seq_save_dir(ctx, 0, dir.c_str(), with_tokens ? toks.data() : nullptr, with_tokens ? toks.size() : 0, 0, &st);
-    printf("    save %5zu tokens: %-15s wrote %8zu of %8zu bytes%s%s\n", toks.size(), mode_str(st.mode), st.bytes_written, st.bytes_total,
+    printf("    save %5zu tokens: %-15s wrote %8zu of %8zu bytes (whole %8zu)%s%s\n", toks.size(), mode_str(st.mode), st.bytes_written, st.bytes_total, st.bytes_whole,
             st.reason[0] ? ", reason: " : "", st.reason);
     return n;
+}
+
+// An incremental save writes the rows after the kept prefix, plus the part of the state that is not stored as rows
+// (recurrent state, for instance) and the manifest - those go out in full every save. That part is a larger share on a
+// model with recurrent state, so the bound goes on the row part: at most a quarter of it may be written. A save that
+// rewrote every row fails that on any model.
+//
+// rows == 0 means nothing in the state is stored as rows, which cannot be an append: a segment only counts as kept
+// when it is stored as rows, and a save with nothing kept reports LLAMA_STATE_DIR_FULL. So the caller's check on the
+// mode is the one that fails first for a model without attention layers (no fixture here is one).
+static void check_incremental(const llama_state_dir_stats & st, const char * what) {
+    const size_t rows = st.bytes_total > st.bytes_whole ? st.bytes_total - st.bytes_whole : 0;
+    CHECK(rows > 0, "%s: nothing is stored as rows (%zu of %zu bytes rewritten in full)", what, st.bytes_whole, st.bytes_total);
+    CHECK(st.bytes_written <= st.bytes_whole + rows / 4,
+            "%s: wrote %zu of %zu bytes, %zu rewritten in full", what, st.bytes_written, st.bytes_total, st.bytes_whole);
 }
 
 // load the folder into a cleared ctx and compare with the expected blob
@@ -137,7 +152,7 @@ static void test_model(const std::string & path, bool q8_fa) {
     auto b2 = blob(ctx1);
     CHECK(save(ctx1, dir, t, st) == b2.size(), "save size");
     CHECK(st.mode == LLAMA_STATE_DIR_APPEND, "mode %d", st.mode);
-    CHECK(st.bytes_written < st.bytes_total, "append wrote everything");
+    check_incremental(st, "append");
     CHECK(load_equal(ctx2, dir, b2), "append round trip");
 
     // a torn append (bytes past the valid length of a segment) is ignored
@@ -259,8 +274,8 @@ static std::vector<uint8_t> blob_seq(llama_context * ctx, llama_seq_id seq) {
 
 static size_t save_seq(llama_context * ctx, llama_seq_id seq, const std::string & dir, const std::vector<llama_token> & toks, llama_state_dir_stats & st) {
     const size_t n = llama_state_seq_save_dir(ctx, seq, dir.c_str(), toks.data(), toks.size(), 0, &st);
-    printf("    save seq %d %5zu tokens: %-15s wrote %8zu of %8zu bytes%s%s\n", seq, toks.size(), mode_str(st.mode), st.bytes_written,
-            st.bytes_total, st.reason[0] ? ", reason: " : "", st.reason);
+    printf("    save seq %d %5zu tokens: %-15s wrote %8zu of %8zu bytes (whole %8zu)%s%s\n", seq, toks.size(), mode_str(st.mode), st.bytes_written,
+            st.bytes_total, st.bytes_whole, st.reason[0] ? ", reason: " : "", st.reason);
     return n;
 }
 
@@ -499,7 +514,7 @@ static void test_repeated_positions(const std::string & path) {
     CHECK(save(ctx1, dir, t2, st) == b2.size(), "save size");
     CHECK(st.mode == LLAMA_STATE_DIR_APPEND, "mode %d, reason: %s", st.mode, st.reason);
     // only the 10 new rows (plus manifest) may be written: the 86-row state is about 90% kept
-    CHECK(st.bytes_written * 4 < st.bytes_total, "append rewrote %zu of %zu bytes", st.bytes_written, st.bytes_total);
+    check_incremental(st, "append after image run");
     CHECK(load_equal(ctx2, dir, b2), "append after image run round trip");
 
     // 2. same tokens, positions of the image run differ from row 21 on: rows 0..20 kept, the rest rewritten
