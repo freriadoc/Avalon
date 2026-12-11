@@ -671,6 +671,149 @@ static void test_repeated_positions(const std::string & path) {
     llama_model_free(model);
 }
 
+// A media position is reported as a NULL token: two different images of the same size share the placeholder, the
+// position and the ext, so none of the three bounds tells them apart. A prefix that runs through one of them proves
+// nothing about the rows below it, so the shared prefix has to stop at the placeholder - in the same place, and no
+// further, as a token that simply differs. The rows before it are still kept.
+static void test_media_placeholder(const std::string & path) {
+    printf("model %s: media placeholder\n", path.c_str());
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+    CHECK(model, "cannot load model");
+    if (!model) {
+        return;
+    }
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx     = 512;
+    cp.n_batch   = 512;
+    cp.n_ubatch  = 512;
+    cp.n_seq_max = 1;
+    llama_context * ctx1 = llama_init_from_model(model, cp);
+    CHECK(ctx1, "cannot create context");
+
+    const std::string dir = (std::filesystem::temp_directory_path() / ("test-state-dir-ph-" + std::to_string(getpid()))).string();
+    std::filesystem::remove_all(dir);
+
+    std::mt19937 rng(7);
+    const auto head = rand_tokens(rng, 8, n_vocab);
+    const auto tail = rand_tokens(rng, 8, n_vocab);
+
+    // what the caller reports: text, a media position in the middle, then more text
+    std::vector<llama_token> reported = head;
+    reported[5] = LLAMA_TOKEN_NULL;
+    reported.insert(reported.end(), tail.begin(), tail.end());
+
+    // and the same list with a text token at that place instead, one that differs from the saved one
+    std::vector<llama_token> reported_text = reported;
+    reported_text[5] = (reported[5] + 1) % n_vocab;
+    CHECK(reported_text[5] != head[5], "the control token must differ from the saved one");
+
+    std::vector<llama_token> toks = head;
+    toks.insert(toks.end(), tail.begin(), tail.end());
+
+    llama_state_dir_stats st;
+
+    CHECK(decode(ctx1, toks, 0), "decode");
+    CHECK(save(ctx1, dir, reported, st) > 0, "first save");
+    CHECK(st.mode == LLAMA_STATE_DIR_FULL, "the first save is full");
+
+    // the same prompt again: the shared prefix ends at the placeholder, so the rows before it are kept and the rest
+    // is written again
+    clear(ctx1);
+    CHECK(decode(ctx1, toks, 0), "decode");
+    CHECK(save(ctx1, dir, reported, st) > 0, "save with the placeholder");
+    CHECK(st.mode != LLAMA_STATE_DIR_FULL, "the rows before the placeholder were not kept (%s)", st.reason);
+    const size_t written_ph = st.bytes_written;
+
+    // the control: a token at that place that differs stops the prefix in the same spot, so the two saves have to
+    // write the same amount. Without the placeholder rule the prefix runs past the NULL and more rows are kept.
+    clear(ctx1);
+    CHECK(decode(ctx1, toks, 0), "decode");
+    CHECK(save(ctx1, dir, reported_text, st) > 0, "save with a differing token");
+    CHECK(st.bytes_written == written_ph,
+            "a placeholder stopped the prefix in a different place than a differing token: %zu bytes written vs %zu",
+            st.bytes_written, written_ph);
+
+    std::filesystem::remove_all(dir);
+    llama_free(ctx1);
+    llama_model_free(model);
+}
+
+// A load that fails after the cells are in the sequence index but before their data is committed has to leave the
+// sequence empty: the next decode would otherwise read whatever those tensors happen to hold. The manifest is made
+// to claim one byte more than the state holds, which is the check that fires just after the cells are inserted.
+static void test_failed_load_empties_the_seq(const std::string & path) {
+    printf("model %s: failed load empties the sequence\n", path.c_str());
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+    CHECK(model, "cannot load model");
+    if (!model) {
+        return;
+    }
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx     = 512;
+    cp.n_batch   = 512;
+    cp.n_ubatch  = 512;
+    cp.n_seq_max = 1;
+    llama_context * ctx = llama_init_from_model(model, cp);
+    CHECK(ctx, "cannot create context");
+
+    const std::string dir = (std::filesystem::temp_directory_path() / ("test-state-dir-fl-" + std::to_string(getpid()))).string();
+    std::filesystem::remove_all(dir);
+
+    std::mt19937 rng(11);
+    const auto t = rand_tokens(rng, 20, n_vocab);
+    CHECK(decode(ctx, t, 0), "decode");
+
+    llama_state_dir_stats st;
+    CHECK(save(ctx, dir, t, st) > 0, "save");
+
+    // one op more than the state holds: the load reads the state, finds a byte short of what the manifest promises
+    // and fails after the cells are already in the index
+    const std::string manifest = dir + "/manifest";
+    manifest_edit(manifest, [](std::vector<char> & m) {
+        // the ops are the last thing in the manifest: a count, then 21 bytes each. Find the count by checking that
+        // what follows it is exactly the ops.
+        // an op is kind u8, seg u32, off u64, size u64 - 21 bytes, and the ops are the last thing in the manifest
+        for (size_t p = 0; p + 8 <= m.size(); ++p) {
+            uint64_t n = 0;
+            memcpy(&n, m.data() + p, sizeof(n));
+            if (n == 0 || p + 8 + n * 21 != m.size()) {
+                continue;
+            }
+            // One more op, a header op of a single byte at offset 0. A header op is the only kind that does not
+            // have to be accounted for against a segment file, so the manifest still parses; it just makes the
+            // manifest promise one byte the state does not hold.
+            std::vector<char> extra(21, 0);
+            extra[0] = 0; // OP_HDR
+            uint64_t one = 1;
+            memcpy(extra.data() + 13, &one, sizeof(one)); // the op's size field: kind 1, seg 4, off 8, size 8
+            n += 1;
+            memcpy(m.data() + p, &n, sizeof(n));
+            m.insert(m.end(), extra.begin(), extra.end());
+            return;
+        }
+        CHECK(false, "no ops table found in the manifest");
+    });
+
+    CHECK(llama_state_seq_load_dir(ctx, 0, dir.c_str(), 0) == 0, "a manifest that over-promises must fail");
+
+    const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx), 0);
+    CHECK(pos_max == -1, "the sequence is left holding cells whose data was never committed (pos_max = %d)", (int) pos_max);
+
+    std::filesystem::remove_all(dir);
+    llama_free(ctx);
+    llama_model_free(model);
+}
+
 int main(int argc, char ** argv) {
     // the tests compare every kept row; LLAMA_STATE_DIR_SAMPLED=1 keeps production's 8-row check instead, which is the
     // configuration where the keep rule alone decides whether a folder loads back right (see test_swa_wrap)
@@ -689,6 +832,8 @@ int main(int argc, char ** argv) {
     }, nullptr);
     for (int i = 1; i < argc; ++i) {
         test_swa_wrap(argv[i]);
+        test_media_placeholder(argv[i]);
+        test_failed_load_empties_the_seq(argv[i]);
         test_repeated_positions(argv[i]);
         test_model(argv[i], false);
         test_model(argv[i], true);
