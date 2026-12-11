@@ -234,6 +234,11 @@ struct llama_context {
      const llama_token * tokens,
                 size_t   n_token_count);
 
+    // [Avalon] segmented on-disk sequence state, see llama_state_seq_save_dir (llama-state-dir.cpp)
+    size_t state_seq_save_dir(llama_seq_id seq_id, const char * dir, const llama_token * tokens, size_t n_tokens,
+            llama_state_seq_flags flags, llama_state_dir_stats * stats);
+    size_t state_seq_load_dir(llama_seq_id seq_id, const char * dir, llama_state_seq_flags flags);
+
     //
     // perf
     //
