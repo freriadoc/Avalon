@@ -761,10 +761,13 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
 
         // pass 2: the tensor data, in chunks
         std::vector<uint8_t> staging;
-        uint64_t written = 0;
+        uint64_t written = 0, whole = 0;
         for (size_t i = 0; i < mn.segs.size(); ++i) {
             const auto & s = mn.segs[i];
             const uint64_t keep_bytes = keep[i]*s.row_size;
+            if (!s.is_rows) {
+                whole += s.bytes; // no KV rows: nothing can be kept, so the whole segment is rewritten every save
+            }
 
             fd_guard fd;
             fd.fd = ::open(seg_path(dir, i).c_str(), O_RDWR | O_CREAT, 0644);
@@ -804,9 +807,11 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
         }
         std::filesystem::rename(path_tmp, path_man);
         written += enc.size();
+        whole   += enc.size(); // the manifest goes out on every save
 
         st->bytes_total   = rec.n_bytes();
         st->bytes_written = written;
+        st->bytes_whole   = whole;
         if (st->mode != LLAMA_STATE_DIR_FULL) {
             st->reason[0] = 0;
         }

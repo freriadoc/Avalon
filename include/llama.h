@@ -1007,6 +1007,10 @@ extern "C" {
         size_t bytes_written;   // bytes written to disk by this save (segments + manifest)
         int32_t mode;           // enum llama_state_dir_mode
         char   reason[160];     // why the save was not incremental (empty if it was, or if there was no earlier save)
+        size_t bytes_whole;     // bytes this save rewrites in full whatever the prefix match: the segments that are not
+                                //          stored as KV rows (recurrent state, for instance) plus the manifest, which
+                                //          carries the header bytes. The rest is stored as rows, and an incremental
+                                //          save writes only the rows after the kept prefix of those.
     };
 
     LLAMA_API size_t llama_state_seq_save_dir(
