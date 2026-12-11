@@ -706,6 +706,13 @@ void llama_memory_hybrid_idx::set_kv_lent_from(uint32_t rows) {
     }
 }
 
+void llama_memory_hybrid_idx::write_taken_kv_rows() {
+    llama_memory_hybrid::write_taken_kv_rows();
+    if (mem_idx) {
+        mem_idx->write_taken_kv_rows();
+    }
+}
+
 uint32_t llama_memory_hybrid_idx_context::get_kv_rows() const {
     return std::max(llama_memory_hybrid_context::get_kv_rows(), ctx_idx ? ctx_idx->get_kv_rows() : 0u);
 }
