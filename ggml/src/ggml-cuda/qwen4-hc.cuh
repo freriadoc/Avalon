@@ -33,3 +33,6 @@ int ggml_cuda_qwen4_hc_fuse_reduction_k1(ggml_backend_cuda_context & ctx, ggml_c
         bool (*check_ranges)(const ggml_cgraph *, int, int, const int *, int),
         const ggml_tensor * experts, const ggml_tensor * expert_scale, const ggml_tensor * weights,
         const ggml_tensor * sh, const ggml_tensor * sh_logit);
+
+// GGML_CUDA_HC_CHAIN: at the end of a graph's nodes, lowers the flag of a K1K2 whose chained K3 was not launched
+void ggml_cuda_qwen4_hc_chain_end();
