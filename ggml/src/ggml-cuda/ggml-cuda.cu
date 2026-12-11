@@ -9019,6 +9019,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_moe_hosted_flush(*cuda_ctx, nullptr);
             ggml_cuda_topk_moe_pending_flush(*cuda_ctx);
             ggml_cuda_router_flush(*cuda_ctx);
+            ggml_cuda_qwen4_hc_chain_end();   // a K1K2 whose chained K3 never came: its flag lowered inside this graph
             ggml_cuda_audit_step(cuda_ctx, cgraph, cgraph->n_nodes);
             if (depchain) {
                 ggml_cuda_depchain_report(cgraph, units);

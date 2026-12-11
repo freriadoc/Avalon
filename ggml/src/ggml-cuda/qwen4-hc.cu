@@ -22,6 +22,10 @@
 
 #include <cmath>
 
+#if defined(GGML_USE_HIP)
+#include <hip/hip_ext.h>   // hipExtLaunchKernelGGL, hipExtAnyOrderLaunch (GGML_CUDA_HC_CHAIN)
+#endif // defined(GGML_USE_HIP)
+
 static constexpr int QWEN4_HC_MAX_TOKENS = 8;
 
 static bool qwen4_hc_weight_type(ggml_type t) {
@@ -514,6 +518,95 @@ static void qwen4_hc_k1_k2_launch(const qwen4_hc_k1_args & a1, const qwen4_hc_k2
     qwen4_hc_k1_k2<T, WT><<<a1.hc*T + k2_blocks, QWEN4_HC_K1_THREADS, 0, stream>>>(a1, a2);
 }
 
+#if defined(GGML_USE_HIP)
+// GGML_CUDA_HC_CHAIN=1 (HIP): the K3 that follows a fused K1K2 of several tokens (views only in between) is launched
+// without the AQL barrier (hipExtAnyOrderLaunch) and waits in the device for K1K2's last workgroup. On RDNA2 a launch
+// behind the barrier starts ~4 us after the previous kernel ends, ~12 us after a wide kernel of 15 - 20 us (K1K2 with
+// BF16 weights); without the barrier, under 1 us (standalone bench). Like K1K2's own counters: one pair at a time per
+// device. g_qwen4_hc_k12[96]: K1K2 done, raised by its last workgroup, lowered by K3's; [112]: K3's workgroups finished
+
+// qwen4_hc_k1_k2 whose last workgroup also raises the flag (the same text otherwise; a kernel of its own leaves
+// qwen4_hc_k1_k2 as it is)
+template <int T, ggml_type WT>
+__launch_bounds__(QWEN4_HC_K1_THREADS, 1)
+static __global__ void qwen4_hc_k1_k2_sig(const qwen4_hc_k1_args a1, const qwen4_hc_k2_args a2) {
+    const int n_k1 = a1.hc * T;
+    if (threadIdx.x == 0) {
+        // a flag left raised (a K3 that never ran) must not let this pair's K3 through: every workgroup lowers it on
+        // entry, and the raise comes after the last one has ended
+        __hip_atomic_store(&g_qwen4_hc_k12[96], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    if ((int) blockIdx.x < n_k1) {
+        qwen4_hc_combine_norm_body(a1, blockIdx.x % a1.hc, blockIdx.x / a1.hc);
+        ggml_cuda_fence_release_device();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            atomicAdd(&g_qwen4_hc_k12[0], 1u);
+        }
+    } else {
+        if (threadIdx.x == 0) {
+            while (ggml_cuda_load_relaxed_device(&g_qwen4_hc_k12[0]) < (unsigned) n_k1) {
+                ggml_cuda_poll_pause();
+            }
+        }
+        __syncthreads();
+        ggml_cuda_fence_acquire_device();
+        __shared__ float partial[QWEN4_HC_K12_ROWS][QWEN4_HC_K2_WARPS][T];
+        const int g   = threadIdx.x / (QWEN4_HC_K2_WARPS*WARP_SIZE);
+        const int row = ((int) blockIdx.x - n_k1) * QWEN4_HC_K12_ROWS + g;
+        qwen4_hc_down_inject_body<T, WT>(a2, row, threadIdx.x % (QWEN4_HC_K2_WARPS*WARP_SIZE), partial[g], row < a2.n_a + a2.n_b);
+        ggml_cuda_fence_release_device();
+        __syncthreads();   // every output of the workgroup is written before it counts itself finished
+    }
+    if (threadIdx.x == 0 && atomicAdd(&g_qwen4_hc_k12[64], 1u) == gridDim.x - 1) {
+        g_qwen4_hc_k12[0]  = 0;
+        g_qwen4_hc_k12[64] = 0;
+        __hip_atomic_store(&g_qwen4_hc_k12[96], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __threadfence();
+    }
+}
+
+template <int T, ggml_type WT>
+static void qwen4_hc_k1_k2_sig_launch(const qwen4_hc_k1_args & a1, const qwen4_hc_k2_args & a2, int T_run, cudaStream_t stream) {
+    if constexpr (T > 2) {
+        if (T_run < T) {
+            qwen4_hc_k1_k2_sig_launch<T - 1, WT>(a1, a2, T_run, stream);
+            return;
+        }
+    }
+    const int k2_blocks = (a2.n_a + a2.n_b + QWEN4_HC_K12_ROWS - 1) / QWEN4_HC_K12_ROWS;
+    qwen4_hc_k1_k2_sig<T, WT><<<a1.hc*T + k2_blocks, QWEN4_HC_K1_THREADS, 0, stream>>>(a1, a2);
+}
+
+// a flag nobody took (not expected: see qwen4_hc_fuse_k1)
+static __global__ void qwen4_hc_chain_reset() {
+    g_qwen4_hc_k12[96]  = 0;
+    g_qwen4_hc_k12[112] = 0;
+}
+
+// the K3 node the last K1K2 launched raises its flag for (k3 < 0: none), and the stream of that launch
+struct qwen4_hc_chain_mark {
+    const ggml_cgraph * cgraph;
+    int k3;
+    cudaStream_t stream;
+    hipGraphNode_t tail;      // the capture's last node once K1K2 is launched (nullptr outside a capture)
+    unsigned long long id;    // that capture
+};
+static thread_local qwen4_hc_chain_mark g_qwen4_hc_chain = { nullptr, -1, nullptr, nullptr, 0 };
+
+// a raised flag whose K3 was not the next node this file was asked about (not expected: K1K2 raises it only for a K3 matched
+// with the conditions of its launch site; another fusion took the node first). Lowered at once, on K1K2's stream, or a
+// later chained K3 would not wait. The line must not appear: a pass that printed it is not a valid measurement.
+static void qwen4_hc_chain_drop(const char * why) {
+    if (g_qwen4_hc_chain.k3 < 0) {
+        return;
+    }
+    GGML_LOG_ERROR("%s: GGML_CUDA_HC_CHAIN: the K3 of node %d was not launched (%s), flag lowered\n", __func__, g_qwen4_hc_chain.k3, why);
+    qwen4_hc_chain_reset<<<1, 1, 0, g_qwen4_hc_chain.stream>>>();
+    g_qwen4_hc_chain.k3 = -1;
+}
+#endif // defined(GGML_USE_HIP)
+
 static void qwen4_hc_to_f16_launch(const float * x, half * xh, int n, cudaStream_t stream) {
     qwen4_hc_to_f16<<<(n + 255) / 256, 256, 0, stream>>>(x, xh, n);
 }
@@ -717,6 +810,52 @@ static __global__ void __launch_bounds__(1024, 1) qwen4_hc_up_pre_q8_0(
     extern __shared__ float qwen4_hc_k3_smem[];
     qwen4_hc_up_pre_body<T, NB, WT>({ w, lo, xn, mixed, n_lo, n_embd, hc, scale, mixed_q8_1 }, blockIdx.x, qwen4_hc_k3_smem);
 }
+
+#if defined(GGML_USE_HIP)
+// K3 behind a K1K2 that raises the flag: waits for it (launched without the barrier, it may start before K1K2 ends), the
+// same body, then its last workgroup lowers the flag
+template <int T, ggml_type WT>
+static __global__ void __launch_bounds__(1024, 1) qwen4_hc_up_pre_chained(
+        const void * w, const float * lo, const float * xn, float * mixed,
+        int n_lo, int n_embd, int hc, float scale, block_q8_1 * mixed_q8_1) {
+    if (threadIdx.x == 0) {
+        while (ggml_cuda_load_relaxed_device(&g_qwen4_hc_k12[96]) == 0) {
+            ggml_cuda_poll_pause();
+        }
+    }
+    __syncthreads();
+    ggml_cuda_fence_acquire_device();
+    extern __shared__ float qwen4_hc_k3c_smem[];
+    // NB = -1: the generic body like 0, as an instance of its own (sharing 0's moves the blocks of qwen4_hc_up_pre_q8_0)
+    qwen4_hc_up_pre_body<T, -1, WT>({ w, lo, xn, mixed, n_lo, n_embd, hc, scale, mixed_q8_1 }, blockIdx.x, qwen4_hc_k3c_smem);
+    ggml_cuda_fence_release_device();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(&g_qwen4_hc_k12[112], 1u) == gridDim.x - 1) {
+        g_qwen4_hc_k12[112] = 0;
+        __hip_atomic_store(&g_qwen4_hc_k12[96], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __threadfence();
+    }
+}
+
+// any_order: nothing was put on the stream between K1K2 and this launch
+template <int T, ggml_type WT>
+static void qwen4_hc_up_pre_chained_launch(int grid, int block, size_t smem, cudaStream_t stream, bool any_order,
+        const void * w, const float * lo, const float * xn, float * mixed,
+        int n_lo, int n_embd, int hc, int T_run, float scale, block_q8_1 * mixed_q8_1) {
+    if constexpr (T > 2) {
+        if (T_run < T) {
+            qwen4_hc_up_pre_chained_launch<T - 1, WT>(grid, block, smem, stream, any_order, w, lo, xn, mixed, n_lo, n_embd, hc, T_run,
+                    scale, mixed_q8_1);
+            return;
+        }
+    }
+    if (any_order) {
+        ggml_cuda_ao_note(reinterpret_cast<const void *>(&qwen4_hc_up_pre_chained<T, WT>), (unsigned) grid);
+    }
+    hipExtLaunchKernelGGL(qwen4_hc_up_pre_chained<T, WT>, dim3(grid), dim3(block), (uint32_t) smem, stream, nullptr, nullptr,
+            any_order ? hipExtAnyOrderLaunch : 0, w, lo, xn, mixed, n_lo, n_embd, hc, scale, mixed_q8_1);
+}
+#endif // defined(GGML_USE_HIP)
 
 static constexpr int QWEN4_HC_MM_MAX_N = 1024;
 
@@ -952,6 +1091,41 @@ static int qwen4_hc_fuse_k1(ggml_backend_cuda_context & ctx, ggml_cgraph * cgrap
         const qwen4_hc_k2_args a2 = { mm_a->src[0]->data, mm_b->src[0]->data,
             xh.get(), (float *) mm_a->data, (float *) silu->data, (int) x->ne[0], (int) mm_a->src[0]->ne[1],
             (int) mm_b->src[0]->ne[1], ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1) };
+        bool sig = false;
+#if defined(GGML_USE_HIP)
+        static const bool chain = getenv("GGML_CUDA_HC_CHAIN") != nullptr && atoi(getenv("GGML_CUDA_HC_CHAIN")) != 0;
+        qwen4_hc_chain_drop("another K1K2 first");
+        if (chain && T > 1 && ctx.curr_stream_no == 0 && ctx.stream_context().concurrent_events.empty()) {
+            // the node the graph reaches after this span: a K3 that will be launched (the conditions of its launch site)?
+            int k3 = j + span2.n_all;
+            while (k3 < cgraph->n_nodes && qwen4_hc_is_view(cgraph->nodes[k3])) {
+                ++k3;
+            }
+            qwen4_hc_span s2, s3;
+            if (k3 < cgraph->n_nodes && cgraph->nodes[k3]->op == GGML_OP_MUL_MAT &&
+                    (cgraph->nodes[k3]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && !qwen4_hc_match_k2(cgraph, k3, s2) &&
+                    qwen4_hc_match_k3(cgraph, k3, s3)) {
+                const ggml_tensor * pre3 = cgraph->nodes[s3.idx[1]];
+                const ggml_tensor * xn3  = pre3->src[0];
+                if (!qwen4_hc_overlap(pre3, xn3) && ggml_is_contiguous(cgraph->nodes[s3.idx[0]]->src[1]) && xn3->ne[2] > 1) {
+                    sig = true;
+                    g_qwen4_hc_chain = { cgraph, k3, stream, nullptr, 0 };
+                }
+            }
+        }
+        if (sig && mm_a->src[0]->type == GGML_TYPE_BF16) {
+            qwen4_hc_k1_k2_sig_launch<QWEN4_HC_MAX_TOKENS, GGML_TYPE_BF16>(a1, a2, T, stream);
+            CUDA_CHECK(cudaGetLastError());
+            g_qwen4_hc_chain.tail = ggml_cuda_capture_tail(stream, &g_qwen4_hc_chain.id);
+            return (j - i) + span2.n_all - 1;
+        } else if (sig) {
+            qwen4_hc_k1_k2_sig_launch<QWEN4_HC_MAX_TOKENS, GGML_TYPE_Q8_0>(a1, a2, T, stream);
+            CUDA_CHECK(cudaGetLastError());
+            g_qwen4_hc_chain.tail = ggml_cuda_capture_tail(stream, &g_qwen4_hc_chain.id);
+            return (j - i) + span2.n_all - 1;
+        }
+#endif // defined(GGML_USE_HIP)
+        GGML_UNUSED(sig);
         if (mm_a->src[0]->type == GGML_TYPE_BF16) {
             qwen4_hc_k1_k2_launch<QWEN4_HC_MAX_TOKENS, GGML_TYPE_BF16>(a1, a2, T, stream);
         } else {
@@ -964,6 +1138,12 @@ static int qwen4_hc_fuse_k1(ggml_backend_cuda_context & ctx, ggml_cgraph * cgrap
     return 5;
 }
 
+void ggml_cuda_qwen4_hc_chain_end() {
+#if defined(GGML_USE_HIP)
+    qwen4_hc_chain_drop("end of the graph");
+#endif // defined(GGML_USE_HIP)
+}
+
 int ggml_cuda_try_fuse_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i,
         bool (*check_ranges)(const ggml_cgraph *, int, int, const int *, int)) {
     static const bool disabled = getenv("GGML_CUDA_DISABLE_QWEN4_HC") != nullptr; // A/B against the unfused ops
@@ -972,6 +1152,12 @@ int ggml_cuda_try_fuse_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * c
     }
     const ggml_tensor * node = cgraph->nodes[i];
     cudaStream_t stream = ctx.stream();
+#if defined(GGML_USE_HIP)
+    // the K3 a K1K2 raised its flag for is the next node asked about here (views only in between), on the same stream
+    if (g_qwen4_hc_chain.k3 >= 0 && !(g_qwen4_hc_chain.cgraph == cgraph && g_qwen4_hc_chain.k3 == i && g_qwen4_hc_chain.stream == stream)) {
+        qwen4_hc_chain_drop("another node or stream first");
+    }
+#endif // defined(GGML_USE_HIP)
 
     if (node->op == GGML_OP_SCALE && qwen4_hc_match_k1(cgraph, i)) {
         return qwen4_hc_fuse_k1(ctx, cgraph, i, check_ranges, nullptr);
@@ -1017,6 +1203,36 @@ int ggml_cuda_try_fuse_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * c
         const int warps = q8_1 ? QK8_1 : QWEN4_HC_K3_THREADS / WARP_SIZE;
         const size_t smem = (size_t) T * (n_lo + (q8_1 ? QK8_1 : 0)) * sizeof(float);
         const int grid = (n_embd + warps - 1) / warps;
+#if defined(GGML_USE_HIP)
+        if (g_qwen4_hc_chain.k3 == i && T == 1) {   // not expected: the look-ahead asked for several tokens
+            qwen4_hc_chain_drop("one token");
+        }
+        if (g_qwen4_hc_chain.k3 == i) {   // K1K2 raised the flag for this node (same graph and stream: checked on entry)
+            g_qwen4_hc_chain.k3 = -1;
+            // without the barrier only inside a graph capture whose last node is still K1K2's: nothing (a copy of lo, a
+            // flushed kernel) went on the stream in between
+            unsigned long long cap_id = 0;
+            const bool any_order = lo_d == (const float *) lo->data && g_qwen4_hc_chain.tail != nullptr &&
+                ggml_cuda_capture_tail(stream, &cap_id) == g_qwen4_hc_chain.tail && cap_id == g_qwen4_hc_chain.id;
+            static bool said[2] = { false, false };
+            if (!said[any_order]) {
+                said[any_order] = true;
+                GGML_LOG_INFO("%s: K3 chained behind K1K2, %s (GGML_CUDA_HC_CHAIN)\n", __func__,
+                              any_order ? "launched without the barrier" : "barrier kept (not captured, or a launch in between)");
+            }
+            if (mm->src[0]->type == GGML_TYPE_BF16) {
+                qwen4_hc_up_pre_chained_launch<QWEN4_HC_MAX_TOKENS, GGML_TYPE_BF16>(grid, warps*WARP_SIZE, smem, stream, any_order,
+                        mm->src[0]->data, lo_d, (const float *) xn->data, (float *) pre->data, n_lo, n_embd, hc, T,
+                        ggml_get_op_params_f32(pre, 0), q8_1);
+            } else {
+                qwen4_hc_up_pre_chained_launch<QWEN4_HC_MAX_TOKENS, GGML_TYPE_Q8_0>(grid, warps*WARP_SIZE, smem, stream, any_order,
+                        mm->src[0]->data, lo_d, (const float *) xn->data, (float *) pre->data, n_lo, n_embd, hc, T,
+                        ggml_get_op_params_f32(pre, 0), q8_1);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return span3.n_all - 1;
+        }
+#endif // defined(GGML_USE_HIP)
         if (mm->src[0]->type == GGML_TYPE_BF16) {
             qwen4_hc_up_pre_launch_t<GGML_TYPE_BF16>(grid, warps*WARP_SIZE, smem, stream, mm->src[0]->data, lo_d,
                     (const float *) xn->data, (float *) pre->data, n_lo, n_embd, hc, T, ggml_get_op_params_f32(pre, 0), q8_1);
