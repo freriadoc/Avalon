@@ -624,7 +624,10 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
         size_t lcp = 0;
         if (have_old && tokens) {
             const size_t n = std::min(old.tokens.size(), n_tokens);
-            while (lcp < n && old.tokens[lcp] == tokens[lcp]) {
+            // A NULL token is a placeholder for a media position: two different images of the same size have the
+            // same placeholder, the same position and the same ext, so a prefix that runs through one proves
+            // nothing about the rows below it. Stop at the first one.
+            while (lcp < n && old.tokens[lcp] == tokens[lcp] && tokens[lcp] != LLAMA_TOKEN_NULL) {
                 ++lcp;
             }
         }
@@ -903,6 +906,7 @@ size_t llama_context::state_seq_load_dir(llama_seq_id seq_id, const char * dir_c
     }
 
     llama_io_read_dir io(mn, fds);
+    bool cells_exist = false;
     try {
         uint32_t magic;
         io.read(&magic, sizeof(magic));
@@ -913,6 +917,7 @@ size_t llama_context::state_seq_load_dir(llama_seq_id seq_id, const char * dir_c
         io.read(&seq_id_read, sizeof(seq_id_read));
 
         state_seq_read_data(io, seq_id, flags);
+        cells_exist = true;
 
         if (io.n_bytes() != io.size_total()) {
             throw std::runtime_error("state size mismatch");
@@ -920,6 +925,11 @@ size_t llama_context::state_seq_load_dir(llama_seq_id seq_id, const char * dir_c
     } catch (const std::exception & e) {
         LLAMA_LOG_ERROR("%s: error loading state from %s: %s\n", __func__, dir.c_str(), e.what());
         io.discard();
+        if (cells_exist && memory) {
+            // the cells are in the index but their data was never committed: leave the sequence empty rather
+            // than let the next decode read whatever those tensors happen to hold
+            memory->seq_rm(seq_id, -1, -1);
+        }
         return 0;
     }
 

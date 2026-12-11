@@ -996,6 +996,12 @@ extern "C" {
     // append); everything else (recurrent state, headers) is rewritten. Pass tokens = NULL to always write in full.
     // Returns the size of the state (as llama_state_seq_get_size_ext), 0 on failure (the folder is then invalid).
     // flags must not contain LLAMA_STATE_SEQ_FLAGS_ON_DEVICE.
+    //
+    // One folder takes one writer at a time, and no load may run while a save of the same folder is in progress:
+    // a save rewrites the segment files in place, and a load reading them at the same time can silently return rows
+    // from the middle of two saves. Two saves at once interleave the same way, and whichever manifest is renamed
+    // last describes segments the other one wrote. Nothing here checks it and the folder is not locked, so the
+    // caller has to keep them apart.
     enum llama_state_dir_mode {
         LLAMA_STATE_DIR_FULL           = 0,
         LLAMA_STATE_DIR_APPEND         = 1,
@@ -1024,7 +1030,8 @@ extern "C" {
 
     // Load a folder written by llama_state_seq_save_dir into dest_seq_id. Returns the size of the state, 0 on failure
     // (missing/corrupt manifest, short segment file, or a state that does not fit the context; the sequence is then
-    // left empty or untouched).
+    // left empty or untouched). A save must not run on the same folder at the same time - see the note above
+    // llama_state_seq_save_dir.
     LLAMA_API size_t llama_state_seq_load_dir(
             struct llama_context * ctx,
                     llama_seq_id   dest_seq_id,
