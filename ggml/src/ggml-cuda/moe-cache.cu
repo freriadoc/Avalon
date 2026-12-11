@@ -6674,14 +6674,24 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
         if (a >= 0) {
             arena_held.push_back({ar, a});
         }
-        for (int r = 0; r < MOE_ROLES && err == cudaSuccess; r++) {
+        const char * src0 = a >= 0 ? ar->slots[a].part[0] : (const char *) layer.tensor[0] + (size_t) expert * layer.stride[0];
+        bool whole = true;
+        for (int r = 0; r < MOE_ROLES; r++) {
             const char * src = a >= 0 ? ar->slots[a].part[r] : (const char *) layer.tensor[r] + (size_t) expert * layer.stride[r];
-            const bool follows = expert + 1 < layer.n_expert && layer.stride[r] == layer.bytes[r];
-            err = cudaMemcpyAsync(dst + pool.role_offset[r], src, pool.role_bytes[r] + (follows ? pool.role_pad[r] : 0),
-                                  cudaMemcpyHostToDevice, moe_cache_zone_stream);
-            if (err == cudaSuccess && pool.role_pad[r] && !follows) {
-                err = cudaMemcpyAsync(dst + pool.role_offset[r] + pool.role_bytes[r], src, pool.role_pad[r],
+            whole = whole && layer.stride[r] == pool.expert_size && src == src0 + pool.role_offset[r];
+        }
+        if (whole) {
+            err = cudaMemcpyAsync(dst, src0, pool.expert_size, cudaMemcpyHostToDevice, moe_cache_zone_stream);
+        } else {
+            for (int r = 0; r < MOE_ROLES && err == cudaSuccess; r++) {
+                const char * src = a >= 0 ? ar->slots[a].part[r] : (const char *) layer.tensor[r] + (size_t) expert * layer.stride[r];
+                const bool follows = expert + 1 < layer.n_expert && layer.stride[r] == layer.bytes[r];
+                err = cudaMemcpyAsync(dst + pool.role_offset[r], src, pool.role_bytes[r] + (follows ? pool.role_pad[r] : 0),
                                       cudaMemcpyHostToDevice, moe_cache_zone_stream);
+                if (err == cudaSuccess && pool.role_pad[r] && !follows) {
+                    err = cudaMemcpyAsync(dst + pool.role_offset[r] + pool.role_bytes[r], src, pool.role_pad[r],
+                                          cudaMemcpyHostToDevice, moe_cache_zone_stream);
+                }
             }
         }
         moe_cache_slot & slot = pool.slots[s];
@@ -11448,6 +11458,72 @@ static double moe_cache_pcie_bytes_per_us(int physical, std::string & desc) {
 #endif
 }
 
+// short H2D pinned copy probe when PCIe capabilities and preload timing are unavailable (e.g. Windows without ranking)
+static double moe_cache_probe_pcie_rate(const moe_cache_device & device, std::string & desc) {
+    ggml_cuda_set_device(device.logical);
+    constexpr size_t chunk = (size_t) 16 << 20;
+    constexpr int iters = 4;
+    void * d_buf = nullptr;
+    void * h_buf = nullptr;
+    if (cudaMalloc(&d_buf, chunk) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0.0;
+    }
+    const void * src = nullptr;
+    for (const auto & r : device.pinned) {
+        if (r.second > r.first && (r.second - r.first) >= chunk) {
+            src = (const void *) r.first;
+            break;
+        }
+    }
+    if (!src) {
+        for (const auto & p : device.arena_pieces) {
+            if (p.first && p.second >= chunk) {
+                src = p.first;
+                break;
+            }
+        }
+    }
+    if (!src) {
+        if (cudaMallocHost(&h_buf, chunk) != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) cudaFree(d_buf);
+            return 0.0;
+        }
+        memset(h_buf, 0, chunk);
+        src = h_buf;
+    }
+    cudaStream_t st = nullptr;
+    double rate = 0.0;
+    if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess) {
+        if (cudaMemcpyAsync(d_buf, src, chunk, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+            cudaStreamSynchronize(st) == cudaSuccess) {
+            const int64_t t0 = ggml_time_us();
+            bool ok = true;
+            for (int k = 0; k < iters && ok; k++) {
+                ok = cudaMemcpyAsync(d_buf, src, chunk, cudaMemcpyHostToDevice, st) == cudaSuccess;
+            }
+            ok = ok && cudaStreamSynchronize(st) == cudaSuccess;
+            const int64_t us = ggml_time_us() - t0;
+            if (ok && us > 0) {
+                rate = (double) (chunk * iters) / (double) us;
+                char text[128];
+                snprintf(text, sizeof(text), "%.2f GB/s measured by a %zu MiB pinned H2D probe", rate / 1000.0, (chunk * iters) >> 20);
+                desc = text;
+            }
+        }
+        (void) cudaGetLastError();
+        (void) cudaStreamDestroy(st);
+    } else {
+        (void) cudaGetLastError();
+    }
+    if (h_buf) {
+        (void) cudaFreeHost(h_buf);
+    }
+    (void) cudaFree(d_buf);
+    return rate;
+}
+
 // the copy rate of a card's link, bytes per microsecond: the preload's (GiB of experts copied from host memory at start,
 // measured once, already done: the link as it is, a slot or a host that halves it included), else the link's
 // capabilities (moe_cache_pcie_bytes_per_us) when they are known and the measure is not well below them. GGML_CUDA_MOE_PCIE_MEASURED=0: the
@@ -11456,6 +11532,9 @@ static double moe_cache_link_rate(const moe_cache_device & device, std::string &
     const double caps = moe_cache_pcie_bytes_per_us(device.physical, desc);
     static const bool use_measured = !getenv("GGML_CUDA_MOE_PCIE_MEASURED") || atoi(getenv("GGML_CUDA_MOE_PCIE_MEASURED")) != 0;
     if (!use_measured || device.preload_bytes < ((size_t) 1 << 30) || device.preload_us <= 0) {
+        if (caps <= 0.0 && use_measured) {
+            return moe_cache_probe_pcie_rate(device, desc);
+        }
         return caps;
     }
     // the measured rate replaces the capabilities' only when well below them (a link that does not give what it reads,
@@ -11509,6 +11588,38 @@ static int moe_hosted_default_threads() {
                 n = std::min(n, std::max(1, (int) (quota / period)));
             }
             return n;
+        }
+    }
+#elif defined(_WIN32)
+    DWORD len = 0;
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len) &&
+            GetLastError() == ERROR_INSUFFICIENT_BUFFER && len > 0) {
+        std::vector<char> buf(len);
+        if (GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
+            DWORD_PTR proc_mask = 0, sys_mask = 0;
+            const bool has_aff = GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) != 0;
+            int cores = 0;
+            for (DWORD off = 0; off < len;) {
+                const auto * info = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *) (buf.data() + off);
+                if (info->Relationship == RelationProcessorCore) {
+                    bool active = !has_aff;
+                    for (WORD g = 0; g < info->Processor.GroupCount && !active; g++) {
+                        if (info->Processor.GroupMask[g].Group == 0 && (info->Processor.GroupMask[g].Mask & proc_mask) != 0) {
+                            active = true;
+                        }
+                    }
+                    if (active) {
+                        cores++;
+                    }
+                }
+                if (info->Size == 0) {
+                    break;
+                }
+                off += info->Size;
+            }
+            if (cores > 0) {
+                return cores;
+            }
         }
     }
 #endif
