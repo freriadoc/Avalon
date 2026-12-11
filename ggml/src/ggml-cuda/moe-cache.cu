@@ -10777,9 +10777,8 @@ static bool moe_split_copy_by_kernel() {
 }
 
 static bool moe_split_enabled() {
-#if defined(_WIN32) || defined(GGML_USE_HIP)
-    // off by default: on Windows (TDR) and HIP/ROCm (shared SDMA ring ABBA deadlock with fill_stream)
-    // the GPU can hang in k_moe_split_wait; opt in explicitly via GGML_CUDA_MOE_SPLIT=1
+#if defined(_WIN32)
+    // off by default: on Windows the GPU can hang in k_moe_split_wait until the driver resets it (TDR)
     static const bool enabled = getenv("GGML_CUDA_MOE_SPLIT") && atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
 #elif defined(GGML_USE_HIP)
     // off by default with GPU_MAX_HW_QUEUES < 3 too (RDNA2's setting against the first-launch stall, Avalon#15): the
@@ -10789,6 +10788,11 @@ static bool moe_split_enabled() {
     static const bool enabled = [] {
         if (getenv("GGML_CUDA_MOE_SPLIT")) {
             return atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
+        }
+        // off under tensor parallel: k_moe_split_wait can deadlock against SDMA copies queued on a shared ring
+        const char * tp = getenv("LLAMA_TP");
+        if (tp && atoi(tp) != 0) {
+            return false;
         }
         const char * q = getenv("GPU_MAX_HW_QUEUES");
         if (q && atoi(q) > 0 && atoi(q) < 3) {
