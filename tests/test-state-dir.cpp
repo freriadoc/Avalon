@@ -24,6 +24,14 @@
 
 static int n_fail = 0;
 
+// the manifest's trailing FNV-1a, as in src/llama-state-dir.cpp: a test can damage the payload and re-stamp the checksum
+// so the load has to fail on a length check rather than on the checksum
+static uint64_t fnv1a(const char * p, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; ++i) { h ^= (uint8_t) p[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); ++n_fail; } } while (0)
 
 static bool decode(llama_context * ctx, const std::vector<llama_token> & toks, int pos0) {
@@ -231,8 +239,17 @@ static void test_model(const std::string & path, bool q8_fa) {
         clear(ctx2);
         CHECK(llama_state_seq_load_dir(ctx2, 0, dir.c_str(), 0) == 0, "corrupt manifest must fail");
 
-        { std::ofstream f(dir + "/manifest", std::ios::binary | std::ios::trunc); f.write(m.data(), m.size() - 5); }
-        CHECK(llama_state_seq_load_dir(ctx2, 0, dir.c_str(), 0) == 0, "truncated manifest must fail");
+        // payload cut short with a valid checksum: the length checks in the decoder have to catch this, not the checksum
+        {
+            auto m3 = m;
+            m3.resize(m3.size() - 8 - 5);
+            const uint64_t h = fnv1a(m3.data(), m3.size());
+            m3.resize(m3.size() + 8);
+            memcpy(m3.data() + m3.size() - 8, &h, sizeof(h));
+            std::ofstream f(dir + "/manifest", std::ios::binary | std::ios::trunc);
+            f.write(m3.data(), m3.size());
+        }
+        CHECK(llama_state_seq_load_dir(ctx2, 0, dir.c_str(), 0) == 0, "truncated manifest with a valid checksum must fail");
 
         { std::ofstream f(dir + "/manifest", std::ios::binary | std::ios::trunc); f.write(m.data(), m.size()); }
         CHECK(load_equal(ctx2, dir, b5), "restored manifest loads");
