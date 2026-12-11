@@ -322,6 +322,16 @@ void pwrite_all(int fd, const void * p, size_t n, uint64_t off) {
     }
 }
 
+// flush a file (or a directory) to the device before it becomes visible to a reader. "manifest last" only holds across a
+// crash on its own: on power loss the rename can reach the disk before the segment data, and load_dir checks sizes alone,
+// so it would accept segments whose tails are stale or zero. assumes a local filesystem: over NFS fsync reaches the
+// server, not necessarily stable media
+void fsync_all(int fd, const std::string & what) {
+    if (::fsync(fd) != 0) {
+        throw std::runtime_error("cannot fsync " + what + ": " + strerror(errno));
+    }
+}
+
 void pread_all(int fd, void * p, size_t n, uint64_t off) {
     uint8_t * c = (uint8_t *) p;
     while (n > 0) {
@@ -763,6 +773,16 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
         for (size_t i = mn.segs.size(); i < old.segs.size(); ++i) {
             std::filesystem::remove(seg_path(dir, i));
         }
+        {
+            // make the removal durable before pass 2 starts overwriting the segments: the segments can reach the device
+            // first, and then an older manifest with a valid checksum describes tails that are no longer its own
+            fd_guard dfd;
+            dfd.fd = ::open(dir.c_str(), O_RDONLY);
+            if (dfd.fd < 0) {
+                throw std::runtime_error("cannot open " + dir + ": " + strerror(errno));
+            }
+            fsync_all(dfd.fd, dir);
+        }
 
         // pass 2: the tensor data, in chunks
         std::vector<uint8_t> staging;
@@ -782,10 +802,14 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
             if (::ftruncate(fd.fd, (off_t) keep_bytes) != 0) {
                 throw std::runtime_error("cannot truncate " + seg_path(dir, i) + ": " + strerror(errno));
             }
+            // the rows already in the file were flushed by the save that wrote them, so only a save that wrote to this
+            // segment has to flush it again
+            bool wrote = false;
             for (size_t k : rec.segs[i].ops) {
                 const auto & t = rec.t_ops[k];
                 uint64_t from = std::max<uint64_t>(t.seg_off, keep_bytes);
                 const uint64_t end = t.seg_off + t.size;
+                wrote = wrote || from < end;
                 while (from < end) {
                     const uint64_t n = std::min<uint64_t>(chunk_size_get(), end - from);
                     if (staging.size() < n) {
@@ -797,9 +821,13 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
                     written += n;
                 }
             }
+            if (wrote) {
+                fsync_all(fd.fd, seg_path(dir, i));
+            }
         }
 
-        // the manifest last: temp file, then rename
+        // the manifest last: temp file, then rename. everything it describes has to be on the device before the rename
+        // can be seen, so each file is flushed before it is made reachable
         const std::vector<uint8_t> enc = manifest_encode(mn);
         const std::string path_tmp = path_man + ".tmp";
         {
@@ -809,8 +837,18 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
                 throw std::runtime_error("cannot create " + path_tmp + ": " + strerror(errno));
             }
             pwrite_all(fd.fd, enc.data(), enc.size(), 0);
+            fsync_all(fd.fd, path_tmp);
         }
         std::filesystem::rename(path_tmp, path_man);
+        {
+            // the rename itself: without this the folder can still come up with no manifest after power loss
+            fd_guard dfd;
+            dfd.fd = ::open(dir.c_str(), O_RDONLY);
+            if (dfd.fd < 0) {
+                throw std::runtime_error("cannot open " + dir + ": " + strerror(errno));
+            }
+            fsync_all(dfd.fd, dir);
+        }
         written += enc.size();
         whole   += enc.size(); // the manifest goes out on every save
 
