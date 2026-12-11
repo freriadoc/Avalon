@@ -378,7 +378,7 @@ public:
     };
 
     std::vector<uint8_t>   hdr;
-    std::vector<op_info>   ops;   // the stream, in order (OP_SEG ops reference t_ops by index in .off until finalised)
+    std::vector<op_info>   ops;   // the stream, in order (.off is the byte offset in the header or in the segment file)
     std::vector<tensor_op> t_ops;
     std::vector<seg_rec>   segs;
     std::vector<bracket>   brackets;
