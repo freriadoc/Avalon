@@ -1097,8 +1097,13 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
     const int64_t ne10p_gu = GGML_PAD(n_embd, MATRIX_ROW_PADDING), ne10p_d = GGML_PAD(n_ff, MATRIX_ROW_PADDING);
     const bool fb_gu = ggml_cuda_mmq_needs_fallback(wg->ne[1]), fb_d = ggml_cuda_mmq_needs_fallback(wd->ne[1]);
     int64_t ncols_opt = n_tok;
-    if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
-        ncols_opt = (rows + n_expert - 1) / n_expert;
+    // the tiles' width picked for an expert's mean rows instead of the batch's tokens: RDNA3 and RDNA4, and RDNA2 (J = 64
+    // from 65 tokens on, when an expert of a 500-token batch has 16 rows; RX 6800 XT, Qwen4 35B Q4_K: -6.5 % of the
+    // prefill of prompts of 290 - 1500 tokens). GGML_CUDA_MOE_GROUPED_TILE_ROWS=k: k times that mean on any card, 0:
+    // the batch's tokens
+    static const int tile_rows = getenv("GGML_CUDA_MOE_GROUPED_TILE_ROWS") ? atoi(getenv("GGML_CUDA_MOE_GROUPED_TILE_ROWS")) : -1;
+    if (tile_rows < 0 ? GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc) : tile_rows > 0) {
+        ncols_opt = std::min<int64_t>(n_tok, std::max(tile_rows, 1) * ((rows + n_expert - 1) / n_expert));
     }
     const int J_gu = mmq_pick_J(wg->type, ncols_opt, fb_gu, cc, smpbo, GGML_PREC_Q8);
     const int J_d  = mmq_pick_J(wd->type, ncols_opt, fb_d,  cc, smpbo, GGML_PREC_Q8, dsum);
