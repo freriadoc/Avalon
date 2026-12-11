@@ -2119,6 +2119,17 @@ void llama_context::kv_lent_from_update() {
     }
 }
 
+// every KV tail lent to a MoE expert cache session goes back to the KV before a state restore writes into it. In a
+// pipeline the first stage owns a second session (its own scheduler, its own lent tail), and
+// llama_memory_stage_pair::state_read writes its KV too: without this the restore tramples live expert entries,
+// and the next ubatch's take evacuates the trampled bytes as experts and zeroes the restored rows
+void llama_context::kv_release_all() {
+    ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), INT64_MAX / 2);
+    if (stage_first && stage_first->sched) {
+        ggml_backend_sched_moe_cache_kv_set_rows(stage_first->sched.get(), INT64_MAX / 2);
+    }
+}
+
 // DIAGNOSTIC (LLAMA_UBATCH_TIMING=1): the host's phases of each ubatch of more than 1024 tokens (memory, graph build,
 // allocation, inputs, KV lending, launch, the wait for the GPU and the outputs' extraction after it), in ms
 static bool llama_ubatch_timing() {
@@ -5275,7 +5286,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
     // the restored cells may sit anywhere in the KV cache: the whole of it taken back from the MoE expert cache first
     // (the next ubatch gives back what it does not read)
-    ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), INT64_MAX / 2);
+    kv_release_all();
 
     // read model info
     {
@@ -5309,7 +5320,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), INT64_MAX / 2);   // see state_read_data
+    kv_release_all();   // see state_read_data
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
