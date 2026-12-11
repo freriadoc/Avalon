@@ -1,0 +1,49 @@
+name: model-fixture
+# nightly qwen4exp fixture tests: build the CPU library, fetch the slice, run the model-label ctest.
+# the fixture is not cached on purpose: a fresh ~1.6 GB download each run keeps the Actions cache quota free.
+"on":
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      model_url:
+        description: URL of the qwen4exp slice GGUF
+        required: false
+        default: https://github.com/freriadoc/Avalon/releases/download/fixture-qwen4exp-v1/qwen4exp-slice-4L.gguf
+
+env:
+  MODEL_URL: ${{ inputs.model_url || 'https://github.com/freriadoc/Avalon/releases/download/fixture-qwen4exp-v1/qwen4exp-slice-4L.gguf' }}
+
+jobs:
+  fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: build
+        run: |
+          cmake -B build -DGGML_HIP=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j $(nproc) --target test-qwen4exp-fixture
+
+      - name: fetch fixture
+        # nightly pins curl+sha256; the test itself can also fetch at runtime (AVALON_FIXTURE_MODEL
+        # accepts an https URL via the repo's downloader, etag-cached) but that has no sha256 pin.
+        # Suggested improvement for the upstream repo: rehost the slice in a freriadoc-owned repo
+        # (release asset or HF, either is ungated) and switch the URL to a pinned tag/revision.
+        run: |
+          curl -sSLf -o qwen4exp-slice-4L.gguf "$MODEL_URL"
+          ls -l qwen4exp-slice-4L.gguf
+          echo "f58d19923cf1dfcbaebe14a1d54c00f6f0dc47eb5bab9df2ffafccec906e28e7  qwen4exp-slice-4L.gguf" | sha256sum -c -
+
+      - name: check slice invariants
+        run: python3 scripts/check-qwen4exp-slice.py qwen4exp-slice-4L.gguf
+
+      - name: test
+        env:
+          AVALON_FIXTURE_MODEL: ${{ github.workspace }}/qwen4exp-slice-4L.gguf
+        run: |
+          # the per-test cap is a backstop: each child self-caps at CASE_ALARM_S (240 s) and
+          # reports by name, so a hung case cannot eat the whole budget; this wall only fires
+          # if the runner itself is pathologically slow (a healthy runner runs the suite ~150 s; 900 s is ~6x that)
+          ctest --test-dir build -R test-qwen4exp-fixture --output-on-failure --timeout 900

@@ -370,6 +370,10 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # Needs non-public ggml-backend-moe-cache.h
     llama_build_and_test(test-moe-ringzone.cpp LINK ggml)
+
+    # qwen4exp fixture on the sliced model (skips unless AVALON_FIXTURE_MODEL is set,
+    # see .github/workflows/model-fixture.yml and scripts/slice-qwen4exp.py)
+    llama_build_and_test(test-qwen4exp-fixture.cpp LABEL "model")
 endif()
 
 llama_build(test-export-graph-ops.cpp)
