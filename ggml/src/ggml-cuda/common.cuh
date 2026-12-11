@@ -35,6 +35,7 @@
 
 #if defined(GGML_USE_HIP)
 #include "vendors/hip.h"
+#include <hip/hip_ext.h>
 #elif defined(GGML_USE_MUSA)
 #include "vendors/musa.h"
 #else
@@ -1366,6 +1367,7 @@ struct ggml_cuda_graph {
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
     bool split_wait = false;   // captured with a k_moe_split_wait (ggml_backend_cuda_context::split_wait_queued)
+    uint64_t ao_sig = 0;       // g_ggml_cuda_ao_sig of the capture the instance was built from
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {
@@ -2038,8 +2040,44 @@ static bool ggml_cuda_kernel_can_use_pdl(const void * kernel) {
 # define GGML_CUDA_RESTRICT __restrict__
 # endif // defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 
+#if defined(GGML_USE_HIP)
+// This thread's next ggml_cuda_kernel_launch goes without the queue's barrier (hipExtAnyOrderLaunch): it may run
+// alongside the launch before it. Set by the graph loop for a kernel that reads nothing that launch writes.
+inline thread_local bool g_ggml_cuda_launch_ao = false;
+
+// What went without the barrier since this thread's graph evaluation began (how many, which kernels and grids). The
+// launch flag is not among the parameters a graph exec update compares: an exec is rebuilt, not updated, across a change.
+inline thread_local uint64_t g_ggml_cuda_ao_sig = 0;
+static inline void ggml_cuda_ao_note(const void * kernel, unsigned grid) {
+    g_ggml_cuda_ao_sig = g_ggml_cuda_ao_sig * 1099511628211ull + (uint64_t) (uintptr_t) kernel + grid + 1;
+}
+
+// the last node captured on the stream and its capture; nullptr outside a capture
+static inline hipGraphNode_t ggml_cuda_capture_tail(cudaStream_t stream, unsigned long long * id) {
+    hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+    const hipGraphNode_t * deps = nullptr;
+    size_t n_deps = 0;
+    if (hipStreamGetCaptureInfo_v2(stream, &status, id, nullptr, &deps, &n_deps) != hipSuccess ||
+            status != hipStreamCaptureStatusActive || n_deps != 1 || deps == nullptr) {
+        (void) hipGetLastError();   // a failed query must not be the next launch's error
+        return nullptr;
+    }
+    return deps[0];
+}
+#endif // defined(GGML_USE_HIP)
+
 template<typename Kernel, typename... Args>
 static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_kernel_launch_params & launch_params, Args&&... args) {
+#if defined(GGML_USE_HIP)
+    if (g_ggml_cuda_launch_ao) {
+        g_ggml_cuda_launch_ao = false;
+        ggml_cuda_ao_note(reinterpret_cast<const void *>(kernel), launch_params.block_nums.x);
+        hipExtLaunchKernelGGL(kernel, launch_params.block_nums, launch_params.block_dims, (uint32_t) launch_params.shmem,
+                              launch_params.stream, nullptr, nullptr, hipExtAnyOrderLaunch, std::forward<Args>(args)...);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
 #if defined(GGML_CUDA_USE_PDL)
 
     static const bool env_pdl_enabled = []() {
