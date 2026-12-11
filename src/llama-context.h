@@ -156,6 +156,9 @@ struct llama_context {
 
     // the row from which the KV cache is lent to the MoE expert cache, given to the memory module
     void kv_lent_from_update();
+    // a state restore may write anywhere in the KV cache: take the whole of it back from the MoE expert cache, on
+    // this context and (pipeline) on the first stage, which has its own session with its own lent KV tail
+    void kv_release_all();
 
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
