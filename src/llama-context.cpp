@@ -5522,7 +5522,11 @@ void llama_context::seq_snapshots_capture(const llama_ubatch & ubatch) {
         if (size == 0) {
             continue;
         }
-        if (!sn.buf || ggml_backend_buffer_get_size(sn.buf.get()) < size) {
+        const bool force_realloc = getenv("LLAMA_SNAP_FORCE_REALLOC") != nullptr;
+        if (getenv("LLAMA_SNAP_DEBUG")) {
+            LLAMA_LOG_ERROR("%s: [snapdbg] capture pos=%d size=%zu MiB buf=%s\n", __func__, (int) sn.pos, size >> 20, sn.buf ? "have" : "none");
+        }
+        if (!sn.buf || force_realloc || ggml_backend_buffer_get_size(sn.buf.get()) < size) {
             if (sn.buf) {
                 synchronize();   // hipHostFree/cudaFreeHost must not run while compute streams are active
             }

@@ -872,15 +872,12 @@ static void moe_cache_budget_remove_participant(
     state.participants = std::max(state.participants - 1, 0);
 }
 
-// NVIDIA: at 400 MiB a 19k prefill ran out of memory once in a few servers (RTX 4090, 25 Oct.: an 8 MiB stream-k
-// temporary of MMQ from the VMM pool, the card full); at 1024 none did, and the peak left the whole reserve free (no
-// growth seen at 10 Hz, so a transient: cause not found). The reserve, explicit or not, is at least 1024 there.
+// NVIDIA had a reserve of 1024 MiB at least (RTX 4090, 25 Oct.: at 400 MiB a 19k prefill ran out of memory once, an
+// 8 MiB stream-k temporary of MMQ the last straw). The cause (RTX 3060 Ti, 9 Dec.): cuBLAS's first handle loads its
+// kernels, 166 MiB taken at the prompt's first product it serves, after the cache took its budget. The handle is now
+// made before the budget (moe_cache_prepare_budget): the reserve is the same on every platform
 static size_t moe_cache_platform_reserve_bytes(size_t reserve_bytes) {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return reserve_bytes;
-#else
-    return std::max<size_t>(reserve_bytes, 1024ull * 1024 * 1024);
-#endif
 }
 
 static bool moe_cache_budget_register(moe_cache_session & session) {
@@ -2649,6 +2646,17 @@ static bool moe_cache_prepare_budget(
     device.budget_ready = true;
 
     ggml_cuda_set_device(device.logical);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // cuBLAS's first handle on a device loads its kernels (166 MiB, RTX 3060 Ti, CUDA 12.8): made here, the free memory
+    // read below counts them (a backend's own handle then costs its workspace, 8 MiB)
+    {
+        static cublasHandle_t warm[GGML_CUDA_MAX_DEVICES] = {};
+        if (device.logical >= 0 && device.logical < GGML_CUDA_MAX_DEVICES && !warm[device.logical] &&
+                cublasCreate(&warm[device.logical]) != CUBLAS_STATUS_SUCCESS) {
+            warm[device.logical] = nullptr;
+        }
+    }
+#endif
     ggml_cuda_oom_spare_hold(device.logical);   // before the free memory is read: the cache is sized without it
     size_t free_memory = 0;
     size_t total_memory = 0;
@@ -4098,7 +4106,17 @@ static std::mutex g_ram_plan_mu;   // taken after a session's mu, never before
 // first graph (moe_cache_host_experts), then set by each card's decision (moe_cache_experts_fit).
 static std::atomic<int> g_experts_all_in_ram{-1};
 
+// a card whose cache reserved no zone for the ring (8 GiB at 262k: a 556 MiB slab, no zone of 450 MiB in it): the
+// scheduler hosted the prompt's blocks for a ring that never came, and each one fell back to a copy of its whole layer
+// into pool memory (ggml_cuda_moe_block_grouped_host): an illegal access on an RTX 3060 Ti, Qwen4-35B-A3B at -ub 4096.
+// Set by the zone's setup (moe_cache_setup_zone), before the prompt's first graph: no ring then, the path of
+// GGML_CUDA_MOE_RING_PREFILL=0
+static std::atomic<bool> g_ring_no_zone{false};
+
 static bool moe_cache_ring_usable() {
+    if (g_ring_no_zone.load(std::memory_order_relaxed)) {
+        return false;
+    }
     // GGML_CUDA_MOE_RING_ARENA=0: no ring with a part of the experts in the arena (the prefetch reads them, 66182c6a1);
     // by default the ring reads them through the arena itself (ggml_cuda_moe_ring_block)
     static const bool ring_arena = !getenv("GGML_CUDA_MOE_RING_ARENA") || atoi(getenv("GGML_CUDA_MOE_RING_ARENA")) != 0;
@@ -5948,6 +5966,15 @@ static size_t moe_cache_zone_bytes(const moe_cache_session & session) {
     return env_bytes;
 }
 
+// the zones reserved for the prefetch, the prefill ring's when it is on: none, no ring (g_ring_no_zone)
+static void moe_cache_ring_zone_count(const moe_cache_device & device, int zones) {
+    static const bool ring_prefill = getenv("GGML_CUDA_MOE_RING_PREFILL") && atoi(getenv("GGML_CUDA_MOE_RING_PREFILL")) > 0;
+    if (ring_prefill && zones == 0 && !g_ring_no_zone.exchange(true)) {
+        GGML_LOG_WARN("[moe-cache] CUDA%d: no zone for the prefill ring, the prompt's experts take the hosted path\n",
+                device.physical);
+    }
+}
+
 // Mark the tail of the first n_zones eligible pools as lendable: one prefetch slot each,
 // so that a prefill evicts a little of every expert type rather than a lot of one.
 // Nothing else changes: until lent, the zone is ordinary cache.
@@ -6000,6 +6027,7 @@ static void moe_cache_setup_zone(moe_cache_device & device, size_t zone_bytes, i
                     device.physical, zones, n_zones, zones == 1 ? ", the prefill ring takes it alone" :
                     zones < 2 ? ", the prefetch will not borrow (the slab lends it all)" : "");
         }
+        moe_cache_ring_zone_count(device, zones);
         return;
     }
     // the pools that can lend, and the entries of one slot in each
@@ -6088,6 +6116,7 @@ static void moe_cache_setup_zone(moe_cache_device & device, size_t zone_bytes, i
                 device.physical, equipped, n_zones,
                 equipped < 2 ? ", the prefetch will not borrow" : "");
     }
+    moe_cache_ring_zone_count(device, equipped);
 }
 
 

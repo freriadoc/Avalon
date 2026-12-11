@@ -721,9 +721,13 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         ggml_build_forward_expand(gf, ple_emb);
     }
 
-    // DIAGNOSTIC LLAMA_DFLASH_TAP=mix: a DFlash tap is the layer's attention input after its hc mix (SGLang PR #38642)
-    // instead of the plain mean of the streams (PR #45142, glm5_next)
-    static const bool tap_mix = getenv("LLAMA_DFLASH_TAP") && strcmp(getenv("LLAMA_DFLASH_TAP"), "mix") == 0;
+    // a DFlash tap of Qwen4-35B-A3B is the layer's attention input after its hc mix (SGLang PR #38642), what RadixArk's
+    // drafter was trained on: +13 to +22 % of generation against the plain mean of the streams (PR #45142, glm5_next),
+    // EN, FR and GSM8K. Qwen3.8 keeps the mean. LLAMA_DFLASH_TAP=mix or =mean forces one or the other
+    static const char * tap_env = getenv("LLAMA_DFLASH_TAP");
+    const bool tap_mix = tap_env && strcmp(tap_env, "mix")  == 0 ? true
+                       : tap_env && strcmp(tap_env, "mean") == 0 ? false
+                       : model.type == LLM_TYPE_35B_A3B;
     for (int il = il0; il < il1; ++il) {
         const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
         if (tap && !tap_mix) {

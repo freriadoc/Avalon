@@ -362,6 +362,9 @@ static __global__ void k_qattn_i8(const qattn_args a) {
 #define QATTN_F16_DEVICE 1
 #endif
 
+// HIP only (the kernels below are empty elsewhere): nvcc of CUDA 13 refuses _Float16 in a device function's signature
+// ("C++23 extended floating-point, not supported in device code")
+#if defined(GGML_USE_HIP)
 typedef _Float16 qattn_h16 __attribute__((ext_vector_type(16)));
 typedef _Float16 qattn_h2  __attribute__((ext_vector_type(2)));
 typedef float    qattn_f8  __attribute__((ext_vector_type(8)));
@@ -374,6 +377,7 @@ static __device__ __forceinline__ qattn_f8 qattn_wmma(const qattn_h16 a, const q
     return c;
 #endif // defined(QATTN_F16_DEVICE)
 }
+#endif // defined(GGML_USE_HIP)
 
 struct qattn_f16_smem {
     float   part[4][16][33];   // q.k of each wave's 64 values: [wave][head][cell]
@@ -689,6 +693,8 @@ struct qattn_rdna2_smem {
     float mrow[16];
 };
 
+// NH: the heads of a KV head, 12 or 8 (a multiple of 4, at most 16: rows NH to 15 of the shared arrays are padding)
+template <int NH>
 static __global__ void __launch_bounds__(128) k_qattn_rdna2(const qattn_args a) {
 #if defined(GGML_USE_HIP)
     __shared__ __align__(16) qattn_rdna2_smem S;
@@ -704,7 +710,6 @@ static __global__ void __launch_bounds__(128) k_qattn_rdna2(const qattn_args a) 
     const half    * mq = a.mask + (int64_t) iq*n_list;
     const int n_chunks = (a.lists[(int64_t) n_list*a.n_q + iq] + 31)/32;
 
-    constexpr int NH = 12;               // the heads of a KV head (qattn_rdna2_shapes)
     const int bo = t >> 4, io = t & 15;  // the thread's part of the output: values bo*32 + io and + 16, every head
     float acc[NH][2];
 #pragma unroll
@@ -868,7 +873,7 @@ static bool qattn_rdna2_arch(const int cc) {
 static bool qattn_rdna2_shapes(const int cc, const ggml_type type_q, const ggml_type type_k, const ggml_type type_v,
         const int64_t d_q, const int64_t d_k, const int64_t d_v, const int64_t n_head_q, const int64_t n_head_kv) {
     return qattn_rdna2_arch(cc) && type_q == GGML_TYPE_F32 && type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q4_0 &&
-        d_q == 256 && d_k == 256 && d_v == 256 && n_head_kv > 0 && n_head_q == 12*n_head_kv;
+        d_q == 256 && d_k == 256 && d_v == 256 && n_head_kv > 0 && (n_head_q == 12*n_head_kv || n_head_q == 8*n_head_kv);
 }
 
 // whether k_qattn_rdna2 takes this attention: a list per query (ggml_qsa_select_tiles of 1) of any number of queries
@@ -1313,12 +1318,16 @@ void ggml_cuda_qattn_i8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     } else if (qattn_f16_on(cc)) {
         qattn_f16_launch(a, grid, block, ctx.stream());
     } else if (qattn_rdna2_arch(cc)) {
-        GGML_ASSERT(a.n_head == 12);   // k_qattn_rdna2 is written for 12 heads a KV head (qattn_rdna2_shapes)
+        GGML_ASSERT(a.n_head == 12 || a.n_head == 8);   // k_qattn_rdna2's instances (qattn_rdna2_shapes)
 #ifdef GGML_CUDA_QATTN_RDNA2_FAULT
         static const int fault = [] { const char * e = getenv("GGML_CUDA_QATTN_RDNA2_FAULT"); return e ? atoi(e) : 0; }();
         a.skip = fault;
 #endif
-        k_qattn_rdna2<<<grid, block, 0, ctx.stream()>>>(a);
+        if (a.n_head == 8) {
+            k_qattn_rdna2<8><<<grid, block, 0, ctx.stream()>>>(a);
+        } else {
+            k_qattn_rdna2<12><<<grid, block, 0, ctx.stream()>>>(a);
+        }
     } else {
         k_qattn_i8<<<grid, block, 0, ctx.stream()>>>(a);
     }
@@ -1334,9 +1343,9 @@ static uint64_t qattn_rng(uint64_t & s) {
 
 void ggml_cuda_qattn_i8_bench(int device) {
     long n_kv = 262144;
-    int n_q = 9536, runs = 20, skip = 0, uni = 0;
-    sscanf(getenv("GGML_CUDA_QATTN_BENCH"), "%ld,%d,%d,%d,%d", &n_kv, &n_q, &runs, &skip, &uni);
-    const int n_head = 12, n_head_kv = 2, n_top = 512, kpool = 4, n_sel = n_top*kpool, n_list = GGML_PAD(n_sel + kpool - 1, 256);
+    int n_q = 9536, runs = 20, skip = 0, uni = 0, heads = 12;   // heads: a 6th field, 12 or 8 heads a KV head
+    sscanf(getenv("GGML_CUDA_QATTN_BENCH"), "%ld,%d,%d,%d,%d,%d", &n_kv, &n_q, &runs, &skip, &uni, &heads);
+    const int n_head = heads == 8 ? 8 : 12, n_head_kv = 2, n_top = 512, kpool = 4, n_sel = n_top*kpool, n_list = GGML_PAD(n_sel + kpool - 1, 256);
     const float scale = 1.0f/16.0f;
     ggml_cuda_set_device(device);
     const int cc = ggml_cuda_info().devices[device].cc;
@@ -1434,7 +1443,11 @@ void ggml_cuda_qattn_i8_bench(int device) {
         } else if (f16) {
             qattn_f16_launch(a, grid, block, 0);
         } else if (rdna2) {
-            k_qattn_rdna2<<<grid, block>>>(a);
+            if (n_head == 8) {
+                k_qattn_rdna2<8><<<grid, block>>>(a);
+            } else {
+                k_qattn_rdna2<12><<<grid, block>>>(a);
+            }
         } else {
             k_qattn_i8<<<grid, block>>>(a);
         }
@@ -1446,7 +1459,7 @@ void ggml_cuda_qattn_i8_bench(int device) {
     }
     {
         cudaFuncAttributes attr = {};
-        if (cudaFuncGetAttributes(&attr, nv ? (const void *) k_qattn_i8_nv : f16 ? (qattn_ksc() ? (const void *) k_qattn_f16<true, true> : (const void *) k_qattn_f16<false, true>) : rdna2 ? (const void *) k_qattn_rdna2 : (const void *) k_qattn_i8) == cudaSuccess) {
+        if (cudaFuncGetAttributes(&attr, nv ? (const void *) k_qattn_i8_nv : f16 ? (qattn_ksc() ? (const void *) k_qattn_f16<true, true> : (const void *) k_qattn_f16<false, true>) : rdna2 ? (n_head == 8 ? (const void *) k_qattn_rdna2<8> : (const void *) k_qattn_rdna2<12>) : (const void *) k_qattn_i8) == cudaSuccess) {
             printf("qattn %s kernel:", f16 ? "f16" : rdna2 ? "rdna2" : "i8");
             printf(" %d registers, %zu bytes of scratch a thread, %zu bytes of shared memory\n",
                 (int) attr.numRegs, (size_t) attr.localSizeBytes, (size_t) attr.sharedSizeBytes);
@@ -1508,7 +1521,7 @@ void ggml_cuda_qattn_i8_bench(int device) {
             }
         }
     }
-    printf("qattn i8 (skip %d, union %.1f): %ld cells, %d queries x %d KV heads, %d cells a query: %.2f ms a run (best %.2f, %d runs); "
+    printf("qattn i8 (skip %d, union %.1f, %d heads a KV head): %ld cells, %d queries x %d KV heads, %d cells a query: %.2f ms a run (best %.2f, %d runs); "
            "against FP64 on 4 queries: max error %.4g, max value %.4g (%.2f %%)\n",
-        skip, uni/10.0, n_kv, n_q, n_head_kv, n_sel, sum/runs, best, runs, err, ref_max, 100.0*err/ref_max);
+        skip, uni/10.0, n_head, n_kv, n_q, n_head_kv, n_sel, sum/runs, best, runs, err, ref_max, 100.0*err/ref_max);
 }
