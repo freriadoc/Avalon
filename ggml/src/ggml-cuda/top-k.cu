@@ -584,7 +584,19 @@ static bool top_k_radix_fused_cuda(int * histograms, size_t hist_count, const fl
                                    ggml_cuda_grid_barrier_max_blocks(BLOCK_SIZE)));
     }
     // at most 32 blocks per row (2048 columns each at 256k): the gather keeps the columns' order, the same result
-    const int blocks_per_row = std::min(top_k_radix_blocks_per_row(ncols), 32);
+    int blocks_per_row = std::min(top_k_radix_blocks_per_row(ncols), 32);
+    // GGML_CUDA_TOPK_FUSED_FIT=1: more rows than the cap holds at that width (RX 6800 XT: 96 blocks, so 4 or 5 rows of 32):
+    // fewer, larger chunks per row rather than the 11 launches of the unfused path (76 us against 11 in a trace). The
+    // kernel takes any width, the same result (the gather keeps the columns' order)
+    static const bool fit = getenv("GGML_CUDA_TOPK_FUSED_FIT") != nullptr && atoi(getenv("GGML_CUDA_TOPK_FUSED_FIT")) != 0;
+    if (fit && blocks_per_row * nrows > cap && cap / nrows >= 16) {   // 4 - 6 rows at 96 blocks: what was measured
+        blocks_per_row = cap / nrows;
+        static bool said = false;
+        if (!said) {
+            said = true;
+            GGML_LOG_INFO("%s: %d rows: %d blocks per row to stay under %d blocks (GGML_CUDA_TOPK_FUSED_FIT)\n", __func__, nrows, blocks_per_row, cap);
+        }
+    }
     if (blocks_per_row * nrows > cap) {
         return false;
     }
