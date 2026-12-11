@@ -63,6 +63,7 @@ public:
 
     void get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const override;
     void set_kv_lent_from(uint32_t rows) override;
+    void write_taken_kv_rows() override;
 
     void sync_device(ggml_backend_sched_t sched) override;
 

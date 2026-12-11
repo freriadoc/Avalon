@@ -263,7 +263,10 @@ bool llama_memory_hybrid_context::next() {
 }
 
 bool llama_memory_hybrid_context::apply() {
-    assert(!llama_memory_status_is_fail(status));
+    // a failed prepare builds this with no cache contexts (release builds omit the assert)
+    if (llama_memory_status_is_fail(status) || !ctx_attn || !ctx_recr) {
+        return false;
+    }
 
     bool res = true;
 
@@ -288,6 +291,10 @@ void llama_memory_hybrid::get_lendable_kv(std::vector<std::pair<const ggml_tenso
 
 void llama_memory_hybrid::set_kv_lent_from(uint32_t rows) {
     mem_attn->set_kv_lent_from(rows);
+}
+
+void llama_memory_hybrid::write_taken_kv_rows() {
+    mem_attn->write_taken_kv_rows();
 }
 
 uint32_t llama_memory_hybrid_context::get_kv_rows() const {

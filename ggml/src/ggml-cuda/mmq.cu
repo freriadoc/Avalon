@@ -241,9 +241,11 @@ int64_t ggml_cuda_moe_f16_h_rows(int64_t n_tok, int64_t rows);
 void ggml_cuda_elided_rescue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);   // ggml-cuda.cu
 bool ggml_cuda_elided_rescued(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node);
 int ggml_cuda_moe_f16_down_passes();
-void ggml_cuda_moe_f16_pass_rows(int32_t * idx, int64_t rows, const int32_t * starts, int n_starts, cudaStream_t stream);
+void ggml_cuda_moe_f16_pass_rows(int32_t * idx, int64_t rows, const int32_t * starts, int n_starts, cudaStream_t stream,
+        const int32_t * bounds_dev = nullptr, const uint8_t * skip_expert_dev = nullptr, int n_expert = 0);
 void ggml_cuda_moe_f16_combine_part(float * const * pieces, const int64_t * piece_rows, const float * w, const int32_t * inv, int64_t lo,
-        int64_t hi, bool first, int64_t n_tok, int n_used, int64_t n, float * out, int64_t out_stride, cudaStream_t stream);
+        int64_t hi, bool first, int64_t n_tok, int n_used, int64_t n, float * out, int64_t out_stride, cudaStream_t stream,
+        const int32_t * row_idx = nullptr);
 void ggml_cuda_moe_f16_combine(float * const * pieces, const int64_t * piece_rows, const float * w, int64_t n_tok, int n_used, int64_t n,
         float * out, int64_t out_stride, cudaStream_t stream);
 
@@ -923,6 +925,7 @@ struct moe_grouped_hooks {
     // (created, with timing) recorded around each group's launches, from the end of its copies' wait; an empty group's
     // one after the other
     std::vector<std::array<cudaEvent_t, 2>> * group_ev = nullptr;
+    const uint8_t * skip_expert = nullptr;         // TP disjoint-expert prefill: peer rank's experts (skipped on this rank)
 };
 
 int ggml_cuda_moe_grouped_streams() {
@@ -952,11 +955,12 @@ int ggml_cuda_moe_block_grouped_xe(ggml_backend_cuda_context & ctx, const ggml_c
         std::function<void()> * synced, std::vector<int32_t> * bounds, cudaStream_t * group_stream,
         std::function<bool(const std::vector<int32_t> &, const int32_t *, const std::vector<int32_t> &, bool, std::vector<uint8_t> &)> * plan,
         std::function<void(float * const *, const int64_t *, int64_t, int64_t, cudaStream_t)> * cpu_rows,
-        std::function<bool()> * waiting, std::vector<std::array<cudaEvent_t, 2>> * group_ev) {
+        std::function<bool()> * waiting, std::vector<std::array<cudaEvent_t, 2>> * group_ev,
+        const uint8_t * skip_expert) {
     const ggml_tensor * gate = cgraph->nodes[i], * up = cgraph->nodes[i + 1], * down = cgraph->nodes[i + 3];
     moe_grouped_hooks h;
     h.G = G; h.before = before; h.after = after; h.synced = synced; h.bounds = bounds; h.group_stream = group_stream;
-    h.plan = plan; h.cpu_rows = cpu_rows; h.waiting = waiting; h.group_ev = group_ev;
+    h.plan = plan; h.cpu_rows = cpu_rows; h.waiting = waiting; h.group_ev = group_ev; h.skip_expert = skip_expert;
     return moe_block_grouped_impl(ctx, cgraph, i, gate->src[0], up->src[0], down->src[0], xe, &h);
 }
 
@@ -1401,10 +1405,17 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
             }
         }
     }
+    // TP disjoint-expert prefill: peer rank's experts are skipped on this rank and summed later via TP_ADD_PEER
+    const bool use_split = f16 && hooks && hooks->skip_expert != nullptr;
+    GGML_ASSERT(!hooks || !hooks->skip_expert || f16);
+    if (use_split && drows_cap && !drows_idx) {
+        // single-pass combine16 does not support masked rows; fall back to atomic sum_w
+        drows_cap = false;
+    }
     // the prefill ring's CPU share: the ring plans its copies now (the routing known), maybe the CPU's experts
     std::vector<uint8_t> cpu_e;
     bool cpu_split = false;
-    if (hooks && hooks->plan) {
+    if (hooks && hooks->plan && !use_split) {
         const bool split_ok = f16 && dsum && drows_cap && ggml_cuda_moe_f16_rows16() && hooks->cpu_rows && row_dst;
         static const std::vector<int32_t> one_pass;
         cpu_split = (*hooks->plan)(hb, row_dst, drows_idx ? pass_row : one_pass, split_ok, cpu_e) && split_ok &&
@@ -1428,7 +1439,7 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
     }
     if (drows_cap) {
         // every row is written apart, then the combine writes every token's row
-    } else if (dsum && (two || f16)) {
+    } else if ((dsum && (two || f16)) || (use_split && !dsum)) {
         CUDA_CHECK(cudaMemsetAsync(down->data, 0, ggml_nbytes(down), stream));
     } else if (dsum) {
         const int64_t ids_stride = (int64_t) (ids->nb[1]/sizeof(int32_t));
@@ -1443,13 +1454,23 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
         k_mmq_tile_prefix_groups<<<(unsigned) (n_expert / G), 32, 0, stream>>>(bounds.get(), G, J_gu, J_d, prefix.get());
     }
     std::vector<int32_t> f16_tile_first;
+    ggml_cuda_pool_alloc<uint8_t> skip_dev(ctx.pool());
     if (f16) {
+        std::vector<uint8_t> tp_skip;
+        if (use_split) {
+            tp_skip.assign(hooks->skip_expert, hooks->skip_expert + n_expert);
+        }
         ggml_cuda_moe_f16_begin(f16_buf, (const float *) x->data, x->nb[2] / sizeof(float), n_tok, rows, hb, f16_tile_first, stream,
-            cpu_split ? &cpu_e : nullptr, wg->ne[0], wg->ne[1]);
+            use_split ? &tp_skip : (cpu_split ? &cpu_e : nullptr), wg->ne[0], wg->ne[1]);
     }
     size_t pass_cur = 0;
     if (drows_cap && drows_idx) {
-        ggml_cuda_moe_f16_pass_rows(drows_idx, rows, pass_row.data(), (int) pass_row.size(), stream);
+        if (use_split) {
+            skip_dev.alloc(n_expert);
+            CUDA_CHECK(cudaMemcpyAsync(skip_dev.get(), hooks->skip_expert, n_expert, cudaMemcpyHostToDevice, stream));
+        }
+        ggml_cuda_moe_f16_pass_rows(drows_idx, rows, pass_row.data(), (int) pass_row.size(), stream,
+            use_split ? bounds.get() : nullptr, use_split ? skip_dev.get() : nullptr, use_split ? (int) n_expert : 0);
     }
     static cudaEvent_t ev_fork[GGML_CUDA_MAX_DEVICES] = {}, ev_join[GGML_CUDA_MAX_DEVICES] = {};
     cudaStream_t gs[2] = { stream, stream };
@@ -1522,7 +1543,8 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
                 (*hooks->cpu_rows)(drows, drows_n, pass_row[pass_cur], pass_row[pass_cur + 1], stream);
             }
             ggml_cuda_moe_f16_combine_part(drows, drows_n, (const float *) wr->data, ids_src1.get(), pass_row[pass_cur], pass_row[pass_cur + 1],
-                pass_cur == 0, n_tok, (int) n_used, down->ne[0], (float *) down->data, (int64_t) (down->nb[2] / sizeof(float)), stream);
+                pass_cur == 0, n_tok, (int) n_used, down->ne[0], (float *) down->data, (int64_t) (down->nb[2] / sizeof(float)), stream,
+                use_split ? drows_idx : nullptr);
             pass_cur++;
         }
         if (hooks && hooks->group_stream) {
@@ -1604,7 +1626,8 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
             (*hooks->cpu_rows)(drows, drows_n, pass_row[pass_cur], rows, stream);
         }
         ggml_cuda_moe_f16_combine_part(drows, drows_n, (const float *) wr->data, ids_src1.get(), pass_row[pass_cur], rows, pass_cur == 0,
-            n_tok, (int) n_used, down->ne[0], (float *) down->data, (int64_t) (down->nb[2] / sizeof(float)), stream);
+            n_tok, (int) n_used, down->ne[0], (float *) down->data, (int64_t) (down->nb[2] / sizeof(float)), stream,
+            use_split ? drows_idx : nullptr);
     } else if (drows_cap) {
         if (cpu_split) {   // the CPU's rows among the others
             (*hooks->cpu_rows)(drows, drows_n, 0, rows, stream);

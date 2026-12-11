@@ -11,11 +11,14 @@
 #include "llama-model.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
+#include "llama-tp.h"
 #include "llama.h"
 
 #include "../ggml/src/ggml-backend-moe-cache.h"
+#include "ggml-cuda.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <mutex>
 #include <condition_variable>
@@ -28,6 +31,11 @@
 #include <string>
 #include <map>
 #include <unordered_map>
+
+static std::unique_ptr<llama_model>   g_tp_rank1_model;       // rank-1 target model, owned once per process
+static std::unique_ptr<llama_context> g_tp_rank1_ctx;         // rank-1 target child ctx, owned once per process
+static std::unique_ptr<llama_model>   g_tp_rank1_dft_model;   // rank-1 MTP draft model
+static std::unique_ptr<llama_context> g_tp_rank1_dft_ctx;     // rank-1 MTP draft child ctx
 
 //
 // llama_context
@@ -113,6 +121,7 @@ struct llama_memory_stage_pair : public llama_memory_i {
 
     void get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const override { own->get_lendable_kv(out); }
     void set_kv_lent_from(uint32_t rows) override { own->set_kv_lent_from(rows); }
+    void write_taken_kv_rows() override { own->write_taken_kv_rows(); }
     void sync_device(ggml_backend_sched_t sched) override { own->sync_device(sched); }
 
     bool seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override {
@@ -179,11 +188,17 @@ llama_context::llama_context(
     // stage of a pipeline (the second GPU's layers, the head, the outputs) and makes the first (the first GPU's layers,
     // the embeddings) once its own memory exists. Each stage has its device, its memory, its scheduler and its graphs;
     // prefill +27 to +45 % over the layer split at 19k to 120k, generation equal (2 x A4000)
+    // tensor-parallel decode (LLAMA_TP=1): off by default; mutually exclusive with pipeline stages
+    static const bool tp_on = getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0;
+
     const llama_context_params params_orig = params;
     int32_t stage_b = 0;
     {
         static const bool stages_on = !getenv("LLAMA_STAGES") || atoi(getenv("LLAMA_STAGES")) != 0;
-        if (stages_on && params.stage_device < 0 && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+        if (tp_on && params.stage_device < 0 && model.devices.size() == 2 && model.arch == LLM_ARCH_QWEN4EXP) {
+            LLAMA_LOG_INFO("%s: dual-GPU layout: mode=tensor-parallel(rank2), all layers on both GPUs\n", __func__);
+        }
+        if (stages_on && !tp_on && params.stage_device < 0 && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                 model.devices.size() == 2 && model.arch == LLM_ARCH_QWEN4EXP) {
             for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
                 if (model.dev_layer(il) == model.devices[1].dev) {
@@ -585,6 +600,119 @@ llama_context::llama_context(
                 }
             }
         }
+        // tensor-parallel decode: rank 1 is a child context over all layers on the second device,
+        // run in lockstep by decode().
+        if (tp_on) {
+            llama_tp_set_rank(0);   // this thread builds rank 0's graphs
+        }
+        const bool tp_is_mtp = (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && llama_tp_draft_on() &&
+                                llama_tp_draft_model_path() && llama_tp_draft_model_path()[0] != '\0');
+        if (tp_on && model.arch == LLM_ARCH_QWEN4EXP && !model.hparams.no_alloc && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
+                (params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT || tp_is_mtp)) {
+            llama_context_params pr = params_orig;
+            pr.tp_child     = 1;
+            pr.n_batch      = params.n_batch;
+            pr.n_ubatch     = params.n_ubatch;
+            pr.stage_il0    = 0;
+            pr.stage_il1    = -1;
+            pr.stage_device = -1;
+            pr.samplers     = nullptr;
+            pr.n_samplers   = 0;
+            pr.embeddings   = false;
+            pr.ctx_other    = (tp_is_mtp && params_orig.ctx_other) ? params_orig.ctx_other->tp_rank1 : nullptr;
+            LLAMA_LOG_INFO("%s: tensor-parallel (%s): rank 1 loads its own sliced model on the second GPU\n",
+                           __func__, tp_is_mtp ? "MTP draft" : "target");
+            ggml_backend_dev_t dev0 = model.devices.empty() ? nullptr : model.devices[0].dev;
+            ggml_backend_dev_t dev1 = nullptr;
+            if (dev0) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev0);
+                size_t gpu_seen = 0;
+                for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
+                    ggml_backend_dev_t d = ggml_backend_reg_dev_get(reg, i);
+                    if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        continue;
+                    }
+                    if (d == dev0) {
+                        continue;
+                    }
+                    // skip any GPU already claimed by this model
+                    bool claimed = false;
+                    for (const auto & md : model.devices) {
+                        if (md.dev == d) {
+                            claimed = true;
+                            break;
+                        }
+                    }
+                    if (claimed) {
+                        continue;
+                    }
+                    if (gpu_seen++ == 0) {
+                        dev1 = d;
+                        break;
+                    }
+                }
+            }
+            if (!dev1) {
+                LLAMA_LOG_ERROR("%s: tensor-parallel: no second GPU found\n", __func__);
+            } else {
+                llama_model_params mp1 = llama_model_default_params();
+                static ggml_backend_dev_t tp_devs[2];
+                tp_devs[0] = dev1;
+                tp_devs[1] = nullptr;
+                mp1.devices   = tp_devs;
+                mp1.tensor_buft_overrides = tp_is_mtp ? llama_tp_draft_buft_overrides() : llama_tp_buft_overrides();
+                mp1.load_mtp  = tp_is_mtp;
+                mp1.tp_rank   = 1;
+                mp1.tp_nranks = 2;
+                auto & r1_model = tp_is_mtp ? g_tp_rank1_dft_model : g_tp_rank1_model;
+                auto & r1_ctx   = tp_is_mtp ? g_tp_rank1_dft_ctx   : g_tp_rank1_ctx;
+                const char * r1_path = tp_is_mtp ? llama_tp_draft_model_path() : llama_tp_model_path();
+                if (!r1_model) {
+                    try {
+                        r1_model.reset(llama_model_load_from_file(r1_path, mp1));
+                        if (tp_is_mtp && r1_model && g_tp_rank1_model) {
+                            if (!llama_model_share_mtp_io(r1_model.get(), g_tp_rank1_model.get())) {
+                                LLAMA_LOG_ERROR("%s: tensor-parallel MTP: llama_model_share_mtp_io failed on rank 1\n", __func__);
+                                r1_model.reset();
+                            }
+                        }
+                    } catch (const std::exception & ex) {
+                        LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 model load threw: %s\n", __func__, ex.what());
+                    }
+                }
+                tp_model1 = r1_model.get();
+                // rank 1's model load ran post_load on THIS thread; restore the main
+                // thread's builder rank so rank 0's graphs stamp self_idx = 0
+                llama_tp_set_rank(0);
+                if (!tp_model1) {
+                    LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 model load failed\n", __func__);
+                } else {
+                    // the child's graph reservation runs on THIS thread: stamp the builder
+                    // as rank 1 so the cached graphs carry self_idx = 1
+                    if (!r1_ctx) {
+                        llama_tp_set_rank(1);
+                        r1_ctx.reset(new llama_context(*tp_model1, pr));
+                        llama_tp_set_rank(0);
+                    }
+                    tp_rank1 = r1_ctx.get();
+                    if (tp_is_mtp && model.d2t && model.d2t->type == GGML_TYPE_I64 && model.d2t->ne[0] > 0) {
+                        std::vector<int64_t> tmp((size_t) model.d2t->ne[0]);
+                        ggml_backend_tensor_get(model.d2t, tmp.data(), 0, tmp.size() * sizeof(int64_t));
+                        vtopk.d2t.resize(tmp.size());
+                        for (size_t di = 0; di < tmp.size(); ++di) {
+                            vtopk.d2t[di] = (llama_token) tmp[di];
+                        }
+                        LLAMA_LOG_INFO("%s: tensor-parallel MTP: cached %zu d2t entries for TP vtopk\n", __func__, vtopk.d2t.size());
+                    }
+                    // slot reuse edits the cache (seq_rm / seq_add) through this context's memory.
+                    // rank 1 has its own cache; without the same edits its cells drift and a later
+                    // batch fails to prepare (llama_memory_stage_pair forwards every sequence op)
+                    if (tp_rank1->get_memory()) {
+                        memory.reset(new llama_memory_stage_pair(std::move(memory), tp_rank1->get_memory()));
+                    }
+                }
+            }
+        }
     }
 
     // init backends
@@ -698,6 +826,14 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    if (tp_thread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(tp_mtx);
+            tp_quit = true;
+        }
+        tp_cv.notify_all();
+        tp_thread.join();
+    }
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -729,6 +865,22 @@ llama_context::~llama_context() {
             ggml_backend_event_free(ev);
             ev = nullptr;
         }
+    }
+    if (tp_rank1) {
+        // Tear down rank-1 child context and model before rank-0 model teardown and before
+        // process exit (avoids ROCm/CUDA static-destruction hangs during atexit).
+        memory.reset();
+        if (tp_rank1 == g_tp_rank1_dft_ctx.get()) {
+            g_tp_rank1_dft_ctx.reset();
+            g_tp_rank1_dft_model.reset();
+        } else if (tp_rank1 == g_tp_rank1_ctx.get()) {
+            g_tp_rank1_dft_ctx.reset();
+            g_tp_rank1_dft_model.reset();
+            g_tp_rank1_ctx.reset();
+            g_tp_rank1_model.reset();
+        }
+        tp_rank1  = nullptr;
+        tp_model1 = nullptr;
     }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
@@ -1296,6 +1448,10 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    if (tp_rank1) {
+        tp_rank1->synchronize();
+        llama_tp_check();
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1432,9 +1588,154 @@ enum llama_pooling_type llama_context::pooling_type() const {
 }
 
 float * llama_context::get_logits() {
+    vtopk_materialize();
     output_reorder();
 
     return logits.data;
+}
+
+// the full rows of a decode whose outputs were summarized (vocab top-k): copied now from each device's copy of its half
+void llama_context::vtopk_materialize() {
+    if (!vtopk.active || vtopk.full) {
+        return;
+    }
+    synchronize();
+    const int64_t n_vocab = model.vocab.n_tokens();
+    GGML_ASSERT(logits.data && (int64_t) logits.size >= vtopk.n_rows * n_vocab);
+    if (!vtopk.d2t.empty()) {
+        const int64_t n_raw = (int64_t) vtopk.d2t.size();
+        std::vector<float> raw((size_t) vtopk.n_rows * (size_t) n_raw);
+        GGML_ASSERT(llama_tp_vtopk_fetch(vtopk.backend[0], vtopk.n_rows, vtopk.half_v, raw.data(), n_raw));
+        GGML_ASSERT(llama_tp_vtopk_fetch(vtopk.backend[1], vtopk.n_rows, vtopk.half_v, raw.data() + vtopk.half_v, n_raw));
+        ggml_backend_synchronize(vtopk.backend[0]);
+        ggml_backend_synchronize(vtopk.backend[1]);
+        std::fill(logits.data, logits.data + (size_t) vtopk.n_rows * (size_t) n_vocab, -INFINITY);
+        for (int r = 0; r < vtopk.n_rows; ++r) {
+            float * dst_r = logits.data + (int64_t) r * n_vocab;
+            const float * src_r = raw.data() + (int64_t) r * n_raw;
+            for (int64_t c = 0; c < n_raw; ++c) {
+                const llama_token tid = vtopk.d2t[(size_t) c];
+                if (tid >= 0 && tid < n_vocab) {
+                    dst_r[tid] = src_r[c];
+                }
+            }
+        }
+    } else {
+        GGML_ASSERT(llama_tp_vtopk_fetch(vtopk.backend[0], vtopk.n_rows, vtopk.half_v, logits.data, n_vocab));
+        GGML_ASSERT(llama_tp_vtopk_fetch(vtopk.backend[1], vtopk.n_rows, vtopk.half_v, logits.data + vtopk.half_v, n_vocab));
+        ggml_backend_synchronize(vtopk.backend[0]);
+        ggml_backend_synchronize(vtopk.backend[1]);
+    }
+    vtopk.full    = true;
+    vtopk.n_full += vtopk.n_rows;
+}
+
+// the two ranks' summaries of each row as one: the candidates of both (sorted by logit, then id), every other token at
+// or below the larger of the two K-th values; the maximum, first argmax and log-sum-exp of the whole row
+void llama_context::vtopk_merge() {
+    if (vtopk.merged) {
+        return;
+    }
+    const int R  = vtopk.n_rows;
+    const int K2 = 2 * GGML_CUDA_VTOPK_K;
+    vtopk.ids.resize((size_t) R * K2);
+    vtopk.vals.resize((size_t) R * K2);
+    vtopk.n.resize(R);
+    vtopk.thresh.resize(R);
+    vtopk.maxv.resize(R);
+    vtopk.lse.resize(R);
+    vtopk.argmax.resize(R);
+    const auto * a = (const ggml_cuda_vtopk_row *) vtopk.h[0];
+    const auto * b = (const ggml_cuda_vtopk_row *) vtopk.h[1];
+    for (int r = 0; r < R; ++r) {
+        const ggml_cuda_vtopk_row & x = a[r];
+        const ggml_cuda_vtopk_row & y = b[r];
+        llama_token * ids = vtopk.ids.data()  + (size_t) r * K2;
+        float       * val = vtopk.vals.data() + (size_t) r * K2;
+        const auto map_id = [&](int32_t raw_id) -> llama_token {
+            if (raw_id < 0) {
+                return LLAMA_TOKEN_NULL;
+            }
+            if (!vtopk.d2t.empty()) {
+                return (size_t) raw_id < vtopk.d2t.size() ? vtopk.d2t[(size_t) raw_id] : LLAMA_TOKEN_NULL;
+            }
+            return (llama_token) raw_id;
+        };
+        int i = 0, j = 0, k = 0;
+        while (i < x.n || j < y.n) {
+            const bool take_x = j >= y.n || (i < x.n && (x.logits[i] > y.logits[j] ||
+                                (x.logits[i] == y.logits[j] && map_id(x.ids[i]) <= map_id(y.ids[j]))));
+            if (take_x) {
+                ids[k] = map_id(x.ids[i]);
+                val[k] = x.logits[i];
+                ++i;
+            } else {
+                ids[k] = map_id(y.ids[j]);
+                val[k] = y.logits[j];
+                ++j;
+            }
+            ++k;
+        }
+        vtopk.n[r] = k;
+        float t = std::max(x.kth, y.kth);
+        if (std::isnan(x.kth) || std::isnan(y.kth)) {
+            t = INFINITY;   // nothing can be decided from the list
+        }
+        vtopk.thresh[r] = t;
+        const llama_token ax = map_id(x.argmax);
+        const llama_token ay = map_id(y.argmax);
+        if (ax == LLAMA_TOKEN_NULL && ay == LLAMA_TOKEN_NULL) {
+            vtopk.argmax[r] = LLAMA_TOKEN_NULL;
+            vtopk.maxv[r]   = -INFINITY;
+        } else if (ay == LLAMA_TOKEN_NULL || (ax != LLAMA_TOKEN_NULL &&
+                   (x.max_logit > y.max_logit || (x.max_logit == y.max_logit && ax <= ay)))) {
+            vtopk.argmax[r] = ax;
+            vtopk.maxv[r]   = x.max_logit;
+        } else {
+            vtopk.argmax[r] = ay;
+            vtopk.maxv[r]   = y.max_logit;
+        }
+        const float M = std::max(x.lse, y.lse);
+        vtopk.lse[r] = M == -INFINITY ? -INFINITY : M + std::log(std::exp(x.lse - M) + std::exp(y.lse - M));
+    }
+    vtopk.merged = true;
+    static const bool stats = getenv("LLAMA_TP_VOCAB_TOPK_STATS") && atoi(getenv("LLAMA_TP_VOCAB_TOPK_STATS")) != 0;
+    static uint64_t next_report = 1;
+    if (stats && vtopk.n_fast >= next_report) {
+        next_report = vtopk.n_fast < 4096 ? vtopk.n_fast * 4 : vtopk.n_fast + 4096;
+        LLAMA_LOG_INFO("%s: vtopk (d2t=%zu): %llu rows summarized, %llu copied in full\n", __func__,
+                vtopk.d2t.size(), (unsigned long long) vtopk.n_fast, (unsigned long long) vtopk.n_full);
+    }
+}
+
+bool llama_context::get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** vals, int32_t * n, float * thresh,
+                                        llama_token * argmax, float * max_logit, float * lse) {
+    if (!vtopk.active) {
+        return false;
+    }
+    output_reorder();   // (a reordering materializes and drops the summaries)
+    if (!vtopk.active) {
+        return false;
+    }
+    int64_t j = -1;
+    try {
+        j = output_resolve_row(i);
+    } catch (const std::exception &) {
+        return false;
+    }
+    if (j < 0 || j >= vtopk.n_rows) {
+        return false;
+    }
+    vtopk_merge();
+    const size_t off = (size_t) j * 2 * GGML_CUDA_VTOPK_K;
+    if (ids)       { *ids       = vtopk.ids.data() + off; }
+    if (vals)      { *vals      = vtopk.vals.data() + off; }
+    if (n)         { *n         = vtopk.n[j]; }
+    if (thresh)    { *thresh    = vtopk.thresh[j]; }
+    if (argmax)    { *argmax    = vtopk.argmax[j]; }
+    if (max_logit) { *max_logit = vtopk.maxv[j]; }
+    if (lse)       { *lse       = vtopk.lse[j]; }
+    return true;
 }
 
 int64_t llama_context::output_resolve_row(int32_t i) const {
@@ -1467,6 +1768,7 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 }
 
 float * llama_context::get_logits_ith(int32_t i) {
+    vtopk_materialize();
     output_reorder();
 
     try {
@@ -1760,6 +2062,9 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 
     cparams.embeddings_nextn        = value;
     cparams.embeddings_nextn_masked = masked;
+    if (tp_rank1) {
+        tp_rank1->set_embeddings_nextn(value, masked);
+    }
 }
 
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
@@ -1860,6 +2165,19 @@ bool llama_context::set_mtp_h_from(llama_context & tgt, const float * row_first)
         mtp_h_src.row_first   = row_first;
         mtp_h_src.backend_dst = dst;
         mtp_h_src.host        = tgt.embd_nextn.data;
+        if (tp_rank1) {
+            ggml_backend_t dst1 = nullptr;
+            for (auto & b : tp_rank1->backends) {
+                if (ggml_backend_dev_type(ggml_backend_get_device(b.get())) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    dst1 = b.get();
+                    break;
+                }
+            }
+            if (dst1) {
+                tp_rank1->mtp_h_src = mtp_h_src;
+                tp_rank1->mtp_h_src.backend_dst = dst1;
+            }
+        }
         return true;
     }
     // this context's backend on the device of the target's rows
@@ -1875,6 +2193,18 @@ bool llama_context::set_mtp_h_from(llama_context & tgt, const float * row_first)
     }
     tgt.synchronize();
     mtp_h_src = { tgt.h_nextn_dev, tgt.h_nextn_dev_rows, row_first, 0, tgt.h_nextn_backend, dst };
+    if (tp_rank1) {
+        ggml_backend_t dst1 = nullptr;
+        for (auto & b : tp_rank1->backends) {
+            if (ggml_backend_dev_type(ggml_backend_get_device(b.get())) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                dst1 = b.get();
+                break;
+            }
+        }
+        if (dst1) {
+            tp_rank1->mtp_h_src = { tgt.h_nextn_dev, tgt.h_nextn_dev_rows, row_first, 0, tgt.h_nextn_backend, dst1 };
+        }
+    }
     return true;
 }
 
@@ -1911,6 +2241,18 @@ bool llama_context::set_mtp_h_rows(const ggml_tensor * rows, int64_t n_rows, ggm
         return false;
     }
     mtp_h_src = { rows, n_rows, row_first, 0, backend, dst };
+    if (tp_rank1) {
+        ggml_backend_t dst1 = nullptr;
+        for (auto & b : tp_rank1->backends) {
+            if (ggml_backend_dev_type(ggml_backend_get_device(b.get())) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                dst1 = b.get();
+                break;
+            }
+        }
+        if (dst1) {
+            tp_rank1->mtp_h_src = { rows, n_rows, row_first, 0, backend, dst1 };
+        }
+    }
     return true;
 }
 
@@ -1920,8 +2262,13 @@ bool llama_context::set_mtp_h_rows_ev(const ggml_tensor * rows, int64_t n_rows, 
         return false;
     }
     if (ev_ready) {
-        // the draft's copies go on its stream (llm_graph_input_embd::set_input): behind the target's staging copy
-        ggml_backend_event_wait(mtp_h_src.backend_dst, ev_ready);
+        if (tp_rank1) {
+            // cross-GPU sync once per prefill ubatch so rank 1's copy sees the staged rows
+            ggml_backend_event_synchronize(ev_ready);
+        } else {
+            // the draft's copies go on its stream (llm_graph_input_embd::set_input): behind the target's staging copy
+            ggml_backend_event_wait(mtp_h_src.backend_dst, ev_ready);
+        }
     }
     return true;
 }
@@ -1929,6 +2276,9 @@ bool llama_context::set_mtp_h_rows_ev(const ggml_tensor * rows, int64_t n_rows, 
 bool llama_context::mtp_h_rows_record(ggml_backend_t backend, ggml_backend_event_t ev) {
     if (!backend || !ev) {
         return false;
+    }
+    if (tp_rank1) {
+        tp_rank1->synchronize();
     }
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     for (auto & b : backends) {
@@ -2119,6 +2469,17 @@ void llama_context::kv_lent_from_update() {
     }
 }
 
+// every KV tail lent to a MoE expert cache session goes back to the KV before a state restore writes into it. Under
+// tensor parallel rank 1's child context owns a second session (its own scheduler, its own lent tail), and
+// llama_memory_stage_pair::state_read writes its KV too: without this the restore tramples live expert entries,
+// and the next ubatch's take evacuates the trampled bytes as experts and zeroes the restored rows
+void llama_context::kv_release_all() {
+    ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), INT64_MAX / 2);
+    if (tp_rank1 && tp_rank1->sched) {
+        ggml_backend_sched_moe_cache_kv_set_rows(tp_rank1->sched.get(), INT64_MAX / 2);
+    }
+}
+
 // DIAGNOSTIC (LLAMA_UBATCH_TIMING=1): the host's phases of each ubatch of more than 1024 tokens (memory, graph build,
 // allocation, inputs, KV lending, launch, the wait for the GPU and the outputs' extraction after it), in ms
 static bool llama_ubatch_timing() {
@@ -2228,6 +2589,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (mctx && mctx->get_kv_rows() > 0) {
         kv_lent_from_update();
         ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), (int64_t) mctx->get_kv_rows() + std::max<int64_t>(0, kv_rows_ahead));
+        if (memory) {
+            memory->write_taken_kv_rows();
+        }
     }
     if (ut) { ut_t[5] = ggml_time_us(); }
 
@@ -2814,6 +3178,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 c.synchronize();
             }
             c.mtp_h_src = {};
+            if (c.tp_rank1) {
+                c.tp_rank1->mtp_h_src = {};
+            }
         }
     } mtp_h_guard { *this };
 
@@ -2970,11 +3337,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     output_swaps.clear();
     embd_batch_idxs.clear();
+    // the summaries of the last decode's rows go with its logits (their device copies are overwritten by this one)
+    vtopk.active = false;
+    vtopk.full   = true;
+    vtopk.merged = false;
 
     if (stage_first) {
         stage_ubatch_for(n_tokens_all);
     }
     sched_reserve();
+    if (tp_rank1 && tp_rank1->sched_need_reserve) {
+        llama_tp_set_rank(1);
+        tp_rank1->sched_reserve();
+        llama_tp_set_rank(0);
+    }
 
     bool did_optimize = false;
 
@@ -3028,6 +3404,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         break;
+    }
+
+    llama_memory_context_ptr tp_mctx1;
+    if (tp_rank1) {
+        tp_rank1->memory_update(false);
+        tp_mctx1 = tp_rank1->memory->init_batch(*balloc, n_ubatch_cur, embd_all);
+        if (!tp_mctx1 || llama_memory_status_is_fail(tp_mctx1->get_status())) {
+            LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 memory context failed\n", __func__);
+            return -4;
+        }
     }
 
     // pipeline stages, a prompt batch: the MTP draft takes its nextn rows ubatch by ubatch (nextn_cb), the
@@ -3204,6 +3590,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_status status;
 
         mtp_h_src.row0 = n_tokens_prev;
+        if (tp_rank1) {
+            tp_rank1->mtp_h_src.row0 = n_tokens_prev;
+        }
         dflash_src.row0 = n_tokens_prev;
         kv_rows_ahead  = (int64_t) n_tokens_all - n_tokens_prev - ubatch.n_tokens;
 
@@ -3239,7 +3628,146 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             }
         } else {
+            if (tp_rank1) {
+                // tensor-parallel: rank 1 runs the same ubatch concurrently on the second GPU;
+                // the exchange kernels rendezvous mid-graph, so enqueue rank 1 first
+                if (!tp_thread.joinable()) {
+                    tp_thread = std::thread([this]() {
+                        llama_tp_set_rank(1);   // thread_local rank for the exchange wraps
+                        if (ggml_moe_cache.cpu_team_passive) {
+                            ggml_moe_cache.cpu_team_passive();
+                        }
+                        while (true) {
+                            std::unique_lock<std::mutex> lk(tp_mtx);
+                            tp_cv.wait(lk, [this]() { return tp_have || tp_quit; });
+                            if (tp_quit) {
+                                return;
+                            }
+                            const llama_ubatch ub = *tp_ub;
+                            llama_memory_context_i * m1 = tp_m1_worker;
+                            float * ldst   = tp_logits_dst;
+                            int64_t lvoc   = tp_logits_vocab;
+                            int32_t lnout  = tp_logits_nout;
+                            const bool ltopk = tp_logits_topk;
+                            tp_have = false;
+                            lk.unlock();
+                            const void *   vh1 = nullptr;
+                            ggml_backend_t vb1 = nullptr;
+                            int64_t        vn1 = 0;
+                            ggml_status st1 = GGML_STATUS_SUCCESS;
+                            const auto * res1 = tp_rank1->process_ubatch(ub, ctx_type_to_graph_type(cparams.ctx_type), m1, st1);
+                            const bool ok = (res1 != nullptr);
+                            if (ok && ldst && lnout > 0) {
+                                auto * tl1 = res1->get_logits();
+                                if (tl1 && tl1->ne[0] * 2 == lvoc) {
+                                    const int64_t half_v = tl1->ne[0];
+                                    static bool logged_vsplit = false;
+                                    if (!logged_vsplit) {
+                                        LLAMA_LOG_INFO("%s: tp: rank 1 vocab-split logits active (%lld floats/row)\n", __func__, (long long) half_v);
+                                        logged_vsplit = true;
+                                    }
+                                    ggml_backend_t b1 = ggml_backend_sched_get_tensor_backend(tp_rank1->sched.get(), tl1);
+                                    GGML_ASSERT(b1 != nullptr);
+                                    // the summary of rank 1's half instead of its rows (rank 0 merges); the copy below if not
+                                    if (ltopk) {
+                                        vh1 = llama_tp_vtopk_async(b1, tl1, lnout, (int32_t) half_v);
+                                        if (vh1) {
+                                            vb1 = b1;
+                                            vn1 = half_v;
+                                        }
+                                    }
+                                    for (int32_t r = 0; r < lnout && !vh1; ++r) {
+                                        ggml_backend_tensor_get_async(b1, tl1,
+                                            ldst + (int64_t) r * lvoc + half_v,
+                                            (size_t) r * half_v * sizeof(float),
+                                            (size_t) half_v * sizeof(float));
+                                    }
+                                } else {
+                                    static bool logged_vsplit_miss = false;
+                                    if (!logged_vsplit_miss) {
+                                        LLAMA_LOG_WARN("%s: tp: rank 1 vocab-split logits inactive (tl1=%p ne0=%lld lvoc=%lld)\n",
+                                                __func__, (const void *) tl1, tl1 ? (long long) tl1->ne[0] : -1LL, (long long) lvoc);
+                                        logged_vsplit_miss = true;
+                                    }
+                                }
+                            }
+                            lk.lock();
+                            tp_vtopk_h1     = vh1;
+                            tp_vtopk_b1     = vb1;
+                            tp_vtopk_ncols1 = vn1;
+                            tp_ok       = ok;
+                            tp_finished = true;
+                            tp_cv.notify_all();
+                        }
+                    });
+                }
+                if (tp_first) {
+                    llama_tp_slots_reset();
+                    tp_first = false;
+                }
+                if (!sampling.samplers.empty() && model.output && model.output->ne[1] != n_vocab) {
+                    LLAMA_LOG_ERROR("%s: LLAMA_TP_VOCAB_SPLIT=0 is required when backend sampling is enabled (output ne[1]=%" PRId64 ", n_vocab=%" PRId64 ")\n",
+                                    __func__, model.output->ne[1], (int64_t) n_vocab);
+                    throw std::runtime_error("LLAMA_TP_VOCAB_SPLIT=0 is required when backend sampling is enabled");
+                }
+                const int64_t n_raw_vocab = !vtopk.d2t.empty() ? (int64_t) vtopk.d2t.size() : n_vocab;
+                const bool tp_vsplit = llama_tp_vocab_split_on() && logits.data && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers);
+                // vocab top-k (LLAMA_TP_VOCAB_TOPK=0 turns it off): every output of the batch in this one
+                // ubatch, at most GGML_CUDA_VTOPK_MAX_ROWS of them (a verify step, the last ubatch of a prompt)
+                bool tp_topk = false;
+                if (tp_vsplit) {
+                    static const bool topk_on = !getenv("LLAMA_TP_VOCAB_TOPK") || atoi(getenv("LLAMA_TP_VOCAB_TOPK")) != 0;
+                    if (topk_on && !vtopk.reserved) {
+                        // once, before any graph of this context or of rank 1 runs (no capture is open)
+                        vtopk.reserved = true;
+                        ggml_backend_t g0 = nullptr;
+                        ggml_backend_t g1 = nullptr;
+                        for (auto & b : backends) {
+                            if (ggml_backend_dev_type(ggml_backend_get_device(b.get())) == GGML_BACKEND_DEVICE_TYPE_GPU) { g0 = b.get(); break; }
+                        }
+                        for (auto & b : tp_rank1->backends) {
+                            if (ggml_backend_dev_type(ggml_backend_get_device(b.get())) == GGML_BACKEND_DEVICE_TYPE_GPU) { g1 = b.get(); break; }
+                        }
+                        const int64_t half_v = n_raw_vocab / 2;
+                        vtopk.ok = g0 && g1 && g0 != g1 && n_raw_vocab % 2 == 0 &&
+                                   llama_tp_vtopk_reserve(g0, half_v) && llama_tp_vtopk_reserve(g1, half_v);
+                        LLAMA_LOG_INFO("%s: tensor-parallel vocab top-k (K = %d, raw_vocab = %lld) %s\n", __func__, GGML_CUDA_VTOPK_K,
+                                (long long) n_raw_vocab, vtopk.ok ? "on" : "off (full logit copies)");
+                    }
+                    tp_topk = topk_on && vtopk.ok && n_outputs_prev == 0 && n_outputs == n_outputs_all &&
+                              n_outputs <= GGML_CUDA_VTOPK_MAX_ROWS;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(tp_mtx);
+                    tp_ub           = &ubatch;
+                    tp_m1_worker    = tp_mctx1.get();
+                    // rank 1 never runs decode(), which sets n_outputs: without it rank 1 crops the last layer to zero
+                    // rows and skips that layer's FFN exchange, which rank 0 then waits for
+                    tp_rank1->n_outputs = n_outputs;
+                    tp_logits_dst   = tp_vsplit ? (logits.data + (int64_t) n_outputs_prev * n_vocab) : nullptr;
+                    tp_logits_vocab = n_raw_vocab;
+                    tp_logits_nout  = tp_vsplit ? n_outputs : 0;
+                    tp_logits_topk  = tp_topk;
+                    tp_vtopk_h1     = nullptr;
+                    tp_vtopk_b1     = nullptr;
+                    tp_vtopk_ncols1 = 0;
+                    tp_have       = true;
+                    tp_finished   = false;
+                    tp_ok         = false;
+                }
+                tp_cv.notify_all();
+            }
+
             res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+            if (tp_rank1) {
+                std::unique_lock<std::mutex> lk(tp_mtx);
+                tp_cv.wait(lk, [this]() { return tp_finished; });
+                if (!tp_ok) {
+                    LLAMA_LOG_ERROR("%s: tensor-parallel rank 1 failed\n", __func__);
+                    return -4;
+                }
+            }
         }
 
         // the stage buffers may move before the next graph is built (stage_buffers, a reservation): no stale view
@@ -3308,7 +3836,49 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                const int64_t n_raw_vocab = !vtopk.d2t.empty() ? (int64_t) vtopk.d2t.size() : n_vocab;
+                if (tp_rank1 && t_logits->ne[0] * 2 == n_raw_vocab) {
+                    const int64_t half_v = t_logits->ne[0];
+                    // vocab top-k: both halves summarized (rank 1's by its thread, which has returned); a half that
+                    // was summarized while the other was not is copied from its device copy
+                    const void * h0 = tp_logits_topk ? llama_tp_vtopk_async(backend_res, t_logits, n_outputs, 0) : nullptr;
+                    if (h0 && tp_vtopk_h1 && tp_vtopk_ncols1 == half_v) {
+                        vtopk.active     = true;
+                        vtopk.full       = false;
+                        vtopk.merged     = false;
+                        vtopk.n_rows     = n_outputs;
+                        vtopk.half_v     = half_v;
+                        vtopk.h[0]       = h0;
+                        vtopk.h[1]       = tp_vtopk_h1;
+                        vtopk.backend[0] = backend_res;
+                        vtopk.backend[1] = tp_vtopk_b1;
+                        vtopk.n_fast    += n_outputs;
+                    } else {
+                        if (h0) {
+                            GGML_ASSERT(llama_tp_vtopk_fetch(backend_res, n_outputs, half_v, logits_out, n_vocab));
+                        } else {
+                            for (uint32_t r = 0; r < n_outputs; ++r) {
+                                ggml_backend_tensor_get_async(backend_res, t_logits,
+                                    logits_out + (int64_t) r * n_vocab,
+                                    (size_t) r * half_v * sizeof(float),
+                                    (size_t) half_v * sizeof(float));
+                            }
+                        }
+                        if (tp_vtopk_h1) {
+                            GGML_ASSERT(llama_tp_vtopk_fetch(tp_vtopk_b1, n_outputs, tp_vtopk_ncols1, logits_out + half_v, n_vocab));
+                        }
+                        if (tp_logits_topk) {
+                            static bool warned = false;
+                            if (!warned) {
+                                warned = true;
+                                LLAMA_LOG_WARN("%s: vocab top-k not done on %s: full logit copies for this batch\n", __func__,
+                                        h0 ? "rank 1" : "rank 0");
+                            }
+                        }
+                    }
+                } else {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                }
             }
         }
 
@@ -3567,6 +4137,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (!snaps.empty()) {
             seq_snapshots_capture(ubatch);
         }
+        if (tp_mctx1) {
+            tp_mctx1->next();
+        }
     } while (mctx->next());
     kv_rows_ahead = 0;
     if (final_q_set) {
@@ -3593,6 +4166,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (!keep && moe_cache_shared && n_outputs_all == 0 && n_tokens_all > 128 && ggml_backend_sched_compute_borrowed(sched.get())) {
             ggml_backend_sched_release_borrowed(sched.get());
             gf_res_prev_active = nullptr;
+            if (tp_rank1 && tp_rank1->moe_cache_shared && ggml_backend_sched_compute_borrowed(tp_rank1->sched.get())) {
+                ggml_backend_sched_release_borrowed(tp_rank1->sched.get());
+                tp_rank1->gf_res_prev_active = nullptr;
+            }
         }
     }
     // every row gathered on the device: the MTP draft reads them there
@@ -3916,6 +4493,12 @@ void llama_context::output_reorder() {
     const uint64_t n_vocab     = model.vocab.n_tokens();
     const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();
+
+    // the summaries are by row as the devices wrote them: the full rows first, then no summaries
+    if (!output_swaps.empty() && vtopk.active) {
+        vtopk_materialize();
+        vtopk.active = false;
+    }
 
     for (size_t s = 0; s < output_swaps.size(); ++s) {
         const uint64_t i0 = output_swaps[s].i0;
@@ -4842,7 +5425,7 @@ static constexpr uint32_t io_magic = 0xaf143cd8;
 // the backend that holds them (a snapshot inside a decode: ordered after the ubatch that wrote them, before the next)
 class llama_io_write_snapshot : public llama_io_write_i {
 public:
-    llama_io_write_snapshot(uint8_t * p, size_t len, const std::vector<ggml_backend_ptr> & backends) :
+    llama_io_write_snapshot(uint8_t * p, size_t len, const std::vector<ggml_backend_t> & backends) :
         ptr(p), buf_size(len), backends(backends) {}
 
     void write(const void * src, size_t size) override {
@@ -4862,9 +5445,9 @@ public:
         ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
         ggml_backend_t backend = nullptr;
         if (buf && !ggml_backend_buffer_is_host(buf)) {
-            for (const auto & b : backends) {
-                if (ggml_backend_get_default_buffer_type(b.get()) == ggml_backend_buffer_get_type(buf)) {
-                    backend = b.get();
+            for (ggml_backend_t b : backends) {
+                if (ggml_backend_get_default_buffer_type(b) == ggml_backend_buffer_get_type(buf)) {
+                    backend = b;
                     break;
                 }
             }
@@ -4887,7 +5470,7 @@ private:
     uint8_t * ptr;
     size_t buf_size = 0;
     size_t size_written = 0;
-    const std::vector<ggml_backend_ptr> & backends;
+    const std::vector<ggml_backend_t> & backends;
 };
 
 void llama_context::set_seq_snapshots(llama_seq_id seq_id, const llama_pos * pos, int32_t n_pos, llama_state_seq_flags flags) {
@@ -4944,6 +5527,9 @@ void llama_context::seq_snapshots_capture(const llama_ubatch & ubatch) {
             LLAMA_LOG_ERROR("%s: [snapdbg] capture pos=%d size=%zu MiB buf=%s\n", __func__, (int) sn.pos, size >> 20, sn.buf ? "have" : "none");
         }
         if (!sn.buf || force_realloc || ggml_backend_buffer_get_size(sn.buf.get()) < size) {
+            if (sn.buf) {
+                synchronize();   // hipHostFree/cudaFreeHost must not run while compute streams are active
+            }
             ggml_backend_buffer_type_t buft = nullptr;
             for (const auto & b : backends) {
                 ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
@@ -4962,7 +5548,14 @@ void llama_context::seq_snapshots_capture(const llama_ubatch & ubatch) {
                 continue;
             }
         }
-        llama_io_write_snapshot io((uint8_t *) ggml_backend_buffer_get_base(sn.buf.get()), size, backends);
+        // Include child/peer backends (TP rank 1, pipeline stage 0) so their device tensors also use
+        // stream-ordered async D2H copies instead of racing on ggml_cuda_once_stream while compute is in flight.
+        std::vector<ggml_backend_t> snap_backends;
+        snap_backends.reserve(backends.size() + (tp_rank1 ? tp_rank1->backends.size() : 0) + (stage_first ? stage_first->backends.size() : 0));
+        for (const auto & b : backends) { snap_backends.push_back(b.get()); }
+        if (tp_rank1)    { for (const auto & b : tp_rank1->backends)    { snap_backends.push_back(b.get()); } }
+        if (stage_first) { for (const auto & b : stage_first->backends) { snap_backends.push_back(b.get()); } }
+        llama_io_write_snapshot io((uint8_t *) ggml_backend_buffer_get_base(sn.buf.get()), size, snap_backends);
         try {
             io.write(&io_magic, sizeof(io_magic));
             io.write(&snap_seq, sizeof(snap_seq));
@@ -5001,7 +5594,14 @@ size_t llama_context::state_seq_capture(llama_seq_id seq_id, llama_state_seq_fla
             return 0;
         }
     }
-    llama_io_write_snapshot io((uint8_t *) ggml_backend_buffer_get_base(capture_buf.get()), size, backends);
+    // Include child/peer backends (TP rank 1, pipeline stage 0) so their device tensors also use
+    // stream-ordered async D2H copies instead of racing on ggml_cuda_once_stream while compute is in flight.
+    std::vector<ggml_backend_t> cap_backends;
+    cap_backends.reserve(backends.size() + (tp_rank1 ? tp_rank1->backends.size() : 0) + (stage_first ? stage_first->backends.size() : 0));
+    for (const auto & b : backends) { cap_backends.push_back(b.get()); }
+    if (tp_rank1)    { for (const auto & b : tp_rank1->backends)    { cap_backends.push_back(b.get()); } }
+    if (stage_first) { for (const auto & b : stage_first->backends) { cap_backends.push_back(b.get()); } }
+    llama_io_write_snapshot io((uint8_t *) ggml_backend_buffer_get_base(capture_buf.get()), size, cap_backends);
     try {
         io.write(&io_magic, sizeof(io_magic));
         io.write(&seq_id, sizeof(seq_id));
@@ -5275,7 +5875,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
     // the restored cells may sit anywhere in the KV cache: the whole of it taken back from the MoE expert cache first
     // (the next ubatch gives back what it does not read)
-    ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), INT64_MAX / 2);
+    kv_release_all();
 
     // read model info
     {
@@ -5309,7 +5909,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), INT64_MAX / 2);   // see state_read_data
+    kv_release_all();   // see state_read_data
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
@@ -5844,6 +6444,7 @@ llama_context_params llama_context_default_params() {
         /*.stage_il0                   =*/ 0,
         /*.stage_il1                   =*/ -1,
         /*.stage_device                =*/ -1,
+        /*.tp_child                    =*/ 0,
     };
 
     return result;
@@ -6056,6 +6657,13 @@ float * llama_get_logits(llama_context * ctx) {
     return ctx->get_logits();
 }
 
+bool llama_get_logits_topk_ith(llama_context * ctx, int32_t i, const llama_token ** ids, const float ** logits, int32_t * n,
+                               float * thresh, llama_token * argmax, float * max_logit, float * lse) {
+    ctx->synchronize();
+
+    return ctx->get_logits_topk_ith(i, ids, logits, n, thresh, argmax, max_logit, lse);
+}
+
 float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
@@ -6138,6 +6746,15 @@ bool llama_context::share_moe_cache(llama_context & owner) {
     sched_need_reserve = true;
     sched_reserve();
     LLAMA_LOG_INFO("%s: MoE cache shared with the context %p\n", __func__, (void *) &owner);
+    if (tp_rank1 && owner.tp_rank1) {
+        llama_tp_set_rank(1);
+        const bool ok1 = tp_rank1->share_moe_cache(*owner.tp_rank1);
+        llama_tp_set_rank(0);
+        if (!ok1) {
+            LLAMA_LOG_ERROR("%s: tensor-parallel MTP: share_moe_cache failed on rank 1\n", __func__);
+            return false;
+        }
+    }
     return true;
 }
 

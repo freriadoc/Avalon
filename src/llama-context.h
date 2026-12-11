@@ -12,7 +12,10 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <condition_variable>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 struct llama_model;
@@ -139,7 +142,7 @@ struct llama_context {
                               int64_t n_rows);                                              // llama_set_dflash_feat_from
     void set_nextn_layer_offset(int32_t offset);
     bool set_mtp_h_from(llama_context & tgt, const float * row_first);                    // llama_set_mtp_h_from
-    void set_mtp_h_window(int64_t row_base) { mtp_h_src.row_base = row_base; }             // llama_set_mtp_h_window
+    void set_mtp_h_window(int64_t row_base) { mtp_h_src.row_base = row_base; if (tp_rank1) tp_rank1->mtp_h_src.row_base = row_base; } // llama_set_mtp_h_window
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
@@ -156,6 +159,9 @@ struct llama_context {
 
     // the row from which the KV cache is lent to the MoE expert cache, given to the memory module
     void kv_lent_from_update();
+    // a state restore may write anywhere in the KV cache: take the whole of it back from the MoE expert cache, on
+    // rank 0 and (tensor parallel) on rank 1, which has its own session with its own lent KV tail
+    void kv_release_all();
 
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
@@ -346,6 +352,60 @@ private:
     // the outputs), stage_first the first (the layers before, the embeddings); between them the layers' output of each
     // ubatch, written on the first stage's device (stage_out) and copied to this one's (stage_in), two of each in turn
     std::unique_ptr<llama_context> stage_first;
+    // tensor-parallel decode (LLAMA_TP=1): rank 1, a child context over all layers on the
+    // second device, run in lockstep by decode().
+    llama_model * tp_model1 = nullptr;    // owned by process-global rank-1 cache
+    llama_context * tp_rank1 = nullptr;   // shared rank-1 ctx, constructed once per process
+    // concurrent rank-1 execution: the exchange kernels rendezvous mid-graph, so
+    // both ranks' ubatches must run at the same time
+    std::thread              tp_thread;
+    std::mutex               tp_mtx;
+    std::condition_variable  tp_cv;
+    bool                     tp_have  = false;
+    bool                     tp_finished = false;   // rank 1 has returned from this ubatch
+    bool                     tp_ok       = false;   // ... and succeeded
+    bool                     tp_quit  = false;
+    bool                     tp_first = true;
+    const llama_ubatch *     tp_ub    = nullptr;
+    llama_memory_context_i * tp_m1_worker = nullptr;
+    float *                  tp_logits_dst   = nullptr;
+    int64_t                  tp_logits_vocab = 0;
+    int32_t                  tp_logits_nout  = 0;
+    // vocab top-k (LLAMA_TP_VOCAB_TOPK): this ubatch's rows are summarized on each device instead of copied
+    bool                     tp_logits_topk  = false;
+    const void *             tp_vtopk_h1     = nullptr;   // rank 1's summaries (ggml_cuda_vtopk_row), set by its thread
+    ggml_backend_t           tp_vtopk_b1     = nullptr;
+    int64_t                  tp_vtopk_ncols1 = 0;
+
+    // the rows [0, n_rows) of the last decode as each rank's top-k summary: logits.data holds them only once
+    // vtopk_materialize() has copied them from the devices (any reader of the full rows calls it)
+    struct vtopk_state {
+        bool           reserved = false;   // the device buffers were asked for
+        bool           ok       = false;   // ... and are there
+        bool           active   = false;
+        bool           full     = true;
+        bool           merged   = false;
+        int32_t        n_rows   = 0;
+        int64_t        half_v   = 0;
+        const void *   h[2]       = { nullptr, nullptr };
+        ggml_backend_t backend[2] = { nullptr, nullptr };
+        std::vector<llama_token> ids;      // [n_rows][2 K]
+        std::vector<float>       vals;
+        std::vector<int32_t>     n;
+        std::vector<float>       thresh;
+        std::vector<float>       maxv;
+        std::vector<float>       lse;
+        std::vector<llama_token> argmax;
+        uint64_t n_fast = 0;   // rows summarized
+        uint64_t n_full = 0;   // of those, rows copied afterwards
+        std::vector<llama_token> d2t;   // optional cut-head draft row -> target token map
+    } vtopk;
+    void vtopk_materialize();
+    void vtopk_merge();
+public:
+    bool get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** vals, int32_t * n, float * thresh,
+                             llama_token * argmax, float * max_logit, float * lse);
+private:
     ggml_context_ptr        stage_ctx;
     ggml_backend_buffer_ptr stage_buf_out[2];
     ggml_backend_buffer_ptr stage_buf_in[2];
