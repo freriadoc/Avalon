@@ -652,11 +652,15 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
             }
             // Keep rule. Row j of a save is computed from the tokens and cells the attention can see from it: cells at a
             // position up to pos[j] (for M-RoPE, same position and a 2D ext not greater than j's). Let m be the first row
-            // that differs between the old and the new save (token, position or ext; the rows at or past lcp have new
-            // tokens). Row j < m is kept if pos[j] is below the position of every row from m on, in either save: no
-            // changed row can be seen from it. This is conservative for M-RoPE: a same-position row is always treated as
-            // visible. Plain causal text (pos[j] == j): the same as keeping the rows below the first difference. Rows
-            // below lcp-1 only: row j of the KV of the draft (MTP) context depends on token j+1.
+            // that differs between the old and the new save (token, position or ext). Row j < m is kept if pos[j] is
+            // below the position of every row from m on, in either save: no changed row can be seen from it. This is
+            // conservative for M-RoPE: a same-position row is always treated as visible.
+            //
+            // The kept rows are also bounded by their own position, not by the row index: the shared token prefix lcp is
+            // a count of tokens, and row j is only token j when the save starts at position 0. A sliding-window cache
+            // that has wrapped holds rows from a position past 0, and where the cache stores no cell ext there is nothing
+            // in the row metadata to say which token a row holds, so pos[j] is the only thing that can be compared to
+            // lcp. Below lcp-1 only: row j of the KV of the draft (MTP) context depends on token j+1.
             const row_meta & om = old.metas[o.meta];
             const row_meta & nm = mn.metas[s.meta];
             uint64_t m = std::min<uint64_t>({ o.n_rows, s.n_rows, (uint64_t) lcp });
@@ -673,12 +677,13 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
             for (uint64_t j = m; j < nm.n(); ++j) {
                 p_min = std::min(p_min, nm.pos[j]);
             }
-            uint64_t r = std::min<uint64_t>({ m, (uint64_t) lcp - 1 });
-            for (uint64_t j = 0; j < r; ++j) {
-                if (nm.pos[j] >= p_min) {
-                    r = j;
-                    break;
-                }
+            uint64_t r = std::min<uint64_t>({ m, (uint64_t) lcp - 1 });   // the row index bound: a save in row order, so
+            for (uint64_t j = 0; j < r; ++j) {                            // row j is token j. the position bound below
+                if ((int64_t) nm.pos[j] + 1 >= (int64_t) lcp              // covers a save whose rows start past position 0.
+                        || nm.pos[j] >= p_min) {                          // a wrapped sliding window has both bounds
+                    r = j;                                                // loose at once only with M-RoPE on top of it,
+                    break;                                                // where the cell ext carries the token and the
+                }                                                         // row comparison above stops m there.
             }
             if (r == 0) {
                 set_reason(st, "no row can be kept (" + s.name + ")");

@@ -4,6 +4,7 @@
 // folders must fail to load cleanly.
 //
 // usage: test-state-dir <model.gguf> [<model.gguf> ...]   (e.g. the random models of test-llama-archs -o <dir>)
+//        LLAMA_STATE_DIR_SAMPLED=1 runs with the sampled check production uses instead of comparing every kept row
 
 #include "common.h"
 #include "llama.h"
@@ -458,6 +459,92 @@ static void manifest_edit(const std::string & path, const std::function<void(std
     out.write(m.data(), m.size());
 }
 
+// A sliding-window cache that has wrapped holds rows from a position past 0, so the row index no longer tells which
+// token a row holds: a save of n tokens into a window of w starts at position n - w. Fill the window, change one token
+// in the middle of the conversation and save again - the rows that survive have to be ones the change cannot be seen
+// from, and the state loaded back has to match the context.
+static void test_swa_wrap(const std::string & path) {
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+    CHECK(model, "cannot load model");
+    if (!model) {
+        return;
+    }
+    const int32_t n_swa = llama_model_n_swa(model);
+    if (n_swa < 64) {
+        printf("model %s: no sliding window to wrap (n_swa %d), skipped\n", path.c_str(), n_swa);
+        llama_model_free(model);
+        return;
+    }
+    printf("model %s, sliding window wrap (n_swa %d)\n", path.c_str(), n_swa);
+
+    // n_swa/8 over the window: rows start at position n_full - n_swa, the edit lands inside the window the cache still
+    // holds, and the rows that have to be rewritten are n_swa/8 of n_full, a fixed eighth of the state on any window
+    const int n_full = n_swa + n_swa / 8;
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx     = n_full + 512;   // sized from the prompt, not the window: a window over 8192 makes the prompt longer
+    cp.n_batch   = 512;
+    cp.n_ubatch  = 512;
+    cp.n_seq_max = 1;
+    cp.swa_full  = false;   // with a full-size cache the SWA layers never wrap
+    llama_context * ctx1 = llama_init_from_model(model, cp);
+    llama_context * ctx2 = llama_init_from_model(model, cp);
+    CHECK(ctx1 && ctx2, "cannot create contexts");
+    if (!ctx1 || !ctx2) {
+        llama_model_free(model);
+        return;
+    }
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    const std::string dir = (std::filesystem::temp_directory_path() / ("test-state-dir-swa-" + std::to_string(getpid()))).string();
+    std::filesystem::remove_all(dir);
+
+    std::mt19937 rng(1);
+    std::vector<llama_token> v = rand_tokens(rng, n_full, n_vocab);
+
+    // decode in n_batch chunks; one call for the whole prompt would need n_batch = n_full
+    auto decode_all = [&](llama_context * ctx, const std::vector<llama_token> & t) {
+        for (size_t i = 0; i < t.size(); i += 512) {
+            const size_t e = std::min(t.size(), i + 512);
+            std::vector<llama_token> c(t.begin() + i, t.begin() + e);
+            if (!decode(ctx, c, (int) i)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    CHECK(decode_all(ctx1, v), "decode %d tokens", n_full);
+    llama_state_dir_stats st;
+    CHECK(save(ctx1, dir, v, st) == blob(ctx1).size(), "save size");
+    CHECK(st.mode == LLAMA_STATE_DIR_FULL, "first save is full");
+
+    // the same conversation with one token changed in the middle of it: everything from that row on has to be recomputed
+    const int edit = n_full - n_swa / 8;
+    std::vector<llama_token> w = v;
+    w[edit] = (w[edit] + 1) % n_vocab;
+    clear(ctx1);
+    CHECK(decode_all(ctx1, w), "decode the edited prompt");
+    const auto b2 = blob(ctx1);
+
+    CHECK(save(ctx1, dir, w, st) == b2.size(), "save size after the edit");
+    // the rows below the edit hold tokens the change cannot reach, so they can be kept: a save that falls back to full
+    // here is reading the token prefix off the row index, which stops being the token's position once the window wraps
+    CHECK(st.mode != LLAMA_STATE_DIR_FULL, "a wrapped save still keeps the rows below the edit (reason: %s)", st.reason);
+    // the bound is what gives this teeth under the exhaustive check: there, a save that keeps rows it should not still
+    // loads correctly because every kept row is compared, but it writes most of the state to do it. the rows from the
+    // edit on are n_full - edit of n_full, so a save that also rewrote the rows below it does not fit under a quarter
+    check_incremental(st, "wrapped window after a mid-prompt edit");
+    CHECK(load_equal(ctx2, dir, b2), "state after a mid-prompt edit in a wrapped window");
+
+    std::filesystem::remove_all(dir);
+    llama_free(ctx1);
+    llama_free(ctx2);
+    llama_model_free(model);
+}
+
 static void test_repeated_positions(const std::string & path) {
     printf("model %s, rows with repeated positions (image-like runs)\n", path.c_str());
 
@@ -568,7 +655,11 @@ static void test_repeated_positions(const std::string & path) {
 }
 
 int main(int argc, char ** argv) {
-    setenv("LLAMA_STATE_DIR_EXHAUSTIVE_CHECK", "1", 1);   // tests compare every kept row (production keeps the sampled check)
+    // the tests compare every kept row; LLAMA_STATE_DIR_SAMPLED=1 keeps production's 8-row check instead, which is the
+    // configuration where the keep rule alone decides whether a folder loads back right (see test_swa_wrap)
+    if (!getenv("LLAMA_STATE_DIR_SAMPLED")) {
+        setenv("LLAMA_STATE_DIR_EXHAUSTIVE_CHECK", "1", 1);
+    }
     if (argc < 2) {
         fprintf(stderr, "usage: %s <model.gguf> [...]\n", argv[0]);
         return 1;
@@ -580,6 +671,7 @@ int main(int argc, char ** argv) {
         }
     }, nullptr);
     for (int i = 1; i < argc; ++i) {
+        test_swa_wrap(argv[i]);
         test_repeated_positions(argv[i]);
         test_model(argv[i], false);
         test_model(argv[i], true);
