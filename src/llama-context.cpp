@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-ext.h"
@@ -5309,7 +5310,16 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), INT64_MAX / 2);   // see state_read_data
+    // a partial restoration of a hybrid memory reads the recurrent state only (llama_memory_hybrid::state_read): it writes
+    // no cell of the KV cache, whose rows lent to the MoE expert cache stay lent (a server restores a checkpoint this
+    // way before every request: ~2 000 entries moved and ~2 100 evicted each time, 34 ms, with a context of 409 600
+    // cells of which 90 000 in use). LLAMA_STATE_PARTIAL_KEEP_LENT=0: taken back as for a full restoration
+    static const bool keep_lent = !getenv("LLAMA_STATE_PARTIAL_KEEP_LENT") || atoi(getenv("LLAMA_STATE_PARTIAL_KEEP_LENT")) != 0;
+    const bool recr_only = keep_lent && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 &&
+                           dynamic_cast<llama_memory_hybrid *>(memory.get()) != nullptr;
+    if (!recr_only) {
+        ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), INT64_MAX / 2);   // see state_read_data
+    }
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
