@@ -283,6 +283,12 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
 // the number of experts the hosted MoE block's entry kernel computes the top-k for (softmax, normalized weights)
 #define TOPK_MOE_HOSTED_N_EXPERT 512
+// GGML_CUDA_MOE_ROUTER_256=1: 256 experts too (Qwen4-35B-A3B; its router and top-k are else two launches before the entry
+// kernel, three dependent launches in a row per layer). Off by default: not measured
+static inline bool topk_moe_hosted_n_expert_ok(int64_t n_expert) {
+    static const bool n256 = getenv("GGML_CUDA_MOE_ROUTER_256") && atoi(getenv("GGML_CUDA_MOE_ROUTER_256")) != 0;
+    return n_expert == TOPK_MOE_HOSTED_N_EXPERT || (n256 && n_expert == 256);
+}
 
 // the deferred router, launched as usual (ggml-cuda.cu)
 void ggml_cuda_router_flush(ggml_backend_cuda_context & ctx);
