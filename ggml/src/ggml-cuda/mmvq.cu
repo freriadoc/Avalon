@@ -546,8 +546,9 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
             }
         }
         // the same Q8_0 products for 2 - 4 columns (MTP verification of 3 tokens): 1 warp 24.65 - 24.79 ms, 2 warps
-        // 24.40 - 24.54, 4 warps 24.37 - 24.54, 8 warps 25.17; more rows per block slower (2: 25.0, 4: 25.7)
-        return type == GGML_TYPE_Q8_0 && ncols_dst <= 4 ? 4 : 1;
+        // 24.40 - 24.54, 4 warps 24.37 - 24.54, 8 warps 25.17; more rows per block slower (2: 25.0, 4: 25.7).
+        // Q8_0 at 2 - 8 columns: 4 warps when mul_mat_vec_q_switch_ncols_dst asks for them (halve_iters), by the shape
+        return type == GGML_TYPE_Q8_0 && halve_iters ? 4 : 1;
     }
     if (table_id == MMVQ_PARAMETERS_TURING) {
         if (ncols_dst == 1) {
@@ -2636,18 +2637,31 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return;
     }
 
+    // 2 - 8 columns, Q8_0 on RDNA3: 4 warps a block (halve_iters) or 1, by the shape. 4 warps for few rows of K >= 2048
+    // (1024 rows at most: 1-warp blocks keep too few loads in flight; the shared expert's gate / up) and, at 2 - 4
+    // columns, for a long row (K >= 5120); 1 warp otherwise: a short row (the shared expert's down, K 640: a 4-warp block
+    // walks 32 blocks of 32 values a trip, 12 of them idle) and many rows of K 2048 - 4096. RX 7900 XT, decode products,
+    // weights read cold, us, main's table (4 warps at 2 - 4 columns, 1 at 5 - 8) -> this: 2560 x 640 at 4 columns
+    // 8.2 -> 6.6, 2560 x 2560 at 2 columns 16.1 -> 13.4, 10240 x 2560 at 4 columns 49.5 -> 47.4, 640 x 2560 at 5
+    // columns 7.1 -> 6.5; the LM head (248320 x 2560) loses at 2 - 3 columns (905 -> 929, 922 -> 937) and gains at 4
+    // (988 -> 947): it keeps 4 warps at 2 - 3 columns (65536 rows or more).
     // 5 - 8 columns: 2 warps a block (4 below 5 columns).  Q8_0 on NVIDIA: 4 warps for a long K loop over few rows (16
     // trips or more at 2 warps, i.e. K >= 8192, and 512 rows at most: the hyper-connection down products, 10240 x 320 and
     // 8192 x 256): a grid of a few hundred 2-warp blocks, each walking a long row, waits on memory latency (RTX 5060 Ti,
     // 10240 x 320: 4 columns 12.4 us, 5 columns 17.3 with 2 warps, 13.3 with 4).  Shorter rows lose with 4 warps (K
     // 2560 - 6144: up to +12 % at 8 columns), and so do more rows (the same products grouped by the _multi path, 1280
-    // rows: +1 to +13 %).  HIP keeps its tables (RDNA / GCN), unchanged.
+    // rows: +1 to +13 %).  The other HIP tables (RDNA2, RDNA4, GCN) are unchanged.
     const auto launch_cols = [&](auto c_tag) {
         constexpr int c_ncols_dst = decltype(c_tag)::value;
         if constexpr (type == GGML_TYPE_Q8_0) {
-            if (GGML_CUDA_CC_IS_NVIDIA(cc) && table_id == MMVQ_PARAMETERS_GENERIC && nrows_x <= 512 &&
-                    nchannels_dst == 1 && nsamples_dst == 1 &&
-                    blocks_per_row_x >= 16 * calc_nwarps(type, c_ncols_dst, table_id) * blocks_per_iter_1warp) {
+            const bool wide_rdna3 = table_id == MMVQ_PARAMETERS_RDNA3_0 &&
+                    ((nrows_x <= 1024 && blocks_per_row_x >= 8 * blocks_per_iter_1warp) ||
+                     (c_ncols_dst <= 4 && blocks_per_row_x >= 20 * blocks_per_iter_1warp) ||
+                     (c_ncols_dst <= 3 && nrows_x >= 65536));
+            const bool wide_nvidia = GGML_CUDA_CC_IS_NVIDIA(cc) && table_id == MMVQ_PARAMETERS_GENERIC && c_ncols_dst >= 5 &&
+                    nrows_x <= 512 && nchannels_dst == 1 && nsamples_dst == 1 &&
+                    blocks_per_row_x >= 16 * calc_nwarps(type, c_ncols_dst, table_id) * blocks_per_iter_1warp;
+            if (wide_rdna3 || wide_nvidia) {
                 const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst,
                                                                             warp_size, table_id, false, true);
                 mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, true, nt_w>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd,
@@ -2697,30 +2711,15 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 launch(std::false_type{}, std::false_type{});
             }
         } break;
-        case 2: {
-            constexpr int c_ncols_dst = 2;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, nt_w>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 3: {
-            constexpr int c_ncols_dst = 3;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, nt_w>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 4: {
-            constexpr int c_ncols_dst = 4;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, nt_w>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
+        case 2:
+            launch_cols(std::integral_constant<int, 2>{});
+            break;
+        case 3:
+            launch_cols(std::integral_constant<int, 3>{});
+            break;
+        case 4:
+            launch_cols(std::integral_constant<int, 4>{});
+            break;
         case 5:
             launch_cols(std::integral_constant<int, 5>{});
             break;

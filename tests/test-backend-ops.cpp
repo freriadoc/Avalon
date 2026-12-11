@@ -12934,6 +12934,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Q8_0 mmvq at 2 - 8 columns: the warps per block follow the shape on RDNA3 (few rows, a short or a long row) and on
+    // NVIDIA (a long row over few rows at 5 - 8 columns); both sides of each boundary
+    for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{640, 2560}, {2560, 640}, {1024, 1024}, {1025, 1024}, {1025, 992},
+                                                            {2560, 5120}, {2049, 4096}, {320, 10240}, {4, 10240}}) {
+        for (int n : {2, 4, 5, 8}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, { 1, 1 }, { 1, 1 }));
+        }
+    }
+
     // The SYCL backend picks between one and two output rows per subgroup by row count when there
     // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
     // sides of that boundary, including an odd row count above it for the row-pair tail.
