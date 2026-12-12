@@ -1203,13 +1203,23 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
     ggml_cuda_pool_alloc<uint64_t> xe_dev(ctx.pool(), xe_host || f16 ? 3*n_expert : 1);
     // pageable host memory makes the runtime stage these copies on the SDMA ring, whose one lane a prefill's expert
     // copies can hold for good: the host then blocks inside the copy call (seen with the bounds, a ring block's graph)
-    static std::mutex pin_mu;
-    static char * pin = nullptr;
-    static size_t pin_bytes = 0;
+    static std::mutex pin_mu[GGML_CUDA_MAX_DEVICES];
+    static char * pin_buf[GGML_CUDA_MAX_DEVICES] = {};
+    static size_t pin_bytes_dev[GGML_CUDA_MAX_DEVICES] = {};
+    static cudaEvent_t pin_ev[GGML_CUDA_MAX_DEVICES] = {};
+    static bool pin_ev_pending[GGML_CUDA_MAX_DEVICES] = {};
+    const int dev = ctx.device;
+    GGML_ASSERT(dev >= 0 && dev < GGML_CUDA_MAX_DEVICES);
+    char * & pin = pin_buf[dev];
+    size_t & pin_bytes = pin_bytes_dev[dev];
     const size_t xe_bytes = (xe_host || f16) ? 3*n_expert*sizeof(uint64_t) : 0;
     const size_t dst_bytes = hooks && hooks->plan ? (size_t) rows*sizeof(int32_t) : 0;   // each row's token x n_used + slot
     const size_t pin_need = xe_bytes + (n_expert + 1)*sizeof(int32_t) + dst_bytes;
-    std::lock_guard<std::mutex> pin_lock(pin_mu);
+    std::lock_guard<std::mutex> pin_lock(pin_mu[dev]);
+    if (pin_ev_pending[dev]) {
+        CUDA_CHECK(cudaEventSynchronize(pin_ev[dev]));
+        pin_ev_pending[dev] = false;
+    }
     if (pin_bytes < pin_need) {
         if (pin) {
             CUDA_CHECK(cudaFreeHost(pin));
@@ -1222,7 +1232,7 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
             (void) cudaGetLastError();
         }
     }
-    if (xe_host || f16) {
+    if ((xe_host || f16) && !(hooks && hooks->plan && xe_host)) {
         for (int k = 0; k < 3; k++) {
             const void * xe_src = f16 ? (const void *) xe_own[k].data() : (const void *) xe_host[k].data();
             if (pin) {
@@ -1423,6 +1433,15 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
                     xe_src = pin + k*n_expert*sizeof(uint64_t);
                 }
                 CUDA_CHECK(cudaMemcpyAsync(xe_dev.get() + k*n_expert, xe_src, n_expert*sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+            }
+            if (!pin_ev[dev]) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&pin_ev[dev], cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventRecord(pin_ev[dev], stream));
+            if (pin) {
+                pin_ev_pending[dev] = true;
+            } else {
+                CUDA_CHECK(cudaEventSynchronize(pin_ev[dev]));
             }
         }
     }
