@@ -607,8 +607,16 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
     // small token batches: the embedding rows gathered by the host (llm_graph_input_qwen4exp_tok_host)
     static const bool host_embd_on = !getenv("LLAMA_HOST_EMBD") || atoi(getenv("LLAMA_HOST_EMBD")) != 0;
+    bool embd_has_lora = false;
+    for (const auto & lora : *loras) {
+        if ((model.tok_embd && lora.first->get_weight(model.tok_embd) != nullptr) ||
+            (model.per_layer_tok_embd && lora.first->get_weight(model.per_layer_tok_embd) != nullptr)) {
+            embd_has_lora = true;
+            break;
+        }
+    }
     const bool host_embd = host_embd_on && ubatch.token && !ubatch.embd && n_tokens <= QWEN4EXP_HOST_EMBD_MAX_TOKENS &&
-                           loras->empty() && hparams.n_embd_inp() == n_embd && hparams.f_embedding_scale == 0.0f &&
+                           !embd_has_lora && hparams.n_embd_inp() == n_embd && hparams.f_embedding_scale == 0.0f &&
                            qwen4exp_host_table(model.tok_embd) && hparams.ple_n_heads > 0 &&
                            qwen4exp_host_table(model.per_layer_tok_embd) &&
                            // the GPU backend waits for the rows, the hosted MoE serves its mailboxes (at most 64 routed rows)
