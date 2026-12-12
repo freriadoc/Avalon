@@ -2544,11 +2544,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute buffer the cache lends (977 MiB at -ub 9536: out of memory on a full card, #47)
     static const bool down_sum = (!getenv("LLAMA_MOE_DOWN_SUM") || atoi(getenv("LLAMA_MOE_DOWN_SUM")) != 0) &&
         getenv("GGML_CUDA_MOE_RING_PREFILL") && atoi(getenv("GGML_CUDA_MOE_RING_PREFILL")) > 0;
+    auto has_lora_w = [this](ggml_tensor * w) {
+        if (!w) {
+            return false;
+        }
+        for (const auto & lora : *loras) {
+            if (lora.first->get_weight(w) != nullptr) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool moe_has_lora = has_lora_w(down_exps) || has_lora_w(gate_exps) || has_lora_w(up_exps) || has_lora_w(gate_up_exps);
     // and for a packed layer only (its experts a row apart): the ring takes nothing else (#49)
     // and not when only a part of the experts is in registered RAM (ggml_moe_cache.ring_usable: no ring then)
     if (down_sum && n_tokens > 1024 && down_exps->nb[2] > down_exps->nb[1]*down_exps->ne[1] &&
             (!ggml_moe_cache.ring_usable || ggml_moe_cache.ring_usable()) && !weight_before_ffn && !down_exps_b && !down_exps_s && arch != LLM_ARCH_MISTRAL4 &&
-            loras->empty() && hparams.n_expert_used(il) == (uint32_t) n_expert_used && n_expert_used > 1) {
+            !moe_has_lora && hparams.n_expert_used(il) == (uint32_t) n_expert_used && n_expert_used > 1) {
         experts = ggml_mul_mat_id_sum(ctx0, down_exps, cur, selected_experts, weights);   // [n_embd, 1, n_tokens]
         if (prec_policy) {
             prec_policy->apply(experts);
