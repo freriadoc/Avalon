@@ -11476,13 +11476,27 @@ static double moe_cache_link_rate(const moe_cache_device & device, std::string &
     return take ? measured : caps;
 }
 
-// the CPU rows' team: one thread per physical core the process may run on (its affinity mask, SMT siblings counted
-// once); elsewhere, or when the topology is not readable, half the hardware threads
+#if defined(__linux__)
+// the process's CPUs as the library is loaded. Read later, the calling thread's mask can be one core: ggml-cpu binds its
+// OpenMP team (OMP_PROC_BIND=spread, OMP_PLACES=cores), the calling thread included, at its first graph, and a graph with
+// a CPU split runs before the first hosted block (an LM-head-only LoRA, #156: the CPU rows on 1 thread instead of 8)
+static const struct moe_initial_affinity {
+    cpu_set_t set;
+    bool      ok;
+    moe_initial_affinity() {
+        CPU_ZERO(&set);
+        ok = sched_getaffinity(0, sizeof(set), &set) == 0;
+    }
+} g_moe_initial_affinity;
+#endif
+
+// the CPU rows' team: one thread per physical core the process may run on (its affinity mask as the library was loaded,
+// SMT siblings counted once); elsewhere, or when the topology is not readable, half the hardware threads
 static int moe_hosted_default_threads() {
     const int hw = std::max(1, (int) std::thread::hardware_concurrency());
 #if defined(__linux__)
-    cpu_set_t mask;
-    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+    if (g_moe_initial_affinity.ok) {
+        const cpu_set_t & mask = g_moe_initial_affinity.set;
         std::set<std::string> cores;
         for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
             if (!CPU_ISSET(cpu, &mask)) {
