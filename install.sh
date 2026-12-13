@@ -74,8 +74,8 @@ case "$AVALON_MODEL" in
         # takes the BF16 ones, hc-bf16/ in the repository (shards 1 and 2; shard 3, shared, through a link)
         HC_BF16_FILES="hc-bf16/Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf hc-bf16/Qwen4-35B-A3B-Avalon-IQ4K-00002-of-00003.gguf"
         # ggml-org's Q8_0 MTP head (its BF16 one aborts at load) without its embeddings and LM head (the target's, the LM
-        # head cut to the draft vocabulary at load), in the model's repository; a draft of 2 tokens: Avalon's default (a
-        # variable length up to 4) is ~10 % slower with this head
+        # head cut to the draft vocabulary at load), in the model's repository; Avalon's default draft (a variable length
+        # up to 4): faster than a fixed 2 tokens on code and reasoning since the draft vocabulary and HRX (#162)
         MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen4-35B-A3B-shared-Q8_0.gguf
         if [ "${AVALON_HC_BF16:-0}" = 1 ]; then
             SKIP_FILES="Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf Qwen4-35B-A3B-Avalon-IQ4K-00002-of-00003.gguf"
@@ -83,7 +83,7 @@ case "$AVALON_MODEL" in
         else
             SKIP_FILES=$HC_BF16_FILES
         fi
-        SPEC="--spec-type draft-mtp --spec-draft-n-max 2 -ubd 1024"
+        SPEC="--spec-type draft-mtp --spec-draft-n-max 4 -ubd 1024"
         # the cache takes experts of 256 KiB and more (Qwen4's down projections are ~0.7 MiB): the measured setting
         ENVS="export GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=\${GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB:-256}"
         # the vision projector: the Avalon GGUF has none; ggml-org's Q8_0 works with it as it is and takes 0.6 GB of RAM

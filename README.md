@@ -399,7 +399,7 @@ loads it (`AVALON_LANGFIX=0.5` for half its strength). Measured here: answers wi
 7 of 18 → 1 of 18 (7 languages, 3 seeds); on the quality set above, perplexity +0.9 % (+3.4 % on its docs part,
 −0.3 % on its multilingual part), so it stays off by default; generation 1.5 % slower over three answers (its text differs). Thank you, LPFchan.
 
-**Speed**, ggml-org's MTP head (Q8_0) with `--spec-draft-n-max 2` (Qwen4's head drafts 2 tokens best), greedy, 512
+**Speed**, ggml-org's MTP head (Q8_0) with `--spec-draft-n-max 2` (the installer uses 4 since Dec 14, #162), greedy, 512
 tokens after the prompt, no prompt cache, medians of 3 runs, one server per run:
 
 | machine | | short chat | 19k | 32k | 65k | 131k | 250k |
