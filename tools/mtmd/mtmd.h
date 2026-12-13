@@ -136,6 +136,11 @@ MTMD_API mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
 
 MTMD_API void mtmd_free(mtmd_context * ctx);
 
+// the vision and audio encoders borrow their compute buffers from owner's MoE expert cache per encode, owner quiesced
+// first, instead of keeping buffers of their own (SPEC-0037). owner must outlive ctx: free ctx first.
+// LLAMA_MTMD_MOE_GUEST: 1 (or unset) on, 0 off. Returns 0 when an encoder borrows, 1 otherwise (off, no cache, no GPU)
+MTMD_API int32_t mtmd_set_moe_cache_owner(mtmd_context * ctx, struct llama_context * owner);
+
 // whether we need to set non-causal mask before llama_decode
 // if chunk is nullptr, we assume the default case where chunk is an image chunk
 MTMD_API bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk);

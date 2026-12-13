@@ -74,6 +74,7 @@ bool ggml_cuda_host_rows_node(ggml_backend_cuda_context & ctx, ggml_tensor * nod
 // EXL3 weights are not part of this tree: every path below that tests for them is dead.
 int64_t ggml_cuda_qattn_query_min_kv();   // qattn-i8.cu
 bool ggml_cuda_qsa_list(int type_k, int type_v, int d_head, int n_head_q, int n_head_kv);   // qattn-i8.cu
+bool ggml_cuda_qsa_q8v(int type_k, int type_v, int d_head, int n_head_q, int n_head_kv);    // qattn-i8.cu
 
 static inline bool ggml_type_is_exl3(ggml_type) { return false; }
 
@@ -688,10 +689,21 @@ struct moe_cache_device {
     int64_t pregate_enqueued = 0, pregate_served = 0, pregate_predicted = 0;
     size_t queued_bytes = 0;
     bool worker_started = false;
-    bool inflight = false;
-    bool inflight_rewarm = false;   // the job in flight restores an entry (moe_cache_rewarm_feed_locked)
-    const void * inflight_source[MOE_ROLES] = {};
-    size_t inflight_bytes[MOE_ROLES] = {};
+    bool inflight = false;          // the worker holds a job out of the queue: copying, or staged
+    bool inflight_rewarm = false;   // the jobs in flight restore entries (moe_cache_rewarm_feed_locked)
+    // the sources the worker reads: [0, MOE_ROLES) the job being copied, [MOE_ROLES, 2 MOE_ROLES) the next one, staged
+    // meanwhile (moe_cache_fill_pipeline)
+    const void * inflight_source[2 * MOE_ROLES] = {};
+    size_t inflight_bytes[2 * MOE_ROLES] = {};
+    // FILL_PIPELINE: the next job, out of the queue and being staged while the current one copies (its bytes still in
+    // queued_bytes). The split dispatcher may make it a moved expert's job in place (it copies next anyway)
+    bool staged = false;
+    moe_cache_job staged_job;
+    long long fill_staged = 0;        // jobs copied from a buffer staged ahead
+    long long fill_staged_cold = 0;   // staged ahead no: a source not in memory, read ahead instead
+    long long fill_staged_yield = 0;  // back to the queue behind a moved expert's job come meanwhile
+    long long fill_cancels = 0;       // jobs dropped uncopied (cancelled, the device retired, the session stopping)
+    std::atomic<bool> retired{false}; // trimmed (moe_cache_retire_locked): its jobs are dropped, a second trim is a no-op
     std::thread worker;
 
     cudaStream_t compute_stream = nullptr;
@@ -1956,441 +1968,7 @@ static void moe_cache_prepare_queues(void * opaque, const struct ggml_cgraph * g
 static bool moe_arena_load(const moe_cache_device & d, moe_expert_arena & a, int s, const moe_cache_job & j,
                            const moe_cache_pool & p);
 
-static void moe_cache_worker(moe_cache_session * session, moe_cache_device * device) {
-    char * stage = nullptr;
-    size_t stage_capacity = 0;
-    cudaStream_t stream = nullptr;
-    char * stage2 = nullptr;          // PREGATE: the second buffer of the prefetch pipeline
-    size_t stage2_capacity = 0;
-
-    const auto grow = [](char *& buf, size_t & cap, size_t bytes) {
-        if (cap >= bytes) {
-            return true;
-        }
-        char * fresh = nullptr;
-        if (cudaMallocHost((void **) &fresh, bytes) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        if (buf) {
-            cudaFreeHost(buf);
-        }
-        buf = fresh;
-        cap = bytes;
-        return true;
-    };
-    // whether a source lies in a registered expert tensor (copied straight from it)
-    const auto pinned = [&](const void * source, size_t bytes) {
-        const uintptr_t src = (uintptr_t) source;
-        auto range = std::upper_bound(device->pinned.begin(), device->pinned.end(), std::make_pair(src, UINTPTR_MAX));
-        return range != device->pinned.begin() && src + bytes <= (--range)->second;
-    };
-    // the tensors of a job not registered in place, to the staging buffer at their offsets in the entry
-    const auto stage_job = [&](const moe_cache_job & j, const moe_cache_pool * p, char * buf) {
-        if (j.whole) {
-            if (!pinned(j.source[0], j.bytes)) {
-                memcpy(buf, j.source[0], j.bytes);
-            }
-            return;
-        }
-        for (int r = 0; r < MOE_ROLES; r++) {
-            const size_t bytes = j.role_bytes[r] + (j.pad_follows[r] ? p->role_pad[r] : 0);
-            if (!pinned(j.source[r], bytes)) {
-                memcpy(buf + p->role_offset[r], j.source[r], bytes);
-            }
-        }
-    };
-    // the job's three copies, each from the weights, from the staging buffer or from the expert's arena slot (parts)
-    const auto copy_job = [&](const moe_cache_job & j, const moe_cache_pool * p, char * dst, const char * buf,
-                              const char * const * parts) {
-        cudaError_t err = cudaSuccess;
-        if (j.whole) {   // a packed layer: the expert's up, gate, down and pads in one copy
-            const void * src = parts ? (const void *) parts[0] : pinned(j.source[0], j.bytes) ? j.source[0] : (const void *) buf;
-            err = cudaMemcpyAsync(dst, src, j.bytes, cudaMemcpyHostToDevice, stream);
-        }
-        for (int r = 0; r < MOE_ROLES && err == cudaSuccess && !j.whole; r++) {
-            const size_t bytes = j.role_bytes[r] + (j.pad_follows[r] ? p->role_pad[r] : 0);
-            const void * src = parts ? (const void *) parts[r] :
-                pinned(j.source[r], bytes) ? j.source[r] : (const void *) (buf + p->role_offset[r]);
-            err = cudaMemcpyAsync(dst + p->role_offset[r], src, bytes, cudaMemcpyHostToDevice, stream);
-            if (err == cudaSuccess && p->role_pad[r] && !j.pad_follows[r]) {   // the last expert: its own first bytes
-                err = cudaMemcpyAsync(dst + p->role_offset[r] + p->role_bytes[r], src, p->role_pad[r], cudaMemcpyHostToDevice, stream);
-            }
-        }
-        return err;
-    };
-    // the entry a job fills (session lock taken)
-    // Both staging buffers sized once to the largest expert of the pools: freeing pinned memory
-    // synchronizes every stream (each gives its SDMA engine back) and, once generation runs, the fill
-    // stream could lose its engine to the hosted MoE or draft streams for good.
-    const auto ensure_stages = [&](size_t bytes) {
-        size_t need = bytes;
-        {
-            std::lock_guard<std::mutex> lock(session->mu);
-            for (auto & p : device->pools) {
-                need = std::max(need, p->expert_size);
-            }
-        }
-        if (!grow(stage, stage_capacity, need) || (moe_pregate_k() > 0 && !grow(stage2, stage2_capacity, need))) {
-            (void)cudaGetLastError();
-        }
-    };
-    const auto destination_of = [&](const moe_cache_job & j, moe_cache_pool *& pool) -> char * {
-        std::lock_guard<std::mutex> lock(session->mu);
-        pool = nullptr;
-        if (j.pool >= 0 && j.pool < (int) device->pools.size()) {
-            pool = device->pools[j.pool].get();
-            if (pool->slab && j.slot >= 0 && j.slot < pool->n_slots) {
-                return moe_cache_slot_ptr(*pool, j.slot);
-            }
-        }
-        return nullptr;
-    };
-    // a copy done: the entry becomes valid (or is released), as for an ordinary fill
-    const auto complete = [&](const moe_cache_job & j, moe_cache_pool * pool, cudaError_t error) {
-        std::lock_guard<std::mutex> lock(session->mu);
-        if (pool && j.slot >= 0 && j.slot < pool->n_slots) {
-            moe_cache_slot & slot = pool->slots[j.slot];
-            if (slot.state == moe_cache_slot_state::copying && slot.generation == j.generation && slot.key == j.key) {
-                if (error == cudaSuccess) {
-                    slot.state = moe_cache_slot_state::valid;
-                    moe_cache_lru_push_back(*pool, j.slot);
-                    device->fills++;
-                } else {
-                    moe_cache_slot_reset(*pool, j.slot, true);
-                    device->fill_failures++;
-                }
-            }
-        }
-        session->idle_cv.notify_all();
-    };
-    // the best remaining candidate still absent, its entry reserved now (session lock held)
-    const auto take_candidate = [&](moe_cache_job & out) -> bool {
-        while (device->pg_next < device->pg_cands.size()) {
-            const auto c = device->pg_cands[device->pg_next++];
-            if (c.pool < 0 || c.pool >= (int) device->pools.size()) {
-                continue;
-            }
-            moe_cache_pool & pool = *device->pools[c.pool];
-            if (pool.map.count(moe_cache_key{c.tensor, c.expert})) {
-                continue;
-            }
-            int inserts_left = 1;
-            bool wake = false;
-            if (moe_cache_enqueue_locked(*session, *device, pool, c.pool, c.tensor, c.expert, c.size, inserts_left, wake,
-                                         true, false, true)) {
-                out = device->pregate_queue.back();
-                device->pregate_queue.pop_back();
-                device->queued_bytes = out.bytes <= device->queued_bytes ? device->queued_bytes - out.bytes : 0;
-                device->pregate_served++;
-                return true;
-            }
-        }
-        return false;
-    };
-    // PREGATE: while the window is open and no ordinary fill waits, the candidates in rank order; the
-    // memcpy of the next one into the other buffer overlaps the copy of the current one
-    const auto pregate_burst = [&]() {
-        moe_cache_job cur;
-        {
-            std::lock_guard<std::mutex> lock(session->mu);
-            if (!device->pregate_window || !device->queue.empty() || session->stopping || !take_candidate(cur)) {
-                return;
-            }
-            device->pg_busy = true;
-        }
-        ggml_cuda_set_device(device->logical);
-        cudaError_t error = cudaSuccess;
-        if (!stream) {
-            error = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-        }
-        char * bufs[2];
-        size_t * caps[2] = {&stage_capacity, &stage2_capacity};
-        int b = 0;
-        moe_cache_pool * cur_pool = nullptr;
-        char * cur_dst = destination_of(cur, cur_pool);
-        if (stage_capacity < cur.bytes || stage2_capacity < cur.bytes) {
-            ensure_stages(cur.bytes);
-        }
-        if (error != cudaSuccess || !cur_dst || stage_capacity < cur.bytes) {
-            error = error != cudaSuccess ? error : cudaErrorInvalidValue;
-        } else {
-            bufs[0] = stage;
-            stage_job(cur, cur_pool, bufs[b]);
-            error = copy_job(cur, cur_pool, cur_dst, bufs[b], nullptr);
-        }
-        for (;;) {
-            moe_cache_job next;
-            bool have = false;
-            if (error == cudaSuccess) {
-                std::lock_guard<std::mutex> lock(session->mu);
-                have = device->pregate_window && device->queue.empty() && !session->stopping && take_candidate(next);
-            }
-            moe_cache_pool * next_pool = nullptr;
-            char * next_dst = nullptr;
-            if (have) {
-                next_dst = destination_of(next, next_pool);
-                char *& nb = b == 0 ? stage2 : stage;
-                if (!next_dst || *caps[b ^ 1] < next.bytes) {
-                    complete(next, next_pool, cudaErrorInvalidValue);
-                    have = false;
-                } else {
-                    bufs[b ^ 1] = nb;
-                    stage_job(next, next_pool, bufs[b ^ 1]);
-                }
-            }
-            if (error == cudaSuccess) {
-                while ((error = cudaStreamQuery(stream)) == cudaErrorNotReady) {
-#if defined(__x86_64__)
-                    __builtin_ia32_pause();
-#endif
-                }
-            }
-            complete(cur, cur_pool, error);
-            if (!have) {
-                break;
-            }
-            if (error != cudaSuccess) {
-                complete(next, next_pool, error);
-                break;
-            }
-            b ^= 1;
-            cur = next;
-            cur_pool = next_pool;
-            cur_dst = next_dst;
-            error = copy_job(cur, cur_pool, cur_dst, bufs[b], nullptr);
-        }
-        {
-            std::lock_guard<std::mutex> lock(session->mu);
-            device->pg_busy = false;
-            session->idle_cv.notify_all();
-        }
-        if (error != cudaSuccess) {
-            moe_cache_cuda_ok(*device, error, "expert prefetch", true);
-            moe_cache_trim_session(*session, device->physical);
-        }
-    };
-
-    // the queue's head taken (session lock held): marked in flight, its entry's address found
-    const auto take_locked = [&](moe_cache_job & j, moe_cache_pool *& p, char *& dst) {
-        j = device->queue.front();
-        device->queue.pop_front();
-        device->queued_bytes = j.bytes <= device->queued_bytes ? device->queued_bytes - j.bytes : 0;
-        device->inflight = true;
-        device->inflight_rewarm = j.rewarm;
-        for (int r = 0; r < MOE_ROLES; r++) {
-            device->inflight_source[r] = j.source[r];
-            device->inflight_bytes[r] = j.role_bytes[r];
-        }
-        p = nullptr;
-        dst = nullptr;
-        if (j.pool >= 0 && j.pool < (int) device->pools.size()) {
-            p = device->pools[j.pool].get();
-            if (p->slab && j.slot >= 0 && j.slot < p->n_slots) {
-                dst = moe_cache_slot_ptr(*p, j.slot);
-            }
-        }
-    };
-    // a fill's closing takes the next job under the same lock when one waits (one lock per fill while the queue holds
-    // jobs, instead of three: take, the entry's address, close)
-    bool have_next = false;
-    moe_cache_job job;
-    moe_cache_pool * pool = nullptr;
-    char * destination = nullptr;
-
-    for (;;) {
-        if (have_next) {
-            have_next = false;
-        } else {
-            std::unique_lock<std::mutex> lock(session->mu);
-            session->cv.wait(lock, [&] {
-                return session->stopping || device->dead.load() || device->rewarm_bulk_pending ||
-                    !device->queue.empty() || (device->pregate_window && device->pg_next < device->pg_cands.size());
-            });
-            if ((session->stopping || device->dead.load()) &&
-                device->queue.empty()) {
-                break;
-            }
-            if (device->rewarm_bulk_pending) {
-                // the restoration at once: this thread waits for its copies, never the one serving the hosted MoE's
-                // plans (the GPU spins in a kernel for its plan: a wait there for the fill stream never ended on an RTX
-                // 4090 after a prompt of 131k at -ub 27648)
-                device->rewarm_bulk_pending = false;
-                moe_cache_rewarm_bulk_locked(*session, *device, lock);
-                moe_cache_rewarm_feed_locked(*session, *device);
-                continue;
-            }
-
-            if (device->queue.empty()) {
-                // no ordinary fill waits: the next layer's prefetches, while the window is open
-                lock.unlock();
-                pregate_burst();
-                continue;
-            }
-            take_locked(job, pool, destination);
-        }
-
-        cudaError_t error = cudaSuccess;
-        ggml_cuda_set_device(device->logical);
-        int arena_slot = -1;
-        bool arena_read = false;
-
-        if (device->dead.load() || moe_cache_fail(*session, "insert")) {
-            error = cudaErrorUnknown;
-        }
-        if (error == cudaSuccess && !stream && device->fill_stream) {
-            stream = device->fill_stream; // created by moe_cache_prepare_queues, the worker owns it from here
-        }
-        if (error == cudaSuccess && !stream) {
-            int least_priority = 0;
-            int greatest_priority = 0;
-            error = cudaDeviceGetStreamPriorityRange(
-                    &least_priority, &greatest_priority);
-            if (error == cudaSuccess) {
-                error = cudaStreamCreateWithPriority(
-                        &stream, cudaStreamNonBlocking, least_priority);
-            } else {
-                (void)cudaGetLastError();
-                error = cudaStreamCreateWithFlags(
-                        &stream, cudaStreamNonBlocking);
-            }
-        }
-        if (error == cudaSuccess && stage_capacity < job.bytes) {
-            ensure_stages(job.bytes);
-        }
-
-        if (error == cudaSuccess && !destination) {
-            error = cudaErrorInvalidValue;
-        }
-        {
-            std::unique_lock<std::mutex> fill_lock(
-                    session->fill_mu, std::defer_lock);
-            if (session->config.serial_fill) {
-                fill_lock.lock();
-            }
-            // ARENA: copied from the expert's slot, held since its admission
-            arena_slot = job.arena ? job.arena_hold : -1;
-            arena_read = arena_slot >= 0;
-            const char * const * parts = arena_slot >= 0 ? job.arena->slots[arena_slot].part : nullptr;
-            const int64_t t_fill0 = ggml_time_us();
-            if (error == cudaSuccess && (arena_slot >= 0 || (stage && stage_capacity >= job.bytes))) {
-                // DIAGNOSTIC (GGML_CUDA_MOE_FILL_STATS=1): per 2000 fills, time in the copy to the staging
-                // buffer, in the copy to the device and its wait (of which the call), between fills
-                static const bool ft = getenv("GGML_CUDA_MOE_FILL_STATS") != nullptr;
-                static int64_t f_n = 0, f_cpy = 0, f_dma = 0, f_idle = 0, f_last = 0;
-                const int64_t t0 = ft ? ggml_time_us() : 0;
-                if (arena_slot < 0) {
-                    stage_job(job, pool, stage);
-                }
-                const int64_t t1 = ft ? ggml_time_us() : 0;
-                error = copy_job(job, pool, destination, stage, parts);
-                static int64_t f_call = 0;
-                const int64_t t1b = ft ? ggml_time_us() : 0;
-                if (error == cudaSuccess) {
-                    // Poll, do not synchronize. ROCclr (7.2) gives a stream an SDMA engine of its own
-                    // at its first copy and takes it back only when the stream is synchronized; a
-                    // stream that finds both engines of the card taken falls back to ROCr's shared
-                    // copy path and queues behind their copies. The hosted MoE blocks and the MTP
-                    // draft poll their streams, which keep an engine each: a synchronized fill
-                    // stream lost its own at every fill and waited ~1.2 ms behind a copy of the main
-                    // stream (itself waiting on a kernel) for a fill of ~60 us. Polled, it keeps its
-                    // engine; a fill lasts tens of microseconds, this thread has nothing else to do.
-                    while ((error = cudaStreamQuery(stream)) == cudaErrorNotReady) {
-#if defined(__x86_64__)
-                        __builtin_ia32_pause();
-#endif
-                    }
-                }
-                const int64_t t2 = ggml_time_us();
-                device->lat_fill.add((uint64_t) (t2 - t_fill0), error == cudaSuccess ? job.bytes : 0);
-                if (job.t_enqueued > 0) {
-                    device->lat_wait.add((uint64_t) (t_fill0 - job.t_enqueued), error == cudaSuccess ? job.bytes : 0);
-                }
-                if (ft) {
-                    f_call += t1b - t1;
-                    f_cpy += t1 - t0; f_dma += t2 - t1;
-                    if (f_last > 0 && t0 - f_last < 5000) f_idle += t0 - f_last;
-                    f_last = t2;
-                    if (++f_n % 2000 == 0) {
-                        GGML_LOG_INFO("fill: %lld fills, per fill: memcpy %.1f us, copy+sync %.1f us (call %.1f), between fills %.1f us\n",
-                                (long long) f_n, (double) f_cpy / 2000, (double) f_dma / 2000, (double) f_call / 2000, (double) f_idle / 2000);
-                        f_cpy = f_dma = f_idle = f_call = 0;
-                    }
-                }
-            } else if (error == cudaSuccess && job.whole) {
-                error = cudaMemcpy(destination, job.source[0], job.bytes, cudaMemcpyHostToDevice);
-            } else if (error == cudaSuccess) {
-                for (int r = 0; r < MOE_ROLES && error == cudaSuccess; r++) {
-                    error = cudaMemcpy(destination + pool->role_offset[r], job.source[r],
-                                       job.role_bytes[r] + (job.pad_follows[r] ? pool->role_pad[r] : 0), cudaMemcpyHostToDevice);
-                    if (error == cudaSuccess && pool->role_pad[r] && !job.pad_follows[r]) {
-                        error = cudaMemcpy(destination + pool->role_offset[r] + pool->role_bytes[r], job.source[r],
-                                           pool->role_pad[r], cudaMemcpyHostToDevice);
-                    }
-                }
-            }
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(session->mu);
-            device->inflight = false;
-            for (int r = 0; r < MOE_ROLES; r++) {
-                device->inflight_source[r] = nullptr;
-                device->inflight_bytes[r] = 0;
-            }
-            if (arena_read) {
-                job.arena->release(arena_slot);
-                job.arena->hits++;
-            }
-
-            if (pool && job.slot >= 0 && job.slot < pool->n_slots) {
-                moe_cache_slot & slot = pool->slots[job.slot];
-                if (slot.state == moe_cache_slot_state::copying &&
-                    slot.generation == job.generation && slot.key == job.key) {
-                    if (error == cudaSuccess) {
-                        slot.state = moe_cache_slot_state::valid;
-                        if (job.rewarm) {
-                            // restored hottest first, each one colder than the last: at the
-                            // cold end they take back their place in the LRU
-                            moe_cache_lru_push_front(*pool, job.slot);
-                            device->rewarm_restored++;
-                        } else {
-                            moe_cache_lru_push_back(*pool, job.slot);
-                        }
-                        device->demand_count.erase(job.key);
-                        device->fills++;
-                    } else {
-                        moe_cache_slot_reset(*pool, job.slot, true);
-                        device->fill_failures++;
-                    }
-                }
-            }
-            moe_cache_split_done_locked(job);
-            moe_cache_rewarm_feed_locked(*session, *device);
-            if (error == cudaSuccess && !session->stopping && !device->dead.load() && !device->queue.empty()) {
-                take_locked(job, pool, destination);
-                have_next = true;
-            }
-            session->idle_cv.notify_all();
-        }
-
-        if (error != cudaSuccess) {
-            moe_cache_cuda_ok(*device, error, "expert fill", true);
-            moe_cache_trim_session(*session, device->physical);
-        }
-    }
-
-    if (stream) {
-        cudaStreamSynchronize(stream);
-        cudaStreamDestroy(stream);
-    }
-    if (stage2) {
-        cudaFreeHost(stage2);
-    }
-    if (stage) {
-        cudaFreeHost(stage);
-    }
-}
+#include "moe-cache-fill.inc"
 
 static bool moe_cache_start_worker(
         moe_cache_session & session, moe_cache_device & device) {
@@ -4417,7 +3995,7 @@ static void moe_cache_log_stats(moe_cache_device & device) {
             total ? 100.0 * (double)device.hits / (double)total : 0.0,
             used, slots, device.inserts, device.fills, device.fill_failures,
             device.evictions, device.insert_skips,
-            device.admission_skips, device.queue.size(), device.queued_bytes >> 20,
+            device.admission_skips, device.queue.size() + device.staged, device.queued_bytes >> 20,
             device.dispatch_failures, device.collect_failures,
             device.activation_dedup, device.overlap_rows,
             device.fused_rows, device.fused_candidates,
@@ -4509,7 +4087,7 @@ static bool moe_cache_stats(void * opaque, struct ggml_moe_cache_stats * out) {
         }
 
         ds->queue_bytes = device.queued_bytes;
-        ds->queue_jobs  = device.queue.size();
+        ds->queue_jobs  = device.queue.size() + device.staged;
 
         ds->hits                = device.hits;
         ds->misses              = device.misses;
@@ -4741,44 +4319,6 @@ static void * moe_cache_session_create(
     } catch (...) {
         MOE_CACHE_LOG("[moe-cache] failed to create cache session\n");
         return nullptr;
-    }
-}
-
-// whether a fill reads from [base, base + size)
-static bool moe_cache_job_overlaps(const moe_cache_job & job, const void * base, size_t size) {
-    for (int r = 0; r < MOE_ROLES; r++) {
-        if (moe_cache_ranges_overlap(job.source[r], job.role_bytes[r], base, size)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static void moe_cache_cancel_queue_locked(
-        moe_cache_device & device, const void * base, size_t size, bool all) {
-    for (std::deque<moe_cache_job> * q : {&device.queue, &device.pregate_queue})
-    for (auto it = q->begin(); it != q->end();) {
-        if (all || moe_cache_job_overlaps(*it, base, size)) {
-            moe_cache_split_done_locked(*it);   // a GPU waiting for it must not wait forever
-            if (it->arena) {
-                it->arena->release(it->arena_hold);
-            }
-            device.queued_bytes = it->bytes <= device.queued_bytes
-                ? device.queued_bytes - it->bytes : 0;
-            if (it->pool >= 0 && it->pool < (int)device.pools.size()) {
-                moe_cache_pool & pool = *device.pools[it->pool];
-                if (it->slot >= 0 && it->slot < pool.n_slots) {
-                    moe_cache_slot & slot = pool.slots[it->slot];
-                    if (slot.state == moe_cache_slot_state::copying &&
-                        slot.generation == it->generation && slot.key == it->key) {
-                        moe_cache_slot_reset(pool, it->slot, true);
-                    }
-                }
-            }
-            it = q->erase(it);
-        } else {
-            ++it;
-        }
     }
 }
 
@@ -5641,31 +5181,9 @@ static void moe_cache_invalidate_session(
         moe_cache_session & session, const void * base, size_t size) {
     std::unique_lock<std::mutex> lock(session.mu);
     session.tensor_devices.erase(base);
-    for (auto & device_ptr : session.devices) {
-        // host weights are going away: a restoration must not queue a read of them again
-        moe_cache_rewarm_stop_locked(*device_ptr);
-        moe_cache_cancel_queue_locked(*device_ptr, base, size, false);
-    }
-
-    session.idle_cv.wait(lock, [&] {
-        for (const auto & active : session.active_sources) {
-            if (active.second.references > 0 &&
-                moe_cache_ranges_overlap(active.first, active.second.bytes, base, size)) {
-                return false;
-            }
-        }
-        for (const auto & device_ptr : session.devices) {
-            for (int r = 0; r < MOE_ROLES && device_ptr->inflight; r++) {
-                if (moe_cache_ranges_overlap(device_ptr->inflight_source[r], device_ptr->inflight_bytes[r], base, size)) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    });
+    moe_cache_quiesce_range_locked(session, base, size, lock);
 
     for (auto & device_ptr : session.devices) {
-        moe_cache_cancel_queue_locked(*device_ptr, base, size, false);
         moe_cache_device & device = *device_ptr;
         // the layers reading from the range: their entries reset, their tensors forgotten
         std::vector<int> gone;
@@ -5753,12 +5271,9 @@ static size_t moe_cache_trim_session(
     for (const auto & d : session.devices) {
         selected->host_keep = selected->host_keep || (d.get() != selected && d->host_shared);
     }
-    selected->dead.store(true);
-    moe_cache_cancel_queue_locked(*selected, nullptr, 0, true);
-    session.cv.notify_all();
-    session.idle_cv.wait(lock, [&] {
-        return !selected->inflight;
-    });
+    if (!moe_cache_retire_locked(session, *selected, lock)) {
+        return 0;   // trimmed already (a failed fill's trim racing an outside one): nothing left to free
+    }
 
     size_t freed = 0;
     for (const auto & pool_ptr : selected->pools) {
@@ -7632,7 +7147,11 @@ static void * moe_cache_borrow(void * opaque, void * backend, size_t bytes) {
         return nullptr;
     }
     std::unique_lock<std::mutex> lock(session->mu);
-    if (device->dead.load() || !device->budget_ready) {
+    if (device->dead.load()) {
+        return nullptr;
+    }
+    if (!device->budget_ready) {
+        MOE_CACHE_LOG("[moe-cache] CUDA%d borrow: budget not ready, %zu MiB not lent\n", device->physical, bytes >> 20);
         return nullptr;
     }
 
@@ -10235,12 +9754,15 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
             static const bool verify = getenv("GGML_CUDA_MOE_SPLIT_VERIFY") && atoi(getenv("GGML_CUDA_MOE_SPLIT_VERIFY")) > 0;
             std::vector<moe_cache_job> moved;
             std::vector<int32_t> moved_experts;
+            bool staged_moved = false;   // the fill worker's staged job is one of them (FILL_PIPELINE)
             // an expert copying already (in flight, or a prefetch) cannot be waited for: not moved; a queued admission
-            // is promoted, an absent expert takes an entry (an admission)
+            // is promoted, the job the fill worker stages next (it copies right after the one in flight, as the queue's
+            // head would) takes the flag in place, an absent expert takes an entry (an admission)
             for (int b : best) {
                 cand & x = c[b];
                 moe_cache_job job;
                 bool ok = false;
+                bool staged_one = false;
                 if (x.slot >= 0) {
                     for (auto it = device.queue.begin(); it != device.queue.end(); ++it) {
                         if (it->key == moe_cache_key{key, x.e} && it->slot == x.slot) {
@@ -10249,6 +9771,11 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
                             ok = true;
                             break;
                         }
+                    }
+                    if (!ok && device.staged && !staged_moved && !device.staged_job.split_flag &&
+                            device.staged_job.key == moe_cache_key{key, x.e} && device.staged_job.slot == x.slot) {
+                        job = device.staged_job;
+                        ok = staged_one = staged_moved = true;
                     }
                 } else {
                     int inserts_left = 1;
@@ -10276,7 +9803,7 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
                 const uint64_t entry = moe_cache_entry_addr(*pool, x.slot);
                 // kernel copy: a packed entry registered in place (mapped), aligned for 16-byte reads
                 const void * src_dev = nullptr;
-                if (moe_split_copy_by_kernel() && job.whole && n_fetch < MOE_SPLIT_FETCH_MAX && job.bytes % 16 == 0 &&
+                if (!staged_one && moe_split_copy_by_kernel() && job.whole && n_fetch < MOE_SPLIT_FETCH_MAX && job.bytes % 16 == 0 &&
                         (uintptr_t) job.source[0] % 16 == 0 && entry % 16 == 0) {
                     const uintptr_t b = (uintptr_t) job.source[0], e = b + job.bytes;
                     for (const auto & range : device.pinned) {
@@ -10294,7 +9821,7 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
                     st->gpu_fills.push_back(job);
                     // out of the fill queue's accounting, as the fill thread does when it takes a job
                     device.queued_bytes = job.bytes <= device.queued_bytes ? device.queued_bytes - job.bytes : 0;
-                } else {
+                } else if (!staged_one) {
                     moved.push_back(job);
                 }
                 for (int j = 0; j < n_cpu; j++) {
@@ -10317,7 +9844,12 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
                 for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
                     device.queue.push_front(*it);
                 }
-                jobs = (int) moved.size();
+                if (staged_moved) {
+                    device.staged_job.split_flag = layer->h_flags + 24;
+                    device.staged_job.split_pending = &layer->split_pending;
+                    device.staged_job.split_seq = seq;
+                }
+                jobs = (int) moved.size() + (staged_moved ? 1 : 0);
                 layer->split_pending = jobs;
                 int left = 0;
                 for (int j = 0; j < n_cpu; j++) {
@@ -14539,6 +14071,7 @@ void ggml_moe_cache_register(const void * owner) {
     ggml_moe_cache.qsa_tiles = ggml_cuda_fattn_tile_mask_supported;
     ggml_moe_cache.qsa_query_min_kv = ggml_cuda_qattn_query_min_kv;
     ggml_moe_cache.qsa_list = ggml_cuda_qsa_list;
+    ggml_moe_cache.qsa_q8v = ggml_cuda_qsa_q8v;
     ggml_moe_cache.ring_usable = moe_cache_ring_usable;
     ggml_moe_cache.indexer_topk = ggml_cuda_lightning_indexer_topk_available;
     ggml_moe_cache.plan = nullptr;   // nodes are served by the hosted MoE only (moe_cache_begin)

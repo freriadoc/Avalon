@@ -246,6 +246,11 @@ void ggml_cuda_moe_f16_combine_part(float * const * pieces, const int64_t * piec
         int64_t hi, bool first, int64_t n_tok, int n_used, int64_t n, float * out, int64_t out_stride, cudaStream_t stream);
 void ggml_cuda_moe_f16_combine(float * const * pieces, const int64_t * piece_rows, const float * w, int64_t n_tok, int n_used, int64_t n,
         float * out, int64_t out_stride, cudaStream_t stream);
+int ggml_cuda_moe_f16_single_applies(int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst,
+        const uint64_t * xtab, bool scratch_reuse, size_t buf_bytes, cudaStream_t stream);
+void ggml_cuda_moe_f16_single(ggml_cuda_pool & pool, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+        const uint64_t * xtab, const int32_t * ids_dst, const int32_t * expert_bounds, ggml_tensor * dst, char * buf, size_t buf_bytes,
+        bool verify, cudaStream_t stream);
 
 // GGML_CUDA_MOE_DOWN_ROWS=0: the summed down adds into the tokens' rows (atomic)
 static bool ggml_cuda_moe_down_rows_on() {
@@ -597,6 +602,19 @@ void ggml_cuda_mul_mat_q(
         src1_scale.alloc(ne12*n_expert_used);
     }
 
+    // GGML_CUDA_MOE_F16_SINGLE=1 (RDNA3, moe-f16.cu, SPEC-0032): a prompt's Q4_K gate or up product on the FP16 matrix
+    // cores, its FP16 activation and tiles where the quantized activation goes; _VERIFY=1: MMQ's product, then compared
+    const int f16_single = ggml_cuda_moe_f16_single_applies(cc, src0, src1, ids, dst, ring_table, scratch_reuse, nbytes_src1_q8_1, stream);
+    const auto f16_single_run = [&]() {
+        ctx.mmq_scratch_last = nullptr;   // the scratch no longer holds the quantized activation a next product could reuse
+        ggml_cuda_moe_f16_single(ctx.pool(), src0, src1, ids, ring_table, ids_dst, expert_bounds, dst, src1_q8_1, nbytes_src1_q8_1,
+            f16_single == 2, stream);
+    };
+    if (f16_single == 1) {
+        f16_single_run();
+        return;
+    }
+
     const int64_t ne11_flat = ne12*n_expert_used;
     const int64_t ne12_flat = 1;
     const int64_t ne13_flat = 1;
@@ -664,6 +682,9 @@ void ggml_cuda_mul_mat_q(
             a.tile_prefix = tile_prefix.get();
             ggml_cuda_mul_mat_q_switch_type(ctx, a, stream, prec_src1);
         }
+        if (f16_single == 2) {
+            f16_single_run();
+        }
         return;
     }
     if (compact) {
@@ -673,6 +694,9 @@ void ggml_cuda_mul_mat_q(
     }
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args_c, stream, prec_src1);
+    if (f16_single == 2) {
+        f16_single_run();
+    }
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {

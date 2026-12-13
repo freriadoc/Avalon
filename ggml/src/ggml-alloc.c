@@ -1292,6 +1292,20 @@ static bool ggml_gallocr_reserve_n_impl(
     const int64_t t_walk = ggml_time_us();
     if (plan_on) {
         ggml_gallocr_plan(galloc);
+        // WARN: llama-server drops the backends' INFO lines
+        if (ggml_alloc_plan_bsearch_verify()) {
+            const struct ggml_alloc_plan_verify_stats v = ggml_alloc_plan_verify_take(&ggml_alloc_plan_verify_acc);
+            GGML_LOG_WARN("ggml_alloc_plan bsearch_verify: calls=%d mismatches=%d (new ms=%.2f old ms=%.2f)\n", v.calls, v.mismatches, v.new_ms, v.old_ms);
+        } else if (ggml_alloc_plan_threads() >= 2 && ggml_alloc_plan_threads_verify()) {
+            // reserves and mismatches since the start (a plan of this reserve that differs: one mismatch), the times
+            // and the plans compared of this reserve (0: no plan made, a plan reused or placed in the earlier order)
+            static int verify_reserves = 0, verify_mismatches = 0;
+            const struct ggml_alloc_plan_verify_stats v = ggml_alloc_plan_verify_take(&ggml_alloc_plan_threads_acc);
+            verify_reserves++;
+            verify_mismatches += v.mismatches;
+            GGML_LOG_WARN("ggml_alloc_plan threads_verify: reserves=%d mismatches=%d (par ms=%.2f serial ms=%.2f plans=%d)\n",
+                    verify_reserves, verify_mismatches, v.new_ms, v.old_ms, v.calls);
+        }
     }
     if (getenv("GGML_ALLOC_TRACE_BUFS")) {
         const int64_t t_end = ggml_time_us();

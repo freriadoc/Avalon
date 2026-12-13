@@ -12,6 +12,15 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+// the placements that do not depend on each other run on threads of their own (GGML_ALLOC_PLAN_THREADS), not on Windows
+#if !defined(_WIN32)
+#include <pthread.h>
+#include <unistd.h>
+#define GGML_ALLOC_PLAN_PTHREADS 1
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -148,17 +157,171 @@ static int ggml_alloc_plan_push(struct ggml_alloc_plan_bucket * bk, int id) {
     return 1;
 }
 
-// a block added to a list kept sorted by address
-static int ggml_alloc_plan_push_sorted(struct ggml_alloc_plan_bucket * bk, int id, const size_t * start) {
+// a block added to a list kept sorted by address, after the blocks of the same start. bsearch 0: the list shifted up
+// one element at a time from its end (the reference); 1: the place found by a binary search (the first block that
+// starts above this one) and the tail moved in one memmove, the same list. The linear shift was 91 % of the host
+// samples of qwen4exp's prompt reservation (a full plan per ubatch of ~8.6k tokens, ~41 ms): O(n) indirect loads a
+// push, over the list of every placed block and the per-bucket ones
+static int ggml_alloc_plan_push_sorted(struct ggml_alloc_plan_bucket * bk, int id, const size_t * start, int bsearch) {
     if (!ggml_alloc_plan_push(bk, id)) {
         return 0;
     }
     int j = bk->n - 1;
-    for (; j > 0 && start[bk->ids[j - 1]] > start[id]; j--) {
-        bk->ids[j] = bk->ids[j - 1];
+    if (bsearch) {
+        const size_t s = start[id];
+        int lo = 0, hi = j;
+        while (lo < hi) {
+            const int mid = lo + (hi - lo) / 2;
+            if (start[bk->ids[mid]] > s) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        memmove(&bk->ids[lo + 1], &bk->ids[lo], (size_t) (j - lo) * sizeof(int));
+        j = lo;
+    } else {
+        for (; j > 0 && start[bk->ids[j - 1]] > start[id]; j--) {
+            bk->ids[j] = bk->ids[j - 1];
+        }
     }
     bk->ids[j] = id;
     return 1;
+}
+
+// GGML_ALLOC_PLAN_BSEARCH=1: the binary-search push (default: the linear shift). GGML_ALLOC_PLAN_BSEARCH_VERIFY=1:
+// every ggml_alloc_plan_place also run with the other push on a copy, the blocks' placement, the chunks, the order
+// and every list compared (ggml_alloc_plan_verify_take: the counts and the times of both, for ggml-alloc to log)
+static int ggml_alloc_plan_bsearch_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char * e = getenv("GGML_ALLOC_PLAN_BSEARCH");
+        mode = e && atoi(e) == 1;
+    }
+    return mode;
+}
+
+static int ggml_alloc_plan_bsearch_verify(void) {
+    static int verify = -1;
+    if (verify < 0) {
+        const char * e = getenv("GGML_ALLOC_PLAN_BSEARCH_VERIFY");
+        verify = e && atoi(e) == 1;
+    }
+    return verify;
+}
+
+// GGML_ALLOC_PLAN_THREADS=N (N >= 2, at most the online CPUs and GGML_ALLOC_PLAN_MAX_THREADS): the orders of
+// ggml_alloc_plan_ex placed on N threads, each on copies of its own, and the moves of a round of ggml_alloc_plan_search
+// too; the plan kept is the one of the serial path (0, unset, or no pthreads: serial). GGML_ALLOC_PLAN_THREADS_VERIFY=1:
+// every ggml_alloc_plan_ex also run serially on copies and the two compared (ggml_alloc_plan_threads_acc). Read on the
+// thread that plans, before any is started: the threads only read them
+#define GGML_ALLOC_PLAN_MAX_THREADS 16
+
+static int ggml_alloc_plan_threads(void) {
+    static int threads = -1;
+    if (threads < 0) {
+        const char * e = getenv("GGML_ALLOC_PLAN_THREADS");
+        int t = e ? atoi(e) : 0;
+#ifdef GGML_ALLOC_PLAN_PTHREADS
+        const long hw = sysconf(_SC_NPROCESSORS_ONLN);
+        if (hw > 0 && t > hw) {
+            t = (int) hw;
+        }
+        if (t > GGML_ALLOC_PLAN_MAX_THREADS) {
+            t = GGML_ALLOC_PLAN_MAX_THREADS;
+        }
+#else
+        t = 0;
+#endif
+        threads = t >= 2 ? t : 0;
+    }
+    return threads;
+}
+
+static int ggml_alloc_plan_threads_verify(void) {
+    static int verify = -1;
+    if (verify < 0) {
+        const char * e = getenv("GGML_ALLOC_PLAN_THREADS_VERIFY");
+        verify = e && atoi(e) == 1;
+    }
+    return verify;
+}
+
+struct ggml_alloc_plan_verify_stats {
+    int    calls, mismatches;
+    double new_ms, old_ms;
+};
+
+static struct ggml_alloc_plan_verify_stats ggml_alloc_plan_verify_acc;    // GGML_ALLOC_PLAN_BSEARCH_VERIFY
+static struct ggml_alloc_plan_verify_stats ggml_alloc_plan_threads_acc;   // GGML_ALLOC_PLAN_THREADS_VERIFY: new the threads, old serial
+
+// the counts since the last take, reset
+static struct ggml_alloc_plan_verify_stats ggml_alloc_plan_verify_take(struct ggml_alloc_plan_verify_stats * acc) {
+    const struct ggml_alloc_plan_verify_stats s = *acc;
+    const struct ggml_alloc_plan_verify_stats zero = { 0, 0, 0.0, 0.0 };
+    *acc = zero;
+    return s;
+}
+
+// fn(ctx, task) for task 0..n_tasks-1 on up to `threads` threads, the calling one among them: thread w takes the tasks
+// w, w + threads, ... (no shared counter: a task writes only what is its own). A thread that cannot be started has its
+// tasks run on the calling thread; all have returned when this does
+struct ggml_alloc_plan_stripe {
+    void (*fn)(void * ctx, int task);
+    void * ctx;
+    int first, step, n_tasks;
+};
+
+static void ggml_alloc_plan_stripe_run(const struct ggml_alloc_plan_stripe * s) {
+    for (int t = s->first; t < s->n_tasks; t += s->step) {
+        s->fn(s->ctx, t);
+    }
+}
+
+#ifdef GGML_ALLOC_PLAN_PTHREADS
+static void * ggml_alloc_plan_stripe_main(void * s) {
+    ggml_alloc_plan_stripe_run((const struct ggml_alloc_plan_stripe *) s);
+    return NULL;
+}
+#endif
+
+static void ggml_alloc_plan_run(void (*fn)(void * ctx, int task), void * ctx, int n_tasks, int threads) {
+    int nt = threads < n_tasks ? threads : n_tasks;
+    if (nt > GGML_ALLOC_PLAN_MAX_THREADS) {
+        nt = GGML_ALLOC_PLAN_MAX_THREADS;
+    }
+    if (nt < 1) {
+        return;
+    }
+    struct ggml_alloc_plan_stripe st[GGML_ALLOC_PLAN_MAX_THREADS];
+    for (int w = 0; w < nt; w++) {
+        st[w].fn = fn; st[w].ctx = ctx; st[w].first = w; st[w].step = nt; st[w].n_tasks = n_tasks;
+    }
+#ifdef GGML_ALLOC_PLAN_PTHREADS
+    pthread_t th[GGML_ALLOC_PLAN_MAX_THREADS];
+    int started[GGML_ALLOC_PLAN_MAX_THREADS];
+    for (int w = 1; w < nt; w++) {
+        started[w] = pthread_create(&th[w], NULL, ggml_alloc_plan_stripe_main, &st[w]) == 0;
+    }
+#endif
+    ggml_alloc_plan_stripe_run(&st[0]);
+    for (int w = 1; w < nt; w++) {
+#ifdef GGML_ALLOC_PLAN_PTHREADS
+        if (started[w]) {
+            if (pthread_join(th[w], NULL) != 0) {
+                abort();   // the thread may still write its tasks' results: nothing after this could be trusted
+            }
+            continue;
+        }
+#endif
+        ggml_alloc_plan_stripe_run(&st[w]);
+    }
+}
+
+static double ggml_alloc_plan_now_ms(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
 
 // Places the n blocks; chunk_cap is raised to the largest block when one exceeds it. Fills chunk_sizes[0..n_chunks)
@@ -167,8 +330,10 @@ static int ggml_alloc_plan_push_sorted(struct ggml_alloc_plan_bucket * bk, int i
 // life_cap, tie: the order of placement, see ggml_alloc_plan_rank and ggml_alloc_plan_sort
 // order_io: when given, the order itself (n block indices), or the place the sorted order is written to (non-NULL, not given)
 // stop: gives up (-1) as soon as a block ends above this address (0: no bound)
-static int ggml_alloc_plan_place(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
-        int64_t life_cap, int tie, int * order_io, int given, size_t stop) {
+// bsearch: the push of ggml_alloc_plan_push_sorted; lists_out (or NULL): the GGML_ALLOC_PLAN_BUCKETS + 2 lists (the
+// buckets, the long-lived, every block) handed to the caller to compare and free, instead of freed
+static int ggml_alloc_plan_place_impl(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
+        int64_t life_cap, int tie, int * order_io, int given, size_t stop, int bsearch, struct ggml_alloc_plan_bucket ** lists_out) {
     size_t cap = chunk_cap;
     int64_t tmax = 1;
     for (int i = 0; i < n; i++) {
@@ -297,17 +462,21 @@ static int ggml_alloc_plan_place(struct ggml_alloc_plan_block * blocks, int n, s
             chunk_sizes[b->chunk] = b->offset + b->size;
         }
         // list it where the next blocks will look, each list sorted by address
-        ok = ggml_alloc_plan_push_sorted(all, id, start);
+        ok = ggml_alloc_plan_push_sorted(all, id, start, bsearch);
         if (!ok) {
             break;
         }
         if (hi_bk - lo_bk + 1 > GGML_ALLOC_PLAN_LONG) {
-            ok = ggml_alloc_plan_push_sorted(longs, id, start);
+            ok = ggml_alloc_plan_push_sorted(longs, id, start, bsearch);
         } else {
             for (int bi = lo_bk; bi <= hi_bk && ok; bi++) {
-                ok = ggml_alloc_plan_push_sorted(&bks[bi], id, start);
+                ok = ggml_alloc_plan_push_sorted(&bks[bi], id, start, bsearch);
             }
         }
+    }
+    if (lists_out) {
+        *lists_out = bks;
+        bks = NULL;
     }
     if (bks) {
         for (int bi = 0; bi <= GGML_ALLOC_PLAN_BUCKETS + 1; bi++) {
@@ -316,6 +485,64 @@ static int ggml_alloc_plan_place(struct ggml_alloc_plan_block * blocks, int n, s
     }
     free(order); free(stamp); free(start); free(bks);
     return ok ? n_chunks : -1;
+}
+
+static void ggml_alloc_plan_free_lists(struct ggml_alloc_plan_bucket * bks) {
+    if (bks) {
+        for (int bi = 0; bi <= GGML_ALLOC_PLAN_BUCKETS + 1; bi++) {
+            free(bks[bi].ids);
+        }
+    }
+    free(bks);
+}
+
+// ggml_alloc_plan_place_impl with the push of GGML_ALLOC_PLAN_BSEARCH; under GGML_ALLOC_PLAN_BSEARCH_VERIFY the other
+// push too, on copies, and everything it produces compared (the result kept is the selected push's)
+static int ggml_alloc_plan_place(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
+        int64_t life_cap, int tie, int * order_io, int given, size_t stop) {
+    const int bsearch = ggml_alloc_plan_bsearch_mode();
+    if (!ggml_alloc_plan_bsearch_verify()) {
+        return ggml_alloc_plan_place_impl(blocks, n, chunk_cap, chunk_sizes, max_chunks, life_cap, tie, order_io, given, stop, bsearch, NULL);
+    }
+    const int nn = n > 0 ? n : 1;
+    struct ggml_alloc_plan_block * sb = (struct ggml_alloc_plan_block *) malloc((size_t) nn * sizeof(struct ggml_alloc_plan_block));
+    size_t * sc = (size_t *) calloc((size_t) (max_chunks > 0 ? max_chunks : 1), sizeof(size_t));
+    int * so = (int *) malloc((size_t) nn * sizeof(int));   // the other run's order: written when not given
+    if (!sb || !sc || !so) {
+        free(sb); free(sc); free(so);
+        return ggml_alloc_plan_place_impl(blocks, n, chunk_cap, chunk_sizes, max_chunks, life_cap, tie, order_io, given, stop, bsearch, NULL);
+    }
+    memcpy(sb, blocks, (size_t) n * sizeof(struct ggml_alloc_plan_block));
+    if (order_io) {
+        memcpy(so, order_io, (size_t) n * sizeof(int));
+    }
+    struct ggml_alloc_plan_bucket * lists = NULL, * slists = NULL;
+    const double t0 = ggml_alloc_plan_now_ms();
+    const int nc  = ggml_alloc_plan_place_impl(blocks, n, chunk_cap, chunk_sizes, max_chunks, life_cap, tie, order_io, given, stop, bsearch, &lists);
+    const double t1 = ggml_alloc_plan_now_ms();
+    const int snc = ggml_alloc_plan_place_impl(sb, n, chunk_cap, sc, max_chunks, life_cap, tie, order_io ? so : NULL, given, stop, !bsearch, &slists);
+    const double t2 = ggml_alloc_plan_now_ms();
+    int same = nc == snc && (lists == NULL) == (slists == NULL);
+    for (int c = 0; same && c < max_chunks; c++) {
+        same = chunk_sizes[c] == sc[c];
+    }
+    for (int i = 0; same && i < n; i++) {
+        same = blocks[i].chunk == sb[i].chunk && blocks[i].offset == sb[i].offset;
+    }
+    for (int i = 0; same && order_io && i < n; i++) {
+        same = order_io[i] == so[i];
+    }
+    for (int bi = 0; same && lists && bi <= GGML_ALLOC_PLAN_BUCKETS + 1; bi++) {
+        same = lists[bi].n == slists[bi].n && (lists[bi].n == 0 || memcmp(lists[bi].ids, slists[bi].ids, (size_t) lists[bi].n * sizeof(int)) == 0);
+    }
+    ggml_alloc_plan_verify_acc.calls++;
+    ggml_alloc_plan_verify_acc.mismatches += !same;
+    ggml_alloc_plan_verify_acc.new_ms += bsearch ? t1 - t0 : t2 - t1;
+    ggml_alloc_plan_verify_acc.old_ms += bsearch ? t2 - t1 : t1 - t0;
+    ggml_alloc_plan_free_lists(lists);
+    ggml_alloc_plan_free_lists(slists);
+    free(sb); free(sc); free(so);
+    return nc;
 }
 
 static int ggml_alloc_plan_order(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
@@ -332,13 +559,63 @@ static int ggml_alloc_plan_order(struct ggml_alloc_plan_block * blocks, int n, s
 // be reversed, not the classes (qwen4exp's first layer: the 525 MiB of the gated delta net over the 870 MiB of the
 // product before it; the real prompt graphs go from +156 and +105 MiB over the live maximum to +7 and +6, in 6 to 9
 // placements). Returns the new total; blocks and order hold its placement.
+// threads >= 2 (GGML_ALLOC_PLAN_THREADS): the moves of a round placed at once, each on copies of its own, bounded by
+// the round's total instead of the best move so far. The same move is kept: the placement of an order does not depend
+// on the bound, which only gives up on it, and gives up exactly when the order's total reaches the bound (a placement in
+// one chunk: the bound is below the chunk); the serial round keeps the first move of the lowest total below the round's,
+// the moves it gave up on being no lower than one before them, and so does the comparison after the threads
+static void ggml_alloc_plan_move(const int * order, int n, int up, int down, int * to) {
+    int w = 0;
+    for (int q = 0; q < n; q++) {
+        if (order[q] == down) {
+            to[w++] = up;
+        }
+        if (order[q] != up) {
+            to[w++] = order[q];
+        }
+    }
+}
+
+struct ggml_alloc_plan_moves {
+    const struct ggml_alloc_plan_block * blocks;   // the round's placement, only read
+    const int * order, * chain;
+    int    n, max_chunks;
+    size_t chunk_cap, stop;
+    struct ggml_alloc_plan_block * tb;             // per move: n blocks, n indices, max_chunks sizes, the chunks
+    int * to, * nch;
+    size_t * ts;
+};
+
+static void ggml_alloc_plan_move_task(void * ctx, int l) {
+    const struct ggml_alloc_plan_moves * m = (const struct ggml_alloc_plan_moves *) ctx;
+    const int mc = m->max_chunks > 0 ? m->max_chunks : 1;
+    struct ggml_alloc_plan_block * tb = m->tb + (size_t) l * m->n;
+    int * to = m->to + (size_t) l * m->n;
+    ggml_alloc_plan_move(m->order, m->n, m->chain[l], m->chain[l + 1], to);
+    memcpy(tb, m->blocks, (size_t) m->n * sizeof(struct ggml_alloc_plan_block));
+    m->nch[l] = ggml_alloc_plan_place(tb, m->n, m->chunk_cap, m->ts + (size_t) l * mc, m->max_chunks, 0, 0, to, 1, m->stop);
+}
+
 static size_t ggml_alloc_plan_search(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
-        int * order, size_t total, size_t live_max, int budget) {
-    struct ggml_alloc_plan_block * tb = (struct ggml_alloc_plan_block *) malloc((size_t) (n > 0 ? n : 1) * sizeof(struct ggml_alloc_plan_block));
-    struct ggml_alloc_plan_block * bb = (struct ggml_alloc_plan_block *) malloc((size_t) (n > 0 ? n : 1) * sizeof(struct ggml_alloc_plan_block));
-    int * to = (int *) malloc((size_t) (n > 0 ? n : 1) * sizeof(int));
-    int * bo = (int *) malloc((size_t) (n > 0 ? n : 1) * sizeof(int));
-    size_t * ts = (size_t *) malloc((size_t) (max_chunks > 0 ? max_chunks : 1) * sizeof(size_t));
+        int * order, size_t total, size_t live_max, int budget, int threads) {
+    const size_t nb = (size_t) (n > 0 ? n : 1), mc = (size_t) (max_chunks > 0 ? max_chunks : 1);
+    struct ggml_alloc_plan_block * tb = (struct ggml_alloc_plan_block *) malloc(nb * sizeof(struct ggml_alloc_plan_block));
+    struct ggml_alloc_plan_block * bb = (struct ggml_alloc_plan_block *) malloc(nb * sizeof(struct ggml_alloc_plan_block));
+    int * to = (int *) malloc(nb * sizeof(int));
+    int * bo = (int *) malloc(nb * sizeof(int));
+    size_t * ts = (size_t *) malloc(mc * sizeof(size_t));
+    // the threads' moves: as many as the budget, the most a round can try
+    const size_t nm = (size_t) (budget > 0 ? budget : 1);
+    struct ggml_alloc_plan_moves par = { blocks, order, NULL, n, max_chunks, chunk_cap, 0, NULL, NULL, NULL, NULL };
+    if (threads >= 2) {
+        par.tb  = (struct ggml_alloc_plan_block *) malloc(nm * nb * sizeof(struct ggml_alloc_plan_block));
+        par.to  = (int *) malloc(nm * nb * sizeof(int));
+        par.nch = (int *) malloc(nm * sizeof(int));
+        par.ts  = (size_t *) malloc(nm * mc * sizeof(size_t));
+        if (!par.tb || !par.to || !par.nch || !par.ts) {
+            threads = 0;
+        }
+    }
     while (tb && bb && to && bo && ts && budget > 0 && total > live_max) {
         // the chain under the largest block that ends at the top
         enum { GGML_ALLOC_PLAN_CHAIN = 16 };
@@ -380,17 +657,24 @@ static size_t ggml_alloc_plan_search(struct ggml_alloc_plan_block * blocks, int 
         fprintf(stderr, "\n");
 #endif
         size_t best_total = total;
-        for (int l = 0; l + 1 < nc && budget > 0; l++, budget--) {
-            const int up = chain[l], down = chain[l + 1];
-            int w = 0;
-            for (int q = 0; q < n; q++) {
-                if (order[q] == down) {
-                    to[w++] = up;
-                }
-                if (order[q] != up) {
-                    to[w++] = order[q];
+        const struct ggml_alloc_plan_block * wb = bb;   // the best move's placement and order
+        const int * wo = bo;
+        if (threads >= 2) {
+            const int n_moves = nc - 1 < budget ? (nc - 1 > 0 ? nc - 1 : 0) : budget;
+            par.chain = chain;
+            par.stop  = total - 1;
+            ggml_alloc_plan_run(ggml_alloc_plan_move_task, &par, n_moves, threads);
+            budget -= n_moves;
+            for (int l = 0; l < n_moves; l++) {
+                if (par.nch[l] == 1 && par.ts[(size_t) l * mc] < best_total) {
+                    best_total = par.ts[(size_t) l * mc];
+                    wb = par.tb + (size_t) l * nb;
+                    wo = par.to + (size_t) l * nb;
                 }
             }
+        } else
+        for (int l = 0; l + 1 < nc && budget > 0; l++, budget--) {
+            ggml_alloc_plan_move(order, n, chain[l], chain[l + 1], to);
             for (int i = 0; i < n; i++) {
                 tb[i] = blocks[i];
             }
@@ -408,12 +692,13 @@ static size_t ggml_alloc_plan_search(struct ggml_alloc_plan_block * blocks, int 
         }
         total = best_total;
         for (int i = 0; i < n; i++) {
-            blocks[i] = bb[i];
-            order[i]  = bo[i];
+            blocks[i] = wb[i];
+            order[i]  = wo[i];
         }
         chunk_sizes[0] = total;
     }
     free(tb); free(bb); free(to); free(bo); free(ts);
+    free(par.tb); free(par.to); free(par.nch); free(par.ts);
     return total;
 }
 
@@ -445,49 +730,103 @@ static size_t ggml_alloc_plan_search(struct ggml_alloc_plan_block * blocks, int 
 static const int64_t ggml_alloc_plan_life_caps[] = { 8, 24,    64, 24, 12, 0, 32, 4, 16, 64, 24, 256 };
 static const int     ggml_alloc_plan_ties[]      = { 0, 2 | 4, 1,  2,  2,  0, 0,  0, 0,  0,  0,  0   };
 
-// order_out (n block indices, or NULL): the order of the placement kept, for ggml_alloc_plan_place to place a graph of
-// the same topology again in one pass (order_out[0] = -1 when it is not known)
-static int ggml_alloc_plan_ex(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
-        size_t live_max, int * order_out) {
+// threads >= 2 (GGML_ALLOC_PLAN_THREADS): every order placed at once, each on copies of its own (the blocks, the chunks,
+// the order), before the loop below, which then takes each order's placement from its copies instead of placing it.
+// The orders are independent: a placement reads the blocks' sizes and lives only, which no order changes, and writes
+// every block's chunk and offset when it succeeds; the loop decides on the same totals in the same sequence, so it keeps
+// the same order and stops at the same one (the orders after it were placed for nothing). The local search starts from
+// the second order's copies, after the threads. When no order succeeds the serial path is run instead: it leaves the
+// blocks as the last order it tried wrote them, which the copies do not reproduce.
+struct ggml_alloc_plan_orders {
+    const struct ggml_alloc_plan_block * blocks;   // only read
+    int    n, max_chunks;
+    size_t chunk_cap;
+    struct ggml_alloc_plan_block * ob;             // per order: n blocks, max_chunks sizes, n indices, the chunks
+    size_t * os;
+    int * oo, * nch;
+};
+
+static void ggml_alloc_plan_order_task(void * ctx, int o) {
+    const struct ggml_alloc_plan_orders * p = (const struct ggml_alloc_plan_orders *) ctx;
+    const int mc = p->max_chunks > 0 ? p->max_chunks : 1;
+    struct ggml_alloc_plan_block * ob = p->ob + (size_t) o * p->n;
+    memcpy(ob, p->blocks, (size_t) p->n * sizeof(struct ggml_alloc_plan_block));
+    p->nch[o] = ggml_alloc_plan_place(ob, p->n, p->chunk_cap, p->os + (size_t) o * mc, p->max_chunks, ggml_alloc_plan_life_caps[o],
+        ggml_alloc_plan_ties[o], p->oo + (size_t) o * p->n, 0, 0);
+}
+
+// chosen (or NULL): the index of the order kept, -1 when none
+static int ggml_alloc_plan_ex_impl(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
+        size_t live_max, int * order_out, int threads, int * chosen) {
     if (order_out && n > 0) {
         order_out[0] = -1;
     }
+    if (chosen) {
+        *chosen = -1;
+    }
     const int n_orders = (int) (sizeof(ggml_alloc_plan_life_caps) / sizeof(ggml_alloc_plan_life_caps[0]));
-    struct ggml_alloc_plan_block * best = (struct ggml_alloc_plan_block *) malloc((size_t) (n > 0 ? n : 1) * sizeof(struct ggml_alloc_plan_block));
-    size_t * best_sizes = (size_t *) malloc((size_t) (max_chunks > 0 ? max_chunks : 1) * sizeof(size_t));
+    const size_t nb = (size_t) (n > 0 ? n : 1), mc = (size_t) (max_chunks > 0 ? max_chunks : 1);
+    struct ggml_alloc_plan_block * best = (struct ggml_alloc_plan_block *) malloc(nb * sizeof(struct ggml_alloc_plan_block));
+    size_t * best_sizes = (size_t *) malloc(mc * sizeof(size_t));
     if (!best || !best_sizes) {
         free(best); free(best_sizes);
         return ggml_alloc_plan_order(blocks, n, chunk_cap, chunk_sizes, max_chunks, 0, 0);
     }
-    int    best_chunks = -1;
+    struct ggml_alloc_plan_orders par = { blocks, n, max_chunks, chunk_cap, NULL, NULL, NULL, NULL };
+    if (threads >= 2 && n > 0) {
+        par.ob  = (struct ggml_alloc_plan_block *) malloc((size_t) n_orders * nb * sizeof(struct ggml_alloc_plan_block));
+        par.os  = (size_t *) malloc((size_t) n_orders * mc * sizeof(size_t));
+        par.oo  = (int *) malloc((size_t) n_orders * nb * sizeof(int));
+        par.nch = (int *) malloc((size_t) n_orders * sizeof(int));
+    }
+    if (!par.ob || !par.os || !par.oo || !par.nch) {
+        threads = 0;
+    }
+    if (threads >= 2) {
+        ggml_alloc_plan_run(ggml_alloc_plan_order_task, &par, n_orders, threads);
+    }
+    int    best_chunks = -1, best_o = -1;
     size_t best_total  = 0;
-    int * order = (int *) malloc((size_t) (n > 0 ? n : 1) * sizeof(int));
+    int * order = threads >= 2 ? NULL : (int *) malloc(nb * sizeof(int));
     for (int o = 0; o < n_orders; o++) {
-        const int n_chunks = ggml_alloc_plan_place(blocks, n, chunk_cap, chunk_sizes, max_chunks, ggml_alloc_plan_life_caps[o], ggml_alloc_plan_ties[o],
-            order, 0, 0);
+        // this order's placement: on the blocks themselves, or the copies of the threads
+        struct ggml_alloc_plan_block * ob = blocks;
+        size_t * os = chunk_sizes;
+        int * oo = order;
+        int n_chunks;
+        if (threads >= 2) {
+            ob = par.ob + (size_t) o * nb;
+            os = par.os + (size_t) o * mc;
+            oo = par.oo + (size_t) o * nb;
+            n_chunks = par.nch[o];
+        } else {
+            n_chunks = ggml_alloc_plan_place(blocks, n, chunk_cap, chunk_sizes, max_chunks, ggml_alloc_plan_life_caps[o], ggml_alloc_plan_ties[o],
+                order, 0, 0);
+        }
         if (n_chunks < 0) {
             continue;
         }
         size_t total = 0;
         for (int c = 0; c < n_chunks; c++) {
-            total += chunk_sizes[c];
+            total += os[c];
         }
         // the second order (the size cubed) is the start of the local search, when it is in one chunk and more than 1 %
         // above the live maximum: the cost of the orders it spares when it gets there
-        if (o == 1 && order && n_chunks == 1 && live_max > 0 && total > live_max + live_max / 100) {
-            total = ggml_alloc_plan_search(blocks, n, chunk_cap, chunk_sizes, max_chunks, order, total, live_max, GGML_ALLOC_PLAN_SEARCH);
+        if (o == 1 && oo && n_chunks == 1 && live_max > 0 && total > live_max + live_max / 100) {
+            total = ggml_alloc_plan_search(ob, n, chunk_cap, os, max_chunks, oo, total, live_max, GGML_ALLOC_PLAN_SEARCH, threads);
         }
         if (best_chunks < 0 || total < best_total) {
             best_chunks = n_chunks;
             best_total  = total;
+            best_o      = o;
             for (int i = 0; i < n; i++) {
-                best[i] = blocks[i];
+                best[i] = ob[i];
             }
             for (int c = 0; c < max_chunks; c++) {
-                best_sizes[c] = chunk_sizes[c];
+                best_sizes[c] = os[c];
             }
-            for (int i = 0; order && order_out && i < n; i++) {
-                order_out[i] = order[i];
+            for (int i = 0; oo && order_out && i < n; i++) {
+                order_out[i] = oo[i];
             }
         }
         if (best_total <= live_max || (o >= 1 && best_chunks >= 0 && best_total <= live_max + live_max / 100)) {
@@ -503,7 +842,64 @@ static int ggml_alloc_plan_ex(struct ggml_alloc_plan_block * blocks, int n, size
         }
     }
     free(best); free(best_sizes); free(order);
+    free(par.ob); free(par.os); free(par.oo); free(par.nch);
+    if (threads >= 2 && best_chunks < 0) {
+        return ggml_alloc_plan_ex_impl(blocks, n, chunk_cap, chunk_sizes, max_chunks, live_max, order_out, 0, chosen);
+    }
+    if (chosen) {
+        *chosen = best_o;
+    }
     return best_chunks;
+}
+
+// order_out (n block indices, or NULL): the order of the placement kept, for ggml_alloc_plan_place to place a graph of
+// the same topology again in one pass (order_out[0] = -1 when it is not known). GGML_ALLOC_PLAN_THREADS: see
+// ggml_alloc_plan_ex_impl; serial under GGML_ALLOC_PLAN_BSEARCH_VERIFY (its counts are not shared between threads)
+static int ggml_alloc_plan_ex(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
+        size_t live_max, int * order_out) {
+    ggml_alloc_plan_bsearch_mode();   // the env read here, before any thread places
+    const int threads = ggml_alloc_plan_bsearch_verify() ? 0 : ggml_alloc_plan_threads();
+    if (threads < 2 || !ggml_alloc_plan_threads_verify()) {
+        return ggml_alloc_plan_ex_impl(blocks, n, chunk_cap, chunk_sizes, max_chunks, live_max, order_out, threads, NULL);
+    }
+    // the serial path on copies of what it is given, everything it gives back compared
+    const size_t nb = (size_t) (n > 0 ? n : 1), mc = (size_t) (max_chunks > 0 ? max_chunks : 1);
+    struct ggml_alloc_plan_block * sb = (struct ggml_alloc_plan_block *) malloc(nb * sizeof(struct ggml_alloc_plan_block));
+    size_t * sc = (size_t *) calloc(mc, sizeof(size_t));
+    int * so = (int *) malloc(nb * sizeof(int));
+    if (!sb || !sc || !so) {
+        free(sb); free(sc); free(so);
+        return ggml_alloc_plan_ex_impl(blocks, n, chunk_cap, chunk_sizes, max_chunks, live_max, order_out, threads, NULL);
+    }
+    if (n > 0) {
+        memcpy(sb, blocks, (size_t) n * sizeof(struct ggml_alloc_plan_block));
+    }
+    int po = -1, s_o = -1;
+    const double t0 = ggml_alloc_plan_now_ms();
+    const int nc  = ggml_alloc_plan_ex_impl(blocks, n, chunk_cap, chunk_sizes, max_chunks, live_max, order_out, threads, &po);
+    const double t1 = ggml_alloc_plan_now_ms();
+    const int snc = ggml_alloc_plan_ex_impl(sb, n, chunk_cap, sc, max_chunks, live_max, order_out ? so : NULL, 0, &s_o);
+    const double t2 = ggml_alloc_plan_now_ms();
+    int same = nc == snc && po == s_o;
+    for (int c = 0; same && c < max_chunks; c++) {
+        same = chunk_sizes[c] == sc[c];
+    }
+    for (int i = 0; same && i < n; i++) {
+        same = blocks[i].chunk == sb[i].chunk && blocks[i].offset == sb[i].offset;
+    }
+    // the order kept, when one is (order_out[0] = -1 and the rest unwritten otherwise)
+    if (same && order_out && n > 0) {
+        same = order_out[0] == so[0];
+        for (int i = 0; same && order_out[0] >= 0 && i < n; i++) {
+            same = order_out[i] == so[i];
+        }
+    }
+    ggml_alloc_plan_threads_acc.calls++;
+    ggml_alloc_plan_threads_acc.mismatches += !same;
+    ggml_alloc_plan_threads_acc.new_ms += t1 - t0;
+    ggml_alloc_plan_threads_acc.old_ms += t2 - t1;
+    free(sb); free(sc); free(so);
+    return nc;
 }
 
 static int ggml_alloc_plan(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,

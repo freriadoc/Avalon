@@ -14179,6 +14179,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 3, 8));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, false, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {12, 1}, 65536, 200, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 2048));
+    // a list per query over a q8_0 K and a q8_0 V read as stored (RDNA3's k_qattn_f16 V8, LLAMA_QWEN4_INDEXED_Q8,
+    // SPEC-0030 §13): elsewhere the node converts them to f16. Lists of 1 to 3 cells, the cache's layout or not, 1 to
+    // 64 queries, empty and fully masked lists, queries in the middle of the context, first blocks all masked, peaked
+    // scores at qwen4exp's depth
+    for (bool kv_perm : { true, false }) {
+        for (int64_t n_top : { 1, 2, 3 }) {
+            test_cases.emplace_back(new test_qsa_select_tiles(4096, n_top, 1, 37, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, kv_perm));
+        }
+        test_cases.emplace_back(new test_qsa_select_tiles(4096, 25, 4, 37, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, kv_perm));
+    }
+    for (int64_t n_t : { 1, 2, 9, 17, 64, 333 }) {
+        test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, n_t, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true));
+    }
+    test_cases.emplace_back(new test_qsa_select_tiles(4100, 64, 4, 17, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true));
+    test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, true,  true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true, 1.0f, 0.0f, 1));
+    test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, false, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true, 1.0f, 0.0f, 2));
+    test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, true,  true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true, 1.0f, 0.0f, 3));
+    test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, false, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true, 1.0f, 0.0f, 4));
+    test_cases.emplace_back(new test_qsa_select_tiles(150016, 512, 4, 333, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true));
+    test_cases.emplace_back(new test_qsa_select_tiles(262144, 512, 4, 2048, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true, 8.0f));
 
     // sparse mask + quantized cache
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
@@ -14632,6 +14652,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // the same with a list per query
     test_cases.emplace_back(new test_qsa_select_tiles(262144, 512, 4, 9536, 1, true, true, GGML_TYPE_F16,  GGML_TYPE_F16,  2));
     test_cases.emplace_back(new test_qsa_select_tiles(262144, 512, 4, 9536, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2));
+    test_cases.emplace_back(new test_qsa_select_tiles(262144, 512, 4, 9536, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true));
     // a deep prompt's selections (union of 16 queries: 4.3 selections), tiles of 16, of 8, and a list per query;
     // then a shallow one's (9.7k cells: 1.84)
     for (int64_t cols : { 16, 8, 1 }) {

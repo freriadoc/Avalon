@@ -150,6 +150,9 @@ llama_test(test-tokenizer-0 NAME test-tokenizer-0-mpt               ARGS ${PROJE
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-phi-3             ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-phi-3.gguf)
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen2             ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf)
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen35            ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf)
+
+# SPEC-0020: fragment tokenization cache identity/contract test (vocab-only, no weights)
+llama_build_and_test(test-tokenizer-cache.cpp ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-2.gguf ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-refact            ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-refact.gguf)
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-starcoder         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-starcoder.gguf)
 
@@ -184,6 +187,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-component.cpp)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
+    llama_build_and_test(test-spec-replay-force.cpp)
     llama_build_and_test(test-json-schema-to-grammar.cpp)
 
     if (NOT GGML_BACKEND_DL)
@@ -334,6 +338,13 @@ endif()
 llama_build_and_test(test-mtmd-c-api.c LINK mtmd)
 
 llama_build_and_test(test-mtmd-impl.cpp LINK mtmd)
+
+if (NOT GGML_BACKEND_DL AND GGML_CPU AND NOT (GGML_CUDA OR GGML_HIP OR GGML_MUSA OR GGML_VULKAN OR GGML_METAL OR GGML_SYCL OR GGML_OPENCL OR GGML_CANN))
+    # the clip encoder's compute buffer and the MoE cache (SPEC-0037): the scheduler and a tiny encoder on a fake GPU and
+    # cache. CPU-only builds: a GPU backend would register the real cache provider over the fake one and open the device
+    llama_build_and_test(test-mtmd-moe-guest.cpp LINK mtmd ggml)
+    target_include_directories(test-mtmd-moe-guest PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/tools/mtmd)
+endif()
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)

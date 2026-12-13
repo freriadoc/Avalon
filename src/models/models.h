@@ -2639,6 +2639,7 @@ struct llama_model_qwen4exp : public llama_model_base {
             // (LLAMA_QSA_ATT_SLICE): neither the mask nor the query side is ever alive for the whole batch
             std::function<ggml_tensor * (int64_t t0, int64_t n)> tiles_slice;
             int64_t n_att_slice = 0;
+            int32_t cols = 0;   // the queries a tile of tiles_slice (1: a list per query)
             // or the whole attention of a few queries in one op (ggml_qsa_decode, LLAMA_QSA_DECODE): a fixed graph's
             // indexer query and the pooled keys' rows, the attention built from them and the layout's inputs
             bool          decode = false;
