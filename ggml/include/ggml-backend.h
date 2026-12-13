@@ -332,6 +332,9 @@ extern "C" {
     // give the compute buffers borrowed from a MoE cache back to it, once the graphs using them are done (a guest that
     // will not compute before the owner borrows again); the next graph reserves its own
     GGML_API void                 ggml_backend_sched_release_borrowed(ggml_backend_sched_t sched);
+    // drain the scheduler's devices and release the MoE cache entries its last prefill graph read in place: the cache
+    // can lend to a guest of its session now (ggml_backend_sched_share_moe_cache). Frees nothing, resets nothing
+    GGML_API void                 ggml_backend_sched_moe_quiesce(ggml_backend_sched_t sched);
     // the bytes the MoE cache could lend this scheduler's device compute buffers now (what it lends and what they hold),
     // the least over the devices whose buffers it lends; SIZE_MAX when none is borrowed or the cache does not know (no
     // limit)

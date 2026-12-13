@@ -112,6 +112,9 @@ struct llama_memory_stage_pair : public llama_memory_i {
     void clear(bool data) override { own->clear(data); first->clear(data); }
 
     void get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const override { own->get_lendable_kv(out); }
+    bool state_read_writes_lendable(llama_state_seq_flags flags) const override {
+        return own->state_read_writes_lendable(flags) || first->state_read_writes_lendable(flags);
+    }
     void set_kv_lent_from(uint32_t rows) override { own->set_kv_lent_from(rows); }
     void sync_device(ggml_backend_sched_t sched) override { own->sync_device(sched); }
 
@@ -2604,13 +2607,14 @@ bool llama_context::ub_line_measure(const llama_memory_context_i * mctx, uint32_
         }
     }
     // the line with the indexer's slices halved: kept if smaller at the ubatch (a model without the indexer: equal).
-    // Where the indexer's top-k is fused (ggml_moe_cache.indexer_topk: HIP) and one stream holds the cells (its
-    // positions mode), qwen4exp's prompt batches have no slices to halve: the two reservations are skipped there.
+    // Where the indexer's top-k is fused (LLAMA_LI_TOPK nonzero, opt-in on this fork: the unfused indexer is the
+    // default; ggml_moe_cache.indexer_topk: HIP) and one stream holds the cells (its positions mode), qwen4exp's
+    // prompt batches have no slices to halve: the two reservations are skipped there.
     // Elsewhere (NVIDIA, RDNA2) the halved slices let a larger ubatch fit when VRAM is short: 8 GiB, a 250k prompt,
     // RDNA3 without the fused top-k: 4096 tokens instead of 2816, 2704 t/s against 2078; at an equal ubatch (2816)
     // 2259 / 2258 t/s against 2071 / 2068. LLAMA_LI_SLICE_HALF=0 never halves them
     static const bool li_half_env = !getenv("LLAMA_LI_SLICE_HALF") || atoi(getenv("LLAMA_LI_SLICE_HALF")) != 0;
-    const bool li_fused = (!getenv("LLAMA_LI_TOPK") || atoi(getenv("LLAMA_LI_TOPK")) != 0) &&   // as qwen4exp
+    const bool li_fused = (getenv("LLAMA_LI_TOPK") && atoi(getenv("LLAMA_LI_TOPK")) != 0) &&   // as qwen4exp
                           ggml_moe_cache.indexer_topk && ggml_moe_cache.indexer_topk() &&
                           (cparams.kv_unified || cparams.n_seq_max == 1);
     if (ub_cb_per_token > 0.0 && li_half_env && !li_fused) {
@@ -4890,6 +4894,15 @@ private:
     const std::vector<ggml_backend_ptr> & backends;
 };
 
+// a copy out of pinned host memory in pieces: one memcpy of a whole state (112.6 MiB, Qwen3.8-Flash-Next) read it at
+// 5.5 GB/s (glibc's path for very large copies; ROCm 10.2, Ryzen 7 7800X3D), pieces of 16 MiB at ~29 GB/s
+static void llama_copy_from_pinned(uint8_t * dst, const uint8_t * src, size_t size) {
+    constexpr size_t piece = (size_t) 16 << 20;
+    for (size_t off = 0; off < size; off += piece) {
+        memcpy(dst + off, src + off, std::min(piece, size - off));
+    }
+}
+
 void llama_context::set_seq_snapshots(llama_seq_id seq_id, const llama_pos * pos, int32_t n_pos, llama_state_seq_flags flags) {
     // the pinned buffers seq_snapshots_capture outgrew, freed here between two decodes, after a synchronize: the server
     // does not synchronize a batch without outputs, and freeing a pinned buffer waits for every stream (#106)
@@ -5020,7 +5033,7 @@ size_t llama_context::state_seq_capture_data(uint8_t * dst, size_t size) {
         return 0;
     }
     synchronize();
-    memcpy(dst, ggml_backend_buffer_get_base(capture_buf.get()), capture_size);
+    llama_copy_from_pinned(dst, (const uint8_t *) ggml_backend_buffer_get_base(capture_buf.get()), capture_size);
     return capture_size;
 }
 
@@ -5037,7 +5050,7 @@ size_t llama_context::get_seq_snapshot(llama_seq_id seq_id, llama_pos pos, uint8
             if (size < sn.size) {
                 return 0;
             }
-            memcpy(dst, ggml_backend_buffer_get_base(sn.buf.get()), sn.size);
+            llama_copy_from_pinned(dst, (const uint8_t *) ggml_backend_buffer_get_base(sn.buf.get()), sn.size);
         }
         return sn.size;
     }
@@ -5309,7 +5322,16 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), INT64_MAX / 2);   // see state_read_data
+    // the lent KV is taken back (see state_read_data) only for a read that may write it. A hybrid model's context
+    // checkpoint restores the recurrent state alone: taking the lent end back for it evicted ~1,700 expert entries
+    // (Qwen3.8-Flash-Next, 40k context of 262k, RX 7900 XTX) and ~16 ms on every agent turn, and the next ubatch gave the
+    // rows back empty. LLAMA_STATE_KEEP_LENT_KV=0: every read takes it back, as before
+    static const bool keep_lent = !getenv("LLAMA_STATE_KEEP_LENT_KV") || atoi(getenv("LLAMA_STATE_KEEP_LENT_KV")) != 0;
+    if (keep_lent && memory && !memory->state_read_writes_lendable(flags)) {
+        ggml_backend_sched_synchronize(sched.get());   // no queued kernel still reads or writes the state replaced
+    } else {
+        ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), INT64_MAX / 2);
+    }
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
@@ -6143,6 +6165,28 @@ bool llama_context::share_moe_cache(llama_context & owner) {
 
 bool llama_share_moe_cache(llama_context * ctx, llama_context * owner) {
     return ctx && owner && ctx->share_moe_cache(*owner);
+}
+
+void * llama_context::moe_cache_session() const {
+    return ggml_backend_sched_get_moe_cache(sched.get());
+}
+
+void llama_context::moe_cache_quiesce() {
+    if (!moe_cache_session()) {
+        return;
+    }
+    synchronize();
+    ggml_backend_sched_moe_quiesce(sched.get());
+}
+
+void * llama_moe_cache_session(llama_context * ctx) {
+    return ctx ? ctx->moe_cache_session() : nullptr;
+}
+
+void llama_moe_cache_quiesce(llama_context * ctx) {
+    if (ctx) {
+        ctx->moe_cache_quiesce();
+    }
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {

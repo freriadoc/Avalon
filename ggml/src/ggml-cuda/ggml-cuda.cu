@@ -3780,7 +3780,11 @@ static bool ggml_cuda_host_ptr_pageable(const void * p) {
 // never the ring. A slot is free for reuse once its kernel ends, an event on the stream right
 // after it; the event is polled through ggml_cuda_moe_hosted_wait, which serves the stream's
 // hosted MoE blocks meanwhile (they wait for this thread, and would otherwise hold the kernel,
-// and with it every copy after it, back for good)
+// and with it every copy after it, back for good).
+// GGML_CUDA_HOST_BOUNCE: 1 always, 0 never; unset, only with more than one device, the case the
+// ring froze in. On one card the staged DMA overlaps the prefill's kernels, where the bounce's
+// copy kernels take CUs from them and the host waits slot by slot (Qwen3.8-Flash-Next, experts
+// in the pageable mapping, RX 7900 XTX: large prefills ~3x slower, the host polling slot events)
 static constexpr size_t ggml_cuda_host_bounce_bytes = 16 << 20;
 static constexpr int    ggml_cuda_host_bounce_slots = 4;
 struct ggml_cuda_host_bounce {
@@ -3801,11 +3805,14 @@ static void ggml_cuda_host_bounce_wait(cudaEvent_t event) {
 }
 
 // copies rows of 'width' bytes (strided in src and dst) from pageable host memory; true when done.
-// Small copies stay with cudaMemcpyAsync, whose staged path returns
+// Small copies stay with cudaMemcpyAsync, whose staged path returns, and so does every copy with
+// the bounce off (GGML_CUDA_HOST_BOUNCE, above)
 bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, size_t spitch,
                                 size_t width, size_t height, void * stream_v) {
+    static const bool on = getenv("GGML_CUDA_HOST_BOUNCE") ? atoi(getenv("GGML_CUDA_HOST_BOUNCE")) != 0 :
+                                                             ggml_cuda_info().device_count > 1;
     cudaStream_t stream = (cudaStream_t) stream_v;
-    if (width == 0 || height == 0 || width * height <= ggml_cuda_host_copy_kernel_min ||
+    if (!on || width == 0 || height == 0 || width * height <= ggml_cuda_host_copy_kernel_min ||
         !ggml_cuda_host_ptr_pageable(src)) {
         return false;
     }
@@ -3956,7 +3963,8 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
 #if defined(GGML_USE_HIP)
     // a pinned source by a kernel only while a hosted MoE block is queued (a DMA would wait behind its kernels on the
-    // SDMA ring), else the DMA engine, faster; a pageable source by the bounce buffer (ROCclr would stage it on the ring)
+    // SDMA ring), else the DMA engine, faster; a pageable source by the bounce buffer where it is on (ROCclr would stage
+    // it on the ring; multi-card by default, GGML_CUDA_HOST_BOUNCE)
     ggml_cuda_set_device(cuda_ctx->device);   // the kernel paths launch on this device's stream
     if ((cuda_ctx->split_wait_queued &&
          ggml_cuda_host_copy_by_kernel((char *) tensor->data + offset, data, size, false, cuda_ctx->stream())) ||
@@ -3993,7 +4001,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 #if defined(GGML_USE_HIP)
     // as ggml_backend_cuda_set_tensor_async: a pinned source by a kernel only while a hosted MoE block is queued (the
     // experts of a packed layer, an entry apart: by kernel 1723 t/s against 2652 by DMA, a 19k prompt without the
-    // prefill ring on an RX 7900 XT), a pageable one by the bounce buffer
+    // prefill ring on an RX 7900 XT), a pageable one by the bounce buffer where it is on
     ggml_cuda_set_device(cuda_ctx->device);   // the kernel paths launch on this device's stream
     if ((cuda_ctx->split_wait_queued &&
          ggml_cuda_host_copy_rows_by_kernel((char *) tensor->data + offset, stride_tensor, data, stride_data,
@@ -9152,33 +9160,6 @@ static size_t ggml_cuda_mul_mat_scratch_size(const ggml_tensor * dst, int device
 size_t ggml_cuda_moe_down_rows_gate_scratch(const ggml_tensor * gate, const ggml_tensor * down, int cc);   // mmq.cu
 bool ggml_cuda_moe_block_outputs_elided(const ggml_tensor * down, int cc);                                 // mmq.cu
 
-// The nodes of a hyper-connection write and the next read's norm and inject from the SCALE at i, as the producer kernel
-// takes them (ggml_cuda_hc_producer_match), without its tests on the placement, not known when the graph is planned
-static bool ggml_cuda_hc_producer_pattern(const ggml_cgraph * cgraph, const int i, int * k_mm) {
-    if (i < 0 || i + 6 >= cgraph->n_nodes) {
-        return false;
-    }
-    const ggml_tensor * post = cgraph->nodes[i + 3], * rms = cgraph->nodes[i + 4], * mul = cgraph->nodes[i + 5];
-    if (cgraph->nodes[i]->op != GGML_OP_SCALE || cgraph->nodes[i + 1]->op != GGML_OP_UNARY || cgraph->nodes[i + 2]->op != GGML_OP_SCALE ||
-            post->op != GGML_OP_DSV4_HC_POST || rms->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || rms->src[0] != post ||
-            mul->src[0] != rms || mul->src[1] == rms || !post->src[1] || post->src[1]->type != GGML_TYPE_F32 ||
-            !ggml_are_same_shape(post->src[1], post)) {
-        return false;
-    }
-    int k = i + 6;
-    while (k < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
-        k++;
-    }
-    const ggml_tensor * mm = k < cgraph->n_nodes ? cgraph->nodes[k] : nullptr;
-    if (!mm || mm->op != GGML_OP_MUL_MAT || mm->ne[1] <= 8 || mm->src[0]->ne[1] != 4 || ggml_get_op_params_i32(mm, 3) != GGML_PREC_DEFAULT ||
-            !mm->src[1] || mm->src[1]->view_src != mul || !ggml_cuda_rms_norm_mul_inject_supported(rms, mul, mm) ||
-            !ggml_cuda_dsv4_hc_post_norm_supported(post, mul)) {
-        return false;
-    }
-    *k_mm = k;
-    return true;
-}
-
 static ggml_tensor * ggml_cuda_hc_gate_planned(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i);
 
 // whether the readers of the normalized streams `mul` from `first` on are, as far as the plan can tell, those that leave
@@ -9296,63 +9277,6 @@ static size_t ggml_cuda_hc_down16_planned_scratch(const ggml_backend_cuda_contex
         return 0;
     }
     return GGML_PAD((size_t) down->src[0]->ne[0] * (size_t) down->src[0]->ne[1] * sizeof(uint16_t), 256);
-}
-
-// The combined streams of a hyper-connection write (DSV4_HC_POST at i + 3, 1 280 MiB at 32 768 tokens) that the producer
-// kernel will write as FP16 in the first half of their memory (ggml_cuda_hc_res16_ok, as far as the plan can tell): that
-// half only is reserved (GGML_TENSOR_FLAG_HALF). GGML_CUDA_HC_RES_HALF=0: all of it
-static bool ggml_cuda_hc_res16_planned(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
-    static const bool on = (!getenv("GGML_CUDA_HC_RES_HALF") || atoi(getenv("GGML_CUDA_HC_RES_HALF")) != 0) &&
-                           (!getenv("GGML_CUDA_HC_RES16") || atoi(getenv("GGML_CUDA_HC_RES16")) != 0) &&
-                           (!getenv("GGML_CUDA_HC_XN_LAZY") || atoi(getenv("GGML_CUDA_HC_XN_LAZY")) != 0);
-    int k = -1;
-    if (!on || ggml_cuda_fusion_disabled() || !ggml_cuda_hc_producer_pattern(cgraph, i, &k)) {
-        return false;
-    }
-    // GGML_CUDA_HC_RES_HALF_LOG=1: why a site's streams are reserved in full
-    static const bool why = getenv("GGML_CUDA_HC_RES_HALF_LOG") != nullptr;
-    const auto no = [&](const char * reason, const ggml_tensor * t) {
-        if (why && cgraph->nodes[i + 3]->ne[2] > 256) {
-            GGML_LOG_INFO("hc streams %s reserved in full: %s (%s %s)\n", cgraph->nodes[i + 3]->name, reason,
-                    t ? ggml_op_name(t->op) : "-", t ? t->name : "-");
-        }
-        return false;
-    };
-    const ggml_tensor * post = cgraph->nodes[i + 3], * mul = cgraph->nodes[i + 5];
-    if (post->ne[1] != 4 || post->ne[2] <= 256 || post->type != GGML_TYPE_F32 || !ggml_is_contiguous(post) || post->view_src ||
-            (post->flags & GGML_TENSOR_FLAG_OUTPUT) ||
-            (cgraph->nodes[i + 4]->src[GGML_SCHED_SCRATCH_SRC] == nullptr && !ggml_cuda_hc_bf16_down(cuda_ctx, cgraph, i + 6, mul, k))) {
-        return no("its shape, an output or no scratch", post);
-    }
-    const auto reads = [](const ggml_tensor * n, const ggml_tensor * t) {
-        for (int j = 0; j < GGML_MAX_SRC; j++) {
-            if (j != GGML_SCHED_SCRATCH_SRC && n->src[j] && (n->src[j] == t || n->src[j]->view_src == t)) {
-                return true;
-            }
-        }
-        return false;
-    };
-    // the streams' readers: the norm, then the next write as its residual, which the same kernel takes
-    bool next = false;
-    for (int j = i + 5; j < cgraph->n_nodes; j++) {
-        const ggml_tensor * n = cgraph->nodes[j];
-        if (n->view_src == post) {
-            return no("a view of them", n);
-        }
-        if (!reads(n, post)) {
-            continue;
-        }
-        int k2 = -1;
-        if (next || n->op != GGML_OP_DSV4_HC_POST || n->src[1] != post || n->src[0] == post || !ggml_cuda_hc_producer_pattern(cgraph, j - 3, &k2)) {
-            return no("another reader", n);
-        }
-        next = true;
-    }
-    if (!ggml_cuda_hc_mix_planned(cuda_ctx, cgraph, i + 6, k, mul)) {
-        return no("the normalized streams' readers", mul);
-    }
-    const bool mixed = true;
-    return next && mixed ? true : no(next ? "no mix" : "no next write", nullptr);
 }
 
 // The gate product of a hyper-connection read (qwen4exp, W_up lo, [4 n_embd, T]: 1 280 MiB at 32 768 tokens) when the
@@ -10049,15 +9973,21 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     if (!graph_opt && !no_mmq_scratch) {
         ggml_cuda_add_mmq_scratch(cuda_ctx, cgraph, params);
     }
-    // the combined streams of the hyper-connections their producer writes as FP16: half their bytes reserved
+    // the combined streams of the hyper-connections (DSV4_HC_POST): all their bytes reserved, even when the producer
+    // writes them as FP16 (the former address-free half reservation and its GGML_CUDA_HC_RES_HALF /
+    // GGML_CUDA_HC_RES_HALF_LOG switches are gone; those env names are inert)
+    //
+    // TQ: the reservations must never be smaller than what the run-time placement may write. Whether the producer
+    // takes the FP16 path is decided at run time from the actual addresses (ggml_cuda_hc_res16_ok); when it refuses
+    // (an overlap with a neighbouring buffer at deep context), the kernel writes the streams in F32, and
+    // ggml_cuda_elided_rescue then allocates the full tensor OUTSIDE the compute buffer that already reserved the
+    // half. Elision plus rescue is 1.5x the tensor (half wasted inside the buffer, full malloc outside it) on a
+    // device whose free memory is already tight (the desktop holds a slice): the hipMalloc fails and the server
+    // dies. Allocating full here keeps A1's memory model - the FP16 write path still runs at run time, it simply
+    // writes the first half of a full allocation - and removes the out-of-buffer allocation entirely.
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (cgraph->nodes[i]->op == GGML_OP_DSV4_HC_POST) {
             cgraph->nodes[i]->flags &= ~GGML_TENSOR_FLAG_HALF;
-        }
-    }
-    for (int i = 0; i + 6 < cgraph->n_nodes; i++) {
-        if (cgraph->nodes[i]->op == GGML_OP_SCALE && ggml_cuda_hc_res16_planned(cuda_ctx, cgraph, i)) {
-            cgraph->nodes[i + 3]->flags |= GGML_TENSOR_FLAG_HALF;
         }
     }
     // the sigmoid of a prompt batch's gated norm (768 MiB at 32 768 tokens for qwen4exp's GDN): the kernel reads the gate
@@ -10160,12 +10090,18 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
     // and their normalized streams, left unwritten: the scales and the FP16 image only
+    //
+    // TQ: same rule as the hyper-connection writes above. ggml_cuda_hc_xn_planned is address-free and optimistic;
+    // ggml_cuda_hc_xn_lazy_ok re-checks the gate + mix fusion against the actual placement and refuses it at deep
+    // context, after which the producer writes the streams in F32. Reserving half here would make that write take a
+    // full tensor from ggml_cuda_elided_rescue, outside the buffer that already holds the half (1.5x, and a malloc
+    // on a full device). Reserve full; a lazy producer still writes its scales and FP16 image into the first part of
+    // the allocation and is just as fast.
     for (int i = 0; i + 1 < cgraph->n_nodes; i++) {
         ggml_tensor * rms = cgraph->nodes[i], * mul = cgraph->nodes[i + 1];
         if (rms->op == GGML_OP_RMS_NORM && mul->op == GGML_OP_MUL) {
-            const bool half = ggml_cuda_hc_xn_planned(cuda_ctx, cgraph, i);
             for (ggml_tensor * t : { rms, mul }) {
-                t->flags = half ? t->flags | GGML_TENSOR_FLAG_HALF : t->flags & ~GGML_TENSOR_FLAG_HALF;
+                t->flags &= ~GGML_TENSOR_FLAG_HALF;
             }
         }
     }

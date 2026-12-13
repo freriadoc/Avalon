@@ -286,6 +286,11 @@ void llama_memory_hybrid::get_lendable_kv(std::vector<std::pair<const ggml_tenso
     mem_attn->get_lendable_kv(out);
 }
 
+// only the attention cache lends, and a partial read (a context checkpoint) restores the recurrent state alone
+bool llama_memory_hybrid::state_read_writes_lendable(llama_state_seq_flags flags) const {
+    return (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0;
+}
+
 void llama_memory_hybrid::set_kv_lent_from(uint32_t rows) {
     mem_attn->set_kv_lent_from(rows);
 }

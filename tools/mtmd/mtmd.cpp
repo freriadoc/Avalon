@@ -1,5 +1,6 @@
 #include "clip.h"
 #include "clip-impl.h"
+#include "clip-moe-guest.h"
 #include "mtmd.h"
 #include "mtmd-internal.h"
 #include "mtmd-audio.h"
@@ -7,6 +8,7 @@
 #include "debug/mtmd-debug.h"
 
 #include "llama.h"
+#include "../../src/llama-ext.h" // llama_moe_cache_session, llama_moe_cache_quiesce
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -1178,6 +1180,33 @@ mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
 
 void mtmd_free(mtmd_context * ctx) {
     delete ctx;
+}
+
+static void mtmd_moe_owner_quiesce(void * owner) {
+    llama_moe_cache_quiesce((llama_context *) owner);
+}
+
+int32_t mtmd_set_moe_cache_owner(mtmd_context * ctx, llama_context * owner) {
+    if (!clip_moe_guest_on(std::getenv("LLAMA_MTMD_MOE_GUEST"))) {
+        LOG_INF("%s: off (LLAMA_MTMD_MOE_GUEST=0), the encoders keep their own compute buffers\n", __func__);
+        return 1;
+    }
+    void * session = llama_moe_cache_session(owner);
+    if (!session) {
+        LOG_WRN("%s: the context has no MoE cache (yet), the encoders keep their own compute buffers\n", __func__);
+        return 1;
+    }
+    bool shared = false;
+    for (clip_ctx * ctx_clip : { ctx->ctx_v, ctx->ctx_a }) {
+        if (ctx_clip && clip_share_moe_cache(ctx_clip, session, mtmd_moe_owner_quiesce, owner)) {
+            shared = true;
+        }
+    }
+    if (!shared) {
+        LOG_WRN("%s: no encoder on a GPU of the MoE cache, they keep their own compute buffers\n", __func__);
+        return 1;
+    }
+    return 0;
 }
 
 std::vector<std::vector<const mtmd_bitmap *>> mtmd_group_mergeable_bitmaps(std::vector<mtmd_internal_part> & parts, int n_merge) {

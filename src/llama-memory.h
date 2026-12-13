@@ -119,6 +119,9 @@ struct llama_memory_i {
     virtual void get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const { (void) out; }
     virtual void set_kv_lent_from(uint32_t rows) { (void) rows; }
     virtual uint32_t get_kv_lent_from() const { return 0; }
+    // whether a state_read() with these flags may write rows of those tensors (restored cells can land anywhere, so the
+    // lent end is taken back from the expert cache before it); false for a read that restores other state only
+    virtual bool state_read_writes_lendable(llama_state_seq_flags flags) const { (void) flags; return true; }
 
     // device copies of host state that graphs read (qwen4exp: the cells' positions), brought up to date on the backend
     // that runs the graph, in its order: called before each graph, after its inputs are set

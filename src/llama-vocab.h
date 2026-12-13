@@ -75,6 +75,19 @@ enum llama_vocab_pre_type {
 struct LLM_KV;
 struct llama_model_loader;
 
+// counters of the plain-BPE fragment tokenization cache (SPEC-0020); internal observability, not the C API
+// all zero when the cache is disabled (LLAMA_TOKENIZE_CACHE_MB=0) or the vocab is not plain BPE
+struct llama_tokenize_cache_stats {
+    uint64_t hits          = 0;
+    uint64_t misses        = 0;
+    uint64_t bypass        = 0; // fragments below LLAMA_TOKENIZE_CACHE_MIN_BYTES or above the per-fragment cap
+    uint64_t evictions     = 0;
+    uint64_t session_calls = 0; // test hook: fragments the cache handed to the BPE session (every non-hit)
+    size_t   bytes         = 0; // accounted resident bytes, never above budget_bytes
+    size_t   entries       = 0;
+    size_t   budget_bytes  = 0;
+};
+
 struct llama_vocab {
     struct token_data {
         std::string      text;
@@ -178,6 +191,12 @@ struct llama_vocab {
             const std::string & raw_text,
                          bool   add_special,
                          bool   parse_special = false) const;
+
+    llama_tokenize_cache_stats get_tokenize_cache_stats() const;
+
+    // test hook: replace the cache's fragment hash (to force collisions); install before tokenizing
+    // returns false when the vocab has no cache
+    bool set_tokenize_cache_hash(uint64_t (*hash)(const std::string & text)) const;
 
     // does not write null-terminator to buf
     int32_t token_to_piece(
