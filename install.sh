@@ -13,7 +13,8 @@
 # check), JOBS (build jobs, default nproc), AVALON_TUNE=1 (write the kernel memory settings, sudo), AVALON_DRAFT_VOCAB
 # (the MTP draft's vocabulary, data/draft-vocab: auto, en-fr, cjk, latin, fr, cyrillic, arabic, en or full; asked in a terminal,
 # auto otherwise; also read by the launcher at each start), SKIP_LANGFIX=1 (Qwen4: not the language-fix LoRA, an option of
-# the launcher, AVALON_LANGFIX), AVALON_HRX=1 (AMD's experimental HRX runtime in place of ROCm's, preloaded by the launcher;
+# the launcher, AVALON_LANGFIX), AVALON_HC_BF16=1 (Qwen4: the hyper-connection FFN weights in BF16, the published
+# model's before Dec 14, in place of Q8_0), AVALON_HRX=1 (AMD's experimental HRX runtime in place of ROCm's, preloaded by the launcher;
 # AVALON_HRX=0 at start goes back to ROCm's).
 set -euo pipefail
 
@@ -67,11 +68,21 @@ case "$AVALON_MODEL" in
         HF_REPO=freriadoc/Qwen4-35B-A3B-Avalon-GGUF
         MODEL_GIB=39; DISK_GIB=44
         MAIN_GGUF=Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf
+        # the hyper-connection FFN weights (hc_ffn_*, 120 tensors, all in shards 1 and 2) in Q8_0 by default, as on the
+        # attention side (#148, bilboquet and valantur: decode step -2.4 to -4.8 % on an RX 6800 XT, generation +3 to
+        # +5.7 % on an RX 7800 XT, step -1.5 % on an RX 7900 XT; KL to BF16 +0.0027 on 23k positions); AVALON_HC_BF16=1
+        # takes the BF16 ones, hc-bf16/ in the repository (shards 1 and 2; shard 3, shared, through a link)
+        HC_BF16_FILES="hc-bf16/Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf hc-bf16/Qwen4-35B-A3B-Avalon-IQ4K-00002-of-00003.gguf"
         # ggml-org's Q8_0 MTP head (its BF16 one aborts at load) without its embeddings and LM head (the target's, the LM
         # head cut to the draft vocabulary at load), in the model's repository; a draft of 2 tokens: Avalon's default (a
         # variable length up to 4) is ~10 % slower with this head
         MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen4-35B-A3B-shared-Q8_0.gguf
-        SKIP_FILES=
+        if [ "${AVALON_HC_BF16:-0}" = 1 ]; then
+            SKIP_FILES="Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf Qwen4-35B-A3B-Avalon-IQ4K-00002-of-00003.gguf"
+            MAIN_GGUF=hc-bf16/$MAIN_GGUF
+        else
+            SKIP_FILES=$HC_BF16_FILES
+        fi
         SPEC="--spec-type draft-mtp --spec-draft-n-max 2 -ubd 1024"
         # the cache takes experts of 256 KiB and more (Qwen4's down projections are ~0.7 MiB): the measured setting
         ENVS="export GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=\${GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB:-256}"
@@ -313,6 +324,17 @@ if h.hexdigest() != oid:
 print(f"  {name} OK")
 EOF
     }
+
+    # the BF16 hyper-connection shards (AVALON_HC_BF16=1) load with the shared shard 3 from their own directory
+    if [ "$AVALON_MODEL" = qwen4 ] && [ "${AVALON_HC_BF16:-0}" = 1 ]; then
+        ln -sf ../Qwen4-35B-A3B-Avalon-IQ4K-00003-of-00003.gguf "$MODEL_DIR/hc-bf16/"
+        echo "hyper-connection FFN weights: BF16 (hc-bf16/)"
+    fi
+    for f in $SKIP_FILES; do
+        case "$f" in *IQ4K-0000[12]-of-00003.gguf)
+            [ -f "$MODEL_DIR/$f" ] && warn "$MODEL_DIR/$f is no longer used (the other hyper-connection variant): delete it to free ~11 GB" ;;
+        esac
+    done
 
     if [ -n "$MTP_REPO" ]; then
         say "Downloading the MTP draft head ($MTP_REPO, $MTP_GGUF)"
