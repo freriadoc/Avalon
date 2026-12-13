@@ -11592,8 +11592,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_host_rows_task") == 0) {
         return (void *)ggml_cuda_host_rows_task;
     }
-    // the DFlash2 drafter on the GPU (dflash2.cu, Strata's round)
-    {
+    // the DFlash2 drafter on the GPU (dflash2.cu, Strata's round); none under the HRX runtime: its drafts there have nothing
+    // to do with the target's (13 Dec., 7900 XT, Qwen4-35B-A3B: acceptance 0, the first draft never the ggml drafter's, 0.1
+    // of the top-16 in common, with or without its graph, the taps through the host or coherent mapped memory; cause not
+    // found). Without these entry points LLAMA_DFLASH_PACK is ignored and the ggml drafter runs on the card
+    if (!ggml_cuda_runtime_is_hrx()) {
         static const struct { const char * n; void * f; } df2[] = {
             { "ggml_backend_cuda_dflash2_init",           (void *) ggml_backend_cuda_dflash2_init },
             { "ggml_backend_cuda_dflash2_free",           (void *) ggml_backend_cuda_dflash2_free },

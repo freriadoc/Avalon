@@ -1165,6 +1165,25 @@ static void * df2_proc(const char * name) {
     return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
 }
 
+// LLAMA_DFLASH_PACK when the GPU backend has the drafter (not under HRX, nor without a CUDA / ROCm backend), null otherwise:
+// the draft then stays the ggml one, on the card as -ngld asks
+static const char * df2_pack_env() {
+    const char * pack = getenv("LLAMA_DFLASH_PACK");
+    if (!pack) {
+        return nullptr;
+    }
+    static const bool has = df2_proc("ggml_backend_cuda_dflash2_init") != nullptr;
+    if (!has) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LOG_WRN("%s: LLAMA_DFLASH_PACK ignored: no GPU drafter in this backend or runtime (HRX), the ggml drafter instead\n", __func__);
+        }
+        return nullptr;
+    }
+    return pack;
+}
+
 // a token's row of a model's embedding table as floats
 static bool df2_embd_row(const ggml_tensor * te, llama_token t, int64_t n_embd, std::vector<uint8_t> & row, float * out) {
     const size_t rb = te->nb[1];
@@ -1634,7 +1653,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
 
-        if (const char * pack = getenv("LLAMA_DFLASH_PACK")) {
+        if (const char * pack = df2_pack_env()) {
             if (is_dflash2 && n_seq == 1) {
                 nat_init(pack, model_tgt, model_dft);
             } else {
@@ -3961,7 +3980,7 @@ llama_context * common_speculative_init_result::context() {
 
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt) {
     auto res = std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt);
-    if (const char * pack = getenv("LLAMA_DFLASH_PACK"); pack && !g_df2_pre && res->model() && llama_model_dflash_selector_top_k(res->model()) > 0) {
+    if (const char * pack = df2_pack_env(); pack && !g_df2_pre && res->model() && llama_model_dflash_selector_top_k(res->model()) > 0) {
         g_df2_pre = df2_native_create(pack, model_tgt, res->model());
     }
     return res;
