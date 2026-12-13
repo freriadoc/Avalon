@@ -2469,12 +2469,16 @@ void llama_context::kv_lent_from_update() {
     }
 }
 
-// every KV tail lent to a MoE expert cache session goes back to the KV before a state restore writes into it. Under
-// tensor parallel rank 1's child context owns a second session (its own scheduler, its own lent tail), and
-// llama_memory_stage_pair::state_read writes its KV too: without this the restore tramples live expert entries,
-// and the next ubatch's take evacuates the trampled bytes as experts and zeroes the restored rows
+// every KV tail lent to a MoE expert cache session goes back to the KV before a state restore writes into it. In a
+// pipeline the first stage owns a second session, and under tensor parallel rank 1's child context owns a second
+// session (each with its own scheduler and lent tail), and llama_memory_stage_pair::state_read / TP state restore
+// writes their KV too: without this the restore tramples live expert entries, and the next ubatch's take evacuates
+// the trampled bytes as experts and zeroes the restored rows
 void llama_context::kv_release_all() {
     ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), INT64_MAX / 2);
+    if (stage_first && stage_first->sched) {
+        ggml_backend_sched_moe_cache_kv_set_rows(stage_first->sched.get(), INT64_MAX / 2);
+    }
     if (tp_rank1 && tp_rank1->sched) {
         ggml_backend_sched_moe_cache_kv_set_rows(tp_rank1->sched.get(), INT64_MAX / 2);
     }

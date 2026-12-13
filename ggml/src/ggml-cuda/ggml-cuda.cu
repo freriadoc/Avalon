@@ -106,8 +106,63 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
+
+// HRX is the one libamdhip64 exporting hipHRXSetDeviceEventSink
+bool ggml_cuda_runtime_is_hrx() {
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+    static const bool hrx = dlsym(RTLD_DEFAULT, "hipHRXSetDeviceEventSink") != nullptr;
+    return hrx;
+#else
+    return false;
+#endif
+}
+
+cudaError_t ggml_cuda_stream_create_copy(cudaStream_t * stream, unsigned int flags, bool * transfer, bool own_queue) {
+    if (transfer) {
+        *transfer = false;
+    }
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+    static const bool off = getenv("GGML_CUDA_HRX_SDMA") && atoi(getenv("GGML_CUDA_HRX_SDMA")) == 0;
+    typedef hipError_t (*transfer_fn)(hipStream_t *, unsigned int);
+    static const transfer_fn create_transfer = ggml_cuda_runtime_is_hrx() && !off ?
+        (transfer_fn) dlsym(RTLD_DEFAULT, "hipHRXStreamCreateTransfer") : nullptr;
+    if (create_transfer && create_transfer(stream, flags) == hipSuccess) {
+        if (transfer) {
+            *transfer = true;
+        }
+        static std::once_flag noted;
+        std::call_once(noted, [] { GGML_LOG_INFO("%s: HRX runtime: copy streams on an SDMA queue\n", __func__); });
+        return cudaSuccess;
+    }
+    (void) cudaGetLastError();
+#endif
+    return ggml_cuda_stream_create(stream, flags, 0, own_queue);
+}
+
+cudaError_t ggml_cuda_stream_create(cudaStream_t * stream, unsigned int flags, int priority, bool own_queue) {
+    // GGML_CUDA_HRX_ALL_QUEUES=1: every stream on a queue of its own (9 queues or more here: GPU busy while idle)
+    static const bool all = getenv("GGML_CUDA_HRX_ALL_QUEUES") && atoi(getenv("GGML_CUDA_HRX_ALL_QUEUES")) != 0;
+    if (priority == 0 && (own_queue || all) && ggml_cuda_runtime_is_hrx()) {
+        int least = 0, greatest = 0;
+        if (cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess && greatest != 0) {
+            static std::once_flag noted;
+            std::call_once(noted, [greatest] {
+                GGML_LOG_INFO("%s: HRX runtime: %s at priority %d, on a hardware queue of its own "
+                              "(ROCm/hrx-system#2968)\n", __func__, all ? "every stream" : "the compute and ring streams",
+                              greatest);
+            });
+            priority = greatest;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    return priority != 0 ? cudaStreamCreateWithPriority(stream, flags, priority) : cudaStreamCreateWithFlags(stream, flags);
+}
 
 #define GGML_LOG_WARN_ONCE(str) \
     { static std::once_flag warn_flag; std::call_once(warn_flag, []() { GGML_LOG_WARN(str); }); }
@@ -1222,7 +1277,7 @@ static cudaStream_t ggml_cuda_once_stream(int device) {
     static cudaStream_t st[GGML_CUDA_MAX_DEVICES] = {};
     ggml_cuda_set_device(device);
     cudaStream_t & s = st[device];
-    if (!s && cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+    if (!s && ggml_cuda_stream_create(&s, cudaStreamNonBlocking) != cudaSuccess) {
         (void) cudaGetLastError();
         s = nullptr;
     }
@@ -1662,7 +1717,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
             const auto hop_copy = [&](int device, bool to_host, void * d, const void * s) -> bool {
                 ggml_cuda_set_device(device);
                 cudaStream_t & st = hop[device];
-                if (!st && hipStreamCreate(&st) != hipSuccess) {
+                if (!st && ggml_cuda_stream_create(&st, hipStreamDefault) != hipSuccess) {
                     (void) cudaGetLastError();
                     st = nullptr;
                 }
@@ -4281,7 +4336,7 @@ bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, siz
                 return false;
             }
         }
-        if (hipStreamCreate(&b.stream) != hipSuccess ||
+        if (ggml_cuda_stream_create(&b.stream, hipStreamDefault) != hipSuccess ||
             cudaEventCreateWithFlags(&b.entry, cudaEventDisableTiming) != cudaSuccess) {
             (void) cudaGetLastError();
             for (int i = 0; i < ggml_cuda_host_bounce_slots; ++i) {
@@ -12339,8 +12394,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_h2d_batch_end") == 0) {
         return (void *)ggml_backend_cuda_h2d_batch_end;
     }
-    // the DFlash2 drafter on the GPU (dflash2.cu, Strata's round)
-    {
+    // the DFlash2 drafter on the GPU (dflash2.cu, Strata's round); none under the HRX runtime: its drafts there have nothing
+    // to do with the target's (13 Dec., 7900 XT, Qwen4-35B-A3B: acceptance 0, the first draft never the ggml drafter's, 0.1
+    // of the top-16 in common, with or without its graph, the taps through the host or coherent mapped memory; cause not
+    // found). Without these entry points LLAMA_DFLASH_PACK is ignored and the ggml drafter runs on the card
+    if (!ggml_cuda_runtime_is_hrx()) {
         static const struct { const char * n; void * f; } df2[] = {
             { "ggml_backend_cuda_dflash2_init",           (void *) ggml_backend_cuda_dflash2_init },
             { "ggml_backend_cuda_dflash2_free",           (void *) ggml_backend_cuda_dflash2_free },
