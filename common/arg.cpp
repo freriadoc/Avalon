@@ -4330,20 +4330,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "the draft's LM head is cut to them at load (FR-Spec), a smaller head is faster (default: unused, whole head)",
         [](common_params & params, const std::string & value) {
             params.speculative.draft.vocab_path = value;
-            // Under LLAMA_TP, vocab-splitting slices target.output to half the vocabulary at load time (before rank 1
-            // exists), so cut_mtp_head cannot find a whole LM head. Disable vocab-split automatically unless the user
-            // explicitly set LLAMA_TP_VOCAB_SPLIT.
-            if (!value.empty()) {
-                const char * tp = getenv("LLAMA_TP");
-                if (tp && atoi(tp) != 0 && !getenv("LLAMA_TP_VOCAB_SPLIT")) {
-                    LOG_WRN("tp: --spec-draft-vocab requires a whole target LM head to cut from; disabling LLAMA_TP_VOCAB_SPLIT\n");
-#ifdef _WIN32
-                    _putenv_s("LLAMA_TP_VOCAB_SPLIT", "0");
-#else
-                    setenv("LLAMA_TP_VOCAB_SPLIT", "0", 0);
-#endif
-                }
-            }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB"));
     add_opt(common_arg(

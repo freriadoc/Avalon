@@ -19,6 +19,11 @@ struct llama_model_loader;
 // then localizes the model hparams. call right after load_all_data, before ctx creation
 bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
                         int rank, int nranks, std::string & err);
+// when LLAMA_TP_VOCAB_SPLIT slices rank 0's output.weight to half the vocabulary, remember the shard file path
+// and offset of the full tensor so llama_model::cut_mtp_head() can still cut any target vocab id at load time
+bool llama_tp_get_output_source(const struct ggml_tensor * output, std::string & path, size_t & offs,
+                                int64_t & full_rows, int & type, size_t & row_bytes);
+void llama_tp_erase_output_source(const struct ggml_tensor * output);
 // wraps a rank's partial hidden state with GGML_OP_TP_ADD_PEER when the rank pair is active: every batch exchanges,
 // in rounds of up to 1024 rows
 struct ggml_tensor * llama_tp_wrap(struct ggml_context * ctx, struct ggml_tensor * cur, int64_t n_tokens);

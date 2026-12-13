@@ -340,6 +340,46 @@ bool localize(llama_hparams & hp, int nr, std::string & err) {
 
 } // namespace
 
+struct tp_output_source {
+    std::string path;
+    size_t      offs      = 0;
+    int64_t     full_rows = 0;
+    int         type      = 0;
+    size_t      row_bytes = 0;
+};
+
+static std::mutex g_tp_out_src_mu;
+static std::unordered_map<const ggml_tensor *, tp_output_source> g_tp_out_src;
+
+static void tp_record_output_source(const ggml_tensor * t, const std::string & path, size_t offs,
+                                    int64_t full_rows, int type, size_t row_bytes) {
+    std::lock_guard<std::mutex> lk(g_tp_out_src_mu);
+    g_tp_out_src[t] = { path, offs, full_rows, type, row_bytes };
+}
+
+bool llama_tp_get_output_source(const ggml_tensor * output, std::string & path, size_t & offs,
+                                int64_t & full_rows, int & type, size_t & row_bytes) {
+    std::lock_guard<std::mutex> lk(g_tp_out_src_mu);
+    auto it = g_tp_out_src.find(output);
+    if (it == g_tp_out_src.end()) {
+        return false;
+    }
+    path      = it->second.path;
+    offs      = it->second.offs;
+    full_rows = it->second.full_rows;
+    type      = it->second.type;
+    row_bytes = it->second.row_bytes;
+    return true;
+}
+
+void llama_tp_erase_output_source(const ggml_tensor * output) {
+    if (!output) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_tp_out_src_mu);
+    g_tp_out_src.erase(output);
+}
+
 bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
                         int rank, int nranks, std::string & err) {
     // still exchange: NO_SLICE is a bisect (both ranks hold full weights, the sum should double)
@@ -405,10 +445,18 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
         if (t_out != nullptr && t_out != t_embd && t_out->ne[1] >= 1024 && (t_out->ne[1] % nranks == 0)) {
             const auto wit_out = ml.weights_map.find("output.weight");
             if (wit_out != ml.weights_map.end()) {
-                const int64_t half_v = t_out->ne[1] / nranks;
+                const int64_t full_v = t_out->ne[1];
+                const int64_t half_v = full_v / nranks;
+                const size_t  rb_out = (size_t) row_bytes_of(t_out);
+                const int     ty_out = (int) t_out->type;
                 std::vector<Range> ranges = { { rank * half_v, half_v } };
                 ggml_backend_dev_t fallback_dev = model.devices.empty() ? nullptr : model.devices[0].dev;
                 apply_rows("output.weight", t_out, wit_out->second, ml, ranges, fallback_dev, err);
+                if (err.empty() && rank == 0 && !ml.no_alloc &&
+                        wit_out->second.idx < ml.file_paths.size() && !ml.file_paths[wit_out->second.idx].empty()) {
+                    tp_record_output_source(t_out, ml.file_paths[wit_out->second.idx],
+                            wit_out->second.offs, full_v, ty_out, rb_out);
+                }
                 if (!err.empty()) {
                     return false;
                 }

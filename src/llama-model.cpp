@@ -1346,6 +1346,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    llama_tp_erase_output_source(output);
     for (auto * lora : loras) {
         delete lora;
     }
@@ -3246,7 +3247,13 @@ bool llama_model_share_mtp_io(llama_model * draft, const llama_model * target) {
             return true;
         }
         if (src == nullptr || src->ne[0] != n_embd || src->ne[1] != n_vocab) {
-            LLAMA_LOG_ERROR("llama_model_share_mtp_io: the draft has no %s and the target's cannot be shared\n", name);
+            if (src == target->output && src != nullptr && src->ne[1] < n_vocab && llama_tp_vocab_split_on()) {
+                LLAMA_LOG_ERROR("llama_model_share_mtp_io: the draft has no %s and the target's is vocab-split under LLAMA_TP "
+                        "(%lld < %lld rows); pass --spec-draft-vocab, a pre-cut draft model, or LLAMA_TP_VOCAB_SPLIT=0\n",
+                        name, (long long) src->ne[1], (long long) n_vocab);
+            } else {
+                LLAMA_LOG_ERROR("llama_model_share_mtp_io: the draft has no %s and the target's cannot be shared\n", name);
+            }
             return false;
         }
         dst = src;
@@ -3267,11 +3274,23 @@ bool llama_model::cut_mtp_head(const llama_model & target, const std::vector<int
         return t != nullptr && t->buffer != nullptr && t->ne[0] == n_embd && t->ne[1] == n_vocab && ggml_is_contiguous(t);
     };
     const ggml_tensor * src = d2t == nullptr && whole(output) ? output : target.output;
-    if (n_cut == 0 || !whole(src)) {
-        // Under LLAMA_TP_VOCAB_SPLIT, rank 0's target.output is sliced to half the vocabulary at model load
-        // and rank 1's model is not loaded until context creation, so a whole LM head is unavailable to cut.
+    std::string full_path;
+    size_t      full_offs = 0;
+    int64_t     full_rows = 0;
+    int         full_type = 0;
+    size_t      full_rb   = 0;
+    bool        from_file = false;
+    if (n_cut > 0 && !whole(src) && src == target.output && src != nullptr && src->buffer != nullptr &&
+            src->ne[0] == n_embd && ggml_is_contiguous(src) &&
+            llama_tp_get_output_source(src, full_path, full_offs, full_rows, full_type, full_rb) &&
+            !full_path.empty() && full_rows == n_vocab && full_type == (int) src->type && full_rb == src->nb[1]) {
+        from_file = true;
+    }
+    if (n_cut == 0 || (!whole(src) && !from_file)) {
+        // Under LLAMA_TP_VOCAB_SPLIT without a recorded GGUF source (e.g. FILE*-loaded model), rank 0's target.output
+        // holds only half the vocabulary and rank 1 is not loaded yet, so a whole LM head is unavailable to cut.
         if (n_cut > 0 && llama_tp_vocab_split_on() && target.output != nullptr && target.output->ne[1] < n_vocab) {
-            LLAMA_LOG_ERROR("%s: target LM head is vocab-split under LLAMA_TP (%lld < %lld rows); "
+            LLAMA_LOG_ERROR("%s: target LM head is vocab-split under LLAMA_TP (%lld < %lld rows) and its GGUF source is unavailable; "
                     "set LLAMA_TP_VOCAB_SPLIT=0 or use a pre-cut MTP draft model\n",
                     __func__, (long long) target.output->ne[1], (long long) n_vocab);
         } else {
@@ -3303,7 +3322,19 @@ bool llama_model::cut_mtp_head(const llama_model & target, const std::vector<int
     }
     ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-    // stream the whole head through a window of host memory, keep the listed rows, write them out in order
+    // stream the whole head through a window of host memory, keep the listed rows, write them out in order.
+    // When target.output was vocab-split under LLAMA_TP, read the full head from the target GGUF shard on disk
+    // (rank 0 VRAM only holds the first half and rank 1 is not loaded until context creation).
+    std::unique_ptr<llama_file> src_file;
+    if (from_file) {
+        try {
+            src_file.reset(new llama_file(full_path.c_str(), "rb"));
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: failed to open target shard '%s' for vocab-split MTP head cut: %s\n",
+                    __func__, full_path.c_str(), err.what());
+            return false;
+        }
+    }
     const size_t row  = src->nb[1];
     const int64_t win = std::max<int64_t>(1, (int64_t) ((32u << 20) / row));
     std::vector<uint8_t> in_rows((size_t) win * row), out_rows((size_t) win * row);
@@ -3313,7 +3344,12 @@ bool llama_model::cut_mtp_head(const llama_model & target, const std::vector<int
         if (ids[k] >= r1) {
             continue;
         }
-        ggml_backend_tensor_get(src, in_rows.data(), (size_t) r0 * row, (size_t) (r1 - r0) * row);
+        if (from_file) {
+            src_file->seek(full_offs + (size_t) r0 * row, SEEK_SET);
+            src_file->read_raw(in_rows.data(), (size_t) (r1 - r0) * row);
+        } else {
+            ggml_backend_tensor_get(src, in_rows.data(), (size_t) r0 * row, (size_t) (r1 - r0) * row);
+        }
         for (; k < n_cut && ids[k] < r1; ++k) {
             memcpy(out_rows.data() + (size_t) n_out * row, in_rows.data() + (size_t) (ids[k] - r0) * row, row);
             if (++n_out == win) {
@@ -3330,8 +3366,9 @@ bool llama_model::cut_mtp_head(const llama_model & target, const std::vector<int
 
     output = out;
     d2t    = map;
-    LLAMA_LOG_INFO("%s: MTP draft head over %lld of %lld tokens (d2t), cut from the %s's LM head: %.2f MiB on %s\n",
+    LLAMA_LOG_INFO("%s: MTP draft head over %lld of %lld tokens (d2t), cut from the %s's LM head%s: %.2f MiB on %s\n",
             __func__, (long long) n_cut, (long long) n_vocab, src == target.output ? "target" : "draft",
+            from_file ? " (via target GGUF for LLAMA_TP_VOCAB_SPLIT)" : "",
             ggml_backend_buffer_get_size(buf.get()) / 1024.0 / 1024.0, ggml_backend_buffer_name(buf.get()));
     pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::vector<ggml_backend_buffer_ptr>{});
     pimpl->ctxs_bufs.back().second.emplace_back(std::move(buf));
