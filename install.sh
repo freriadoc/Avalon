@@ -13,7 +13,8 @@
 # check), JOBS (build jobs, default nproc), AVALON_TUNE=1 (write the kernel memory settings, sudo), AVALON_DRAFT_VOCAB
 # (the MTP draft's vocabulary, data/draft-vocab: auto, en-fr, cjk, latin, fr, cyrillic, arabic, en or full; asked in a terminal,
 # auto otherwise; also read by the launcher at each start), SKIP_LANGFIX=1 (Qwen4: not the language-fix LoRA, an option of
-# the launcher, AVALON_LANGFIX).
+# the launcher, AVALON_LANGFIX), AVALON_HRX=1 (AMD's experimental HRX runtime in place of ROCm's, preloaded by the launcher;
+# AVALON_HRX=0 at start goes back to ROCm's).
 set -euo pipefail
 
 REPO_URL=https://github.com/freriadoc/Avalon
@@ -328,6 +329,30 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------
+# HRX (optional, AVALON_HRX=1): AMD's experimental HIP runtime (github.com/ROCm/hrx-system, Apache 2.0 with LLVM exceptions,
+# licenses/LICENSE-hrx; not an official ROCm component) in place of ROCm's libamdhip64.so.7, preloaded by the launcher. Our
+# build of the branch avalon-1213 of github.com/freriadoc/hrx-system (the prompt ring's copies on the SDMA engine, one GPU
+# queue at start), made in manylinux_2_28 (glibc 2.27 or later). RX 7900 XT, 13 Dec.: Qwen3.8 MTP generation step -7.4 %,
+# Qwen4-35B-A3B -11 %, prompt equal. Measured on a gfx1100 only. The DFlash2 GPU drafter (LLAMA_DFLASH_PACK) is off under it
+HRX_TAG=hrx-avalon-1213
+HRX_SHA256=eb68267d2f32e2430efddbaf618796f9f52bda0f708b475eea9b594c4008806b
+HRX_LIB=${XDG_DATA_HOME:-$HOME/.local/share}/avalon/hrx/$HRX_TAG/libamdhip64.so.7
+HRX_DEFAULT=0
+if [ "${AVALON_HRX:-0}" = 1 ]; then
+    say "Downloading the HRX runtime ($REPO_URL/releases/tag/$HRX_TAG)"
+    mkdir -p "$(dirname "$HRX_LIB")"
+    if curl -fsSL -o "$HRX_LIB.part" "$REPO_URL/releases/download/$HRX_TAG/libamdhip64.so.7" &&
+            echo "$HRX_SHA256  $HRX_LIB.part" | sha256sum -c --quiet -; then
+        mv "$HRX_LIB.part" "$HRX_LIB"
+        HRX_DEFAULT=1
+    else
+        rm -f "$HRX_LIB.part"
+        fail "HRX: the download or its SHA-256 check failed; the launcher keeps ROCm's runtime"
+    fi
+    [ "$AMDGPU_TARGETS" = gfx1100 ] || warn "HRX is measured on a gfx1100 only (GPU $AMDGPU_TARGETS)"
+fi
+
+# ---------------------------------------------------------------------------------------------------------------------
 # Kernel memory settings. The experts fill most of the RAM and are registered with the GPU driver (KFD) without being
 # pinned: when the kernel moves one of those pages (compaction), the driver stops every GPU queue of the server until
 # it has remapped it (steps of 0.5 - 2.5 s). No proactive compaction, no burst of reclaim and compaction after each
@@ -377,6 +402,8 @@ cat <<EOF
 # Extra arguments go to llama-server (e.g. -c 65536 for a smaller context).
 # AVALON_DRAFT_VOCAB=auto|en-fr|cjk|latin|fr|cyrillic|arabic|en|full: the MTP draft's vocabulary (installed: $AVALON_DRAFT_VOCAB)
 $LANGFIX_DOC
+# AVALON_HRX=1|0: AMD's experimental HRX runtime in place of ROCm's (installed: $HRX_DEFAULT; the installer with AVALON_HRX=1
+# downloads it)
 EOF
 declare -f draft_vocab_script draft_vocab_auto
 cat <<EOF
@@ -395,6 +422,11 @@ VISION=()
 $VISION_LINE
 LANGFIX=()
 $LANGFIX_LINES
+if [ "\${AVALON_HRX:-$HRX_DEFAULT}" = 1 ]; then
+    [ -f "$HRX_LIB" ] || { echo "AVALON_HRX=1: no $HRX_LIB (run the installer with AVALON_HRX=1)" >&2; exit 1; }
+    export LD_PRELOAD="$HRX_LIB\${LD_PRELOAD:+:\$LD_PRELOAD}"
+    echo "runtime: HRX ($HRX_LIB)" >&2
+fi
 # the server in a scope that never swaps (no root): the kernel leaves the experts and the GPU's host buffers in place
 # and takes the page cache and other programs' idle memory instead; without systemd, started as it is
 RUN=()

@@ -210,7 +210,7 @@ command of [Run](#run). Two models: **Qwen3.8-Flash-Next** (~89 GiB, the referen
 **[Qwen4-35B-A3B](#qwen4-35b-a3b)** (~39 GiB, with ggml-org's MTP head, measured with 64 GB of RAM). Each gets its own
 launcher, `avalon-server-qwen3.8` and `avalon-server-qwen4`; `avalon-server` starts the one installed last. Settings
 (environment): `AVALON_MODEL=qwen3.8` or `qwen4` (no question asked), `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`,
-`AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below), `AVALON_DRAFT_VOCAB`; see the top
+`AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below), `AVALON_DRAFT_VOCAB`, `AVALON_HRX=1` (below); see the top
 of `install.sh`.
 
 MTP draft vocabulary: the draft proposes only the tokens of a list, its LM head cut to them at load
@@ -232,6 +232,17 @@ needed). Measured here with both: no GPU stall over 10 servers at 64, 32 and 16 
 ```bash
 avalon-server          # OpenAI-compatible API on http://127.0.0.1:8080; extra arguments go to llama-server
 ```
+
+**HRX runtime (option, Linux).** [HRX](https://github.com/ROCm/hrx-system) is AMD's experimental HIP runtime (not an
+official ROCm component). `AVALON_HRX=1` downloads our build of it (the branch
+[`avalon-1213`](https://github.com/freriadoc/hrx-system/tree/avalon-1213): the prompt ring's copies on the SDMA copy
+engine, one GPU queue at start; glibc 2.27 or later, SHA-256 checked) and the launcher preloads it in place of ROCm's
+`libamdhip64.so.7`; `AVALON_HRX=0 avalon-server` goes back to ROCm's for one start. Measured on an RX 7900 XT (13 Dec.):
+generation step −7.4 % with Qwen3.8-Flash-Next (21.2 against 22.9 ms), −11 % with Qwen4-35B-A3B (12.3 against 13.9 ms),
+prompt processing equal, nothing busy at idle. Measured on a gfx1100 only; the DFlash2 GPU drafter (`LLAMA_DFLASH_PACK`) is
+off under HRX (the ggml drafter runs instead). Our report and prototype motivated HRX's per-device queue policy
+([ROCm/hrx-system#3778](https://github.com/ROCm/hrx-system/pull/3778): "The queue footprint reported in #3695 and
+@freriadoc's prototype in #3731 motivated the per-device resource policy").
 
 ## Build (Linux, ROCm)
 
@@ -443,6 +454,8 @@ A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
   [drluoto / Vitronia](https://huggingface.co/drluoto): the quantizations and the FR-Spec token list our GGUF files are
   built from.
 - [Qwen](https://huggingface.co/Qwen): the model.
+- [HRX](https://github.com/ROCm/hrx-system) (AMD, Apache 2.0 with LLVM exceptions, `licenses/LICENSE-hrx`): the optional HIP
+  runtime the installer downloads with `AVALON_HRX=1`, built from our branch of it.
 
 ## License
 
