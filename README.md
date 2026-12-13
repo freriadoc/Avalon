@@ -203,7 +203,7 @@ curl -fsSL https://raw.githubusercontent.com/freriadoc/Avalon/main/install.sh | 
 ```
 
 The installer checks the machine (Linux, AVX2, ROCm 10.x or 7.x, an RDNA3 GPU, or RDNA4: reported working on a Radeon AI PRO
-R9700, not measured here; 16 GB of RAM or more, ~98 GiB of disk), builds
+R9700, or RDNA2: reported working on an RX 6800 XT, both not measured here; 16 GB of RAM or more, ~98 GiB of disk), builds
 `llama-server` for the detected GPU, asks which model to install, downloads it with its MTP head (resumable), verifies
 every file against its SHA-256 on Hugging Face and installs an `avalon-server` launcher in `~/.local/bin` with the
 command of [Run](#run). Two models: **Qwen3.8-Flash-Next** (~89 GiB, the reference) and
@@ -252,7 +252,7 @@ On the RX 7900 XT (Nov 24, 256k context, MTP): prefill at 32k / 131k 3,225 / 3,3
 2,740 – 3,290 t/s); the same generation (replay at a fixed text: step 19.61 against 19.60 ms, 8 runs each); no crash
 or hang in 14 servers and 24 replays.
 
-ROCm 10.2 needs no root: AMD's archive unpacked anywhere (gfx110X is RDNA3; RDNA4 takes `gfx120X-all`), the Linux
+ROCm 10.2 needs no root: AMD's archive unpacked anywhere (gfx110X is RDNA3; RDNA4 takes `gfx120X-all`, RDNA2 `gfx103X-all`), the Linux
 kernel's own `amdgpu` driver is enough.
 
 ```bash
@@ -427,8 +427,8 @@ A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
   above). Two AMD GPUs and more than two GPUs: untested.
 - **Tuned on RDNA3 with ROCm 7.2 and 10.2.** CUDA builds and was measured on rented RTX 4090s (see
   [NVIDIA](#nvidia-cuda-one-rented-rtx-4090)); its kernels are not tuned for NVIDIA yet, and the installer is ROCm only.
-  RDNA4 runs ([reported](#reported-by-users-not-verified-here) on an R9700), not measured here; the chunked prompt GDN
-  kernel is RDNA3-only.
+  RDNA4 runs ([reported](#reported-by-users-not-verified-here) on an R9700) and so does RDNA2 (reported on an RX 6800 XT),
+  not measured here; the chunked prompt GDN kernel is RDNA3-only.
 - **Windows:** ported by [ppkrol](https://github.com/ppkrol/Avalon_windows) (HIP SDK 7.2, measured on a 7900 XTX, see
   [above](#reported-by-users-not-verified-here)) and merged here; a Windows installer is being tested.
 - **Base:** llama.cpp master up to Oct 31, 2026 (merged that day, a few commits left out for speed or overlap).
