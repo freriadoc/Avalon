@@ -575,6 +575,10 @@ struct server_slot {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
 
+        // and the configured length, which sized the batch's outputs (server_output_limits): 0 drafts nothing, where
+        // an implementation reads it as no limit (#161)
+        n_draft_max = std::min(n_draft_max, common_speculative_n_max(spec));
+
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
         return n_draft_max;
