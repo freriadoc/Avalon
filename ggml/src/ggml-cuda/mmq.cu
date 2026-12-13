@@ -1053,9 +1053,13 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
             wr->ne[1] != n_used || wr->ne[2] != n_tok || !ggml_is_contiguous(wr) || !ggml_cuda_mmq_summed_type(wd->type))) {
         return 0;
     }
+    // the experts read by address (the prefill ring, xe_host) or copied from the host (host_w) have no other path than
+    // MMQ: its preference by batch size does not apply (Volta prefers cuBLAS from 64 columns, and the ring's blocks of
+    // 128 tokens and more then aborted, #158); a type MMQ does not support is still refused
+    const int64_t mmq_cols = xe_host || host_w ? 1 : n_tok;
     for (const ggml_tensor * w : { wg, wu, wd }) {
         if ((!host_w && (!w->buffer || ggml_backend_buffer_is_host(w->buffer))) ||
-                !ggml_cuda_should_use_mmq(w->type, cc, n_tok, n_expert) || w->type == GGML_TYPE_NVFP4 || w->type == GGML_TYPE_MXFP4 ||
+                !ggml_cuda_should_use_mmq(w->type, cc, mmq_cols, n_expert) || w->type == GGML_TYPE_NVFP4 || w->type == GGML_TYPE_MXFP4 ||
                 ggml_cuda_mmq_get_prec_src1(w, w == wd ? down : gate, cc) != GGML_PREC_Q8) {
             return 0;
         }
