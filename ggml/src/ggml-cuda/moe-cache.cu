@@ -8614,6 +8614,17 @@ static int shexp_stream_mode() {
         if (!v || !*v) return 0;
         const int x = atoi(v);
         if (x == 0) return 0;
+#if defined(GGML_USE_HIP)
+        if (ggml_cuda_runtime_is_hrx()) {
+            fprintf(stderr, "[moe-cache] SHEXP_STREAM=%d disabled under HRX runtime (streams share a queue)\n", x);
+            return 0;
+        }
+        const char * q = getenv("GPU_MAX_HW_QUEUES");
+        if (q && atoi(q) > 0 && atoi(q) < 3) {
+            fprintf(stderr, "[moe-cache] SHEXP_STREAM=%d disabled: GPU_MAX_HW_QUEUES=%s shares a hardware queue between streams\n", x, q);
+            return 0;
+        }
+#endif
         if (x == 5) {
             if (!moe_gpu_fast_on()) {
                 fprintf(stderr, "[moe-cache] SHEXP_STREAM=5 requires GPU_FAST=1; disabling (falling back to 0)\n");

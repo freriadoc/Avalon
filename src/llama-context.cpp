@@ -5531,9 +5531,6 @@ void llama_context::seq_snapshots_capture(const llama_ubatch & ubatch) {
             LLAMA_LOG_ERROR("%s: [snapdbg] capture pos=%d size=%zu MiB buf=%s\n", __func__, (int) sn.pos, size >> 20, sn.buf ? "have" : "none");
         }
         if (!sn.buf || force_realloc || ggml_backend_buffer_get_size(sn.buf.get()) < size) {
-            if (sn.buf) {
-                synchronize();   // hipHostFree/cudaFreeHost must not run while compute streams are active
-            }
             ggml_backend_buffer_type_t buft = nullptr;
             for (const auto & b : backends) {
                 ggml_backend_dev_t dev = ggml_backend_get_device(b.get());

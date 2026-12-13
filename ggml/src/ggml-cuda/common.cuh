@@ -1845,7 +1845,8 @@ struct ggml_backend_cuda_context {
             ggml_cuda_set_device(device);
             // with GGML_CUDA_MOE_SHEXP_STREAM: the main stream at the highest priority. HIP gives each instantiated graph a stream for its parallel branches, of normal priority,
             // bound to the least used hardware queue of that priority: with the launch stream in another priority's pool
-            // they never share its queue (a branch behind the main one would never see the main branch's merge wait end)
+            // they never share its queue (a branch behind the main one would never see the main branch's merge wait end).
+            // Note: ROCm 10.2 ignores HIP stream priorities by default unless DEBUG_HIP_IGNORE_STREAM_PRIORITY=0 is set.
             static const bool high = getenv("GGML_CUDA_MOE_SHEXP_STREAM") && atoi(getenv("GGML_CUDA_MOE_SHEXP_STREAM")) != 0;
             int least = 0, greatest = 0;
             if (stream == 0 && high && cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess) {

@@ -3268,7 +3268,15 @@ bool llama_model::cut_mtp_head(const llama_model & target, const std::vector<int
     };
     const ggml_tensor * src = d2t == nullptr && whole(output) ? output : target.output;
     if (n_cut == 0 || !whole(src)) {
-        LLAMA_LOG_ERROR("%s: no whole LM head to cut the MTP draft head from\n", __func__);
+        // Under LLAMA_TP_VOCAB_SPLIT, rank 0's target.output is sliced to half the vocabulary at model load
+        // and rank 1's model is not loaded until context creation, so a whole LM head is unavailable to cut.
+        if (n_cut > 0 && llama_tp_vocab_split_on() && target.output != nullptr && target.output->ne[1] < n_vocab) {
+            LLAMA_LOG_ERROR("%s: target LM head is vocab-split under LLAMA_TP (%lld < %lld rows); "
+                    "set LLAMA_TP_VOCAB_SPLIT=0 or use a pre-cut MTP draft model\n",
+                    __func__, (long long) target.output->ne[1], (long long) n_vocab);
+        } else {
+            LLAMA_LOG_ERROR("%s: no whole LM head to cut the MTP draft head from\n", __func__);
+        }
         return false;
     }
     if (d2t != nullptr) {

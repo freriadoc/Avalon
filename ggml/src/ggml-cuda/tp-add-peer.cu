@@ -70,7 +70,9 @@ static float    * tp_pay_ptr() {
 bool ggml_backend_cuda_tp_init(int64_t n_embd, int64_t n_max) {
     std::lock_guard<std::mutex> lk(g_tp_mu);
     if (g_tp_mem) {
-        return g_tp_n_embd == n_embd && g_tp_n_max == n_max;
+        // Every exchange kernel takes runtime n_embd and g_tp_n_max as arguments, so a secondary context
+        // (e.g. a smaller draft model) with n_embd <= g_tp_n_embd and n_max <= g_tp_n_max can safely reuse the slab.
+        return n_embd > 0 && n_max > 0 && n_embd <= g_tp_n_embd && n_max <= g_tp_n_max;
     }
     const bool pay_noncoherent = !getenv("GGML_TP_PAY_NONCOHERENT") || atoi(getenv("GGML_TP_PAY_NONCOHERENT")) != 0;
     const size_t hdr_seq_bytes = tp_hdr_aligned() + tp_seq_aligned(n_max);
@@ -1292,7 +1294,7 @@ bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     static const bool force_spin = getenv("GGML_TP_FORCE_SPIN") && atoi(getenv("GGML_TP_FORCE_SPIN")) != 0;
     static const uint64_t spin_cap_ms = getenv("GGML_TP_SPIN_CAP_MS") ? (uint64_t) atoll(getenv("GGML_TP_SPIN_CAP_MS")) : 15000ull;
     if (self->type != GGML_TYPE_F32 || !ggml_is_contiguous(self) || (self_idx != 0 && self_idx != 1) ||
-            n_embd != g_tp_n_embd || n_tokens < 1 || n_tokens > 32 || n_tokens > g_tp_n_max ||
+            n_embd <= 0 || n_embd > g_tp_n_embd || n_tokens < 1 || n_tokens > 32 || n_tokens > g_tp_n_max ||
             !fp16_all || dec_q8 || !one_blk || g_tp_pay == nullptr) {
         return false;
     }
@@ -1332,7 +1334,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     GGML_ASSERT(self->type == GGML_TYPE_F32 && ggml_is_contiguous(self));
     GGML_ASSERT(self_idx == 0 || self_idx == 1);
     GGML_ASSERT(g_tp_mem && "ggml_backend_cuda_tp_init was not called");
-    GGML_ASSERT(n_embd == g_tp_n_embd);
+    GGML_ASSERT(n_embd <= g_tp_n_embd);
     GGML_ASSERT(n_embd % 8 == 0);
 
     if (n_tokens == 0 || n_embd == 0) {
