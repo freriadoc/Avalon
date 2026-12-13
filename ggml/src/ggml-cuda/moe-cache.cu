@@ -1940,11 +1940,15 @@ static void moe_cache_prepare_queues(void * opaque, const struct ggml_cgraph * g
         if (!device.fill_stream) {
             int least_priority = 0;
             int greatest_priority = 0;
-            if (cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority) != cudaSuccess ||
+            // HRX: a copy stream (SDMA; else the context's shared queue), no queue to prime on SDMA
+            bool transfer = false;
+            if (ggml_cuda_runtime_is_hrx() ?
+                    ggml_cuda_stream_create_copy(&device.fill_stream, cudaStreamNonBlocking, &transfer, false) != cudaSuccess :
+                    cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority) != cudaSuccess ||
                     cudaStreamCreateWithPriority(&device.fill_stream, cudaStreamNonBlocking, least_priority) != cudaSuccess) {
                 (void) cudaGetLastError();
                 device.fill_stream = nullptr;
-            } else {
+            } else if (!transfer) {
                 k_moe_cache_queue_prime<<<1, 1, 0, device.fill_stream>>>();
                 (void) cudaStreamSynchronize(device.fill_stream);
             }
@@ -2102,7 +2106,8 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
         ggml_cuda_set_device(device->logical);
         cudaError_t error = cudaSuccess;
         if (!stream) {
-            error = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+            error = ggml_cuda_runtime_is_hrx() ? ggml_cuda_stream_create_copy(&stream, cudaStreamNonBlocking, nullptr, false) :
+                                                 ggml_cuda_stream_create(&stream, cudaStreamNonBlocking);
         }
         char * bufs[2];
         size_t * caps[2] = {&stage_capacity, &stage2_capacity};
@@ -2247,8 +2252,9 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
             error = cudaDeviceGetStreamPriorityRange(
                     &least_priority, &greatest_priority);
             if (error == cudaSuccess) {
-                error = cudaStreamCreateWithPriority(
-                        &stream, cudaStreamNonBlocking, least_priority);
+                error = ggml_cuda_runtime_is_hrx() ?
+                        ggml_cuda_stream_create_copy(&stream, cudaStreamNonBlocking, nullptr, false) :
+                        cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, least_priority);
             } else {
                 (void)cudaGetLastError();
                 error = cudaStreamCreateWithFlags(
@@ -9576,7 +9582,7 @@ static void moe_arena_restore_start_locked(moe_cache_session & sess, moe_cache_d
         }
         static thread_local cudaStream_t stream = nullptr;
         ggml_cuda_set_device(d->logical);
-        if (!stream && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+        if (!stream && ggml_cuda_stream_create(&stream, cudaStreamNonBlocking) != cudaSuccess) {
             (void) cudaGetLastError();
             return;
         }
@@ -12014,7 +12020,7 @@ static void moe_split_cards_create(moe_cache_session & session, moe_hosted_state
         for (int r = 0; r < rows; r++) {
             act_ids[r] = r / n_used;
         }
-        const bool ok = cudaStreamCreateWithFlags(&card.stream, cudaStreamNonBlocking) == cudaSuccess &&
+        const bool ok = ggml_cuda_stream_create(&card.stream, cudaStreamNonBlocking) == cudaSuccess &&
             cudaMalloc((void **) &card.d_last, MOE_SPLIT_MAX_SLOTS * sizeof(uint32_t)) == cudaSuccess &&
             ggml_cuda_memset_now(card.d_last, 0, MOE_SPLIT_MAX_SLOTS * sizeof(uint32_t)) == cudaSuccess &&
             cudaMalloc((void **) &card.d_seq, sizeof(uint32_t)) == cudaSuccess &&
@@ -12352,7 +12358,7 @@ static void moe_cache_ring_zone(void * opaque, void * backend, void * base, size
     if (!device->ring) {
         device->ring = new moe_ring_state();
         moe_ring_state & r = *device->ring;
-        CUDA_CHECK(cudaStreamCreateWithFlags(&r.copy, cudaStreamNonBlocking));
+        CUDA_CHECK(ggml_cuda_stream_create_copy(&r.copy, cudaStreamNonBlocking));
         r.done.resize(moe_ring_state::P);
         r.copied.resize(moe_ring_state::P);
         for (int k = 0; k < moe_ring_state::P; k++) {

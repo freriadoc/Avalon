@@ -270,7 +270,7 @@ struct ggml_cuda_dflash2 {
             }
             if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
         }
-        if (cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking) != cudaSuccess) { err = "dflash2: stream"; return false; }
+        if (ggml_cuda_stream_create(&cs, cudaStreamNonBlocking) != cudaSuccess) { err = "dflash2: stream"; return false; }
         return alloc(err);
     }
 

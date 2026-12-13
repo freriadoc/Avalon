@@ -246,6 +246,23 @@ static inline cudaError_t ggml_cuda_memset_now(void * ptr, int value, size_t byt
     return err != cudaSuccess ? err : cudaStreamSynchronize(nullptr);
 }
 
+// HRX (ROCm's HIP Runtime Extended, its libamdhip64 preloaded): hipStreamCreate and hipStreamCreateWithFlags put every
+// stream on the context's one hardware queue (ROCm/hrx-system#2968), so a kernel waiting for another stream's work
+// (k_moe_split_wait, the hosted MoE, the prefill ring, a memset of the legacy stream behind them) waits for good. A
+// stream of a non-normal priority gets a queue of its own (a new one each time, uncapped: ROCm/hrx-system#3695), and
+// HRX opens 5 queues by itself: from 9 compute queues on, MES keeps the GPU busy while idle. So under HRX the streams
+// whose kernels wait for another stream (own_queue: the backend's compute stream 0, the prefill ring's copy) get the
+// greatest priority, the cache's fill stream has the least one, the others share the context's queue (8 queues). Under
+// any other runtime: cudaStreamCreateWithFlags / WithPriority
+bool ggml_cuda_runtime_is_hrx();
+cudaError_t ggml_cuda_stream_create(cudaStream_t * stream, unsigned int flags, int priority = 0, bool own_queue = false);
+// A copy-only stream (copies, memsets, host functions; no kernel): under HRX with the local entry point
+// hipHRXStreamCreateTransfer, on an SDMA queue (HRX's HIP streams are all on compute queues, whose copies take CUs from
+// the kernels: 5.7 GB/s against 14 under load); otherwise ggml_cuda_stream_create(stream, flags, 0, true).
+// GGML_CUDA_HRX_SDMA=0 turns it off. *transfer (if given): the stream is on an SDMA queue (no kernel on it); the
+// fallback's own_queue: ggml_cuda_stream_create's
+cudaError_t ggml_cuda_stream_create_copy(cudaStream_t * stream, unsigned int flags, bool * transfer = nullptr, bool own_queue = true);
+
 
 #if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA)
     static const char * cublas_get_error_str(const cublasStatus_t err) {
@@ -1824,7 +1841,7 @@ struct ggml_backend_cuda_context {
                 CUDA_CHECK(cudaStreamCreateWithPriority(&streams[device][stream], cudaStreamNonBlocking, greatest));
             } else {
                 (void) cudaGetLastError();
-                CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+                CUDA_CHECK(ggml_cuda_stream_create(&streams[device][stream], cudaStreamNonBlocking, 0, stream == 0));
             }
         }
         return streams[device][stream];
