@@ -6153,10 +6153,12 @@ static bool ggml_cuda_hc_down16(ggml_backend_cuda_context * cuda_ctx, const ggml
 // (GGML_CUDA_HC_DOWN_RES=0: the image): the product reads the streams the norm read (res: F32, or FP16 when res16; ns
 // streams contiguous in a token, tokens tok_bytes apart), times the norm's scale as it stages them, the norm's weights w
 // folded into its FP16 weight. The producer then writes 2 bytes a value less (312 MB at 19k tokens of Qwen4-35B-A3B,
-// 0.5 ms of its 1.8) and the down reads as many bytes as before
+// 0.5 ms of its 1.8) and the down reads as many bytes as before. Not where that product spills
+// (ggml_cuda_dense_f16_res_ok: ROCm 7.2.4's compiler), unless GGML_CUDA_HC_DOWN_RES=1
+bool ggml_cuda_dense_f16_res_ok();
 static bool ggml_cuda_hc_down_res(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_img * img, const ggml_tensor * mul, const void * res,
         const bool res16, const bool contiguous, const size_t tok_bytes, const ggml_tensor * w) {
-    static const bool on = !getenv("GGML_CUDA_HC_DOWN_RES") || atoi(getenv("GGML_CUDA_HC_DOWN_RES")) != 0;
+    static const bool on = getenv("GGML_CUDA_HC_DOWN_RES") ? atoi(getenv("GGML_CUDA_HC_DOWN_RES")) != 0 : ggml_cuda_dense_f16_res_ok();
     if (!on || !contiguous || !res || (uintptr_t) res % 16 != 0 || tok_bytes % 16 != 0 || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
             ggml_nelements(w) != mul->ne[0]*mul->ne[1] || (uintptr_t) w->data % 8 != 0 || mul->ne[0] % 64 != 0) {
         return false;

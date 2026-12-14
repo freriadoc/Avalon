@@ -300,6 +300,33 @@ bool ggml_cuda_dense_f16_image_applies(const int cc, const ggml_tensor * src0, c
 #endif // defined(DENSE_F16_HIP)
 }
 
+// whether the product that reads a hyper-connection's streams with their scales (k_dense_f16_sc, the res of
+// ggml_cuda_dense_f16) keeps its accumulators in registers with the compiler that built it: ROCm 7.2.4's (Clang 22)
+// spills them, 984 / 1 228 bytes of scratch a lane, the kernel 3.7x slower than its ROCm 10.2 build and the down of the
+// normalized streams' FP16 image faster (#163: a 52k-token prompt 2 704 -> 3 158 t/s). Read once from the code object
+bool ggml_cuda_dense_f16_res_ok() {
+#if defined(DENSE_F16_HIP)
+    static const bool ok = [] {
+        cudaFuncAttributes a, b;
+        if (cudaFuncGetAttributes(&a, (const void *) k_dense_f16_sc<false>) != cudaSuccess ||
+                cudaFuncGetAttributes(&b, (const void *) k_dense_f16_sc<true>) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (a.localSizeBytes > 0 || b.localSizeBytes > 0) {
+            GGML_LOG_INFO("%s: the hyper-connections' stream read spills with this compiler (%zu / %zu bytes of scratch a lane): "
+                    "their FP16 image instead (GGML_CUDA_HC_DOWN_RES=1 forces it)\n", "ggml_cuda_dense_f16_res_ok", (size_t) a.localSizeBytes,
+                    (size_t) b.localSizeBytes);
+            return false;
+        }
+        return true;
+    }();
+    return ok;
+#else
+    return true;   // the read is never taken there (ggml_cuda_dense_f16_image_applies)
+#endif // defined(DENSE_F16_HIP)
+}
+
 // the product; w16: scratch of w16_bytes >= ggml_cuda_dense_f16_min_bytes, aligned to 16 bytes, free until the kernels ran
 // x16: the activation as FP16 rows of K values, contiguous and 16-byte aligned (an image its producer wrote), else nullptr
 // res: the activation is not in memory: the streams a hyper-connection's norm read, its scales and its weights
