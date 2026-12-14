@@ -3301,6 +3301,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
         dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
         dst_slice.data   = dst_data_cur;
+        // MMQ reads its operands from dst (ggml_cuda_mmq_scratch_size): an expert's slice under MMQ's batch limit while
+        // the node's tokens are over it (Volta: cuBLAS from 64 tokens, #158) dereferenced a null src[0]
+        dst_slice.op     = GGML_OP_MUL_MAT;
+        dst_slice.src[0] = &src0_slice;
+        dst_slice.src[1] = &src1_slice;
 
         ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
         CUDA_CHECK(cudaGetLastError());
