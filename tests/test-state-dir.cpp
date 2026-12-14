@@ -272,6 +272,47 @@ static void test_model(const std::string & path, bool q8_fa) {
         CHECK(save(ctx1, dir, v, st) == b5.size() && st.mode == LLAMA_STATE_DIR_FULL, "save without manifest is full");
     }
 
+    // 6. spill: the same folder built from the state as it sits in RAM, with no save run on a context. This is what the
+    //    server does when the RAM cache evicts an entry that belongs on disk. Last, because it leaves rows in ctx1
+    //    and the tests above run as a chain on one context.
+    printf("  spill from the state in RAM\n");
+    {
+        clear(ctx1);
+        std::vector<llama_token> ts = c1;
+        cat(ts, c2);
+        CHECK(decode(ctx1, c1, 0) && decode(ctx1, c2, 100), "decode");
+        const auto b1s = blob(ctx1);
+        CHECK(b1s == b1, "the same state twice is not the same blob");
+
+        const size_t need = llama_state_dir_capture(ctx1, 0, 0, nullptr, 0);
+        CHECK(need > 0, "capture size");
+        std::vector<uint8_t> cap(need);
+        CHECK(llama_state_dir_capture(ctx1, 0, 0, cap.data(), cap.size()) == need, "capture");
+
+        const std::string sdir = dir + "/spill";
+        std::filesystem::remove_all(sdir);
+        CHECK(llama_state_dir_spill(sdir.c_str(), ts.data(), ts.size(), b1s.data(), b1s.size(), cap.data(), cap.size()) == b1s.size(),
+                "spill size");
+        CHECK(load_equal(ctx2, sdir, b1s), "spill round trip");
+
+        // the folder is a normal one: after a reload the next save appends instead of rewriting every row
+        clear(ctx1);   // the load goes into an empty sequence, as it does in the server
+        CHECK(llama_state_seq_load_dir(ctx1, 0, sdir.c_str(), 0) == b1s.size(), "reload the spill");
+        CHECK(decode(ctx1, c3, 160), "decode");
+        cat(ts, c3);
+        const auto b2s = blob(ctx1);
+        CHECK(save(ctx1, sdir, ts, st) == b2s.size(), "save after a spill");
+        CHECK(st.mode == LLAMA_STATE_DIR_APPEND, "append after a spill: mode %d", st.mode);
+        check_incremental(st, "append after a spill");
+        CHECK(load_equal(ctx2, sdir, b2s), "append after a spill round trip");
+
+        // a state that does not match the capture is refused: the ops have to tile it exactly
+        std::filesystem::remove_all(sdir);
+        CHECK(llama_state_dir_spill(sdir.c_str(), ts.data(), ts.size(), b1s.data(), b1s.size() - 16, cap.data(), cap.size()) == 0,
+                "a short state was accepted");
+        CHECK(!std::filesystem::exists(sdir + "/manifest"), "a refused spill left a manifest behind");
+    }
+
     std::filesystem::remove_all(dir);
     llama_free(ctx1);
     llama_free(ctx2);

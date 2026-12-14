@@ -224,6 +224,9 @@ public:
     // for compatibility with speculative decoding, ctx shift
     const llama_tokens & get_tokens() const;
 
+    // raw token list, valid with mtmd too: media positions hold LLAMA_TOKEN_NULL
+    const llama_tokens & get_raw_tokens() const { return tokens; }
+
     llama_tokens get_text_tokens() const;
 
     std::vector<char> serialize() const;

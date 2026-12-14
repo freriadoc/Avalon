@@ -66,6 +66,7 @@ namespace {
 int fd_open_ro(const char * path)        { return _open(path, _O_RDONLY | _O_BINARY | _O_NOINHERIT); }
 int fd_open_rw_create(const char * path) { return _open(path, _O_RDWR | _O_BINARY | _O_CREAT | _O_NOINHERIT, _S_IREAD | _S_IWRITE); }
 int fd_open_wo_trunc(const char * path)  { return _open(path, _O_WRONLY | _O_BINARY | _O_CREAT | _O_TRUNC | _O_NOINHERIT, _S_IREAD | _S_IWRITE); }
+int fd_open_rw_trunc(const char * path)  { return _open(path, _O_RDWR | _O_BINARY | _O_CREAT | _O_TRUNC | _O_NOINHERIT, _S_IREAD | _S_IWRITE); }
 void fd_close(int fd)                    { _close(fd); }
 ssize_t fd_pwrite(int fd, const void * p, size_t n, uint64_t off) {
     if (_lseeki64(fd, (__int64) off, SEEK_SET) < 0) { return -1; }
@@ -85,6 +86,7 @@ int fd_truncate(int fd, uint64_t n) { return _chsize_s(fd, (__int64) n); }
 int fd_open_ro(const char * path)        { return ::open(path, O_RDONLY | O_CLOEXEC); }
 int fd_open_rw_create(const char * path) { return ::open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644); }
 int fd_open_wo_trunc(const char * path)  { return ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); }
+int fd_open_rw_trunc(const char * path)  { return ::open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); }
 void fd_close(int fd)                    { ::close(fd); }
 ssize_t fd_pwrite(int fd, const void * p, size_t n, uint64_t off) { return ::pwrite(fd, p, n, (off_t) off); }
 ssize_t fd_pread(int fd, void * p, size_t n, uint64_t off)        { return ::pread(fd, p, n, (off_t) off); }
@@ -454,6 +456,27 @@ struct fd_guard {
 };
 
 // first pass of a save: the header bytes are kept, the tensor writes are only recorded
+// the manifest last: temp file, then rename. everything it describes has to be on the device before the rename can
+// be seen, so each file is flushed before it is made reachable
+void write_manifest(const std::string & dir, const std::vector<uint8_t> & enc) {
+    const std::string path_man = dir + "/manifest";
+    const std::string path_tmp = path_man + ".tmp";
+    {
+        fd_guard fd;
+        fd.fd = fd_open_wo_trunc(path_tmp.c_str());
+        if (fd.fd < 0) {
+            throw std::runtime_error("cannot create " + path_tmp + ": " + strerror(errno));
+        }
+        pwrite_all(fd.fd, enc.data(), enc.size(), 0);
+        fsync_all(fd.fd, path_tmp);
+    }
+    std::filesystem::rename(path_tmp, path_man);
+    {
+        // the rename itself: without this the folder can still come up with no manifest after power loss
+        sync_dir(dir);
+    }
+}
+
 class llama_io_write_record : public llama_io_write_i {
 public:
     struct tensor_op {
@@ -653,6 +676,40 @@ void set_reason(llama_state_dir_stats * st, const std::string & r) {
     }
 }
 
+// the manifest a finished walk describes: save and capture build it the same way, so a fix
+// to the segment classification lands in both. the record is spent afterwards, so its
+// headers and bracket metadata move out
+manifest manifest_from_record(llama_io_write_record & rec, llama_state_seq_flags flags,
+        const llama_token * tokens, size_t n_tokens) {
+    manifest mn;
+    mn.flags = flags;
+    if (tokens) {
+        mn.tokens.assign(tokens, tokens + n_tokens);
+    }
+    mn.hdr = std::move(rec.hdr);
+    mn.ops = rec.ops;
+    mn.segs.resize(rec.segs.size());
+    for (size_t i = 0; i < rec.segs.size(); ++i) {
+        const auto & rs = rec.segs[i];
+        auto & s = mn.segs[i];
+        s.name  = ggml_get_name(rs.tensor);
+        s.bytes = rs.bytes;
+        if (rs.bracket >= 0 && !rs.mixed) {
+            const uint64_t n_rows = rec.brackets[rs.bracket].meta.n();
+            if (n_rows > 0 && rs.bytes % n_rows == 0) {
+                s.is_rows  = 1;
+                s.row_size = rs.bytes / n_rows;
+                s.n_rows   = n_rows;
+                s.meta     = (uint32_t) rs.bracket;
+            }
+        }
+    }
+    for (auto & b : rec.brackets) {
+        mn.metas.push_back(std::move(b.meta));
+    }
+    return mn;
+}
+
 } // namespace
 
 size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c, const llama_token * tokens, size_t n_tokens,
@@ -681,32 +738,7 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
         rec.write(&seq_id, sizeof(seq_id));
         state_seq_write_data(rec, seq_id, flags);
 
-        manifest mn;
-        mn.flags = flags;
-        if (tokens) {
-            mn.tokens.assign(tokens, tokens + n_tokens);
-        }
-        mn.hdr = std::move(rec.hdr);
-        mn.ops = rec.ops;
-        mn.segs.resize(rec.segs.size());
-        for (size_t i = 0; i < rec.segs.size(); ++i) {
-            const auto & rs = rec.segs[i];
-            auto & s = mn.segs[i];
-            s.name  = ggml_get_name(rs.tensor);
-            s.bytes = rs.bytes;
-            if (rs.bracket >= 0 && !rs.mixed) {
-                const uint64_t n_rows = rec.brackets[rs.bracket].meta.n();
-                if (n_rows > 0 && rs.bytes % n_rows == 0) {
-                    s.is_rows  = 1;
-                    s.row_size = rs.bytes / n_rows;
-                    s.n_rows   = n_rows;
-                    s.meta     = (uint32_t) rs.bracket;
-                }
-            }
-        }
-        for (auto & b : rec.brackets) {
-            mn.metas.push_back(std::move(b.meta));
-        }
+        manifest mn = manifest_from_record(rec, flags, tokens, n_tokens);
 
         // the previous save, if any and if readable
         manifest old;
@@ -930,24 +962,9 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
             }
         }
 
-        // the manifest last: temp file, then rename. everything it describes has to be on the device before the rename
-        // can be seen, so each file is flushed before it is made reachable
+        // the manifest last: temp file, then rename. see write_manifest
         const std::vector<uint8_t> enc = manifest_encode(mn);
-        const std::string path_tmp = path_man + ".tmp";
-        {
-            fd_guard fd;
-            fd.fd = fd_open_wo_trunc(path_tmp.c_str());
-            if (fd.fd < 0) {
-                throw std::runtime_error("cannot create " + path_tmp + ": " + strerror(errno));
-            }
-            pwrite_all(fd.fd, enc.data(), enc.size(), 0);
-            fsync_all(fd.fd, path_tmp);
-        }
-        std::filesystem::rename(path_tmp, path_man);
-        {
-            // the rename itself: without this the folder can still come up with no manifest after power loss
-            sync_dir(dir);
-        }
+        write_manifest(dir, enc);
         written += enc.size();
         whole   += enc.size(); // the manifest goes out on every save
 
@@ -1059,4 +1076,114 @@ size_t llama_state_seq_load_dir(llama_context * ctx, llama_seq_id seq_id, const 
     ctx->synchronize();
 
     return ctx->state_seq_load_dir(seq_id, dir, flags);
+}
+
+// the walk llama_state_seq_save_dir does before it touches the disk, stopping at the manifest: no folder, no tokens
+// (they belong to the prompt, which the caller only knows at spill time)
+size_t llama_context::state_dir_capture(llama_seq_id seq_id, llama_state_seq_flags flags, uint8_t * dst, size_t dst_size) {
+    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+        LLAMA_LOG_ERROR("%s: LLAMA_STATE_SEQ_FLAGS_ON_DEVICE is not supported\n", __func__);
+        return 0;
+    }
+
+    try {
+        llama_io_write_record rec;
+        rec.write(&seq_io_magic, sizeof(seq_io_magic));
+        rec.write(&seq_id, sizeof(seq_id));
+        state_seq_write_data(rec, seq_id, flags);
+
+        manifest mn = manifest_from_record(rec, flags, nullptr, 0);
+
+        const std::vector<uint8_t> enc = manifest_encode(mn);
+
+        if (!dst) {
+            return enc.size();
+        }
+        if (dst_size < enc.size()) {
+            LLAMA_LOG_ERROR("%s: capture needs %zu bytes, the buffer holds %zu\n", __func__, enc.size(), dst_size);
+            return 0;
+        }
+        std::memcpy(dst, enc.data(), enc.size());
+        return enc.size();
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: failed to capture the state of seq %d: %s\n", __func__, seq_id, e.what());
+        return 0;
+    }
+}
+
+size_t llama_state_dir_capture(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags,
+        uint8_t * dst, size_t dst_size) {
+    ctx->synchronize();
+
+    return ctx->state_dir_capture(seq_id, flags, dst, dst_size);
+}
+
+size_t llama_state_dir_spill(const char * dir_c, const llama_token * tokens, size_t n_tokens,
+        const uint8_t * data, size_t size, const uint8_t * capture, size_t capture_size) {
+    const std::string dir = dir_c;
+    const std::string path_man = dir + "/manifest";
+
+    try {
+        if (!data || !capture) {
+            throw std::runtime_error("no state or no capture");
+        }
+
+        manifest mn = manifest_decode(std::vector<uint8_t>(capture, capture + capture_size));
+
+        // the prompt is not part of the state, so the capture cannot carry it
+        mn.tokens.assign(tokens, tokens + n_tokens);
+
+        // the ops tile the stream the state was written to, so their sizes have to add up to it: a capture from a
+        // different state, or from a context that has moved on, is refused rather than written out as a folder
+        uint64_t stream = 0;
+        for (const auto & o : mn.ops) {
+            stream += o.size;
+        }
+        if (stream != size) {
+            throw std::runtime_error("the capture covers " + std::to_string(stream) +
+                    " bytes of stream, the state has " + std::to_string(size));
+        }
+
+        std::filesystem::create_directories(dir);
+
+        // the old manifest goes before the segments are truncated, as in save_dir: a spill
+        // that dies halfway must not leave a valid manifest over half-new segment bytes
+        std::filesystem::remove(path_man);
+        sync_dir(dir);
+
+        std::vector<fd_guard> fds(mn.segs.size());
+        for (size_t i = 0; i < mn.segs.size(); ++i) {
+            fds[i].fd = fd_open_rw_trunc(seg_path(dir, i).c_str());
+            if (fds[i].fd < 0) {
+                throw std::runtime_error("cannot open " + seg_path(dir, i) + ": " + strerror(errno));
+            }
+        }
+
+        // the ops are the stream in order: the header bytes live in the manifest, the segment bytes in the state
+        uint64_t pos = 0;
+        for (const auto & o : mn.ops) {
+            if (o.kind == OP_SEG) {
+                pwrite_all(fds[o.seg].fd, data + pos, o.size, o.off);
+            }
+            pos += o.size;
+        }
+
+        for (size_t i = 0; i < mn.segs.size(); ++i) {
+            // the loader refuses a segment file that is shorter than the manifest promises, so the file gets the
+            // size the manifest says even where the state left a hole
+            if (fd_truncate(fds[i].fd, mn.segs[i].bytes) != 0) {
+                throw std::runtime_error("cannot size " + seg_path(dir, i) + ": " + strerror(errno));
+            }
+            fsync_all(fds[i].fd, seg_path(dir, i));
+        }
+
+        write_manifest(dir, manifest_encode(mn));
+
+        return size;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: failed to spill the state to %s: %s\n", __func__, dir.c_str(), e.what());
+        std::error_code ec;
+        std::filesystem::remove(path_man, ec);
+        return 0;
+    }
 }
