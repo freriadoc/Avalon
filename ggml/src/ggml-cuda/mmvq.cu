@@ -1109,7 +1109,7 @@ static __global__ void mul_mat_vec_q(
                         gate_value += gate_biases[j];
                         if constexpr (swiglu) {
                             result *= ggml_cuda_op_silu_single(gate_value);
-                        } else
+                        } else {
                         switch (active_glu) {
                             case GGML_GLU_OP_SWIGLU:
                                 result *= ggml_cuda_op_silu_single(gate_value);
@@ -1126,6 +1126,7 @@ static __global__ void mul_mat_vec_q(
                             default:
                                 result = result * gate_value;
                                 break;
+                        }
                         }
                     }
                 }
@@ -1560,7 +1561,7 @@ static __device__ __forceinline__ void mmvq_chunk_routes(const int32_t * __restr
                                                          uint32_t (&routes)[c_ncols]) {
     static_assert(c_ncols == 4, "one 16-byte load");
     int4 r;
-    __builtin_memcpy(&r, groups + 1 + MOE_GROUP_MAX_ROWS + c_ncols*chunk, sizeof(r));
+    memcpy(&r, groups + 1 + MOE_GROUP_MAX_ROWS + c_ncols*chunk, sizeof(r));
     const int32_t rr[4] = { r.x, r.y, r.z, r.w };
 #pragma unroll
     for (int j = 0; j < c_ncols; ++j) {
