@@ -309,6 +309,19 @@ void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const flo
                       float eps, void* stream);
 /// The context update's write: K (norm + rope) and V of `rows` rows into the head-major rings at slot pos[r] % slots.  With `tag` (int64 per slot) the slot is
 /// stamped (*epoch << 32 | pos) and the attention (same tag / epoch) ignores a slot whose stamp is not the position it expects.
+/// The drafter's GEMMs fused with the elementwise step after them (one launch each, after Strata-rdna3's q4dfuse, 25c78ed):
+/// the GEMM reads xq_in / xd_in (8 planar columns unless noted), the step's quantized output must not overlap them; `cnt`:
+/// launch-private counters, zero before the launch and after it (a word a head).
+bool df2_fused_supported(int n_in, int H, int group);
+/// akp / mkp -> m.y, then df2_conv_quant(x, m.y, 4 H / group, base, 8 rows, H, group) -> xq / xd.
+void df2_gemm_conv_quant(const Df2Mat& m, const void* xq_in, const float* xd_in, int n_in, const float* x, const float* base, int H, int group, void* xq,
+                         float* xd, void* stream);
+/// q, k, v -> their y, then df2_norm_rope_qk(q.y, k.y, gq, gk, table, qo, ko, 8 rows, q heads, k heads).  cnt: q heads + k heads words.
+void df2_gemm_qkv_norm_rope(const Df2Mat& q, const Df2Mat& k, const Df2Mat& v, const void* xq_in, const float* xd_in, int n_in, const float* gq, const float* gk,
+                            const float* table, float* qo, float* ko, float eps, uint32_t* cnt, void* stream);
+/// The context's k, v (ncols <= 8 columns) -> their y, then df2_kv_ring(k.y, v.y, ...).  cnt: heads words.
+void df2_gemm_kv_ring(const Df2Mat& k, const Df2Mat& v, const void* xq_in, const float* xd_in, int n_in, int ncols, const float* gk, const int32_t* pos,
+                      const float* table, float* kring, float* vring, int slots, float eps, int64_t* tag, const int32_t* epoch, uint32_t* cnt, void* stream);
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, float* kring, float* vring, int slots, int rows,
                  int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 /// BF16 ring variant of df2_kv_ring (writes round-to-nearest-even bf16 bits matching attn_part_tc_kernel bit-for-bit).

@@ -2399,4 +2399,238 @@ void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd
     check("tap_rows");
 }
 
+
+// The drafter's GEMMs with the elementwise step that follows them, in one launch: after Strata-rdna3's q4dfuse (nicejunjie,
+// 25c78ed, MIT), on this tree's GEMM rows (Q4_0 or Q8_0, one row a warp: gemm4_rows_kernel / gemm_rows_kernel with R = 1,
+// bitwise the R and unroll variants the table picks) and its epilogue kernels (conv_quant_kernel, norm_rope_qk_kernel,
+// kv_ring_kernel: the same code on the same values). The epilogue of a unit (a quant block, a head) needs rows of other
+// blocks: each block counts itself on the unit's counter after its stores, the block that completes the unit runs its
+// epilogue (no block waits for another) and zeroes the counter for the next launch. The GEMM's input xq_in and the
+// epilogue's quantized output must not overlap (other blocks still read xq_in).
+namespace {
+
+// row `row` (in the 8-row tile group at row & ~7) of segment sg, its 8 column sums: stored to sg.y (columns < ncols) and,
+// when vout != null, to vout[c] (lane 0)
+template <bool Q4>
+__device__ __forceinline__ void df2_fuse_row(const Df2Seg& sg, int row, int lane, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in,
+                                             int ncols, float* vout) {
+    const int row0 = row & ~7, sub = row & 7;
+    const int nb = n_in / 32, steps = nb / 16;
+    const __half* __restrict__ wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * 16;
+    const int4* __restrict__ xv = reinterpret_cast<const int4*>(xq) + lane;
+    float acc[1][8];
+#pragma unroll
+    for (int c = 0; c < 8; ++c) acc[0][c] = 0.0f;
+    for (int st = 0; st < steps; ++st) {
+        int4 w;
+        if constexpr (Q4) {
+            const uint2 raw = (reinterpret_cast<const uint2*>(sg.q + (size_t) row0 * (n_in / 2)) + lane + sub * 32)[(size_t) st * 256];
+            w = make_int4((int) (raw.x & 0x0F0F0F0Fu), (int) ((raw.x >> 4) & 0x0F0F0F0Fu), (int) (raw.y & 0x0F0F0F0Fu), (int) ((raw.y >> 4) & 0x0F0F0F0Fu));
+        } else {
+            w = (reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane + sub * 32)[(size_t) st * 256];
+        }
+        const float dw = __half2float(wd[(size_t) st * 128]);
+        float xs[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
+            int isum = STRATA_DP4A(w.x, x.x, 0);
+            isum = STRATA_DP4A(w.y, x.y, isum);
+            isum = STRATA_DP4A(w.z, x.z, isum);
+            isum = STRATA_DP4A(w.w, x.w, isum);
+            if constexpr (Q4) {
+                int xsum = STRATA_DP4A(0x01010101, x.x, 0);
+                xsum = STRATA_DP4A(0x01010101, x.y, xsum);
+                xsum = STRATA_DP4A(0x01010101, x.z, xsum);
+                xsum = STRATA_DP4A(0x01010101, x.w, xsum);
+                acc[0][c] = fmaf(dw * xs[c], (float) (isum - 8 * xsum), acc[0][c]);
+            } else {
+                acc[0][c] = fmaf(dw * xs[c], (float) isum, acc[0][c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        float vr[1] = { acc[0][c] };
+        const float sum = s26ts::tsum<1>(vr, lane);   // every lane holds it
+        if (lane == 0 && c < ncols) sg.y[(size_t) c * sg.n_out + row] = sum;
+        if (vout != nullptr && lane == 0) vout[c] = sum;
+    }
+}
+
+// the block's arrival on the unit counter cnt: true in every thread of the block that completed the unit (count reached
+// `need`), which also resets it for the next launch (stream-ordered after this one)
+__device__ __forceinline__ bool df2_fuse_last(uint32_t* cnt, uint32_t need) {
+    __shared__ uint32_t s_last;
+    __threadfence();   // this block's stores before the count
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t done = atomicAdd(cnt, 1u) + 1u;
+        s_last = done == need ? 1u : 0u;
+        if (done == need) *cnt = 0u;
+    }
+    __syncthreads();
+    const bool last = s_last != 0u;
+    if (last) __threadfence();   // acquire: the other blocks' stores
+    return last;
+}
+
+// norm_rope_qk_kernel / kv_ring_kernel's (row r, head h) with the block's 128 threads (d = threadIdx.x): the same code
+__device__ __forceinline__ float df2_fuse_norm_rope(const float* __restrict__ in, float gval, const float* __restrict__ table, int r, float eps,
+                                                    float* red, float* y) {
+    const int d = threadIdx.x;
+    const float x = in[d];
+    float ss = x * x;
+    ss = df2_wave_sum(ss);
+    if ((d & 31) == 0) red[d >> 5] = ss;
+    __syncthreads();
+    const float v = x * rsqrtf((red[0] + red[1] + red[2] + red[3]) / (float) HD + eps) * gval;
+    y[d] = v;
+    __syncthreads();
+    const int i = d & 63;
+    const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
+    const float out = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
+    __syncthreads();   // red and y are reused by the next row
+    return out;
+}
+
+// akp / mkp (rows [2 taps][groups] of the prepare convolution, then [2][groups] of the finish one) + conv_quant_kernel
+// (group 16: a quant block of 32 channels is groups 2j, 2j + 1). Blocks [0, H / 32): the 4 prepare rows of quant block j,
+// then the convolution of its 32 channels for the 8 rows; the others: 4 finish rows each (read later by conv_rms_quant)
+template <bool Q4>
+__global__ void __launch_bounds__(128) df2_gemm_conv_quant_kernel(Df2Seg sg, const int8_t* __restrict__ xq_in, const float* __restrict__ xd_in, int n_in,
+                                                                  const float* __restrict__ x, const float* __restrict__ base, int H, int group,
+                                                                  int8_t* __restrict__ xq, float* __restrict__ xd) {
+    __shared__ float sdyn[4][8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int groups = H / group, nq = H / 32, j = blockIdx.x;
+    const int row = j < nq ? (warp >> 1) * groups + 2 * j + (warp & 1) : 2 * groups + (j - nq) * 4 + warp;
+    df2_fuse_row<Q4>(sg, row, lane, xq_in, xd_in, n_in, 8, j < nq ? sdyn[warp] : nullptr);
+    if (j >= nq) return;
+    __syncthreads();
+    const int c = j * 32 + lane, gs = lane >> 4;   // the channel's group, 2j + gs
+#pragma unroll
+    for (int bb = 0; bb < 2; ++bb) {
+        const int b = warp + bb * 4;
+        const float b0 = base[c];
+        const float b1 = (b > 0) ? base[H + c] : 0.0f;
+        float acc = (b0 + sdyn[gs][b]) * x[(size_t) b * H + c];
+        if (b > 0) {
+            const float k1 = b1 + sdyn[2 + gs][b];
+            acc = fmaf(k1, x[(size_t) (b - 1) * H + c], acc);
+        }
+        quant_block(acc, j, b, H, xq, xd);
+    }
+}
+
+// q / k / v + norm_rope_qk_kernel: unit = a q or k head (HD / 4 blocks of 4 rows); the v rows have no epilogue
+template <bool Q4>
+__global__ void __launch_bounds__(128) df2_gemm_qkv_norm_rope_kernel(Df2Segs segs, const int8_t* __restrict__ xq_in, const float* __restrict__ xd_in, int n_in,
+                                                                     const float* __restrict__ gq, const float* __restrict__ gk, const float* __restrict__ table,
+                                                                     float* __restrict__ qo, float* __restrict__ ko, int q_heads, int k_heads, float eps,
+                                                                     uint32_t* __restrict__ cnt) {
+    __shared__ float red[4];
+    __shared__ float y[HD];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_b = blockIdx.x * 4;
+    const int si = row_b >= segs.s[2].row0 ? 2 : row_b >= segs.s[1].row0 ? 1 : 0;
+    const Df2Seg sg = si == 2 ? segs.s[2] : si == 1 ? segs.s[1] : segs.s[0];
+    df2_fuse_row<Q4>(sg, row_b - sg.row0 + warp, lane, xq_in, xd_in, n_in, 8, nullptr);
+    if (si == 2) return;
+    const int h = (row_b - sg.row0) / HD, hh = si == 0 ? h : q_heads + h;
+    if (!df2_fuse_last(cnt + hh, (uint32_t) (HD / 4))) return;
+    const bool isq = si == 0;
+    const int heads = isq ? q_heads : k_heads;
+    const float gval = (isq ? gq : gk)[threadIdx.x];
+    float* out = isq ? qo : ko;
+    for (int r = 0; r < 8; ++r) {
+        const size_t at = ((size_t) r * heads + h) * HD;
+        const float v = df2_fuse_norm_rope(sg.y + at, gval, table, r, eps, red, y);
+        out[at + threadIdx.x] = v;
+    }
+}
+
+// the context's k / v + kv_ring_kernel: unit = a K/V head (its HD / 4 k blocks and HD / 4 v blocks); rows r < ncols
+template <bool Q4>
+__global__ void __launch_bounds__(128) df2_gemm_kv_ring_kernel(Df2Segs segs, const int8_t* __restrict__ xq_in, const float* __restrict__ xd_in, int n_in, int ncols,
+                                                               const float* __restrict__ gk, const int32_t* __restrict__ pos, const float* __restrict__ table,
+                                                               float* __restrict__ kring, float* __restrict__ vring, int slots, int heads, float eps,
+                                                               int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, uint32_t* __restrict__ cnt) {
+    __shared__ float red[4];
+    __shared__ float y[HD];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, d = threadIdx.x;
+    const int row_b = blockIdx.x * 4;
+    const int si = row_b >= segs.s[1].row0 ? 1 : 0;
+    const Df2Seg sg = si == 1 ? segs.s[1] : segs.s[0];
+    df2_fuse_row<Q4>(sg, row_b - sg.row0 + warp, lane, xq_in, xd_in, n_in, ncols, nullptr);
+    const int h = (row_b - sg.row0) / HD;
+    if (!df2_fuse_last(cnt + h, (uint32_t) (2 * HD / 4))) return;
+    const float* kin = segs.s[0].y;
+    const float* vin = segs.s[1].y;
+    const float gval = gk[d];
+    for (int r = 0; r < ncols; ++r) {
+        const size_t src = ((size_t) r * heads + h) * HD;
+        const float kv = df2_fuse_norm_rope(kin + src, gval, table, r, eps, red, y);
+        const int slot = (int) (pos[r] % slots);
+        const size_t at = ((size_t) h * slots + slot) * HD + d;
+        kring[at] = kv;
+        vring[at] = vin[src + d];
+        if (tag != nullptr && h == 0 && d == 0) tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) pos[r];
+    }
+}
+
+Df2Seg df2_fuse_seg(const Df2Mat& m, int n_in, int row0) {
+    const int8_t* q = static_cast<const int8_t*>(m.w);
+    return Df2Seg{q, reinterpret_cast<const __half*>(q + (size_t) m.n_out * n_in / (m.q4 ? 2 : 1)), m.y, m.n_out, row0};
+}
+
+}  // namespace
+
+bool df2_fused_supported(int n_in, int H, int group) {
+    return n_in % 512 == 0 && group == 16 && H % 32 == 0;
+}
+
+void df2_gemm_conv_quant(const Df2Mat& m, const void* xq_in, const float* xd_in, int n_in, const float* x, const float* base, int H, int group, void* xq,
+                         float* xd, void* stream) {
+    if (group != 16 || m.n_out != 4 * (H / group) || H % 32 != 0 || n_in % 512 != 0) throw std::invalid_argument("df2_gemm_conv_quant: shape");
+    const int nq = H / 32, nfin = 2 * (H / group) / 4;
+    const auto k = m.q4 ? df2_gemm_conv_quant_kernel<true> : df2_gemm_conv_quant_kernel<false>;
+    k<<<nq + nfin, 128, 0, (cudaStream_t) stream>>>(df2_fuse_seg(m, n_in, 0), static_cast<const int8_t*>(xq_in), xd_in, n_in, x, base, H, group,
+                                                    static_cast<int8_t*>(xq), xd);
+    check("gemm_conv_quant");
+}
+
+void df2_gemm_qkv_norm_rope(const Df2Mat& q, const Df2Mat& k, const Df2Mat& v, const void* xq_in, const float* xd_in, int n_in, const float* gq, const float* gk,
+                            const float* table, float* qo, float* ko, float eps, uint32_t* cnt, void* stream) {
+    const int q_heads = q.n_out / HD, k_heads = k.n_out / HD;
+    if (q.n_out % HD != 0 || k.n_out % HD != 0 || v.n_out != k.n_out || n_in % 512 != 0 || q.q4 != k.q4 || q.q4 != v.q4) {
+        throw std::invalid_argument("df2_gemm_qkv_norm_rope: shape");
+    }
+    Df2Segs segs;
+    segs.n = 3;
+    segs.s[0] = df2_fuse_seg(q, n_in, 0);
+    segs.s[1] = df2_fuse_seg(k, n_in, q.n_out);
+    segs.s[2] = df2_fuse_seg(v, n_in, q.n_out + k.n_out);
+    const int rows = q.n_out + k.n_out + v.n_out;
+    const auto kern = q.q4 ? df2_gemm_qkv_norm_rope_kernel<true> : df2_gemm_qkv_norm_rope_kernel<false>;
+    kern<<<rows / 4, 128, 0, (cudaStream_t) stream>>>(segs, static_cast<const int8_t*>(xq_in), xd_in, n_in, gq, gk, table, qo, ko, q_heads, k_heads, eps, cnt);
+    check("gemm_qkv_norm_rope");
+}
+
+void df2_gemm_kv_ring(const Df2Mat& k, const Df2Mat& v, const void* xq_in, const float* xd_in, int n_in, int ncols, const float* gk, const int32_t* pos,
+                      const float* table, float* kring, float* vring, int slots, float eps, int64_t* tag, const int32_t* epoch, uint32_t* cnt, void* stream) {
+    const int heads = k.n_out / HD;
+    if (k.n_out % HD != 0 || v.n_out != k.n_out || n_in % 512 != 0 || ncols < 1 || ncols > 8 || k.q4 != v.q4) throw std::invalid_argument("df2_gemm_kv_ring: shape");
+    Df2Segs segs;
+    segs.n = 2;
+    segs.s[0] = df2_fuse_seg(k, n_in, 0);
+    segs.s[1] = df2_fuse_seg(v, n_in, k.n_out);
+    const auto kern = k.q4 ? df2_gemm_kv_ring_kernel<true> : df2_gemm_kv_ring_kernel<false>;
+    kern<<<2 * k.n_out / 4, 128, 0, (cudaStream_t) stream>>>(segs, static_cast<const int8_t*>(xq_in), xd_in, n_in, ncols, gk, pos, table, kring, vring, slots, heads,
+                                                             eps, tag, epoch, cnt);
+    check("gemm_kv_ring");
+}
+
 }  // namespace strata::kernels

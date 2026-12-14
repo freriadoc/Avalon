@@ -108,6 +108,12 @@ struct ggml_cuda_dflash2 {
     float * rt_ctx = nullptr, * rt_blk = nullptr;
     double * rope_inv = nullptr;
     uint8_t * xqp = nullptr; float * xdp = nullptr;
+    // the fused GEMM + elementwise launches (df2_gemm_conv_quant, df2_gemm_qkv_norm_rope, df2_gemm_kv_ring): LLAMA_DFLASH_FUSE
+    // bits, 1 akp / mkp + conv, 2 q / k / v + norm / rope, 8 the context's k / v + ring (default 11; 0: off); a fused launch
+    // reads xqp and writes xqp2 (other blocks still read xqp); fcnt: their unit counters ([0, 256) the block's, [256, 512) the context's)
+    int fmask = 0;
+    uint8_t * xqp2 = nullptr; float * xdp2 = nullptr;
+    uint32_t * fcnt = nullptr;
     uint8_t * xqc = nullptr; float * xdc = nullptr;
     float * fcy = nullptr, * kc = nullptr, * vc = nullptr;
     float * h = nullptr, * xn = nullptr, * dyn = nullptr, * q = nullptr, * qn = nullptr, * k = nullptr, * v = nullptr, * kblk = nullptr;
@@ -172,7 +178,7 @@ struct ggml_cuda_dflash2 {
             }
         }
         auto fr = [](void * p) { if (p) { cudaFree(p); } };
-        fr(blob); fr(dhead); fr(dvocab); fr(d_meta); fr(rt_ctx); fr(rope_inv); fr(xqp); fr(xdp); fr(xqc); fr(xdc);
+        fr(blob); fr(dhead); fr(dvocab); fr(d_meta); fr(rt_ctx); fr(rope_inv); fr(xqp); fr(xdp); fr(xqc); fr(xdc); fr(xqp2); fr(xdp2); fr(fcnt);
         for (int l = 0; l < 8; ++l) { fr(kring[l]); fr(vring[l]); }
         fr(fcy); fr(kc); fr(vc); fr(h); fr(xn); fr(dyn); fr(q); fr(qn); fr(k); fr(v); fr(kblk); fr(o); fr(gate); fr(up); fr(mlp);
         fr(part); fr(fn); fr(logits); fr(topval); fr(hsel); fr(toptok); fr(topscratch); fr(landing); fr(ctx_taps); fr(ctx_pos); fr(tag);
@@ -296,6 +302,21 @@ struct ggml_cuda_dflash2 {
         for (int l = 0; ok && l < L; ++l) {
             ok = dev(&kring[l], (size_t) kRing * NKV * HD) && dev(&vring[l], (size_t) kRing * NKV * HD);
         }
+        {
+            const char * fe = getenv("LLAMA_DFLASH_FUSE");
+            fmask = fe && fe[0] ? atoi(fe) : 11;
+            if (!df2_fused_supported(N, N, group) || (NH * HD) % 512 != 0 || NH + NKV > 256) {
+                fmask = 0;
+            }
+            if (ok && fmask != 0) {
+                ok = dev(&xqp2, (size_t) 5 * N * 8 + 4096) && dev(&xdp2, (size_t) 5 * N / 32 * 8 + 64) && dev(&fcnt, 512);
+                if (ok) {
+                    cudaMemset(xqp2, 0, (size_t) 5 * N * 8 + 4096);
+                    cudaMemset(xdp2, 0, ((size_t) 5 * N / 32 * 8 + 64) * 4);
+                    cudaMemset(fcnt, 0, 512 * 4);
+                }
+            }
+        }
         if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
         void * hd = nullptr, * dd = nullptr;
         if (!mapped(32 * 4, &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
@@ -349,9 +370,19 @@ struct ggml_cuda_dflash2 {
         return true;
     }
 
+    Df2Mat mat(const std::string & name, float * out) const {
+        const Tensor & t = find(name);
+        return Df2Mat{ blob + t.off, out, (int) t.rows, t.dtype == "q4_0" };
+    }
+
     void record_kv(int n, const uint8_t * xq, const float * xd, const int32_t * pos, const float * rt) {
         for (int l = 0; l < L; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
+            if ((fmask & 8) && n <= 8) {
+                df2_gemm_kv_ring(mat(p + "self_attn.k_proj.weight", kc), mat(p + "self_attn.v_proj.weight", vc), xq, xd, N, n,
+                                 f32(p + "self_attn.k_norm.weight"), pos, rt, kring[l], vring[l], kRing, eps, tag, d_meta + 18, fcnt + 256, cs);
+                continue;
+            }
             gemm({ (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() }, { kc, vc }, n, xq, xd);
             df2_kv_ring(kc, vc, f32(p + "self_attn.k_norm.weight"), pos, rt, kring[l], vring[l], kRing, n, NKV, eps, cs, tag, d_meta + 18);
         }
@@ -375,17 +406,34 @@ struct ggml_cuda_dflash2 {
             const std::string p = "layers." + std::to_string(l) + ".";
             const float * base_a = f32(p + "attention_conv.base_kernel");
             const float * base_m = f32(p + "mlp_conv.base_kernel");
-            gemm({ (p + "attention_conv.kernel_projection.weight").c_str() }, { dyn }, B, xqp, xdp);
-            df2_conv_quant(xn, dyn, conv_stride(), base_a, B, N, group, xqp, xdp, cs);
-            gemm({ (p + "self_attn.q_proj.weight").c_str(), (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() },
-                 { q, k, v }, B, xqp, xdp);
-            df2_norm_rope_qk(q, k, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk, qn, kblk, B, NH, NKV, eps, cs);
+            // fused: the convolution's output to xqp2 (its GEMM reads xqp), read by the q / k / v GEMM
+            uint8_t * cq = xqp; float * cd = xdp;
+            if (fmask & 1) {
+                df2_gemm_conv_quant(mat(p + "attention_conv.kernel_projection.weight", dyn), xqp, xdp, N, xn, base_a, N, group, xqp2, xdp2, cs);
+                cq = xqp2; cd = xdp2;
+            } else {
+                gemm({ (p + "attention_conv.kernel_projection.weight").c_str() }, { dyn }, B, xqp, xdp);
+                df2_conv_quant(xn, dyn, conv_stride(), base_a, B, N, group, xqp, xdp, cs);
+            }
+            if (fmask & 2) {
+                df2_gemm_qkv_norm_rope(mat(p + "self_attn.q_proj.weight", q), mat(p + "self_attn.k_proj.weight", k), mat(p + "self_attn.v_proj.weight", v),
+                                       cq, cd, N, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk, qn, kblk, eps, fcnt, cs);
+            } else {
+                gemm({ (p + "self_attn.q_proj.weight").c_str(), (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() },
+                     { q, k, v }, B, cq, cd);
+                df2_norm_rope_qk(q, k, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk, qn, kblk, B, NH, NKV, eps, cs);
+            }
             df2_attention(qn, kring[l], vring[l], kblk, v, d_meta + 17, kRing, window, NH, NKV, part, xqp, xdp, cs, tag, d_meta + 18, causal);
             gemm({ (p + "self_attn.o_proj.weight").c_str() }, { o }, B, xqp, xdp);
             df2_conv_rms_quant(o, dyn + conv_stride() / 2, conv_stride(), base_a + 2 * N, h, f32(p + "post_attention_layernorm.weight"), xn, B, N, group, eps, xqp, xdp, cs);
-            gemm({ (p + "mlp_conv.kernel_projection.weight").c_str() }, { dyn }, B, xqp, xdp);
-            df2_conv_quant(xn, dyn, conv_stride(), base_m, B, N, group, xqp, xdp, cs);
-            gemm({ (p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str() }, { gate, up }, B, xqp, xdp);
+            if (fmask & 1) {
+                df2_gemm_conv_quant(mat(p + "mlp_conv.kernel_projection.weight", dyn), xqp, xdp, N, xn, base_m, N, group, xqp2, xdp2, cs);
+                gemm({ (p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str() }, { gate, up }, B, xqp2, xdp2);
+            } else {
+                gemm({ (p + "mlp_conv.kernel_projection.weight").c_str() }, { dyn }, B, xqp, xdp);
+                df2_conv_quant(xn, dyn, conv_stride(), base_m, B, N, group, xqp, xdp, cs);
+                gemm({ (p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str() }, { gate, up }, B, xqp, xdp);
+            }
             df2_swiglu_quant(gate, up, B, I, xqp, xdp, cs);
             gemm({ (p + "mlp.down_proj.weight").c_str() }, { mlp }, B, xqp, xdp);
             const std::string next_gamma = l + 1 < L ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
@@ -622,10 +670,77 @@ bool ggml_backend_cuda_dflash2_draft(ggml_cuda_dflash2 * d, const float * const 
         if (cudaStreamSynchronize(d->cs) != cudaSuccess) {
             return false;
         }
-    } else
-    if (cudaGraphLaunch(d->exec[n_new], d->cs) != cudaSuccess || cudaStreamSynchronize(d->cs) != cudaSuccess) {
-        std::fprintf(stderr, "dflash2 draft: %s\n", cudaGetErrorString(cudaGetLastError()));
-        return false;
+    } else {
+        // DIAGNOSTIC LLAMA_DFLASH_ROUND_TIMING=1: the round's graph on the GPU (events around its launch), mean every 200 rounds
+        static const bool rt = getenv("LLAMA_DFLASH_ROUND_TIMING") && atoi(getenv("LLAMA_DFLASH_ROUND_TIMING")) != 0;
+        static cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        if (rt && !ev0) {
+            cudaEventCreateWithFlags(&ev0, 0);
+            cudaEventCreateWithFlags(&ev1, 0);
+        }
+        if (rt) {
+            cudaEventRecord(ev0, d->cs);
+        }
+        if (cudaGraphLaunch(d->exec[n_new], d->cs) != cudaSuccess) {
+            std::fprintf(stderr, "dflash2 draft: %s\n", cudaGetErrorString(cudaGetLastError()));
+            return false;
+        }
+        if (rt) {
+            cudaEventRecord(ev1, d->cs);
+        }
+        if (cudaStreamSynchronize(d->cs) != cudaSuccess) {
+            std::fprintf(stderr, "dflash2 draft: %s\n", cudaGetErrorString(cudaGetLastError()));
+            return false;
+        }
+        if (rt) {
+            static double sum = 0.0;
+            static int64_t cnt = 0;
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev0, ev1);
+            sum += ms;
+            if (++cnt % 200 == 0) {
+                std::fprintf(stderr, "dflash2 round timing: %lld rounds, %.4f ms a round on the GPU (fuse %d)\n", (long long) cnt, sum / cnt, d->fmask);
+            }
+        }
+    }
+    // DIAGNOSTIC LLAMA_DFLASH_FUSE_CHECK=1: the round again without its graph, unfused then fused (the context rows' ring
+    // slots rewritten by each, the fused last as the graph left them), the final norm rows and the top-16 compared bit for bit
+    static const bool fchk = getenv("LLAMA_DFLASH_FUSE_CHECK") && atoi(getenv("LLAMA_DFLASH_FUSE_CHECK")) != 0;
+    if (fchk && d->fmask != 0) {
+        const size_t nf = (size_t) ggml_cuda_dflash2::kRows * N, nt = (size_t) d->ndraft * 16;
+        std::vector<float> fn[2], tv[2];
+        std::vector<int32_t> tt[2];
+        const int keep = d->fmask;
+        for (int pass = 0; pass < 2; ++pass) {
+            d->fmask = pass == 0 ? 0 : keep;
+            df2_copy_i32_kernel<<<1, 32, 0, d->cs>>>(d->m_meta, d->d_meta, 32);
+            df2_rope_table_inv(d->d_meta, 16, d->rope_inv, d->rt_ctx, d->cs);
+            d->record_context(d->landing, n_new);
+            d->record_block();
+            fn[pass].resize(nf); tv[pass].resize(nt); tt[pass].resize(nt);
+            cudaMemcpyAsync(fn[pass].data(), d->fn, nf * 4, cudaMemcpyDeviceToHost, d->cs);
+            cudaMemcpyAsync(tv[pass].data(), d->topval, nt * 4, cudaMemcpyDeviceToHost, d->cs);
+            cudaMemcpyAsync(tt[pass].data(), d->toptok, nt * 4, cudaMemcpyDeviceToHost, d->cs);
+            cudaStreamSynchronize(d->cs);
+        }
+        d->fmask = keep;
+        static int64_t n_chk = 0, n_fn_diff = 0, n_top_diff = 0;
+        double maxrel = 0.0;
+        size_t nd = 0;
+        for (size_t i = 0; i < nf; ++i) {
+            if (memcmp(&fn[0][i], &fn[1][i], 4) != 0) {
+                nd++;
+                maxrel = std::max(maxrel, (double) fabsf(fn[0][i] - fn[1][i]) / std::max(1e-6, (double) fabsf(fn[0][i])));
+            }
+        }
+        n_chk++;
+        n_fn_diff += nd != 0;
+        n_top_diff += memcmp(tt[0].data(), tt[1].data(), nt * 4) != 0 || memcmp(tv[0].data(), tv[1].data(), nt * 4) != 0;
+        if (nd != 0 || n_chk % 50 == 0) {
+            std::fprintf(stderr, "dflash2 fuse check: round %lld, %zu of %zu final-norm values differ (max rel %.3g); rounds with a "
+                         "difference: final norm %lld, top-16 %lld of %lld\n", (long long) n_chk, nd, nf, maxrel, (long long) n_fn_diff,
+                         (long long) n_top_diff, (long long) n_chk);
+        }
     }
     for (int i = 0; i < ggml_cuda_dflash2::kDrafts; ++i) {
         const bool made = i < d->ndraft;
