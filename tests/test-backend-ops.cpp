@@ -14389,6 +14389,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_moe_block(t, GGML_TYPE_IQ4_NL, 64, 8, 256, 512, 256, true));
         test_cases.emplace_back(new test_moe_block(t, GGML_TYPE_IQ4_NL, 512, 10, 256, 640, 1024, true));
     }
+    // the summed down of every MMQ type (ggml_cuda_mmq_summed_type)
+    for (ggml_type d : {GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
+                        GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                        GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
+                        GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_K, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K,
+                        GGML_TYPE_IQ6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL}) {
+        test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q4_0, d, 64, 8, 256, 512, 256, true));
+    }
     // the FP16 products of the block on the RDNA3 matrix cores (GGML_CUDA_MOE_F16=1 with GGML_CUDA_MOE_GROUPED=G): every
     // type they decode, at the sizes they are written for, the down plain and summed
     for (ggml_type gu : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_K, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K, GGML_TYPE_IQ6_K}) {

@@ -1594,12 +1594,18 @@ struct mmq_args {
     const uint8_t * sum_first = nullptr;
 };
 
-// the weight types with mul_mat_q's summed variant (MoE down projections), instantiated for them only
+// the weight types with mul_mat_q's summed variant (MoE down projections), instantiated for them only: every MMQ type
+// of the grouped block (ggml_cuda_moe_block_grouped_xe, which refuses the FP4 ones). The graph builds the summed down
+// for any type, and the prompt ring's experts, read by address, have no other path than the grouped block: a down of
+// a type left out aborted the ring (covered == 0; ISTA-DASLab's Qwen4 IQ3_XXS, its IQ2 / IQ3 downs)
 static constexpr bool ggml_cuda_mmq_summed_type(const ggml_type type) {
     switch (type) {
-        case GGML_TYPE_Q4_0: case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
-        case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: case GGML_TYPE_Q2_0:
-        case GGML_TYPE_IQ4_K: case GGML_TYPE_IQ5_K: case GGML_TYPE_IQ6_K:   // Qwen4-35B-A3B's down (the ring prompt's grouped path)
+        case GGML_TYPE_Q1_0: case GGML_TYPE_Q2_0: case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ3_K: case GGML_TYPE_IQ3_KS:
+        case GGML_TYPE_IQ4_K: case GGML_TYPE_IQ5_K: case GGML_TYPE_IQ6_K: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ4_NL:
             return true;
         default:
             return false;
