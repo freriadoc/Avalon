@@ -30,6 +30,12 @@
 #include <map>
 #include <unordered_map>
 
+// qwen4exp's indexer builds its masks from positions only for a ubatch of one sequence in one KV stream
+// (llama_memory_hybrid_idx_context::kpool_pos_mode), else a dense KQ mask of [n_kv, n_tokens]
+static bool llama_idx_pos_masks(const llama_model & model) {
+    return model.arch == LLM_ARCH_QWEN4EXP && model.hparams.indexer_kpool > 0;
+}
+
 //
 // llama_context
 //
@@ -430,6 +436,13 @@ llama_context::llama_context(
 
     cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;
+
+    // one KV stream per sequence takes the indexer's dense KQ mask path for every ubatch ([n_kv, n_ubatch], on the host)
+    if (!cparams.kv_unified && cparams.n_seq_max > 1 &&
+            (llama_idx_pos_masks(model) || (cparams.ctx_other && cparams.ctx_other->get_cparams().kv_unified))) {
+        LLAMA_LOG_WARN("%s: %s with n_seq_max > 1 needs a unified KV cache, enabling kv_unified\n", __func__, model.arch_name().c_str());
+        cparams.kv_unified = true;
+    }
 
     // initialized later
     cparams.pipeline_parallel = false;
@@ -987,6 +1000,8 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
+    // prompt ubatches of one sequence (LLAMA_GRAPH_MULTI_SEQ_MAX_TOKENS): no worst case of several
+    const uint32_t n_seqs_pp = llama_idx_pos_masks(model) && cparams.kv_unified ? 1 : n_seqs;
     uint32_t n_tokens = std::min(cparams.n_ctx, ubatch_reserved());
 
     const size_t max_nodes = this->graph_max_nodes(n_tokens);
@@ -1136,7 +1151,7 @@ void llama_context::sched_reserve() {
     if (!measure_kept) {
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
+        auto * gf = graph_reserve(n_tokens, n_seqs_pp, n_outputs_pp, mctx.get(),
                 split_only, model.hparams.no_alloc ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
             if (cparams.pipeline_parallel) {
@@ -1145,7 +1160,7 @@ void llama_context::sched_reserve() {
                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), cap_nodes, false, cparams.op_offload));
                 sched_max_nodes = cap_nodes;
                 set_moe_cache();
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+                gf = graph_reserve(n_tokens, n_seqs_pp, n_outputs_pp, mctx.get());
             }
             // A batch's tensors grow with it: on a small card no pool of the MoE cache may hold one of them in one
             // piece (the routed experts' outputs before their weighted sum, n_embd x n_expert_used x n_ubatch: 931 MiB
@@ -1156,13 +1171,13 @@ void llama_context::sched_reserve() {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, pipeline stages kept at ubatch %u\n", __func__, cparams.n_ubatch);
                 stage_ub_full = stage_ub_half;
                 n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
-                gf = graph_reserve(n_tokens, n_seqs, std::min(n_tokens, cparams.n_outputs_max), mctx.get());
+                gf = graph_reserve(n_tokens, n_seqs_pp, std::min(n_tokens, cparams.n_outputs_max), mctx.get());
             }
             while (!gf && cparams.n_ubatch > 512) {
                 cparams.n_ubatch = std::max<uint32_t>(512, cparams.n_ubatch / 2 / 256 * 256);
                 n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying with n_ubatch = %u\n", __func__, cparams.n_ubatch);
-                gf = graph_reserve(n_tokens, n_seqs, std::min(n_tokens, cparams.n_outputs_max), mctx.get());
+                gf = graph_reserve(n_tokens, n_seqs_pp, std::min(n_tokens, cparams.n_outputs_max), mctx.get());
             }
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
@@ -1213,10 +1228,10 @@ void llama_context::sched_reserve() {
         // finds it short (ub_line_measure): never on a card where a full ubatch always fits (72 ms at -ub 4096, 127 at
         // -ub 32768 of the server's start, Qwen4-35B-A3B)
         ub_line_tokens = n_tokens;
-        ub_line_seqs   = n_seqs;
+        ub_line_seqs   = n_seqs_pp;
         const size_t room = ggml_backend_sched_compute_room(sched.get());
         if (ub_cb_full_bytes == 0 || room == SIZE_MAX || (double) room < ub_fit_need((double) ub_cb_full_bytes)) {
-            ub_line_measure(mctx.get(), n_tokens, n_seqs);
+            ub_line_measure(mctx.get(), n_tokens, n_seqs_pp);
         } else {
             LLAMA_LOG_INFO("%s: prompt compute buffer line deferred: the cache can lend %.0f MiB, a full ubatch takes %.0f MiB\n",
                     __func__, room / 1048576.0, ub_cb_full_bytes / 1048576.0);
@@ -1237,7 +1252,7 @@ void llama_context::sched_reserve() {
                 gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), split_only);
                 break;
             default:
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), split_only);
+                gf = graph_reserve(n_tokens, n_seqs_pp, n_outputs_pp, mctx.get(), split_only);
         };
 
         if (!gf) {
@@ -1249,10 +1264,17 @@ void llama_context::sched_reserve() {
         // one sequence (qwen4exp QSA: its per-cell score and mask tensors grow with n_kv).
         // Reserve that case too, so the compute buffer never has to grow during a long
         // prompt; the allocator keeps the largest of the reservations.
-        if (n_seqs > 1 && model.arch != LLM_ARCH_MINIMAX_01) {
+        if (n_seqs_pp > 1 && model.arch != LLM_ARCH_MINIMAX_01) {
             gf = graph_reserve(n_tokens, 1, n_outputs_pp, mctx.get(), split_only);
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers (single sequence)");
+            }
+        }
+        if (n_seqs_pp < n_seqs) {
+            const uint32_t n_multi = std::min(n_tokens, (uint32_t) LLAMA_GRAPH_MULTI_SEQ_MAX_TOKENS) / n_seqs * n_seqs;
+            gf = graph_reserve(n_multi, n_seqs, std::min(n_multi, cparams.n_outputs_max), mctx.get(), split_only);
+            if (!gf) {
+                throw std::runtime_error("failed to allocate compute pp buffers (several sequences)");
             }
         }
     }
@@ -1416,7 +1438,7 @@ bool llama_context::memory_update(bool optimize) {
             throw std::runtime_error("failed to initialize memory context");
         }
 
-        const uint32_t n_seqs = cparams.n_seq_max;
+        const uint32_t n_seqs = llama_idx_pos_masks(model) && cparams.kv_unified ? 1 : cparams.n_seq_max;
         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);

@@ -1488,6 +1488,11 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         return;
     }
 
+    // the model may need a unified KV cache with several sequences: the context then holds n_ctx per sequence
+    if (!params.kv_unified && llama_n_seq_max(lctx) > 1 && llama_n_ctx_seq(lctx) == llama_n_ctx(lctx)) {
+        params.kv_unified = true;
+    }
+
     pimpl->context.reset(lctx);
 
     set_process_priority(params.cpuparams.priority);

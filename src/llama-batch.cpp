@@ -639,7 +639,7 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
     return ubatch_add(idxs, idxs.size(), false);
 }
 
-llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
+llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, uint32_t n_multi_max) {
     {
         const uint32_t cap = break_cap(n_ubatch);
         if (cap > n_keep_tail) {
@@ -701,6 +701,19 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     for (uint32_t s = 0; s < n_seqs; ++s) {
         while (used[seq_set_map[cur_seq_set[s]][cur_idx[s]]]) {
             ++cur_idx[s];
+        }
+    }
+
+    if (n_multi_max > 0 && n_seqs > 1) {
+        uint32_t n_min = n_ubatch / n_seqs;
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            n_min = std::min(n_min, (uint32_t) (seq_set_map[cur_seq_set[s]].size() - cur_idx[s]));
+        }
+
+        if (n_min*n_seqs > n_multi_max) {
+            cur_seq_set.resize(1);
+            cur_idx.resize(1);
+            n_seqs = 1;
         }
     }
 
