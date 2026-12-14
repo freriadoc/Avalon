@@ -4806,6 +4806,36 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 };
 
+// qwen4exp hyper-connection read: the gate product (W_up lo) and its gated mix, one kernel in ggml-cuda (hc-mix.cu,
+// ggml_cuda_hc_upmix_match) for a prompt batch
+struct test_hc_upmix : public test_case {
+    const ggml_type type_w;
+    const int64_t n_embd, K, n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "HC_UPMIX"; }
+    std::string vars() override { return VARS_TO_STR4(type_w, n_embd, K, n_tokens); }
+    bool run_whole_graph() override { return true; }
+    // the kernel stages lo as FP16 (the CPU quantizes it to q8_1 for a Q8_0 weight): ~1.1e-5
+    double max_nmse_err() override { return 5e-5; }
+
+    test_hc_upmix(ggml_type type_w = GGML_TYPE_BF16, int64_t n_embd = 2048, int64_t K = 256, int64_t n_tokens = 512)
+        : type_w(type_w), n_embd(n_embd), K(K), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * xn = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, n_tokens);
+        ggml_set_name(xn, "xn");
+        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
+        ggml_set_name(lo, "lo");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type_w, K, 4*n_embd);
+        ggml_set_name(w, "w");
+        ggml_tensor * gate = ggml_mul_mat(ctx, w, lo);
+        ggml_set_name(gate, "gate");
+        ggml_tensor * out = ggml_dsv4_hc_pre_gated(ctx, xn, ggml_reshape_3d(ctx, gate, n_embd, 4, n_tokens), 0.25f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // qwen4exp hyper-connection boundary, the three node runs fused by ggml-cuda (qwen4-hc.cu)
 // for small batches; each run is checked against the unfused CPU ops on its real outputs
 struct test_qwen4_hc_combine_norm : public test_dsv4_hc {
@@ -11844,6 +11874,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
+    // the gate + mix kernel past 4096 work items of its capped grid (8192 tokens at n_embd 2048)
+    for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+        for (int64_t T : {512, 8192, 8320, 9216}) {
+            test_cases.emplace_back(new test_hc_upmix(t, 2048, 256, T));
+        }
+    }
     for (int64_t n_tokens : { 9, 64, 300 }) {
         test_cases.emplace_back(new test_qwen4_hc_norm_inject(2560, 320, n_tokens));
         test_cases.emplace_back(new test_qwen4_hc_post_norm_inject(2560, 320, n_tokens));
