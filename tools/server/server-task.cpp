@@ -1973,6 +1973,36 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
+size_t server_prompt_cache::best_lcp(const server_tokens & tokens, int lcp_slot, size_t slot_size) const {
+    if (tokens.size() == 0) {
+        return 0;
+    }
+
+    // mirror load()'s selection rules: an entry that load() would refuse must not ask for the swap
+    // either, or the slot saves its whole state, load() declines the entry, and every such request
+    // pays a full copy and leaves a duplicate behind that the cache then evicts
+    const float f_keep_best = slot_size > 0 ? float(lcp_slot) / slot_size : -1.0f; // empty slot: any cache entry wins
+    const float f_sim_best  = float(lcp_slot) / tokens.size();
+
+    size_t best = 0;
+    for (const auto & st : states) {
+        const int lcp_cur = st.prompt.tokens.get_common_prefix(tokens);
+
+        const float f_keep_cur = float(lcp_cur) / st.prompt.tokens.size();
+        const float f_sim_cur  = float(lcp_cur) / tokens.size();
+
+        // don't trash large prompts
+        if (f_keep_cur < 0.25f) {
+            continue;
+        }
+
+        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+            best = std::max<size_t>(best, (size_t) lcp_cur);
+        }
+    }
+    return best;
+}
+
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
     const int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
 

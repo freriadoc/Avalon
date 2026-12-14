@@ -358,6 +358,11 @@ struct server_slot {
             return false;
         }
 
+        if (prompt.tokens.size() < prompt_cache.min_tokens) {
+            SRV_TRC(" - prompt of %d tokens is below --cache-min-tokens (%zu), not saved\n", (int) prompt.tokens.size(), prompt_cache.min_tokens);
+            return false;
+        }
+
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
@@ -1666,6 +1671,7 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache->min_tokens = params_base.cache_min_tokens;
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -1926,6 +1932,17 @@ private:
                 // if we are about to lose a large portion of the existing context - save it in the prompt cache
                 if (f_keep < 0.5f) {
                     update_cache = true;
+                }
+
+                // the cache may hold a much longer match than the slot (e.g. two conversations sharing a long system
+                // prompt): then swap, even though most of the slot's context would be kept
+                if (!update_cache && prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION) {
+                    const size_t lcp_slot  = ret->prompt.tokens.get_common_prefix(task.tokens);
+                    const size_t lcp_cache = prompt_cache->best_lcp(task.tokens, (int) lcp_slot, ret->prompt.tokens.size());
+                    if (lcp_cache > lcp_slot + 1024) {
+                        SLT_INF(*ret, "prompt cache has a longer match (%zu vs %zu tokens in the slot): swapping\n", lcp_cache, lcp_slot);
+                        update_cache = true;
+                    }
                 }
             }
         }
