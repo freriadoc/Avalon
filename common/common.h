@@ -676,7 +676,11 @@ struct common_params {
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
 
     bool    cache_ram_set       = false; // --cache-ram given explicitly (otherwise disabled when the model exceeds RAM)
-    int32_t cache_min_tokens     = 0;    // --cache-min-tokens: prompts shorter than this are not kept in the prompt cache
+    std::string cache_disk_dir;             // --cache-disk-dir: states of --cache-disk-min-mib or more live as folders here (empty = no disk tier)
+    int32_t cache_disk_max_mib = 0;        // --cache-disk-max-mib: cap on the disk folder, 0 = no cap
+    int32_t cache_disk_min_mib   = 0;        // --cache-disk-min-mib: smallest state that goes to a folder in --cache-disk-dir; 0 = all of them, the tier is off when the dir is empty
+    bool    cache_disk_all       = false;    // --cache-disk-all: a saved prompt also goes to a folder at once, keeping it in RAM as well, instead of only when the RAM cache evicts it
+    int32_t cache_min_tokens     = 0;        // --cache-min-tokens: prompts shorter than this are not kept in the prompt cache
     std::string public_path   = "";                                                                         // NOLINT
     std::string api_prefix    = "";                                                                         // NOLINT
     std::string chat_template = "";                                                                         // NOLINT

@@ -236,6 +236,8 @@ struct llama_context {
     size_t state_seq_save_dir(llama_seq_id seq_id, const char * dir, const llama_token * tokens, size_t n_tokens,
             llama_state_seq_flags flags, llama_state_dir_stats * stats);
     size_t state_seq_load_dir(llama_seq_id seq_id, const char * dir, llama_state_seq_flags flags);
+    // [Avalon] the manifest a folder save would write, taken without writing it: see llama_state_dir_capture
+    size_t state_dir_capture(llama_seq_id seq_id, llama_state_seq_flags flags, uint8_t * dst, size_t dst_size);
 
     //
     // perf

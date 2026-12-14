@@ -350,7 +350,10 @@ struct server_slot {
 
     server_prompt prompt;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    // the write-through disk entry the slot's state came from / was last saved to (--cache-disk-min-mib)
+    server_disk_ref disk_ref;
+
+    bool prompt_save(server_prompt_cache & prompt_cache) {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -363,10 +366,40 @@ struct server_slot {
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
-        const size_t cur_size = cur_size_tgt + cur_size_dft;
+        // the checkpoints count too: alloc sizes the entry with them, and if they were left out here a state
+        // that only goes over the RAM limit by their bytes would take the RAM path, where it never fits and
+        // the make-room loop evicts the whole RAM cache for an entry that has to spill right away
+        size_t cur_size = cur_size_tgt + cur_size_dft;
+        for (const auto & ckpt : prompt.checkpoints) {
+            cur_size += ckpt.size();
+        }
 
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
+
+        // a state too big for the RAM cache goes straight to a folder. With --cache-disk-all every state worth a
+        // folder does the same as soon as it is saved, and keeps its RAM as well; otherwise a state that fits RAM
+        // stays there until the RAM cache evicts it
+        if (prompt_cache.needs_disk(cur_size) || (prompt_cache.disk_all && prompt_cache.use_disk(cur_size))) {
+            if (!prompt_cache.save_disk(prompt, ctx_tgt, ctx_dft, id, disk_ref)) {
+                return false;
+            }
+
+            if (prompt_cache.disk_all) {
+                // --cache-disk-all: the folder entry keeps its state in RAM as well, and under memory pressure that
+                // state goes while the folder stays. An entry larger than --cache-ram gets no room for it: nowhere
+                auto * cur = prompt_cache.keep_ram(disk_ref, prompt, cur_size_tgt, cur_size_dft);
+                if (cur != nullptr) {
+                    llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                    if (ctx_dft) {
+                        llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                    }
+                    prompt_cache.update();
+                }
+            }
+
+            return true;
+        }
 
         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
         if (cur == nullptr) {
@@ -378,11 +411,36 @@ struct server_slot {
             llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         }
 
+        // keep the layout a folder save would write for this state, so that the RAM cache can spill the entry instead
+        // of dropping it when it evicts it (--cache-disk-dir). Taken here, while the slot's context still holds the
+        // state; it walks the state but reads none of its bytes, so it costs far less than the copy above. An entry
+        // below --cache-disk-min-mib is dropped rather than spilled; the states that are too large for RAM, and the
+        // ones --cache-disk-all writes to a folder here, took their folder above and have nothing to spill
+        if (prompt_cache.use_disk(cur_size)) {
+            for (int part = 0; part < 2; ++part) {
+                llama_context * ctx = part == 0 ? ctx_tgt : ctx_dft;
+                if (!ctx) {
+                    continue;
+                }
+                const size_t need = llama_state_dir_capture(ctx, id, LLAMA_STATE_SEQ_FLAGS_NONE, nullptr, 0);
+                if (!need) {
+                    continue;
+                }
+                cur->dir_cap[part].resize(need);
+                if (llama_state_dir_capture(ctx, id, LLAMA_STATE_SEQ_FLAGS_NONE, cur->dir_cap[part].data(), need) != need) {
+                    cur->dir_cap[part].clear();
+                }
+            }
+        }
+
+        // the new entry may be over the RAM limit (oversized states are kept when writing to disk): write to disk as needed now
+        prompt_cache.update();
+
         return true;
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
-        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id);
+        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, &disk_ref);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -396,6 +454,7 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+        disk_ref.clear();
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -1663,7 +1722,18 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+
             prompt_cache->min_tokens = params_base.cache_min_tokens;
+            if (!params_base.cache_disk_dir.empty()) {
+                prompt_cache->set_disk(params_base.cache_disk_dir, params_base.cache_disk_max_mib);
+                if (!prompt_cache->disk_dir.empty()) {
+                    prompt_cache->disk_min_bytes = 1024ull*1024ull*params_base.cache_disk_min_mib;
+                    prompt_cache->disk_all       = params_base.cache_disk_all;
+                    SRV_INF("prompt states of %d MiB or more are kept on disk in %s (%s, incremental)\n",
+                            params_base.cache_disk_min_mib, prompt_cache->disk_dir.c_str(),
+                            prompt_cache->disk_all ? "written when saved" : "written when evicted from RAM");
+                }
+            }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -1922,7 +1992,8 @@ private:
                 }
 
                 // if we are about to lose a large portion of the existing context - save it in the prompt cache
-                if (f_keep < 0.5f) {
+                // (an empty slot, e.g. picked by id after its state went to the cache, gives f_keep = NaN: look in the cache)
+                if (ret->prompt.tokens.empty() || f_keep < 0.5f) {
                     update_cache = true;
                 }
 

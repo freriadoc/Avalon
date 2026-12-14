@@ -1038,6 +1038,31 @@ extern "C" {
                       const char * dir,
            llama_state_seq_flags   flags);
 
+    // The manifest that a folder save of this state would write, taken without touching the disk. Keep it next to a
+    // state as it sits in RAM (the bytes of llama_state_seq_get_data_ext), and llama_state_dir_spill turns that pair
+    // back into a folder later, with no context. With dst NULL the required size is returned and nothing is written;
+    // otherwise the bytes go to dst and the size written is returned, 0 on failure or if dst_size is too small.
+    LLAMA_API size_t llama_state_dir_capture(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags,
+                       uint8_t *   dst,
+                         size_t    dst_size);
+
+    // Write a folder from a state captured earlier: data / size are the bytes of llama_state_seq_get_data_ext for
+    // that same state, capture / capture_size the bytes from llama_state_dir_capture. The layout comes from the
+    // capture, so the folder is the one llama_state_seq_save_dir would have written: a reload of it can be appended
+    // to. Returns the state size, 0 on failure (a capture that does not match the state, or a write error). The
+    // folder is made new: nothing already in it is kept.
+    LLAMA_API size_t llama_state_dir_spill(
+                      const char * dir,
+               const llama_token * tokens,
+                          size_t   n_tokens,
+                     const uint8_t * data,
+                          size_t   size,
+                     const uint8_t * capture,
+                          size_t   capture_size);
+
     // Snapshots of a sequence's state inside the next llama_decode: the state once every token of the sequence before
     // pos[i] is processed, as llama_state_seq_get_data_ext(flags) would return it between two calls. The decode ends a
     // ubatch at each pos (single-sequence batches; equal ubatches in between), so the caller no longer ends its batch

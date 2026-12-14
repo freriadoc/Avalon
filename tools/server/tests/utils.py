@@ -115,7 +115,11 @@ class ServerProcess:
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
+    cache_disk_dir: str | None = None
+    cache_disk_max_mib: int | None = None
     cache_min_tokens: int | None = None
+    cache_disk_min_mib: int | None = None
+    cache_disk_all: bool = False
     override_kv: str | None = None
     no_cache_idle_slots: bool = False
     log_path: str | None = None
@@ -288,8 +292,16 @@ class ServerProcess:
             server_args.extend(["--sleep-idle-seconds", self.sleep_idle_seconds])
         if self.cache_ram is not None:
             server_args.extend(["--cache-ram", self.cache_ram])
+        if self.cache_disk_dir is not None:
+            server_args.extend(["--cache-disk-dir", self.cache_disk_dir])
+        if self.cache_disk_max_mib is not None:
+            server_args.extend(["--cache-disk-max-mib", self.cache_disk_max_mib])
         if self.cache_min_tokens is not None:
             server_args.extend(["--cache-min-tokens", self.cache_min_tokens])
+        if self.cache_disk_min_mib is not None:
+            server_args.extend(["--cache-disk-min-mib", self.cache_disk_min_mib])
+        if self.cache_disk_all:
+            server_args.append("--cache-disk-all")
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
         if self.no_cache_idle_slots:
