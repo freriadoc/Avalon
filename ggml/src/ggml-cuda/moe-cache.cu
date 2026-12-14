@@ -6483,19 +6483,71 @@ static const char * moe_cache_preload_path() {
     return nullptr;
 }
 
-static uint8_t g_tp_owner[64][512];
+static std::vector<uint8_t> g_tp_owner;
+static uint32_t g_tp_owner_nl = 0;
+static uint32_t g_tp_owner_ne = 0;
 static std::once_flag g_tp_owner_once;
+
+// Map any two participating GPU device indices dynamically to TP rank 0 / rank 1
+// (supports multi-GPU or iGPU+2xdGPU hosts where the TP pair is not strictly devices 0 and 1).
+static uint8_t moe_tp_device_rank(int dev_logical) {
+    static std::atomic<int> dev0{ -1 };
+    static std::atomic<int> dev1{ -1 };
+    int d0 = dev0.load(std::memory_order_acquire);
+    if (d0 == dev_logical) {
+        return 0;
+    }
+    int d1 = dev1.load(std::memory_order_acquire);
+    if (d1 == dev_logical) {
+        return 1;
+    }
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    d0 = dev0.load(std::memory_order_relaxed);
+    if (d0 == dev_logical) {
+        return 0;
+    }
+    d1 = dev1.load(std::memory_order_relaxed);
+    if (d1 == dev_logical) {
+        return 1;
+    }
+    if (d0 < 0) {
+        dev0.store(dev_logical, std::memory_order_release);
+        return 0;
+    }
+    if (d1 < 0) {
+        dev1.store(dev_logical, std::memory_order_release);
+        return 1;
+    }
+    return dev_logical == d1 ? 1 : 0;
+}
 
 static void moe_tp_owner_init_once() {
     std::call_once(g_tp_owner_once, [] {
-        bool seen[64][512] = {};
-        int acc[64];
         const char * pct_env = getenv("GGML_TP_EXPERT_PCT0");
         const int pct0 = pct_env ? std::max(10, std::min(90, atoi(pct_env))) : 50;
-        for (int l = 0; l < 64; l++) {
+        const char * path = moe_cache_preload_path();
+        std::vector<moe_cache_ranked_expert> ranking;
+        uint32_t nl = 0, ne = 0;
+        bool from_ranking = false;
+        if (path && moe_cache_ranking_read(path, ranking, nl, ne)) {
+            from_ranking = true;
+        }
+        uint32_t max_l = std::max<uint32_t>(64, nl);
+        uint32_t max_e = std::max<uint32_t>(512, ne);
+        for (const auto & r : ranking) {
+            if (r.layer + 1 > max_l) max_l = r.layer + 1;
+            if (r.expert + 1 > max_e) max_e = r.expert + 1;
+        }
+        g_tp_owner_nl = max_l;
+        g_tp_owner_ne = max_e;
+        g_tp_owner.assign((size_t) max_l * (size_t) max_e, 0);
+        std::vector<uint8_t> seen((size_t) max_l * (size_t) max_e, 0);
+        std::vector<int> acc(max_l, 0);
+        for (uint32_t l = 0; l < max_l; l++) {
             acc[l] = (l & 1) ? 50 : 0;
         }
-        auto pick_owner = [&](int l) -> uint8_t {
+        auto pick_owner = [&](uint32_t l) -> uint8_t {
             acc[l] += pct0;
             if (acc[l] >= 100) {
                 acc[l] -= 100;
@@ -6504,32 +6556,29 @@ static void moe_tp_owner_init_once() {
             return 1;
         };
         size_t r0 = 0, r1 = 0;
-        const char * path = moe_cache_preload_path();
-        std::vector<moe_cache_ranked_expert> ranking;
-        uint32_t nl = 0, ne = 0;
-        bool from_ranking = false;
-        if (path && moe_cache_ranking_read(path, ranking, nl, ne)) {
-            from_ranking = true;
+        if (from_ranking) {
             for (const auto & r : ranking) {
-                if (r.layer < 64 && r.expert < 512 && !seen[r.layer][r.expert]) {
-                    seen[r.layer][r.expert] = true;
-                    const uint8_t owner = pick_owner((int) r.layer);
-                    g_tp_owner[r.layer][r.expert] = owner;
+                const size_t idx = (size_t) r.layer * (size_t) max_e + (size_t) r.expert;
+                if (!seen[idx]) {
+                    seen[idx] = 1;
+                    const uint8_t owner = pick_owner(r.layer);
+                    g_tp_owner[idx] = owner;
                     if (owner == 0) r0++; else r1++;
                 }
             }
         }
-        for (int l = 0; l < 64; l++) {
-            for (int e = 0; e < 512; e++) {
-                if (!seen[l][e]) {
+        for (uint32_t l = 0; l < max_l; l++) {
+            for (uint32_t e = 0; e < max_e; e++) {
+                const size_t idx = (size_t) l * (size_t) max_e + (size_t) e;
+                if (!seen[idx]) {
                     const uint8_t owner = pick_owner(l);
-                    g_tp_owner[l][e] = owner;
+                    g_tp_owner[idx] = owner;
                     if (owner == 0) r0++; else r1++;
                 }
             }
         }
-        MOE_CACHE_LOG("[moe-cache] TP disjoint expert partition ready (%s, pct0=%d%%): rank0=%zu rank1=%zu\n",
-                from_ranking ? path : "parity", pct0, r0, r1);
+        MOE_CACHE_LOG("[moe-cache] TP disjoint expert partition ready (%s, %ux%u, pct0=%d%%): rank0=%zu rank1=%zu\n",
+                from_ranking ? path : "parity", max_l, max_e, pct0, r0, r1);
     });
 }
 
@@ -6537,18 +6586,17 @@ static bool moe_tp_owns_expert(int layer, int expert, int dev_logical, int main_
     if (!moe_tp_expert_split()) {
         return true;
     }
+    const uint8_t rank = moe_tp_device_rank(dev_logical);
     if (layer < 0 || (main_last >= 0 && layer > main_last)) {
         static const bool tp_draft = getenv("LLAMA_TP_DRAFT") && atoi(getenv("LLAMA_TP_DRAFT")) != 0;
         if (!tp_draft) {
             return true;   // guest / MTP draft layers stay 100% on GPU0
         }
-        const uint8_t rank = dev_logical > 0 ? 1 : 0;
         return (uint8_t) (expert & 1) == rank;
     }
     moe_tp_owner_init_once();
-    const uint8_t rank = dev_logical > 0 ? 1 : 0;
-    if (layer < 64 && expert >= 0 && expert < 512) {
-        return g_tp_owner[layer][expert] == rank;
+    if (expert >= 0 && (uint32_t) layer < g_tp_owner_nl && (uint32_t) expert < g_tp_owner_ne) {
+        return g_tp_owner[(size_t) layer * (size_t) g_tp_owner_ne + (size_t) expert] == rank;
     }
     return (uint8_t) ((layer + expert) & 1) == rank;
 }

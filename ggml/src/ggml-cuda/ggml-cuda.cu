@@ -12519,10 +12519,16 @@ GGML_BACKEND_DL_IMPL(ggml_backend_cuda_reg)
 
 void * ggml_cuda_host_alloc_mapped(size_t size) {
     void * p = nullptr;
-    if (cudaSetDevice(0) != cudaSuccess) {
-        return nullptr;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (cudaSetDevice(0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
     }
-    if (cudaHostAlloc(&p, size, cudaHostAllocMapped) != cudaSuccess) {
+    if (cudaHostAlloc(&p, size, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
         return nullptr;
     }
     return p;

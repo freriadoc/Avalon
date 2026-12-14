@@ -19,7 +19,7 @@ struct tp_hdr {
     uint32_t mine;
     uint32_t peer;
     uint32_t pad0[3];
-    // GPU-side spin kernel tp_gpu_clock() stats per rank (100 MHz on HIP gfx1100 => 100 ticks/us)
+    // GPU-side spin kernel tp_gpu_clock() stats per rank (ticks scaled by hipDeviceAttributeWallClockRate on HIP, 1 GHz on CUDA)
     unsigned long long spin_write_ticks[2];
     unsigned long long spin_wait_ticks[2];
     unsigned long long spin_add_ticks[2];
@@ -223,6 +223,33 @@ void ggml_backend_cuda_tp_reset(void) {
     g_tp_eager_local[1] = 0;
 }
 
+static std::atomic<int> g_tp_rank_dev[2] = { {-1}, {-1} };
+
+static uint64_t tp_wall_clock_khz(int dev) {
+#if defined(GGML_USE_HIP)
+    static std::atomic<uint64_t> cached[GGML_CUDA_MAX_DEVICES] = {};
+    if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+        uint64_t v = cached[dev].load(std::memory_order_relaxed);
+        if (v > 0) {
+            return v;
+        }
+        int khz = 0;
+        if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev) == hipSuccess && khz > 0) {
+            v = (uint64_t) khz;
+        } else {
+            (void) hipGetLastError();
+            v = 100000ull; // fallback: 100 MHz
+        }
+        cached[dev].store(v, std::memory_order_relaxed);
+        return v;
+    }
+    return 100000ull;
+#else
+    GGML_UNUSED(dev);
+    return 1000000ull; // globaltimer is 1 GHz on CUDA
+#endif
+}
+
 static bool tp_time_enabled() {
     static const bool on = getenv("GGML_TP_TIME") && atoi(getenv("GGML_TP_TIME")) != 0;
     return on;
@@ -254,11 +281,8 @@ static void tp_maybe_report_spin_stats() {
             last_s[r]   = h->spin_wait_ticks[r];
             last_a[r]   = h->spin_add_ticks[r];
             last_t[r]   = h->spin_total_ticks[r];
-#if defined(GGML_USE_HIP)
-            const double ticks_per_us = 100.0; // gfx1100 s_memrealtime clock is 100 MHz
-#else
-            const double ticks_per_us = 1000.0;
-#endif
+            const int dev_r = g_tp_rank_dev[r].load(std::memory_order_relaxed);
+            const double ticks_per_us = (double) tp_wall_clock_khz(dev_r) / 1000.0;
             const double inv = 1.0 / ((double) dc * ticks_per_us);
             fprintf(stderr, "tp spin: rank %d  n=%llu  write %.2f us, spin %.2f us, add %.2f us, total %.2f us\n",
                     r, dc, dw * inv, ds * inv, da * inv, dt * inv);
@@ -1309,6 +1333,7 @@ bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     if (!is_capturing && !force_spin) {
         return false;   // the eager form waits on the host
     }
+    g_tp_rank_dev[self_idx].store(ctx.device, std::memory_order_relaxed);
     out->self       = (const float *) self->data;
     out->dst        = (float *) dst->data;
     out->seq        = tp_seq_ptr();
@@ -1316,11 +1341,7 @@ bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     out->hdr        = (uint32_t *) tp_hdr_ptr();
     out->n_max      = (int) g_tp_n_max;
     out->self_idx   = self_idx;
-#if defined(GGML_USE_HIP)
-    out->wait_ticks = std::min<uint64_t>(tp_timeout_ms(), spin_cap_ms) * 100000ull;
-#else
-    out->wait_ticks = std::min<uint64_t>(tp_timeout_ms(), spin_cap_ms) * 1000000ull;
-#endif
+    out->wait_ticks = std::min<uint64_t>(tp_timeout_ms(), spin_cap_ms) * tp_wall_clock_khz(ctx.device);
     return true;
 }
 
@@ -1370,15 +1391,11 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     // Capture path (or GGML_TP_FORCE_SPIN=1 for small decode batches): single fused GPU-spin kernel.
     // All Tensile/rocBLAS modules were pre-loaded during the eager warmup pass.
     if ((is_capturing || force_spin) && n_tokens <= 32 && n_tokens <= (int) g_tp_n_max) {
+        g_tp_rank_dev[self_idx].store(ctx.device, std::memory_order_relaxed);
         static const bool one_blk = !getenv("GGML_TP_SPIN_1BLK") || atoi(getenv("GGML_TP_SPIN_1BLK")) != 0;
         // GGML_TP_SPIN_CAP_MS (diagnostic): the cap of a GPU-side wait (15 s), raised to keep a hang in place for a debugger
         static const uint64_t spin_cap_ms = getenv("GGML_TP_SPIN_CAP_MS") ? (uint64_t) atoll(getenv("GGML_TP_SPIN_CAP_MS")) : 15000ull;
-#if defined(GGML_USE_HIP)
-        // 100 MHz clock on gfx1100; cap spin wait at min(timeout_ms, 15000 ms) so hangs abort cleanly
-        const uint64_t wait_ticks = std::min<uint64_t>(timeout_ms, spin_cap_ms) * 100000ull;
-#else
-        const uint64_t wait_ticks = std::min<uint64_t>(timeout_ms, spin_cap_ms) * 1000000ull;
-#endif
+        const uint64_t wait_ticks = std::min<uint64_t>(timeout_ms, spin_cap_ms) * tp_wall_clock_khz(ctx.device);
         const int n_tot = n_tokens * n_embd;
         const int max_chunks_1blk = use_fp16 ? ((n_tot / 8 + 1023) / 1024) : ((n_tot / 4 + 1023) / 1024);
         // GGML_TP_DECODE_Q8=1 (Tier 3.3b): Q8_0 payload (the same env on both ranks: the payload layouts differ)

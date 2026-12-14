@@ -1165,6 +1165,28 @@ static void * df2_proc(const char * name) {
     return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
 }
 
+// Resolve the CUDA/ROCm device ordinal backing model_tgt (avoids hardcoding device 0)
+static int df2_target_device_index(const llama_model * model_tgt) {
+    ggml_backend_reg_t reg = df2_reg();
+    if (!reg) {
+        return -1;
+    }
+    const int32_t n_dev = llama_model_n_devices(model_tgt);
+    for (int32_t i = 0; i < n_dev; ++i) {
+        ggml_backend_dev_t d = llama_model_get_device(model_tgt, i);
+        if (!d || ggml_backend_dev_backend_reg(d) != reg) {
+            continue;
+        }
+        const size_t n_reg = ggml_backend_reg_dev_count(reg);
+        for (size_t j = 0; j < n_reg; ++j) {
+            if (ggml_backend_reg_dev_get(reg, j) == d) {
+                return (int) j;
+            }
+        }
+    }
+    return ggml_backend_reg_dev_count(reg) > 0 ? 0 : -1;
+}
+
 // LLAMA_DFLASH_PACK when the GPU backend has the drafter (not under HRX, nor without a CUDA / ROCm backend), null otherwise:
 // the draft then stays the ggml one, on the card as -ngld asks
 static const char * df2_pack_env() {
@@ -1207,7 +1229,8 @@ static void * df2_native_create(const char * pack, const llama_model * model_tgt
     const ggml_tensor * head = llama_model_get_tensor_by_name(model_tgt, "output.weight");
     const ggml_tensor * d2t  = llama_model_get_tensor_by_name(model_dft, "d2t");
     const ggml_tensor * te   = llama_model_get_tensor_by_name(model_tgt, "token_embd.weight");
-    if (!init || !head || head->type != GGML_TYPE_Q8_0 || !d2t || d2t->type != GGML_TYPE_I64 || !te) {
+    const int dev_idx = df2_target_device_index(model_tgt);
+    if (!init || dev_idx < 0 || !head || head->type != GGML_TYPE_Q8_0 || !d2t || d2t->type != GGML_TYPE_I64 || !te) {
         LOG_ERR("%s: LLAMA_DFLASH_PACK: needs the GPU backend's drafter, the target's Q8_0 head and token table, a draft with a d2t "
                 "(a reduced vocabulary, frspec-sidecar.py)\n", __func__);
         return nullptr;
@@ -1226,7 +1249,7 @@ static void * df2_native_create(const char * pack, const llama_model * model_tgt
     // the block's rows attend causally among themselves when the drafter says so (Qwen4's: dflash.attention.causal)
     char cbuf[16] = {};
     const int causal = llama_model_meta_val_str(model_dft, "dflash.attention.causal", cbuf, sizeof(cbuf)) >= 0 && strcmp(cbuf, "true") == 0;
-    void * d = init(0, pack, head->data, (int64_t) head->nb[1], vocab.data(), (int64_t) vocab.size(), mask.data(), causal, err, sizeof(err));
+    void * d = init(dev_idx, pack, head->data, (int64_t) head->nb[1], vocab.data(), (int64_t) vocab.size(), mask.data(), causal, err, sizeof(err));
     if (!d) {
         LOG_ERR("%s: LLAMA_DFLASH_PACK: %s\n", __func__, err);
     }
@@ -2230,13 +2253,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (adapt_on) {
             adapt.assign(n_seq, adapt_state{});
             // the GPU's part fitted on 21 Nov. (RX 7900 XT, the QSA decode op, n_max 1 - 4, four texts; 0 drafts: 1 - (2 - 1)),
-            // then +2.5 ms a draft; under LLAMA_TP=1 use dual-GPU TP baseline curve (override with LLAMA_MTP_ADAPT_G0)
-            const bool tp_on = getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0;
+            // then +2.5 ms a draft; RLS adapts adapt_scale across models/GPUs (override with LLAMA_MTP_ADAPT_G0)
             double G0[5] = { 12.70, 14.79, 16.88, 19.11, 21.58 };
-            if (tp_on) {
-                const double G_tp[5] = { 14.20, 16.30, 18.40, 20.50, 22.50 };
-                for (int k = 0; k < 5; ++k) { G0[k] = G_tp[k]; }
-            }
             if (const char * g_env = getenv("LLAMA_MTP_ADAPT_G0")) {
                 double p[5] = {};
                 if (sscanf(g_env, "%lf,%lf,%lf,%lf,%lf", &p[0], &p[1], &p[2], &p[3], &p[4]) == 5) {
@@ -3009,8 +3027,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     const double den    = lambda + x[0]*Px[0] + x[1]*Px[1];
                     const double K[2]   = { Px[0]/den, Px[1]/den };
                     const double err    = obs - pred;
-                    adapt_scale = std::min(1.5,   std::max(0.67, adapt_scale + K[0]*err));
-                    adapt_c     = std::min(0.150, std::max(0.020, adapt_c + K[1]*err));
+                    adapt_scale = std::min(4.0,   std::max(0.25, adapt_scale + K[0]*err));
+                    adapt_c     = std::min(0.300, std::max(0.005, adapt_c + K[1]*err));
                     for (int i = 0; i < 2; ++i) {
                         for (int j = 0; j < 2; ++j) {
                             adapt_P[i][j] = (adapt_P[i][j] - K[i]*Px[j]) / lambda;
