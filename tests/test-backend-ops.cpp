@@ -14158,6 +14158,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 2, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 3, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 7, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
+    // a list per query at 8 heads a KV head (Qwen4-35B-A3B): k_qattn_f16 by pairs of queries on RDNA3 from
+    // GGML_CUDA_QATTN_PAIR queries (512; 1: every call), odd counts leave a pair's second query out
+    for (int64_t n_t : { 1, 3, 37, 333, 601 }) {
+        test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, n_t, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 0, 8));
+    }
+    test_cases.emplace_back(new test_qsa_select_tiles(150016, 512, 4, 333, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 0, 8));
+    test_cases.emplace_back(new test_qsa_select_tiles(65536, 512, 4, 601, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, false, 1.0f, 0.0f, 0, 8));
+    test_cases.emplace_back(new test_qsa_select_tiles(262144, 512, 4, 600, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 8.0f, 0.0f, 0, 8));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 9, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 13, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 17, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));

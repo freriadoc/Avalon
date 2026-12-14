@@ -50,6 +50,10 @@ struct qattn_args {
     int     n_list, n_q, n_head, n_head_kv;
     float   scale;
     int     skip;           // bench: stages left out
+    // k_qattn_f16's query pairs (qattn_pair): lists, mask and counts are the pairs' unions (k_qattn_pair_union), mask2
+    // the second query's mask of them, n_q the pairs, n_tok the queries
+    const half * mask2 = nullptr;
+    int          n_tok = 0;
 };
 
 // the 4-bit codes of a word, minus 8, as int8
@@ -384,6 +388,7 @@ struct qattn_f16_smem {
     float   p[16][33];         // the weights [head][cell]
     float   vs[4][2][32];      // V's scales [wave][block][cell]
     float   maskf[32];
+    float   maskf2[32];        // query pairs: the second query's
     uint8_t v[4][32][80];      // [wave][cell]: its 64 values of V as int8
     float   qmax[4];
     float   alpha[16];
@@ -403,7 +408,11 @@ struct qattn_f16_smem {
 // a prompt of 19k: the attention 660 -> 589 ms (the fork's: 616).
 typedef uint32_t qattn_u4a __attribute__((ext_vector_type(4), aligned(4)));
 
-template <bool KSC, bool ALN>
+// PAIR (qattn_pair, after Strata-rdna3's prompt_attn_wmma_pair_kernel, e6848ee, MIT): a block takes two consecutive
+// queries, the first's heads on rows [0, G), the second's on [G, 2G) (G = n_head, 2G <= 16: half of every tile was
+// padding at 8 heads a KV head), over the union of their lists (k_qattn_pair_union), each row masked to its own query's
+// cells. A query sees its own cells with the same values; only the online softmax's chunks differ.
+template <bool KSC, bool ALN, bool PAIR>
 static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
 #if defined(GGML_USE_HIP)
     __shared__ __align__(16) qattn_f16_smem S;
@@ -411,19 +420,33 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
     const int lane = threadIdx.x, warp = threadIdx.y, t = warp*32 + lane;
     const int col = lane & 15, half_ = lane >> 4, dim0 = warp*64;
     const int n_list = a.n_list, n_head = a.n_head;
+    const int64_t qa = PAIR ? 2*(int64_t) iq : (int64_t) iq;            // the (first) query
+    const bool    hasb = PAIR && qa + 1 < a.n_tok;                         // a pair's second query
+    const int     n_rows = PAIR ? 2*n_head : n_head;
 
-    const char    * Qq = a.Q + iq*a.sQ1 + (int64_t) kvh*n_head*a.sQ2;
-    float         * oq = a.out + ((int64_t) iq*n_head*a.n_head_kv + (int64_t) kvh*n_head)*256;
+    const char    * Qq = a.Q + qa*a.sQ1 + (int64_t) kvh*n_head*a.sQ2;
+    float         * oq = a.out + (qa*n_head*a.n_head_kv + (int64_t) kvh*n_head)*256;
     const char    * Kg = a.K + kvh*a.sK2;
     const char    * Vg = a.V + kvh*a.sV2;
     const int32_t * lq = a.lists + (int64_t) iq*n_list;
     const half    * mq = a.mask + (int64_t) iq*n_list;
+    const half    * mq2 = PAIR ? a.mask2 + (int64_t) iq*n_list : nullptr;
     const int n_chunks = (a.lists[(int64_t) n_list*a.n_q + iq] + 31)/32;
+    // row r's q: the first query's head r, or (a pair) the second's head r - n_head; nullptr: a padding row
+    const auto q_row = [&](const int r) -> const float * {
+        if (r < n_head) {
+            return (const float *) (Qq + r*a.sQ2);
+        }
+        return PAIR && hasb && r < 2*n_head ? (const float *) (Qq + a.sQ1 + (r - n_head)*a.sQ2) : nullptr;
+    };
 
     // q as one FP16 image, scaled by a power of two
     float qm = 0.0f;
-    for (int i = t; i < n_head*256; i += 128) {
-        qm = fmaxf(qm, fabsf(((const float *) (Qq + (i >> 8)*a.sQ2))[i & 255]));
+    for (int i = t; i < n_rows*256; i += 128) {
+        const float * qr = q_row(i >> 8);
+        if (qr) {
+            qm = fmaxf(qm, fabsf(qr[i & 255]));
+        }
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -446,10 +469,10 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
     qattn_h16 qh[4];
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
-        const float * src = (const float *) (Qq + col*a.sQ2) + dim0 + kk*16;
+        const float * qr = q_row(col);
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
-            qh[kk][i] = (_Float16) (col < n_head ? src[i]*qup : 0.0f);
+            qh[kk][i] = (_Float16) (qr ? qr[dim0 + kk*16 + i]*qup : 0.0f);
         }
     }
 
@@ -467,6 +490,7 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
         uint32_t vr[2][4];
         half vsc[2];
         const half rm = mq[ci*32 + lane];
+        const half rm2 = PAIR ? mq2[ci*32 + lane] : rm;
         if constexpr (ALN) {
             // 9 words from byte 36w: block 2w's scale in the low half of word 0, its codes from byte 2 (shifted), block
             // 2w+1's scale in the high half of word 4, its codes the words 5 .. 8
@@ -536,6 +560,9 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
             }
             if (warp == 0) {
                 S.maskf[lane] = __half2float(rm);
+                if constexpr (PAIR) {
+                    S.maskf2[lane] = __half2float(rm2);
+                }
             }
         }
         // q.k over the wave's 64 values, two tiles of 16 cells
@@ -587,7 +614,8 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int c = sub*4 + j;
-                x[j] = (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c])*qdown + S.maskf[c];
+                x[j] = (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c])*qdown +
+                    (PAIR && r >= n_head ? S.maskf2[c] : S.maskf[c]);
                 mx = fmaxf(mx, x[j]);
             }
 #pragma unroll
@@ -663,9 +691,11 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int h = 2*i + half_;
-            if (h < n_head) {
+            // a pair's second query: its rows follow the first's, its output the first's n_head*n_head_kv heads on
+            if (h < n_head || (PAIR && hasb && h < 2*n_head)) {
                 const float l = S.lsum[h];
-                oq[h*256 + dim0 + j*16 + col] = l > 0.0f ? acc[j][i]/l : 0.0f;
+                const int64_t ho = h < n_head ? h : (int64_t) n_head*a.n_head_kv + (h - n_head);
+                oq[ho*256 + dim0 + j*16 + col] = l > 0.0f ? acc[j][i]/l : 0.0f;
             }
         }
     }
@@ -673,6 +703,105 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
     GGML_UNUSED(a);
     NO_DEVICE_CODE;
 #endif // defined(GGML_USE_HIP)
+}
+
+// The union of the lists of queries 2p and 2p + 1 (k_qattn_f16's pairs), after Strata-rdna3's pa_union_kernel
+// (e6848ee, MIT): both lists are ascending (k_qsa_query_rows). B's cells not in A are counted by a binary search in A, a
+// scan places them; an A cell's place is its index plus the B-only cells below it. Out: the union (ul, padded to a chunk
+// of 32 with the complement of its last cell, as ggml_qsa_select_tiles pads), each query's mask of it (its own mask
+// where it chose the cell, -inf elsewhere), the counts after the n_pairs lists of l2 cells.
+static constexpr int QATTN_PU_T = 256;
+static __global__ void __launch_bounds__(QATTN_PU_T) k_qattn_pair_union(const int32_t * __restrict__ lists,
+        const half * __restrict__ mask, const int64_t n_q, const int n_list, const int64_t q0, const int64_t n_pairs,
+        int32_t * __restrict__ ul, half * __restrict__ um1, half * __restrict__ um2, const int l2) {
+    const int64_t pi = blockIdx.x, qa = q0 + 2*pi, qb = qa + 1;
+    const int t = threadIdx.x;
+    const int na = lists[(int64_t) n_list*n_q + qa];
+    const int nb = qb < n_q ? lists[(int64_t) n_list*n_q + qb] : 0;
+    const int32_t * A  = lists + qa*n_list;
+    const int32_t * B  = lists + qb*n_list;
+    const half    * mA = mask + qa*n_list;
+    const half    * mB = mask + qb*n_list;
+    int32_t * U  = ul  + pi*l2;
+    half    * U1 = um1 + pi*l2;
+    half    * U2 = um2 + pi*l2;
+    __shared__ int32_t cnt[QATTN_PU_T];
+    __shared__ int32_t s_tot;
+    const auto lower = [](const int32_t * X, const int n, const int32_t v) {   // the first index with X[i] >= v
+        int lo = 0, hi = n;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (X[mid] < v) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    };
+    // B's cells not in A: a count per thread over its run of B, then an exclusive scan
+    const int per = (nb + QATTN_PU_T - 1)/QATTN_PU_T;
+    const int b0 = min(nb, t*per), b1 = min(nb, b0 + per);
+    int c = 0;
+    for (int j = b0; j < b1; ++j) {
+        const int32_t v = B[j];
+        const int k = lower(A, na, v);
+        c += !(k < na && A[k] == v);
+    }
+    cnt[t] = c;
+    __syncthreads();
+    if (t == 0) {
+        int run = 0;
+        for (int i = 0; i < QATTN_PU_T; ++i) {
+            const int x = cnt[i];
+            cnt[i] = run;
+            run += x;
+        }
+        s_tot = run;
+    }
+    __syncthreads();
+    // B-only cells: their place is #(A below) + the B-only cells before them
+    int r = cnt[t];
+    for (int j = b0; j < b1; ++j) {
+        const int32_t v = B[j];
+        const int k = lower(A, na, v);
+        if (!(k < na && A[k] == v)) {
+            U[k + r] = v;
+            U1[k + r] = __float2half(-INFINITY);
+            U2[k + r] = mB[j];
+            ++r;
+        }
+    }
+    // A's cells: i + the B-only cells below (the scan at the run holding B's lower bound, then that run's own cells)
+    for (int i = t; i < na; i += QATTN_PU_T) {
+        const int32_t v = A[i];
+        const int lb = lower(B, nb, v);
+        int below = 0;
+        if (lb > 0) {
+            const int owner = per > 0 ? min(QATTN_PU_T - 1, (lb - 1)/per) : 0;
+            below = cnt[owner];
+            for (int j = min(nb, owner*per); j < lb; ++j) {
+                const int32_t w = B[j];
+                const int k = lower(A, na, w);
+                below += !(k < na && A[k] == w);
+            }
+        }
+        const bool inb = lb < nb && B[lb] == v;
+        U[i + below] = v;
+        U1[i + below] = mA[i];
+        U2[i + below] = inb ? mB[lb] : __float2half(-INFINITY);
+    }
+    __syncthreads();
+    const int n = na + s_tot;
+    const int32_t pad = ~(n > 0 ? (na > 0 && (nb == 0 || A[na - 1] > B[nb - 1]) ? A[na - 1] : B[max(nb - 1, 0)]) : 0);
+    for (int i = n + t; i < ((n + 31)/32)*32 && i < l2; i += QATTN_PU_T) {
+        U[i] = pad;
+        U1[i] = __float2half(-INFINITY);
+        U2[i] = __float2half(-INFINITY);
+    }
+    if (t == 0) {
+        ul[(int64_t) l2*n_pairs + pi] = n;
+    }
 }
 
 // RDNA2 (k_qattn_rdna2): no WMMA and no kernel for a tile mask there, the prompt's attention read every cell of the
@@ -917,23 +1046,81 @@ static bool qattn_ksc() {
 }
 
 // the k_qattn_f16 variant for these rows: KSC (qattn_ksc), ALN when the rows are 4-byte aligned (GGML_CUDA_QATTN_ALN=0: never)
+template <bool PAIR = false>
 static void qattn_f16_launch(const qattn_args & a, const dim3 grid, const dim3 block, cudaStream_t stream) {
     static const bool aln_on = !getenv("GGML_CUDA_QATTN_ALN") || atoi(getenv("GGML_CUDA_QATTN_ALN")) != 0;
     const bool aln = aln_on && (uintptr_t) a.K % 4 == 0 && (uintptr_t) a.V % 4 == 0 && a.sK1 % 4 == 0 && a.sK2 % 4 == 0 &&
         a.sV1 % 4 == 0 && a.sV2 % 4 == 0;
     if (qattn_ksc()) {
         if (aln) {
-            k_qattn_f16<true, true><<<grid, block, 0, stream>>>(a);
+            k_qattn_f16<true, true, PAIR><<<grid, block, 0, stream>>>(a);
         } else {
-            k_qattn_f16<true, false><<<grid, block, 0, stream>>>(a);
+            k_qattn_f16<true, false, PAIR><<<grid, block, 0, stream>>>(a);
         }
     } else {
         if (aln) {
-            k_qattn_f16<false, true><<<grid, block, 0, stream>>>(a);
+            k_qattn_f16<false, true, PAIR><<<grid, block, 0, stream>>>(a);
         } else {
-            k_qattn_f16<false, false><<<grid, block, 0, stream>>>(a);
+            k_qattn_f16<false, false, PAIR><<<grid, block, 0, stream>>>(a);
         }
     }
+}
+
+// query pairs (k_qattn_f16's PAIR): GGML_CUDA_QATTN_PAIR=N, the queries from which a call takes them (default 512, as
+// the fork: a short prompt keeps the one-query kernel); 0: off
+static int64_t qattn_pair_min_q() {
+    static const int64_t v = getenv("GGML_CUDA_QATTN_PAIR") ? atoll(getenv("GGML_CUDA_QATTN_PAIR")) : 512;
+    return v;
+}
+
+// k_qattn_f16 by pairs of queries when two queries' heads fit the 16 rows (8 heads a KV head: Qwen4-35B-A3B): the
+// unions of the pairs' lists, then the kernel, by slices of QATTN_PAIR_SLICE pairs (the unions of a slice in pool
+// memory: 8 bytes a cell of twice the list's length a pair, 38 MiB at lists of 2304 cells; slices of 256 pairs, 9.4 MiB,
+// left 512 blocks, too few to fill the card: Qwen4 prefill at 131k -1.5 %, the peak 20 MiB lower)
+static constexpr int64_t QATTN_PAIR_SLICE = 1024;
+static bool qattn_pairs_apply(const qattn_args & a) {
+    const int64_t pmin = qattn_pair_min_q();
+    return pmin > 0 && a.n_q >= pmin && 2*a.n_head <= 16 && a.n_list % 32 == 0;
+}
+// the slice's pairs and the union buffers' sizes (in cells: ul takes slice*l2 + slice int32, um1 and um2 slice*l2 half)
+static int64_t qattn_pair_slice(const qattn_args & a) {
+    return std::min(((int64_t) a.n_q + 1)/2, QATTN_PAIR_SLICE);
+}
+static void qattn_f16_pairs_run(const qattn_args & a, const dim3 block, cudaStream_t stream, int32_t * ul_p, half * um1_p, half * um2_p) {
+    const int     l2    = 2*a.n_list;
+    const int64_t pairs = ((int64_t) a.n_q + 1)/2;
+    const int64_t slice = qattn_pair_slice(a);
+    for (int64_t p0 = 0; p0 < pairs; p0 += slice) {
+        const int64_t np = std::min(slice, pairs - p0), q0 = 2*p0;
+        k_qattn_pair_union<<<(unsigned) np, QATTN_PU_T, 0, stream>>>(a.lists, a.mask, a.n_q, a.n_list, q0, np,
+            ul_p, um1_p, um2_p, l2);
+        qattn_args b = a;
+        b.Q      = a.Q + q0*a.sQ1;
+        b.out    = a.out + q0*a.n_head*a.n_head_kv*256;
+        b.lists  = ul_p;
+        b.mask   = um1_p;
+        b.mask2  = um2_p;
+        b.n_list = l2;
+        b.n_q    = (int) np;
+        b.n_tok  = (int) std::min<int64_t>(a.n_q - q0, 2*np);
+        qattn_f16_launch<true>(b, dim3((unsigned) np, (unsigned) a.n_head_kv, 1), block, stream);
+    }
+}
+static bool qattn_f16_pairs(ggml_backend_cuda_context & ctx, const qattn_args & a, const dim3 block, cudaStream_t stream) {
+    if (!qattn_pairs_apply(a)) {
+        return false;
+    }
+    static bool told = false;
+    if (!told) {
+        told = true;
+        GGML_LOG_INFO("%s: the prompt attention takes query pairs (two queries' %d heads in one tile over the union of their "
+                      "cells) from %lld queries (GGML_CUDA_QATTN_PAIR=0: off)\n", __func__, a.n_head, (long long) qattn_pair_min_q());
+    }
+    const int64_t slice = qattn_pair_slice(a), l2 = 2*a.n_list;
+    ggml_cuda_pool_alloc<int32_t> ul(ctx.pool(), (size_t) (slice*l2 + slice));
+    ggml_cuda_pool_alloc<half>    um1(ctx.pool(), (size_t) (slice*l2)), um2(ctx.pool(), (size_t) (slice*l2));
+    qattn_f16_pairs_run(a, block, stream, ul.get(), um1.get(), um2.get());
+    return true;
 }
 
 static bool qattn_f16_on(const int cc) {
@@ -1316,7 +1503,9 @@ void ggml_cuda_qattn_i8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         k_qattn_i8_nv<<<grid, block, 0, ctx.stream()>>>(a);
     } else if (qattn_f16_on(cc)) {
-        qattn_f16_launch(a, grid, block, ctx.stream());
+        if (!qattn_f16_pairs(ctx, a, block, ctx.stream())) {
+            qattn_f16_launch(a, grid, block, ctx.stream());
+        }
     } else if (qattn_rdna2_arch(cc)) {
         GGML_ASSERT(a.n_head == 12 || a.n_head == 8);   // k_qattn_rdna2's instances (qattn_rdna2_shapes)
 #ifdef GGML_CUDA_QATTN_RDNA2_FAULT
@@ -1437,9 +1626,20 @@ void ggml_cuda_qattn_i8_bench(int device) {
     const dim3 grid((unsigned) n_q, (unsigned) n_head_kv, 1), block(32, 4, 1);
     const bool f16 = qattn_f16_on(ggml_cuda_info().devices[device].cc);
     const bool rdna2 = qattn_rdna2_arch(ggml_cuda_info().devices[device].cc);
+    const bool pairs = f16 && qattn_pairs_apply(a);
+    int32_t * ul_p = nullptr;
+    half * um_p = nullptr;
+    if (pairs) {
+        const int64_t sl = qattn_pair_slice(a), l2 = 2*a.n_list;
+        CUDA_CHECK(cudaMalloc((void **) &ul_p, (size_t) (sl*l2 + sl)*sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc((void **) &um_p, (size_t) (2*sl*l2)*sizeof(half)));
+        printf("qattn f16: query pairs (GGML_CUDA_QATTN_PAIR)\n");
+    }
     const auto run = [&]() {
         if (nv) {
             k_qattn_i8_nv<<<grid, block>>>(a);
+        } else if (pairs) {
+            qattn_f16_pairs_run(a, block, 0, ul_p, um_p, um_p + qattn_pair_slice(a)*2*a.n_list);
         } else if (f16) {
             qattn_f16_launch(a, grid, block, 0);
         } else if (rdna2) {
@@ -1459,7 +1659,7 @@ void ggml_cuda_qattn_i8_bench(int device) {
     }
     {
         cudaFuncAttributes attr = {};
-        if (cudaFuncGetAttributes(&attr, nv ? (const void *) k_qattn_i8_nv : f16 ? (qattn_ksc() ? (const void *) k_qattn_f16<true, true> : (const void *) k_qattn_f16<false, true>) : rdna2 ? (n_head == 8 ? (const void *) k_qattn_rdna2<8> : (const void *) k_qattn_rdna2<12>) : (const void *) k_qattn_i8) == cudaSuccess) {
+        if (cudaFuncGetAttributes(&attr, nv ? (const void *) k_qattn_i8_nv : f16 ? (qattn_ksc() ? (const void *) k_qattn_f16<true, true, false> : (const void *) k_qattn_f16<false, true, false>) : rdna2 ? (n_head == 8 ? (const void *) k_qattn_rdna2<8> : (const void *) k_qattn_rdna2<12>) : (const void *) k_qattn_i8) == cudaSuccess) {
             printf("qattn %s kernel:", f16 ? "f16" : rdna2 ? "rdna2" : "i8");
             printf(" %d registers, %zu bytes of scratch a thread, %zu bytes of shared memory\n",
                 (int) attr.numRegs, (size_t) attr.localSizeBytes, (size_t) attr.sharedSizeBytes);
