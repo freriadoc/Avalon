@@ -406,7 +406,11 @@ struct qattn_f16_smem {
 // against the fork's 28 of 16 bytes. RX 7900 XT, 9536 queries of 2048 cells over 24576, standalone bench: 29.8 ms, KSC
 // 29.3, KSC + ALN 26.5 (the fork's kernel on its int8 K / V: 29.3), the same output bit for bit with and without ALN;
 // a prompt of 19k: the attention 660 -> 589 ms (the fork's: 616).
+#if defined(GGML_USE_HIP) || !defined(_MSC_VER)
 typedef uint32_t qattn_u4a __attribute__((ext_vector_type(4), aligned(4)));
+#else
+struct qattn_u4a { uint32_t v[4]; __host__ __device__ uint32_t operator[](int i) const { return v[i]; } };
+#endif
 
 // PAIR (qattn_pair, after Strata-rdna3's prompt_attn_wmma_pair_kernel, e6848ee, MIT): a block takes two consecutive
 // queries, the first's heads on rows [0, G), the second's on [G, 2G) (G = n_head, 2G <= 16: half of every tile was
