@@ -679,6 +679,11 @@ struct server_prompt_cache_state {
     bool        disk_dft   = false;
     std::vector<std::array<size_t, 3>> disk_ckpt_sizes;
 
+    // --cache-media-throwaway: this state came from a prompt containing media that has not been seen often enough to
+    // be worth keeping. It holds RAM, it is the first thing evicted, and it never gets a folder: under pressure it is
+    // dropped instead of spilled. Set where the state is saved, see media_admit
+    bool throwaway = false;
+
     // the layout a folder save would write for this RAM state (llama_state_dir_capture), so that eviction can spill
     // it to disk without a context: [0] = target, [1] = draft. Set when the state was saved while --cache-disk-dir
     // was on; empty when there is no disk tier, when the state has no draft, or when the capture failed
@@ -777,6 +782,12 @@ struct server_prompt_cache {
     bool disk_all = false;
     bool async_save = true;  // states too big for RAM go through the spill worker (default); --cache-disk-sync-save turns it off
 
+    // --cache-media-throwaway N: 0 = off. A prompt containing media is saved as throwaway until the same media prefix
+    // has been seen N distinct times. Returns true when this save is throwaway, and records the sighting either way
+    size_t media_throwaway = 0;
+    bool media_admit(const server_prompt & prompt);
+    bool extends_kept_entry(const server_prompt & prompt) const;
+
     void update();
 
     // hands a just-filled entry to the spill worker (see spill_to_disk)
@@ -838,6 +849,23 @@ private:
     json     disk_fingerprint; // null unless --cache-disk-persist
     void   evict_oldest();
     std::list<server_prompt_cache_state>::iterator drop(std::list<server_prompt_cache_state>::iterator it);
+
+    // the part of a prompt the cache could reuse again - everything up to and including its last media chunk, each
+    // chunk keyed by its id (see tokens_for_save_dir), so the same media matches and different media does not.
+    // 0 means the prompt has no media
+    static uint64_t media_key(const server_prompt & prompt);
+
+    // sightings of media prefixes, newest at media_cur. Fixed size so a busy server cannot grow it: forgetting a
+    // prefix costs a continuing conversation one turn of caching, and nothing else. size is the prompt length of
+    // the last sighting, so saving the very same prompt again does not count as a new one
+    struct media_sighting {
+        uint64_t key  = 0;
+        uint32_t n    = 0;
+        uint32_t size = 0;
+    };
+
+    std::vector<media_sighting> media_ring = std::vector<media_sighting>(1u << 16);
+    size_t media_cur = 0;
 };
 
 // used exclusively by router mode

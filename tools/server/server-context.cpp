@@ -377,11 +377,25 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
+        // --cache-media-throwaway: a prompt containing media is throwaway until the same media prefix has been seen
+        // often enough. It is cached, so the next turn hits, but it is evicted before anything else and never reaches
+        // a folder. A prompt that grows out of an entry the cache already keeps is a continuing conversation even if
+        // this turn brought another image, so it is saved as normal - the folder behind the entry it replaces stays
+        const bool throwaway = prompt_cache.media_admit(prompt) && !prompt_cache.extends_kept_entry(prompt);
+
+        if (throwaway && prompt_cache.needs_disk(cur_size)) {
+            // a state too big for RAM belongs in a folder, and a throwaway state is never written to one: there is no
+            // place for it, so it is not cached at all
+            SRV_WRN(" - throwaway prompt state %.3f MiB exceeds the RAM cache limit %.3f MiB, not cached\n",
+                    cur_size / (1024.0 * 1024.0), prompt_cache.limit_size / (1024.0 * 1024.0));
+            return false;
+        }
+
         // a state too big for the RAM cache goes straight to a folder. With --cache-disk-all every state worth a
         // folder does the same as soon as it is saved, and keeps its RAM as well; otherwise a state that fits RAM
         // stays there until the RAM cache evicts it
         // by default a state too big for RAM skips this synchronous write: it takes the RAM path below and goes to the spill worker
-        if ((prompt_cache.needs_disk(cur_size) && !prompt_cache.async_save) || (prompt_cache.disk_all && prompt_cache.use_disk(cur_size))) {
+        if (!throwaway && ((prompt_cache.needs_disk(cur_size) && !prompt_cache.async_save) || (prompt_cache.disk_all && prompt_cache.use_disk(cur_size)))) {
             if (!prompt_cache.save_disk(prompt, ctx_tgt, ctx_dft, id, disk_ref)) {
                 return false;
             }
@@ -407,6 +421,8 @@ struct server_slot {
             return false;
         }
 
+        cur->throwaway = throwaway;
+
         llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         if (ctx_dft) {
             llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -417,7 +433,7 @@ struct server_slot {
         // state; it walks the state but reads none of its bytes, so it costs far less than the copy above. An entry
         // below --cache-disk-min-mib is dropped rather than spilled; the states that are too large for RAM, and the
         // ones --cache-disk-all writes to a folder here, took their folder above and have nothing to spill
-        if (prompt_cache.use_disk(cur_size)) {
+        if (!throwaway && prompt_cache.use_disk(cur_size)) {
             for (int part = 0; part < 2; ++part) {
                 llama_context * ctx = part == 0 ? ctx_tgt : ctx_dft;
                 if (!ctx) {
@@ -1815,7 +1831,8 @@ private:
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
 
-            prompt_cache->min_tokens = params_base.cache_min_tokens;
+            prompt_cache->min_tokens       = params_base.cache_min_tokens;
+            prompt_cache->media_throwaway  = params_base.cache_media_throwaway;
             if (!params_base.cache_disk_dir.empty()) {
                 prompt_cache->set_disk(params_base.cache_disk_dir, params_base.cache_disk_max_mib, params_base.cache_disk_persist);
                 if (!prompt_cache->disk_dir.empty()) {
