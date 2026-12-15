@@ -546,6 +546,9 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
         // this call blocks the main thread until queue_tasks.terminate() is called
         ctx_server.start_loop();
 
+        // the queue is stopped: save what the idle slots hold before the contexts are freed
+        ctx_server.flush_idle_slots();
+
         clean_up();
         ctx_http.join();
         if (monitor_thread.joinable()) {

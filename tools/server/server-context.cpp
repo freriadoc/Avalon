@@ -1051,6 +1051,86 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 // server_context_impl (private implementation)
 //
 
+// --cache-disk-persist: model file identity (path, size, mtime and a hash of its first and last 16 MiB)
+static json file_identity(const std::string & path) {
+    std::error_code ec;
+    const auto     sz    = std::filesystem::file_size(path, ec);
+    const uint64_t size  = ec ? 0 : sz;
+    const auto     mtime = std::filesystem::last_write_time(path, ec).time_since_epoch().count();
+
+    uint64_t hash = 14695981039346656037ull; // FNV-1a
+    std::ifstream in(path, std::ios::binary);
+    if (in) {
+        std::vector<uint8_t> buf(std::min<uint64_t>(size, 16u*1024*1024));
+        // streamoff is 64 bit everywhere FILE's seek offset is not, and a model over 2 GB is normal here
+        for (uint64_t off : { (uint64_t) 0, size - buf.size() }) {
+            in.seekg((std::streamoff) off);
+            in.read((char *) buf.data(), buf.size());
+            const size_t n = in.gcount() > 0 ? (size_t) in.gcount() : 0;
+            hash = fnv1a(hash, buf.data(), n);
+        }
+    }
+
+    return { {"path", path}, {"size", size}, {"mtime", mtime}, {"hash", hash} };
+}
+
+// --cache-disk-persist: the fingerprint a folder must match to be adopted; any change of these means a new prefill
+static json make_disk_fingerprint(const common_params & p, int32_t n_ctx_seq) {
+    json fp = {
+        {"build",        llama_build_info()},
+        {"model",        file_identity(p.model.path)},
+        {"n_ctx",        n_ctx_seq},
+        {"n_slots",      p.n_parallel},
+        {"kv_unified",   p.kv_unified},
+        // swa_full forces the window to 0 to simulate a non-SWA model, so it changes the shape of the cache the rows
+        // were written for; a folder from a run with the other setting describes a cache this one does not have
+        {"swa_full",     p.swa_full},
+        {"flash_attn",   (int) p.flash_attn_type},
+        {"cache_type_k", ggml_type_name(p.cache_type_k)},
+        {"cache_type_v", ggml_type_name(p.cache_type_v)},
+        {"rope",         json{{"type",         (int) p.rope_scaling_type},
+                              {"freq_base",    p.rope_freq_base},
+                              {"freq_scale",   p.rope_freq_scale},
+                              {"yarn_ext",     p.yarn_ext_factor},
+                              {"yarn_attn",    p.yarn_attn_factor},
+                              {"yarn_beta_fast", p.yarn_beta_fast},
+                              {"yarn_beta_slow", p.yarn_beta_slow},
+                              {"yarn_orig_ctx", p.yarn_orig_ctx}}},
+        // a LoRA or a kv override changes which rows are correct without changing the model file, so a folder
+        // written without them is not the folder for a run with them
+        {"lora", json::array()},
+        {"kv_overrides", json::array()},
+        {"draft",        nullptr},
+        {"mmproj",       nullptr},
+    };
+    for (const auto & a : p.lora_adapters) {
+        fp["lora"].push_back({{"path", a.path}, {"scale", a.scale}});
+    }
+    for (const auto & o : p.kv_overrides) {
+        json e{{"key", o.key}};
+        switch (o.tag) {
+            case LLAMA_KV_OVERRIDE_TYPE_INT:   e["i64"]  = o.val_i64;  break;
+            case LLAMA_KV_OVERRIDE_TYPE_FLOAT: e["f64"]  = o.val_f64;  break;
+            case LLAMA_KV_OVERRIDE_TYPE_BOOL:  e["bool"] = o.val_bool; break;
+            case LLAMA_KV_OVERRIDE_TYPE_STR:   e["str"]  = o.val_str;  break;
+            default: break;
+        }
+        fp["kv_overrides"].push_back(e);
+    }
+    if (!p.speculative.draft.mparams.path.empty()) {
+        const json draft = {
+            {"model",        file_identity(p.speculative.draft.mparams.path)},
+            {"cache_type_k", ggml_type_name(p.speculative.draft.cache_type_k)},
+            {"cache_type_v", ggml_type_name(p.speculative.draft.cache_type_v)},
+        };
+        fp["draft"] = draft;
+    }
+    if (!p.mmproj.path.empty()) {
+        fp["mmproj"] = file_identity(p.mmproj.path);
+    }
+    return fp;
+}
+
 struct server_context_impl {
     friend struct server_context;
 
@@ -1733,14 +1813,26 @@ private:
 
             prompt_cache->min_tokens = params_base.cache_min_tokens;
             if (!params_base.cache_disk_dir.empty()) {
-                prompt_cache->set_disk(params_base.cache_disk_dir, params_base.cache_disk_max_mib);
+                prompt_cache->set_disk(params_base.cache_disk_dir, params_base.cache_disk_max_mib, params_base.cache_disk_persist);
                 if (!prompt_cache->disk_dir.empty()) {
                     prompt_cache->disk_min_bytes = 1024ull*1024ull*params_base.cache_disk_min_mib;
                     prompt_cache->disk_all       = params_base.cache_disk_all;
                     SRV_INF("prompt states of %d MiB or more are kept on disk in %s (%s, incremental)\n",
                             params_base.cache_disk_min_mib, prompt_cache->disk_dir.c_str(),
                             prompt_cache->disk_all ? "written when saved" : "written when evicted from RAM");
+                    if (prompt_cache->disk_all && !params_base.cache_disk_persist) {
+                        // separate flags, separate jobs: writing every prompt to disk and keeping the folders across a
+                        // restart are not the same promise, and all-on-persist-alone is a promise that is deleted next
+                        SRV_WRN("%s", "--cache-disk-all writes every prompt to disk, but without --cache-disk-persist "
+                                "those folders are deleted at startup\n");
+                    }
+                    if (params_base.cache_disk_persist) {
+                        prompt_cache->adopt_disk(make_disk_fingerprint(params_base, llama_n_ctx_seq(ctx_tgt)), mctx != nullptr);
+                    }
                 }
+            } else if (params_base.cache_disk_persist || params_base.cache_disk_all) {
+                // neither flag can do anything without a folder to keep states in
+                SRV_WRN("%s", "--cache-disk-dir is not set, so --cache-disk-persist and --cache-disk-all do nothing\n");
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
@@ -3592,6 +3684,38 @@ private:
     };
 #endif
 
+    // --cache-disk-persist: the last exchange of an idle slot is saved only when the next task starts on it, so the
+    // idle slots are saved at shutdown. A slot that is still processing is skipped; a failed save does not stop the exit.
+    void flush_idle_slots() {
+        if (!params_base.cache_disk_persist || !prompt_cache || prompt_cache->disk_dir.empty()) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+        int n_saved = 0;
+        // sleeping mode destroyed the context but left the slots their prompts: prompt_save would dereference
+        // a null context, so there only the spill path below runs - and it needs no context, it writes from
+        // the entries' buffers
+        if (!sleeping && ctx_tgt) {
+            for (auto & slot : slots) {
+                if (slot.is_processing()) {
+                    continue;
+                }
+                try {
+                    n_saved += slot.prompt_save(*prompt_cache) ? 1 : 0;
+                } catch (const std::exception & e) {
+                    SLT_WRN(slot, "flush failed: %s\n", e.what());
+                }
+            }
+        }
+        // prompt_save only writes a folder for a state too big for the RAM cache (or with --cache-disk-all);
+        // everything it left in RAM reaches disk through the spill path
+        prompt_cache->spill_all();
+        prompt_cache->update();
+
+        SRV_INF("shutdown: flushed %d idle slot(s) to the cache disk folder in %.0f ms\n", n_saved, (ggml_time_us() - t_start) / 1000.0);
+    }
+
     void update_slots() {
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
@@ -5329,6 +5453,10 @@ void server_context::start_loop() {
 
 void server_context::terminate() {
     impl->queue_tasks.terminate();
+}
+
+void server_context::flush_idle_slots() {
+    impl->flush_idle_slots();
 }
 
 llama_context * server_context::get_llama_context() const {

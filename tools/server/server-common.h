@@ -39,6 +39,17 @@ using json = common_json;
 
 using raw_buffer = std::vector<uint8_t>;
 
+// FNV-1a 64 bit over a byte range: the folder keys and the model fingerprint hash with it, and
+// the values land in saved folders, so the offset basis and the prime are fixed
+static inline uint64_t fnv1a(uint64_t h, const void * data, size_t n) {
+    const uint8_t * p = (const uint8_t *) data;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
 template <typename T>
 static T json_value(const json & body, const std::string & key, const T & default_value) {
     // Fallback null to default value

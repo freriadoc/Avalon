@@ -111,6 +111,7 @@ class ServerProcess:
     chat_template_file: str | None = None
     server_path: str | None = None
     mmproj_url: str | None = None
+    mmproj_file: str | None = None
     no_mmproj: bool | None = None
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
@@ -120,6 +121,7 @@ class ServerProcess:
     cache_min_tokens: int | None = None
     cache_disk_min_mib: int | None = None
     cache_disk_all: bool = False
+    cache_disk_persist: bool = False
     override_kv: str | None = None
     no_cache_idle_slots: bool = False
     log_path: str | None = None
@@ -284,6 +286,8 @@ class ServerProcess:
             server_args.extend(["--chat-template-file", self.chat_template_file])
         if self.mmproj_url:
             server_args.extend(["--mmproj-url", self.mmproj_url])
+        if self.mmproj_file:
+            server_args.extend(["--mmproj", self.mmproj_file])
         if self.no_mmproj:
             server_args.append("--no-mmproj")
         if self.media_path:
@@ -302,6 +306,8 @@ class ServerProcess:
             server_args.extend(["--cache-disk-min-mib", self.cache_disk_min_mib])
         if self.cache_disk_all:
             server_args.append("--cache-disk-all")
+        if self.cache_disk_persist:
+            server_args.append("--cache-disk-persist")
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
         if self.no_cache_idle_slots:

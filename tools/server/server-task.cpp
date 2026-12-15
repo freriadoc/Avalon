@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <cinttypes>
 #include <unordered_set>
 
@@ -1915,6 +1919,17 @@ size_t server_prompt_cache::n_tokens() const {
 
 // ---- prompt states on disk (--cache-disk-dir) ----
 
+// the fields that identify a checkpoint, minus its data buffers: an entry that gave up its RAM,
+// and a folder's metadata, hold only these
+static common_prompt_checkpoint ckpt_meta(const common_prompt_checkpoint & c) {
+    common_prompt_checkpoint m;
+    m.n_tokens = c.n_tokens;
+    m.id_task  = c.id_task;
+    m.pos_min  = c.pos_min;
+    m.pos_max  = c.pos_max;
+    return m;
+}
+
 // every buffer of an entry, in a fixed order: main, drft, then each checkpoint's tgt, dft and spec data
 template <class F>
 static void for_each_buffer(server_prompt_cache_state & st, F && f) {
@@ -1927,12 +1942,7 @@ static void for_each_buffer(server_prompt_cache_state & st, F && f) {
     }
 }
 
-// the folder set is locked for the whole run, so the lock goes with the cache: router mode loads and unloads models
-server_prompt_cache::~server_prompt_cache() {
-    disk_lock.reset();
-}
-
-void server_prompt_cache::set_disk(const std::string & dir, int32_t limit_disk_mib) {
+void server_prompt_cache::set_disk(const std::string & dir, int32_t limit_disk_mib, bool persist) {
     disk_dir  = dir;
     limit_disk = limit_disk_mib > 0 ? 1024ull*1024ull*limit_disk_mib : 0;
 
@@ -1972,9 +1982,9 @@ void server_prompt_cache::set_disk(const std::string & dir, int32_t limit_disk_m
         return;
     }
 
-    // folders from an earlier run are not in the cache index, so they can go. The directory may hold other
-    // things, so a name that only looks like ours is not enough: an e<id> folder goes only if it holds the marker
-    // this code writes. Anything else is left alone.
+    // folders from an earlier run are not in the cache index, so without --cache-disk-persist they can go. The
+    // directory may hold other things, so a name that only looks like ours is not enough: an e<id> folder goes
+    // only if it holds the marker this code writes. Anything else, and every *.bin, is left alone.
     // stepping by hand (like dir_disk_usage) so one unreadable entry mid-scan cannot throw and take the
     // whole startup down with it; the per-entry checks use their own error codes so they cannot poison
     // the loop's
@@ -1990,7 +2000,7 @@ void server_prompt_cache::set_disk(const std::string & dir, int32_t limit_disk_m
         std::error_code mec;
         const bool ours = e_folder && std::filesystem::exists(it->path() / disk_marker, mec);
 
-        if (ours) {
+        if (!persist && ours) {
             std::filesystem::remove_all(it->path(), mec);
         }
 
@@ -2095,6 +2105,10 @@ size_t server_prompt_cache::free_ram_one() {
     drop(it);
 
     return freed;
+}
+
+void server_prompt_cache::spill_all() {
+    while (has_ram_entry() && free_ram_one()) {}
 }
 
     // true if any entry still holds its state in RAM (a folder with no state in RAM holds none)
@@ -2299,12 +2313,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             // its RAM state goes: the entry keeps the checkpoints' metadata only, as in the folder
             st.prompt.checkpoints.clear();
             for (const auto & c : prompt.checkpoints) {
-                common_prompt_checkpoint m;
-                m.n_tokens = c.n_tokens;
-                m.id_task  = c.id_task;
-                m.pos_min  = c.pos_min;
-                m.pos_max  = c.pos_max;
-                st.prompt.checkpoints.push_back(std::move(m));
+                st.prompt.checkpoints.push_back(ckpt_meta(c));
             }
             for_each_buffer(st, [](std::vector<uint8_t> & b) {
                 std::vector<uint8_t>().swap(b);
@@ -2487,8 +2496,9 @@ static const char * dir_mode_str(int32_t mode) {
 }
 
 // the tokens for llama_state_seq_save_dir, which only compares them with the previous save's: the positions of a media
-// chunk (LLAMA_TOKEN_NULL) get a negative key hashed from the chunk id, so equal media compare equal, as in
-// server_tokens::get_common_prefix, and the save can be incremental
+// chunk (LLAMA_TOKEN_NULL) get negative keys hashed from the chunk id, so equal media compare equal, as in
+// server_tokens::get_common_prefix, and the save can be incremental. A token holds 32 bits, so the 64-bit FNV-1a hash
+// of the id is split over the first two positions of the chunk (30 bits each).
 static llama_tokens tokens_for_save_dir(const server_tokens & t) {
     llama_tokens v = t.get_raw_tokens();
     for (size_t i = 0; i < v.size(); ++i) {
@@ -2497,13 +2507,13 @@ static llama_tokens tokens_for_save_dir(const server_tokens & t) {
         }
         const auto & chunk = t.find_chunk(i);
         const size_t n = std::max<size_t>(1, mtmd_input_chunk_get_n_tokens(chunk.get()));
-        uint32_t h = 2166136261u; // FNV-1a
-        for (const char c : std::string(mtmd_input_chunk_get_id(chunk.get()))) {
-            h = (h ^ (uint8_t) c) * 16777619u;
-        }
-        const llama_token key = -2 - (llama_token) (h & 0x3fffffff); // never a vocab id, never LLAMA_TOKEN_NULL
+        const std::string id = mtmd_input_chunk_get_id(chunk.get());
+        const uint64_t h = fnv1a(14695981039346656037ull, id.data(), id.size());
+        // negative: never a vocab id, never LLAMA_TOKEN_NULL
+        const llama_token key_lo = -2 - (llama_token) (h & 0x3fffffff);
+        const llama_token key_hi = -2 - (llama_token) ((h >> 30) & 0x3fffffff);
         for (size_t j = i; j < i + n && j < v.size(); ++j) {
-            v[j] = key;
+            v[j] = (j == i + 1) ? key_hi : key_lo;
         }
         i += n - 1;
     }
@@ -2532,6 +2542,22 @@ bool server_prompt_cache::new_folder(server_prompt_cache_state & st) {
     }
     fsync_dir(st.disk_dir);
     return true;
+}
+
+// the tokens stored in a folder's side-car: plain tokens for a text prompt, the serialized prompt (media chunks
+// included, see server_tokens::serialize) when it has media, so an adopted prompt gets the same chunks back
+static llama_tokens tokens_for_meta(const server_tokens & t) {
+    const llama_tokens raw = t.get_raw_tokens();
+    if (std::find(raw.begin(), raw.end(), LLAMA_TOKEN_NULL) == raw.end()) {
+        return raw;
+    }
+
+    const std::vector<char> bytes = t.serialize();
+    GGML_ASSERT(bytes.size() % sizeof(llama_token) == 0);
+    llama_tokens words(bytes.size() / sizeof(llama_token));
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+    return words;
+
 }
 
 bool server_prompt_cache::save_disk(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, server_disk_ref & ref) {
@@ -2580,6 +2606,16 @@ bool server_prompt_cache::save_disk(const server_prompt & prompt, llama_context 
 
     auto & st = states.back();
     const std::string & dir = st.disk_dir;
+
+    // the metadata goes first: a folder that is being changed must not be adopted. the unlink
+    // has to reach the disk before the state below it: POSIX does not promise the remove is
+    // ordered against the later fsyncs, and without this a power loss could bring the old
+    // meta.json back next to new state files
+    if (!disk_fingerprint.is_null()) {
+        std::error_code ec_meta;
+        std::filesystem::remove(dir + "/meta.json", ec_meta);
+        fsync_dir(dir);
+    }
 
     const int64_t t_start = ggml_time_us();
 
@@ -2632,12 +2668,7 @@ bool server_prompt_cache::save_disk(const server_prompt & prompt, llama_context 
             }
         }
 
-        common_prompt_checkpoint m;
-        m.n_tokens = c.n_tokens;
-        m.id_task  = c.id_task;
-        m.pos_min  = c.pos_min;
-        m.pos_max  = c.pos_max;
-        ckpts_meta.push_back(std::move(m));
+        ckpts_meta.push_back(ckpt_meta(c));
         ckpt_sizes.push_back(sz);
     }
 
@@ -2681,6 +2712,11 @@ bool server_prompt_cache::save_disk(const server_prompt & prompt, llama_context 
 
     ref.id  = st.disk_id;
     ref.gen = st.disk_gen;
+
+    // the side-car is written last, so a folder whose save did not finish is not adopted (its old meta.json was removed above)
+    if (!disk_fingerprint.is_null()) {
+        write_disk_meta(st, tokens_for_meta(st.prompt.tokens));
+    }
 
     size_t ckpt_total = 0;
     for (const auto & sz : st.disk_ckpt_sizes) {
@@ -2784,6 +2820,11 @@ void server_prompt_cache::spill_to_disk(std::list<server_prompt_cache_state>::it
     });
     for (int k = 0; k < 2; ++k) {
         std::vector<uint8_t>().swap(st.dir_cap[k]);
+    }
+
+    // the side-car goes last, so a folder whose spill did not finish is not adopted
+    if (!disk_fingerprint.is_null()) {
+        write_disk_meta(st, tokens_for_meta(st.prompt.tokens));
     }
 
     SRV_WRN(" - spilled e%" PRIu64 " to disk: %.3f MiB, %.0f ms (%d tokens, %zu checkpoints)\n", st.disk_id,
@@ -2898,6 +2939,221 @@ bool server_prompt_cache::load_disk(server_prompt_cache_state & st, server_promp
             (n_tgt + n_dft) / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0, prompt.n_tokens(), prompt.checkpoints.size());
 
     return true;
+}
+
+// side-car metadata of a folder (--cache-disk-persist): the fingerprint, the tokens and the checkpoint table
+// the format of meta.json; adoption refuses anything else, so a folder written by another version is never read
+// with the wrong assumptions (the folder format inside is versioned and checked by the library itself)
+static constexpr int disk_meta_version = 1;
+
+void server_prompt_cache::write_disk_meta(const server_prompt_cache_state & st, const llama_tokens & tokens) const {
+    json ckpts = json::array();
+    size_t i = 0;
+    for (const auto & c : st.prompt.checkpoints) {
+        const auto & sz = st.disk_ckpt_sizes[i++];
+        ckpts.push_back({
+            {"n_tokens", c.n_tokens},
+            {"id_task",  c.id_task},
+            {"pos_min",  c.pos_min},
+            {"pos_max",  c.pos_max},
+            {"sizes",    std::vector<size_t>(sz.begin(), sz.end())},
+        });
+    }
+
+    const json meta = {
+        {"v",           disk_meta_version},
+        {"fingerprint", disk_fingerprint},
+        {"gen",         st.disk_gen},
+        {"dft",         st.disk_dft},
+        {"tokens",      tokens},
+        {"checkpoints", ckpts},
+    };
+
+    const std::string path = st.disk_dir + "/meta.json";
+    std::ofstream out(path + ".tmp", std::ios::binary);
+    out << meta.dump();
+    out.close();
+
+    std::error_code ec;
+    if (!out) {
+        SRV_WRN("disk state save: cannot write %s, the folder will not be adopted after a restart\n", path.c_str());
+        std::filesystem::remove(path + ".tmp", ec);
+        return;
+    }
+    // meta.json is the folder's claim that everything in it is complete, so it has to be the last thing that
+    // reaches the disk: the state and the checkpoints are written by write_bin, which fsyncs them here
+#ifdef _WIN32
+    {
+        int fd = _open((path + ".tmp").c_str(), _O_WRONLY | _O_BINARY);
+        if (fd >= 0) {
+            _commit(fd);
+            _close(fd);
+        }
+    }
+#else
+    {
+        int fd = ::open((path + ".tmp").c_str(), O_WRONLY);
+        if (fd >= 0) {
+            fsync(fd);
+            ::close(fd);
+        }
+    }
+#endif
+    std::filesystem::rename(path + ".tmp", path, ec);
+    // the rename itself has to survive too, as in write_manifest
+    fsync_dir(st.disk_dir);
+}
+
+// --cache-disk-persist: a folder is adopted only if its metadata matches the fingerprint, its checkpoint files have the
+// recorded sizes and its target state is there; anything else is deleted when the folder is ours and left alone
+// otherwise. Nothing is added before every check passed.
+bool server_prompt_cache::adopt_one(const std::string & dir, const json & fingerprint, bool has_mtmd) {
+    // A meta.json is not proof that this code made the folder, and --cache-disk-dir may point at a directory that
+    // holds other things. Only the marker says the folder is ours, so only then may it be deleted; anything else
+    // that fails a check is left alone, as in the no-metadata path of adopt_disk().
+    std::error_code ec_ours;
+    const bool ours = std::filesystem::exists(dir + "/" + disk_marker, ec_ours);
+
+    auto discard = [&](const std::string & why) {
+        if (!ours) {
+            SRV_WRN("prompt cache disk: %s not adopted (%s), left alone\n", dir.c_str(), why.c_str());
+            return false;
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        if (ec) {
+            // saying "deleted" when the folder is still there would send the operator looking in the wrong place
+            SRV_WRN("prompt cache disk: %s not adopted (%s), could not delete: %s\n", dir.c_str(), why.c_str(), ec.message().c_str());
+        } else {
+            SRV_WRN("prompt cache disk: %s not adopted (%s), deleted\n", dir.c_str(), why.c_str());
+        }
+        return false;
+    };
+
+    try {
+        std::ifstream in(dir + "/meta.json", std::ios::binary);
+        const json meta = json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+
+        const int v = meta.contains("v") ? meta.at("v").get<int>() : 0;
+        if (v != disk_meta_version) {
+            return discard("meta version " + std::to_string(v));
+        }
+
+        const json & fp = meta.at("fingerprint");
+        if (fp != fingerprint) {
+            std::string keys;
+            for (const auto & item : fingerprint.items()) {
+                if (!fp.contains(item.key()) || fp[item.key()] != item.value()) {
+                    keys += (keys.empty() ? "" : ", ") + item.key();
+                }
+            }
+            return discard("settings differ: " + keys);
+        }
+
+        const std::string name = std::filesystem::path(dir).filename().string();
+        const uint64_t id  = std::strtoull(name.c_str() + 1, nullptr, 10);
+        const uint64_t gen = meta.at("gen").get<uint64_t>();
+        const bool     dft = meta.at("dft").get<bool>();
+        const llama_tokens tokens = meta.at("tokens").get<llama_tokens>();
+
+        std::error_code ec;
+        if (id == 0 || tokens.empty()) {
+            return discard("no tokens");
+        }
+        if (!std::filesystem::exists(dir + "/tgt/manifest", ec)) {
+            return discard("no target state");
+        }
+        if (dft && !std::filesystem::exists(dir + "/dft/manifest", ec)) {
+            return discard("no draft state");
+        }
+
+        server_prompt_cache_state st;
+        st.prompt.tokens = server_tokens::deserialize(tokens, has_mtmd);
+
+        const char * parts[3] = { "tgt", "dft", "spec" };
+        for (const auto & m : meta.at("checkpoints")) {
+            common_prompt_checkpoint c;
+            c.n_tokens = m.at("n_tokens").get<int64_t>();
+            c.id_task  = m.at("id_task").get<int>();
+            c.pos_min  = m.at("pos_min").get<llama_pos>();
+            c.pos_max  = m.at("pos_max").get<llama_pos>();
+            const auto sz = m.at("sizes").get<std::vector<size_t>>();
+            if (sz.size() != 3) {
+                return discard("bad checkpoint table");
+            }
+            for (int k = 0; k < 3; ++k) {
+                const auto n = std::filesystem::file_size(ckpt_path(dir, c, parts[k]), ec);
+                if (ec || n != sz[k]) {
+                    return discard("checkpoint file missing or short");
+                }
+            }
+            st.prompt.checkpoints.push_back(std::move(c));
+            st.disk_ckpt_sizes.push_back({ sz[0], sz[1], sz[2] });
+        }
+
+        st.disk_dir   = dir;
+        st.disk_id    = id;
+        st.disk_gen   = gen;
+        st.disk_dft   = dft;
+        st.disk_bytes = dir_disk_usage(dir);
+
+        SRV_INF("prompt cache disk: adopted e%" PRIu64 " (%d tokens, %zu checkpoints, %.1f MiB)\n", id,
+                (int) tokens.size(), st.prompt.checkpoints.size(), st.disk_bytes / (1024.0 * 1024.0));
+        states.push_back(std::move(st));
+        return true;
+    } catch (const std::exception & e) {
+        return discard(e.what());
+    }
+}
+
+// --cache-disk-persist: adopt the folders of an earlier run, oldest first so the list keeps the age order
+void server_prompt_cache::adopt_disk(const json & fingerprint, bool has_mtmd) {
+    if (disk_dir.empty()) {
+        return;
+    }
+
+    disk_fingerprint = fingerprint;
+
+    std::vector<std::pair<std::filesystem::file_time_type, std::string>> found;
+    std::error_code ec;
+    for (const auto & f : std::filesystem::directory_iterator(disk_dir, ec)) {
+        const std::string name = f.path().filename().string();
+        // a name too long to parse is skipped: strtoull would saturate and the next id would wrap back to e1
+        if (!f.is_directory(ec) || name.size() < 2 || name.size() > 20 || name[0] != 'e' ||
+            !std::all_of(name.begin() + 1, name.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+            continue;
+        }
+
+        // every folder id counts, adopted or not, so a new folder never takes the id of an old one
+        disk_seq = std::max<uint64_t>(disk_seq, std::strtoull(name.c_str() + 1, nullptr, 10));
+
+        std::error_code ec_time;
+        const auto t = std::filesystem::last_write_time(f.path() / "meta.json", ec_time);
+        if (ec_time) {
+            // a save that did not finish has no side-car, and goes; the marker says the folder is ours even when the
+            // save died before it wrote any state, so such a folder is reclaimed rather than leaked for ever
+            std::error_code ec_marker;
+            if (std::filesystem::exists(f.path() / disk_marker, ec_marker)) {
+                std::filesystem::remove_all(f.path(), ec_time);
+                if (ec_time) {
+                    SRV_WRN("prompt cache disk: %s has no metadata, could not delete: %s\n", f.path().string().c_str(), ec_time.message().c_str());
+                } else {
+                    SRV_WRN("prompt cache disk: %s has no metadata, deleted\n", f.path().string().c_str());
+                }
+            } else {
+                SRV_WRN("prompt cache disk: %s is not a prompt cache folder, left alone\n", f.path().string().c_str());
+            }
+            continue;
+        }
+        found.push_back({ t, f.path().string() });
+    }
+
+    std::sort(found.begin(), found.end());
+    for (const auto & d : found) {
+        adopt_one(d.second, fingerprint, has_mtmd);
+    }
+
+    enforce_disk_limit(nullptr);
 }
 
 void server_prompt_cache::update() {
