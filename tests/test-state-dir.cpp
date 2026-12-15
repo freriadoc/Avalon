@@ -20,7 +20,12 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#define getpid _getpid
+#else
 #include <unistd.h>
+#endif
 
 static int n_fail = 0;
 
@@ -818,7 +823,11 @@ int main(int argc, char ** argv) {
     // the tests compare every kept row; LLAMA_STATE_DIR_SAMPLED=1 keeps production's 8-row check instead, which is the
     // configuration where the keep rule alone decides whether a folder loads back right (see test_swa_wrap)
     if (!getenv("LLAMA_STATE_DIR_SAMPLED")) {
+#ifdef _WIN32
+        _putenv_s("LLAMA_STATE_DIR_EXHAUSTIVE_CHECK", "1");
+#else
         setenv("LLAMA_STATE_DIR_EXHAUSTIVE_CHECK", "1", 1);
+#endif
     }
     if (argc < 2) {
         fprintf(stderr, "usage: %s <model.gguf> [...]\n", argv[0]);
