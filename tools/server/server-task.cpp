@@ -1942,6 +1942,17 @@ static void for_each_buffer(server_prompt_cache_state & st, F && f) {
     }
 }
 
+// an e<id> folder name: 'e' and 1..19 digits. A longer name is not counted, because strtoull would
+// saturate and the next id would wrap back onto a folder that is still there
+static bool parse_e_id(const std::string & name, uint64_t & id) {
+    if (name.size() < 2 || name.size() > 20 || name[0] != 'e' ||
+        name.find_first_not_of("0123456789", 1) != std::string::npos) {
+        return false;
+    }
+    id = std::strtoull(name.c_str() + 1, nullptr, 10);
+    return true;
+}
+
 void server_prompt_cache::set_disk(const std::string & dir, int32_t limit_disk_mib, bool persist) {
     disk_dir  = dir;
     limit_disk = limit_disk_mib > 0 ? 1024ull*1024ull*limit_disk_mib : 0;
@@ -1993,8 +2004,8 @@ void server_prompt_cache::set_disk(const std::string & dir, int32_t limit_disk_m
         const std::string name = it->path().filename().string();
 
         // a name too long to parse is not counted: strtoull would saturate and the next id would wrap back to e1
-        const bool e_folder = it->is_directory(fec) && !fec && name.size() > 1 && name.size() <= 20 && name[0] == 'e' &&
-                              name.find_first_not_of("0123456789", 1) == std::string::npos;
+        uint64_t id = 0;
+        const bool e_folder = it->is_directory(fec) && !fec && parse_e_id(name, id);
 
         // the marker proves the folder is ours: save_disk and spill_to_disk both write it before any state
         std::error_code mec;
@@ -2004,9 +2015,10 @@ void server_prompt_cache::set_disk(const std::string & dir, int32_t limit_disk_m
             std::filesystem::remove_all(it->path(), mec);
         }
 
-        // every e<id> name counts, kept or deleted, so a new entry never takes the id of a folder still there
+        // every e<id> name counts, kept or deleted, so a new entry never takes the id of a folder still
+        // there. adopt_disk does not count again: this scan already saw every name in the directory
         if (e_folder) {
-            disk_seq = std::max<uint64_t>(disk_seq, std::strtoull(name.c_str() + 1, nullptr, 10));
+            disk_seq = std::max<uint64_t>(disk_seq, id);
         }
     }
 
@@ -2065,16 +2077,33 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::drop(std::li
 
 // memory pressure: free one entry's RAM, and report the prompt tokens that left the RAM token count with it (0 if
 // nothing held RAM). A write-through entry keeps its folder and loses only its state in RAM; below
-// --cache-disk-min-mib there is no folder, and nothing about such an entry goes to disk, so it is dropped.
-// With no disk tier at all there is nothing to say about it, so the caller drops the oldest entry quietly
+// --cache-disk-min-mib there is no folder, and nothing about such an entry goes to disk, so it is dropped. A
+// throwaway media entry is dropped first whether or not a disk tier is set; with neither, the caller drops the
+// oldest entry quietly
 size_t server_prompt_cache::free_ram_one() {
+    // --cache-media-throwaway: a media state that has not been repeated is the first thing to go - it is not worth
+    // the room a continuing conversation needs, and that is just as true with no folder set to spill anything to
+    auto it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & st) {
+        return st.size() > 0 && st.throwaway;
+    });
+
+    if (it != states.end()) {
+        // the one kind of entry that is never written: no folder was ever made for it, so the state goes and so does it
+        SRV_WRN(" - throwaway prompt state (%.3f MiB) left the RAM cache, dropping the entry\n",
+                it->size() / (1024.0 * 1024.0));
+        const size_t freed = it->prompt.n_tokens();
+        drop(it);
+        return freed;
+    }
+
     if (disk_dir.empty()) {
         return 0;
     }
 
-    auto it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & st) {
+    it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & st) {
         return st.size() > 0;
     });
+
     if (it == states.end()) {
         return 0;
     }
@@ -2503,19 +2532,36 @@ static const char * dir_mode_str(int32_t mode) {
     }
 }
 
+// walk the media chunks of a prompt in order: f(chunk, first token index, length) for each one. The same
+// find_chunk + n_tokens + skip walk appears wherever the server reads a prompt's media, and those walks
+// must not drift apart. f returning false stops the walk
+// shortcut: f re-derives the raw tokens if it needs them; a walk that also edited the token vector in
+// place would have to pass it through - only tokens_for_save_dir does, and it captures its own copy
+template<typename F>
+static bool for_each_media_chunk(const server_tokens & t, F && f) {
+    const llama_tokens raw = t.get_raw_tokens();
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] != LLAMA_TOKEN_NULL) {
+            continue;
+        }
+        const auto & chunk = t.find_chunk(i);
+        const size_t n = std::max<size_t>(1, mtmd_input_chunk_get_n_tokens(chunk.get()));
+        if (!f(chunk.get(), i, n)) {
+            return false;
+        }
+        i += n - 1;
+    }
+    return true;
+}
+
 // the tokens for llama_state_seq_save_dir, which only compares them with the previous save's: the positions of a media
 // chunk (LLAMA_TOKEN_NULL) get negative keys hashed from the chunk id, so equal media compare equal, as in
 // server_tokens::get_common_prefix, and the save can be incremental. A token holds 32 bits, so the 64-bit FNV-1a hash
 // of the id is split over the first two positions of the chunk (30 bits each).
 static llama_tokens tokens_for_save_dir(const server_tokens & t) {
     llama_tokens v = t.get_raw_tokens();
-    for (size_t i = 0; i < v.size(); ++i) {
-        if (v[i] != LLAMA_TOKEN_NULL) {
-            continue;
-        }
-        const auto & chunk = t.find_chunk(i);
-        const size_t n = std::max<size_t>(1, mtmd_input_chunk_get_n_tokens(chunk.get()));
-        const std::string id = mtmd_input_chunk_get_id(chunk.get());
+    for_each_media_chunk(t, [&v](auto chunk, size_t i, size_t n) {
+        const std::string id = mtmd_input_chunk_get_id(chunk);
         const uint64_t h = fnv1a(14695981039346656037ull, id.data(), id.size());
         // negative: never a vocab id, never LLAMA_TOKEN_NULL
         const llama_token key_lo = -2 - (llama_token) (h & 0x3fffffff);
@@ -2523,8 +2569,8 @@ static llama_tokens tokens_for_save_dir(const server_tokens & t) {
         for (size_t j = i; j < i + n && j < v.size(); ++j) {
             v[j] = (j == i + 1) ? key_hi : key_lo;
         }
-        i += n - 1;
-    }
+        return true;
+    });
     return v;
 }
 
@@ -2554,6 +2600,132 @@ bool server_prompt_cache::make_folder_dir(server_prompt_cache_state & st) {
     }
     fsync_dir(st.disk_dir);
     return true;
+}
+
+// --cache-media-throwaway: the part of a prompt that a later request could reuse - everything up to and including its
+// last media chunk - with each chunk's positions keyed by the chunk id (tokens_for_save_dir), so the same media gives
+// the same key and a different photo gives a different one. 0 means the prompt has no media
+uint64_t server_prompt_cache::media_key(const server_prompt & prompt) {
+    size_t n_media_end = 0;
+    for_each_media_chunk(prompt.tokens, [&prompt, &n_media_end](auto, size_t i, size_t n) {
+        n_media_end = std::min(prompt.tokens.size(), i + n);
+        return true;
+    });
+
+    if (!n_media_end) {
+        return 0;
+    }
+
+    const llama_tokens v = tokens_for_save_dir(prompt.tokens);
+
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n_media_end; ++i) {
+        h = fnv1a(h, &v[i], sizeof(v[i]));
+    }
+
+    return h ? h : 1; // 0 is the "no media" answer, so a real hash of 0 cannot mean that
+}
+
+// does the entry's prompt agree with this prompt everywhere but a tail of plain tokens? get_common_prefix is
+// chunk aware (it compares media chunk ids), so agreement runs as far as the media does; what may still differ
+// is the trailing template text, which a fresh render of the chat template moves around - measured at 7 tokens
+// on the test template. a chunk that reaches into the leftover tail means the media itself changed, and an
+// agreement that covers no media at all is no agreement - every prompt shares the chat template header
+static bool agrees_to_plain_tail(const server_tokens & entry, const server_tokens & prompt) {
+    const size_t lcp = entry.get_common_prefix(prompt);
+    // no early "fully contained means true": a contained entry still has to agree through its media, because
+    // an agreement covering no media is no agreement. the case this closes: a text-only entry a new photo
+    // prompt contains outright (the template's generation header is the same tokens as a mid-conversation
+    // assistant header) - without the media check the conversation's first photo would be cached as normal
+
+    // only a short tail may disagree: the trailing template text that a fresh render of the chat template moves
+    // around, measured at 7 tokens on the test template. a longer disagreement is a fork - the same photo with a
+    // different question - and a fork is a different prompt, however much of the entry it shares
+    // shortcut: assumes that tail stays within 16 tokens; a template rendering a longer generation prompt would
+    // read a continued conversation as a fork, costing the continuation its keeper status, not its folder
+    if (entry.size() - lcp > 16) {
+        return false;
+    }
+
+    bool covers_media = false;
+    // a stopped walk means false, not merely "no further chunks": a chunk at or past the
+    // agreement ends the agreement, and an earlier chunk must not make it true again
+    const bool walk_ok = for_each_media_chunk(entry, [&lcp, &covers_media](auto, size_t i, size_t n) {
+        if (i >= lcp) {
+            return false; // media in the leftover tail
+        }
+        if (i + n > lcp) {
+            return false; // a chunk reaching past the agreement - a different chunk sits at it
+        }
+        covers_media = true;
+        return true;
+    });
+    return walk_ok && covers_media;
+}
+
+// one sighting of a media prefix: true when this prompt is still throwaway - it has been seen fewer than
+// media_throwaway distinct times - and false once it has been seen often enough to be cached normally. The ring
+// remembers the length of the last sighting so that saving the very same prompt again is not counted as a new
+// one. It wraps, so the cost of forgetting an old prefix is one turn of caching for a conversation that outlived it
+bool server_prompt_cache::media_admit(const server_prompt & prompt) {
+    if (media_throwaway == 0) {
+        return false;
+    }
+
+    const uint64_t key = media_key(prompt);
+    if (!key) {
+        return false;
+    }
+
+    const uint32_t size = (uint32_t) prompt.tokens.size();
+
+    for (auto & e : media_ring) {
+        if (e.key != key) {
+            continue;
+        }
+
+        // the same prompt saved again is not a new sighting: prompt_save runs again when an idle slot is saved
+        // as another task starts, when the same request comes back and on a flush, and the slot that holds the
+        // prompt has taken its cache entry over. same prefix at the same length is that prompt; a new turn of
+        // the conversation is longer, a different prompt under the same prefix has another length or key
+        // shortcut: the ring keeps one length per prefix, so two live conversations of different lengths over
+        // the same prefix can let a re-save of the shorter one count - promoting one sighting early; two
+        // different prompts of the SAME length under one prefix count as one sighting - delaying promotion by
+        // one turn. the count also stands when alloc later refuses the save (prompt already contained in a
+        // cached entry): same bound, one folder a turn early
+        if (e.size == size) {
+            return e.n < media_throwaway;
+        }
+
+        e.size = size;
+        if (e.n < media_throwaway) {
+            e.n++;
+        }
+
+        return e.n < media_throwaway;
+    }
+
+    media_ring[media_cur] = { key, 1, size };
+    media_cur = (media_cur + 1) % media_ring.size();
+
+    return 1 < media_throwaway;
+}
+
+// --cache-media-throwaway: does this prompt grow out of an entry the cache already keeps as a normal one? the new
+// turn may have brought another image, so its media prefix is new and would read as a first sighting, but saving it
+// as throwaway would delete the folder of the entry it contains - every save drops the prompts fully contained in
+// it - and demote the whole conversation back to RAM that is evicted first
+bool server_prompt_cache::extends_kept_entry(const server_prompt & prompt) const {
+    for (const auto & st : states) {
+        if (st.throwaway || st.prompt.tokens.size() == 0) {
+            continue;
+        }
+        if (agrees_to_plain_tail(st.prompt.tokens, prompt.tokens)) {
+            return true;
+        }
+    }
+    return false;
+
 }
 
 // the tokens stored in a folder's side-car: plain tokens for a text prompt, the serialized prompt (media chunks
@@ -3248,14 +3420,11 @@ void server_prompt_cache::adopt_disk(const json & fingerprint, bool has_mtmd) {
     std::error_code ec;
     for (const auto & f : std::filesystem::directory_iterator(disk_dir, ec)) {
         const std::string name = f.path().filename().string();
-        // a name too long to parse is skipped: strtoull would saturate and the next id would wrap back to e1
-        if (!f.is_directory(ec) || name.size() < 2 || name.size() > 20 || name[0] != 'e' ||
-            !std::all_of(name.begin() + 1, name.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+        uint64_t id = 0;
+        if (!f.is_directory(ec) || !parse_e_id(name, id)) {
             continue;
         }
-
-        // every folder id counts, adopted or not, so a new folder never takes the id of an old one
-        disk_seq = std::max<uint64_t>(disk_seq, std::strtoull(name.c_str() + 1, nullptr, 10));
+        // no disk_seq bump here: set_disk counted every name in this directory when it ran
 
         std::error_code ec_time;
         const auto t = std::filesystem::last_write_time(f.path() / "meta.json", ec_time);

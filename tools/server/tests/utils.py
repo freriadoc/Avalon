@@ -119,6 +119,7 @@ class ServerProcess:
     cache_disk_dir: str | None = None
     cache_disk_max_mib: int | None = None
     cache_min_tokens: int | None = None
+    cache_media_throwaway: int | None = None
     cache_disk_min_mib: int | None = None
     cache_disk_all: bool = False
     cache_disk_persist: bool = False
@@ -302,6 +303,8 @@ class ServerProcess:
             server_args.extend(["--cache-disk-max-mib", self.cache_disk_max_mib])
         if self.cache_min_tokens is not None:
             server_args.extend(["--cache-min-tokens", self.cache_min_tokens])
+        if self.cache_media_throwaway is not None:
+            server_args.extend(["--cache-media-throwaway", self.cache_media_throwaway])
         if self.cache_disk_min_mib is not None:
             server_args.extend(["--cache-disk-min-mib", self.cache_disk_min_mib])
         if self.cache_disk_all:

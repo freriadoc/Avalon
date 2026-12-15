@@ -1758,6 +1758,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-media-throwaway"}, "N",
+        string_format("keep a prompt that contains media as throwaway: it holds its state in the RAM cache, is evicted "
+                      "before entries that are not throwaway, and is never written to a folder, until the same media "
+                      "prefix has been seen in N distinct prompts (default: %d, 0 - off; 2 keeps a prompt normally "
+                      "from its second sighting, and 1 would never mark anything, so it is rejected)",
+                      params.cache_media_throwaway),
+        [](common_params & params, int value) {
+            if (value < 0 || value == 1) {
+                throw std::runtime_error("invalid --cache-media-throwaway: use 0 for off, 2 or more to promote on the Nth distinct sighting");
+            }
+            params.cache_media_throwaway = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",

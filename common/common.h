@@ -683,6 +683,7 @@ struct common_params {
     bool    cache_disk_all       = false;    // --cache-disk-all: a saved prompt also goes to a folder at once, keeping it in RAM as well, instead of only when the RAM cache evicts it
     bool    cache_disk_persist  = false;    // --cache-disk-persist: keep the folders of the --cache-disk-dir folder across restarts
     int32_t cache_min_tokens     = 0;        // --cache-min-tokens: prompts shorter than this are not kept in the prompt cache
+    int32_t cache_media_throwaway = 0;       // --cache-media-throwaway N: a prompt with media is kept as throwaway until the same media prefix has been seen in N distinct prompts; 0 = off
     std::string public_path   = "";                                                                         // NOLINT
     std::string api_prefix    = "";                                                                         // NOLINT
     std::string chat_template = "";                                                                         // NOLINT
