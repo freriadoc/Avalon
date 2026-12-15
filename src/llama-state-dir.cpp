@@ -32,11 +32,93 @@
 #include <string>
 #include <vector>
 
-#include <fcntl.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#include <sys/types.h>
+#ifdef _MSC_VER
+#include <BaseTsd.h>
+typedef SSIZE_T ssize_t;
+#endif
+#else
 #include <unistd.h>
+#endif
 
 namespace {
+
+// platform shim for raw-fd io: Windows has no pwrite/pread/fsync/ftruncate, and its CRT
+// opens in text mode unless told otherwise, which would corrupt binary segments. the
+// positional helpers serve fds held by one thread at a time, so _lseeki64 + _write/_read
+// carries the same guarantee as ::pwrite/::pread there
+#ifdef _WIN32
+// _O_NOINHERIT: Windows handles are only inheritable when created inheritable, but ask for
+// it anyway so a tool subprocess can never end up holding a segment file open. the mode bits
+// are the CRT's own symbols: MSVC reads them as _S_IREAD/_S_IWRITE, not as a POSIX mode
+int fd_open_ro(const char * path)        { return _open(path, _O_RDONLY | _O_BINARY | _O_NOINHERIT); }
+int fd_open_rw_create(const char * path) { return _open(path, _O_RDWR | _O_BINARY | _O_CREAT | _O_NOINHERIT, _S_IREAD | _S_IWRITE); }
+int fd_open_wo_trunc(const char * path)  { return _open(path, _O_WRONLY | _O_BINARY | _O_CREAT | _O_TRUNC | _O_NOINHERIT, _S_IREAD | _S_IWRITE); }
+void fd_close(int fd)                    { _close(fd); }
+ssize_t fd_pwrite(int fd, const void * p, size_t n, uint64_t off) {
+    if (_lseeki64(fd, (__int64) off, SEEK_SET) < 0) { return -1; }
+    const unsigned len = n > 0x7fffffffu ? 0x7fffffffu : (unsigned) n;
+    return (ssize_t) _write(fd, p, len);
+}
+ssize_t fd_pread(int fd, void * p, size_t n, uint64_t off) {
+    if (_lseeki64(fd, (__int64) off, SEEK_SET) < 0) { return -1; }
+    const unsigned len = n > 0x7fffffffu ? 0x7fffffffu : (unsigned) n;
+    return (ssize_t) _read(fd, p, len);
+}
+int fd_fsync(int fd)                { return _commit(fd); }
+int fd_truncate(int fd, uint64_t n) { return _chsize_s(fd, (__int64) n); }
+#else
+// O_CLOEXEC so a tool subprocess spawned while a save is running cannot hold a segment open,
+// which on Linux would keep a deleted folder's space charged to the cache
+int fd_open_ro(const char * path)        { return ::open(path, O_RDONLY | O_CLOEXEC); }
+int fd_open_rw_create(const char * path) { return ::open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644); }
+int fd_open_wo_trunc(const char * path)  { return ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); }
+void fd_close(int fd)                    { ::close(fd); }
+ssize_t fd_pwrite(int fd, const void * p, size_t n, uint64_t off) { return ::pwrite(fd, p, n, (off_t) off); }
+ssize_t fd_pread(int fd, void * p, size_t n, uint64_t off)        { return ::pread(fd, p, n, (off_t) off); }
+int fd_fsync(int fd)                { return ::fsync(fd); }
+int fd_truncate(int fd, uint64_t n) { return ::ftruncate(fd, (off_t) n); }
+#endif
+
+// make a folder itself durable after a rename: fsync the directory on POSIX, FlushFileBuffers
+// on a directory handle on Windows. FlushFileBuffers needs GENERIC_WRITE (with only
+// FILE_WRITE_ATTRIBUTES it fails with ERROR_ACCESS_DENIED), and the backup-semantics flag is
+// what lets CreateFile open a directory at all
+void sync_dir(const std::string & dir) {
+#ifdef _WIN32
+    HANDLE h = CreateFileA(dir.c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("cannot open directory " + dir);
+    }
+    const BOOL flushed = FlushFileBuffers(h);
+    CloseHandle(h);
+    if (!flushed) {
+        throw std::runtime_error("cannot flush directory " + dir);
+    }
+#else
+    const int fd = ::open(dir.c_str(), O_RDONLY);
+    if (fd < 0) {
+        throw std::runtime_error("cannot open " + dir + ": " + strerror(errno));
+    }
+    if (::fsync(fd) != 0) {
+        ::close(fd);
+        throw std::runtime_error("cannot fsync " + dir + ": " + strerror(errno));
+    }
+    ::close(fd);
+#endif
+}
 
 // same as io_magic in llama-context.cpp: the stream starts like a llama_state_seq_get_data_ext blob
 constexpr uint32_t seq_io_magic = 0xaf143cd8;
@@ -311,7 +393,7 @@ std::string seg_path(const std::string & dir, size_t i) {
 void pwrite_all(int fd, const void * p, size_t n, uint64_t off) {
     const uint8_t * c = (const uint8_t *) p;
     while (n > 0) {
-        const ssize_t k = ::pwrite(fd, c, n, (off_t) off);
+        const ssize_t k = fd_pwrite(fd, c, n, off);
         if (k < 0) {
             if (errno == EINTR) {
                 continue;
@@ -327,7 +409,7 @@ void pwrite_all(int fd, const void * p, size_t n, uint64_t off) {
 // so it would accept segments whose tails are stale or zero. assumes a local filesystem: over NFS fsync reaches the
 // server, not necessarily stable media
 void fsync_all(int fd, const std::string & what) {
-    if (::fsync(fd) != 0) {
+    if (fd_fsync(fd) != 0) {
         throw std::runtime_error("cannot fsync " + what + ": " + strerror(errno));
     }
 }
@@ -335,7 +417,7 @@ void fsync_all(int fd, const std::string & what) {
 void pread_all(int fd, void * p, size_t n, uint64_t off) {
     uint8_t * c = (uint8_t *) p;
     while (n > 0) {
-        const ssize_t k = ::pread(fd, c, n, (off_t) off);
+        const ssize_t k = fd_pread(fd, c, n, off);
         if (k < 0) {
             if (errno == EINTR) {
                 continue;
@@ -351,7 +433,7 @@ void pread_all(int fd, void * p, size_t n, uint64_t off) {
 
 struct fd_guard {
     int fd = -1;
-    ~fd_guard() { if (fd >= 0) { ::close(fd); } }
+    ~fd_guard() { if (fd >= 0) { fd_close(fd); } }
 };
 
 // first pass of a save: the header bytes are kept, the tensor writes are only recorded
@@ -702,8 +784,11 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
                 set_reason(st, "no row can be kept (" + s.name + ")");
                 continue;
             }
-            struct stat sb;
-            if (::stat(seg_path(dir, i).c_str(), &sb) != 0 || (uint64_t) sb.st_size < o.bytes) {
+            // std::filesystem, not ::stat: on Windows struct stat's st_size is 32-bit without
+            // _FILE_OFFSET_BITS=64, so a segment of 2 GiB or more would fail with EOVERFLOW
+            std::error_code ec;
+            const auto seg_size = std::filesystem::file_size(seg_path(dir, i), ec);
+            if (ec || seg_size < (std::uintmax_t) o.bytes) {
                 set_reason(st, "segment file missing or short (" + s.name + ")");
                 continue;
             }
@@ -712,7 +797,7 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
             bool same = true;
             {
                 fd_guard fd;
-                fd.fd = ::open(seg_path(dir, i).c_str(), O_RDONLY);
+                fd.fd = fd_open_ro(seg_path(dir, i).c_str());
                 same = fd.fd >= 0;
                 // first, last and 6 rows in between (cheap; not a proof: the token prefix is what makes rows reusable)
                 std::vector<uint64_t> rows = { 0, r - 1 };
@@ -779,12 +864,7 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
         {
             // make the removal durable before pass 2 starts overwriting the segments: the segments can reach the device
             // first, and then an older manifest with a valid checksum describes tails that are no longer its own
-            fd_guard dfd;
-            dfd.fd = ::open(dir.c_str(), O_RDONLY);
-            if (dfd.fd < 0) {
-                throw std::runtime_error("cannot open " + dir + ": " + strerror(errno));
-            }
-            fsync_all(dfd.fd, dir);
+            sync_dir(dir);
         }
 
         // pass 2: the tensor data, in chunks
@@ -798,11 +878,11 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
             }
 
             fd_guard fd;
-            fd.fd = ::open(seg_path(dir, i).c_str(), O_RDWR | O_CREAT, 0644);
+            fd.fd = fd_open_rw_create(seg_path(dir, i).c_str());
             if (fd.fd < 0) {
                 throw std::runtime_error("cannot open " + seg_path(dir, i) + ": " + strerror(errno));
             }
-            if (::ftruncate(fd.fd, (off_t) keep_bytes) != 0) {
+            if (fd_truncate(fd.fd, keep_bytes) != 0) {
                 throw std::runtime_error("cannot truncate " + seg_path(dir, i) + ": " + strerror(errno));
             }
             // the rows already in the file were flushed by the save that wrote them, so only a save that wrote to this
@@ -835,7 +915,7 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
         const std::string path_tmp = path_man + ".tmp";
         {
             fd_guard fd;
-            fd.fd = ::open(path_tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            fd.fd = fd_open_wo_trunc(path_tmp.c_str());
             if (fd.fd < 0) {
                 throw std::runtime_error("cannot create " + path_tmp + ": " + strerror(errno));
             }
@@ -845,12 +925,7 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
         std::filesystem::rename(path_tmp, path_man);
         {
             // the rename itself: without this the folder can still come up with no manifest after power loss
-            fd_guard dfd;
-            dfd.fd = ::open(dir.c_str(), O_RDONLY);
-            if (dfd.fd < 0) {
-                throw std::runtime_error("cannot open " + dir + ": " + strerror(errno));
-            }
-            fsync_all(dfd.fd, dir);
+            sync_dir(dir);
         }
         written += enc.size();
         whole   += enc.size(); // the manifest goes out on every save
@@ -893,9 +968,10 @@ size_t llama_context::state_seq_load_dir(llama_seq_id seq_id, const char * dir_c
         }
         fdg.resize(mn.segs.size());
         for (size_t i = 0; i < mn.segs.size(); ++i) {
-            fdg[i].fd = ::open(seg_path(dir, i).c_str(), O_RDONLY);
-            struct stat sb;
-            if (fdg[i].fd < 0 || ::fstat(fdg[i].fd, &sb) != 0 || (uint64_t) sb.st_size < mn.segs[i].bytes) {
+            fdg[i].fd = fd_open_ro(seg_path(dir, i).c_str());
+            std::error_code ec;
+            const auto seg_size = std::filesystem::file_size(seg_path(dir, i), ec);  // see the save: 32-bit st_size on Windows
+            if (fdg[i].fd < 0 || ec || seg_size < (std::uintmax_t) mn.segs[i].bytes) {
                 throw std::runtime_error("segment file missing or short: " + seg_path(dir, i));
             }
             fds.push_back(fdg[i].fd);
