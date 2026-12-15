@@ -8,6 +8,7 @@ import glob
 import os
 import random
 import re
+import shutil
 import socket
 import tempfile
 
@@ -554,3 +555,271 @@ def test_disk_all_reload_greedy_matches_no_cache(tmp_path):
             assert cache_n > 0, (cache_ram, i)
             assert generated == ref, (cache_ram, i)
     s.stop()
+
+
+# ---- restart: folders kept with --cache-disk-persist ----
+
+def persist_server(tmp_path, disk_folder, **kwargs):
+    return make_server(tmp_path, cache_disk_dir=disk_folder, cache_disk_min_mib=1, cache_disk_persist=True, **kwargs)
+
+
+def turn(s, prompt, user):
+    """one request: the conversation so far plus the new user tokens; returns (prompt, body)"""
+    p = prompt + user
+    return p, complete(s, p)
+
+
+def flush(s):
+    """an unrelated request: an idle slot's conversation is saved to its folder only when the next task starts"""
+    complete(s, toks(99, 64))
+
+
+def meta_files(disk_folder):
+    return sorted(glob.glob(os.path.join(disk_folder, "e*", "meta.json")))
+
+
+def test_restart_round_trip_loads_from_folder(tmp_path):
+    users = [toks(1, 6000), toks(2, 200), toks(3, 200), toks(4, 200)]
+    disk_folder = str(tmp_path / "disk_folder")
+
+    # reference: the same three turns in one process, no restart
+    ref = persist_server(tmp_path, str(tmp_path / "ref_disk"))
+    ref.start()
+    p, b = turn(ref, [], users[0])
+    p, b = turn(ref, p + b["tokens"], users[1])
+    ref_p3, ref3 = turn(ref, p + b["tokens"], users[2])
+    ref.stop()
+
+    # first process: two turns, then it stops
+    a = persist_server(tmp_path, disk_folder)
+    a.start()
+    p, b = turn(a, [], users[0])
+    p, b = turn(a, p + b["tokens"], users[1])
+    a_prompt_2 = p + b["tokens"]
+    flush(a)
+    a.stop()
+    # the shutdown flush also saves the unrelated request's state (e2): the conversation's folder is e1
+    assert os.path.exists(os.path.join(disk_folder, "e1", "meta.json")), os.listdir(disk_folder)
+
+    # second process on the same folder: the third turn must load the folder
+    s = persist_server(tmp_path, disk_folder)
+    s.start()
+    p3, body = turn(s, a_prompt_2, users[2])
+    p4, body4 = turn(s, p3 + body["tokens"], users[3])
+    log = read_log(s)
+    s.stop()
+    print("\n".join(disk_lines(log)))
+
+    assert "prompt cache disk: adopted e1" in log
+    assert "disk state load: e1 " in log
+    assert "failed" not in "\n".join(disk_lines(log))
+    n_prompt = len(p3)
+    assert body["timings"]["cache_n"] >= n_prompt - 200 - 16 - 1, (body["timings"]["cache_n"], n_prompt)
+    # identical greedy output to the run without a restart
+    assert body["tokens"] == ref3["tokens"]
+    assert body["tokens"] != []
+    assert p3 == ref_p3
+
+
+def test_append_after_adoption(tmp_path):
+    users = [toks(1, 6000), toks(2, 200), toks(3, 200)]
+    disk_folder = str(tmp_path / "disk_folder")
+    a = persist_server(tmp_path, disk_folder)
+    a.start()
+    p, b = turn(a, [], users[0])
+    p, b = turn(a, p + b["tokens"], users[1])
+    a_prompt_2 = p + b["tokens"]
+    flush(a)
+    a.stop()
+
+    s = persist_server(tmp_path, disk_folder)
+    s.start()
+    p3, body = turn(s, a_prompt_2, users[2])
+    flush(s)
+    log = read_log(s)
+    s.stop()
+
+    saves = [l for l in disk_lines(log) if "disk state save" in l]
+    print("\n".join(saves))
+    # the first save after the restart extends the adopted folder in place: append, not a full rewrite
+    assert saves and " append, wrote" in saves[0], "\n".join(saves)
+    assert "full" not in saves[0]
+
+
+@pytest.mark.parametrize("change", ["n_ctx", "model"])
+def test_restart_refuses_folder_with_other_settings(tmp_path, change):
+    users = [toks(1, 6000), toks(2, 200), toks(3, 200)]
+    disk_folder = str(tmp_path / "disk_folder")
+    a = persist_server(tmp_path, disk_folder)
+    a.start()
+    p, b = turn(a, [], users[0])
+    p, b = turn(a, p + b["tokens"], users[1])
+    a_prompt_2 = p + b["tokens"]
+    flush(a)
+    a.stop()
+
+    if change == "n_ctx":
+        extra, key = {"n_ctx": 16384}, "n_ctx"
+    else:
+        # same bytes, other path: the fingerprint compares the model path too
+        other = str(tmp_path / "other-model.gguf")
+        shutil.copy(os.environ["LLAMA_TEST_MODEL"], other)
+        extra, key = {"model_file": other}, "model"
+
+    s = persist_server(tmp_path, disk_folder, **extra)
+    s.start()
+    p3, body = turn(s, a_prompt_2, users[2])
+    log = read_log(s)
+    s.stop()
+    print("\n".join(disk_lines(log)))
+
+    assert f"not adopted (settings differ: {key})" in log
+    assert "disk state load" not in log
+    assert body["timings"]["cache_n"] == 0
+    assert not glob.glob(os.path.join(disk_folder, "e1")), "refused folder must be deleted"
+
+    # re-prefilled from scratch: the same tokens as a server with no cache at all
+    ref = make_server(tmp_path, cache_ram=0, **extra)
+    ref.start()
+    _, ref_body = turn(ref, a_prompt_2, users[2])
+    ref.stop()
+    assert body["tokens"] == ref_body["tokens"]
+
+
+def test_adopted_folder_id_is_not_reused(tmp_path):
+    users = [toks(1, 6000), toks(2, 200), toks(3, 200)]
+    disk_folder = str(tmp_path / "disk_folder")
+    a = persist_server(tmp_path, disk_folder)
+    a.start()
+    p, b = turn(a, [], users[0])
+    p, b = turn(a, p + b["tokens"], users[1])
+    a_prompt_2 = p + b["tokens"]
+    flush(a)
+    a.stop()
+    # the folder is e1 in this run; rename it to e7 so the adopted id is not the first one a new run would take
+    os.rename(os.path.join(disk_folder, "e1"), os.path.join(disk_folder, "e7"))
+    meta_before = open(os.path.join(disk_folder, "e7", "meta.json"), "rb").read()
+
+    s = persist_server(tmp_path, disk_folder)
+    s.start()
+    # unrelated prompt: must get a new folder, not e7
+    _, other = turn(s, [], toks(77, 6000))
+    assert meta_before == open(os.path.join(disk_folder, "e7", "meta.json"), "rb").read()
+    p3, body = turn(s, a_prompt_2, users[2])
+    log = read_log(s)
+    s.stop()
+    print("\n".join(disk_lines(log)))
+
+    saves = [l for l in disk_lines(log) if "disk state save" in l]
+    assert "disk state save: e8 " in saves[0], "\n".join(saves)
+    assert "disk state load: e7 " in log
+    assert body["timings"]["cache_n"] >= len(a_prompt_2) - 200 - 16 - 1
+
+
+def test_default_wipes_folders_of_earlier_run(tmp_path):
+    users = [toks(1, 6000), toks(2, 200)]
+    disk_folder = str(tmp_path / "disk_folder")
+    a = make_server(tmp_path, cache_disk_dir=disk_folder, cache_disk_min_mib=1)
+    a.start()
+    turn(a, [], users[0])
+    turn(a, [], users[1])
+    flush(a)
+    a.stop()
+    # without the flag no side-car file is written (the default behaves as before)
+    assert meta_files(disk_folder) == []
+    assert glob.glob(os.path.join(disk_folder, "e*"))
+
+    s = make_server(tmp_path, cache_disk_dir=disk_folder, cache_disk_min_mib=1)
+    s.start()
+    s.stop()
+    assert glob.glob(os.path.join(disk_folder, "e*")) == []
+
+
+def test_restart_with_shortened_conversation(tmp_path):
+    # the client cut the conversation: the reuse after a restart must equal the reuse in one process (same code path:
+    # the folder is loaded, then truncated to the common prefix, which a hybrid model can only do at a checkpoint)
+    users = [toks(1, 6000), toks(2, 200)]
+
+    def first_two(s):
+        p, b = turn(s, [], users[0])
+        p, b = turn(s, p + b["tokens"], users[1])
+        flush(s)
+        return p + b["tokens"]
+
+    ref = persist_server(tmp_path, str(tmp_path / "ref_disk"))
+    ref.start()
+    full = first_two(ref)
+    short = full[:3000] + toks(55, 100)
+    ref_body = complete(ref, short)
+    ref.stop()
+
+    disk_folder = str(tmp_path / "disk_folder")
+    a = persist_server(tmp_path, disk_folder)
+    a.start()
+    assert first_two(a) == full
+    a.stop()
+
+    s = persist_server(tmp_path, disk_folder)
+    s.start()
+    body = complete(s, short)
+    log = read_log(s)
+    s.stop()
+    print("\n".join(disk_lines(log)))
+    assert "disk state load: e1 " in log
+    assert body["timings"]["cache_n"] == ref_body["timings"]["cache_n"], (body["timings"], ref_body["timings"])
+
+    nocache = make_server(tmp_path, cache_ram=0)
+    nocache.start()
+    assert body["tokens"] == complete(nocache, short)["tokens"]
+    nocache.stop()
+
+
+def test_restart_with_disk_all_adopts_then_keeps_state_in_ram(tmp_path):
+    # both flags: an adopted folder is loaded from the folder, its next save appends, the entry then takes its
+    # state into RAM and a later reload is served from there; greedy output equals the same requests in one process
+    users = [toks(1, 6000), toks(2, 200), toks(3, 200), toks(4, 200)]
+    other = toks(55, 1500)
+    disk_folder = str(tmp_path / "disk_folder")
+    ram = dict(cache_disk_all=True, cache_ram=1024)
+
+    ref = persist_server(tmp_path, str(tmp_path / "ref_disk"), **ram)
+    ref.start()
+    p, b = turn(ref, [], users[0])
+    p, b = turn(ref, p + b["tokens"], users[1])
+    ref_p3, ref3 = turn(ref, p + b["tokens"], users[2])
+    complete(ref, other)
+    ref_p4, ref4 = turn(ref, ref_p3 + ref3["tokens"], users[3])
+    ref.stop()
+
+    a = persist_server(tmp_path, disk_folder, **ram)
+    a.start()
+    p, b = turn(a, [], users[0])
+    p, b = turn(a, p + b["tokens"], users[1])
+    a_prompt_2 = p + b["tokens"]
+    flush(a)
+    a.stop()
+    # the shutdown flush also saves the unrelated request's state (e2): the conversation's folder is e1
+    assert os.path.exists(os.path.join(disk_folder, "e1", "meta.json")), os.listdir(disk_folder)
+
+    s = persist_server(tmp_path, disk_folder, **ram)
+    s.start()
+    p3, body = turn(s, a_prompt_2, users[2])          # must load e1 from its folder
+    complete(s, other)                                 # slot moves on: e1 is saved (append) and taken back into RAM
+    p4, body4 = turn(s, p3 + body["tokens"], users[3])  # must load e1 from RAM
+    log = read_log(s)
+    s.stop()
+    lines = disk_lines(log)
+    print("\n".join(lines))
+
+    adopted = log.index("prompt cache disk: adopted e1")
+    assert "disk state load: e1 " in log
+    saves = [l for l in lines if "disk state save" in l]
+    assert saves and " append, wrote" in saves[0], "\n".join(saves)
+    assert " full" not in saves[0]
+    assert log.index("disk entry e1 also kept in RAM") > adopted
+    assert "disk entry e1 loaded from RAM, not from its folder" in log
+    assert "failed" not in "\n".join(lines)
+    assert p3 == ref_p3 and p4 == ref_p4
+    assert body["tokens"] == ref3["tokens"]
+    assert body4["tokens"] == ref4["tokens"]
+    assert body4["tokens"] != []

@@ -226,3 +226,19 @@ def test_two_servers_never_share_one_folder_set(tmp_path):
     c.stop()
     assert "held by another server" not in c_log
     assert "prompt disk cache enabled" in c_log
+
+
+def test_cache_disk_all_warns_without_persist(tmp_path):
+    # --cache-disk-all on its own writes folders that the next startup deletes again, so the
+    # server says so at startup instead of letting the flag read like --cache-disk-persist
+    disk_folder = tmp_path / "disk"
+    s = make_server(tmp_path, cache_disk_dir=str(disk_folder), cache_disk_all=True)   # --cache-disk-min-mib at its default 0: every state is worth a folder
+    s.start()
+    complete(s, prompt("A"))
+    complete(s, prompt("B"))   # the save lands in the log after the response returns, so read after one more request
+    log = read_log(s)
+    s.stop()
+    assert ("--cache-disk-all writes every prompt to disk, but without --cache-disk-persist "
+            "those folders are deleted at startup") in log
+    # the warning is about the next startup, not this one: the flag still writes
+    assert "disk state save" in log

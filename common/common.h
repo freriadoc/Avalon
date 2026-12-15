@@ -680,6 +680,7 @@ struct common_params {
     int32_t cache_disk_max_mib = 0;        // --cache-disk-max-mib: cap on the disk folder, 0 = no cap
     int32_t cache_disk_min_mib   = 0;        // --cache-disk-min-mib: smallest state that goes to a folder in --cache-disk-dir; 0 = all of them, the tier is off when the dir is empty
     bool    cache_disk_all       = false;    // --cache-disk-all: a saved prompt also goes to a folder at once, keeping it in RAM as well, instead of only when the RAM cache evicts it
+    bool    cache_disk_persist  = false;    // --cache-disk-persist: keep the folders of the --cache-disk-dir folder across restarts
     int32_t cache_min_tokens     = 0;        // --cache-min-tokens: prompts shorter than this are not kept in the prompt cache
     std::string public_path   = "";                                                                         // NOLINT
     std::string api_prefix    = "";                                                                         // NOLINT

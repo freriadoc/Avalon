@@ -1731,6 +1731,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-disk-persist"},
+        "with --cache-disk-dir: keep the prompt folders across restarts; a folder is reused only if the model, build and context settings are the same (default: disabled, the folders are deleted at startup)",
+        [](common_params & params) {
+            params.cache_disk_persist = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-min-tokens"}, "N",
         string_format("do not keep prompts shorter than N tokens in the prompt cache (default: %d, 0 - keep all)", params.cache_min_tokens),
         [](common_params & params, int value) {

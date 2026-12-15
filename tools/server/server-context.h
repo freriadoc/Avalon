@@ -98,6 +98,9 @@ struct server_context {
     // terminate main loop (will unblock start_loop)
     void terminate();
 
+    // --cache-disk-persist: save the idle slots' state that is not on disk yet; call after start_loop() returned
+    void flush_idle_slots();
+
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
