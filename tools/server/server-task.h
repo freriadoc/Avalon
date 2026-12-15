@@ -709,9 +709,12 @@ struct server_prompt_cache {
     size_t limit_tokens = 0;
 
     // write evicted entries to dir instead of dropping them; limit_disk_mib = 0 means no disk limit
-    void set_disk(const std::string & dir, int32_t limit_disk_mib);
+    // persist: keep the e<id> folders (they are adopted by adopt_disk) instead of deleting them
+    void set_disk(const std::string & dir, int32_t limit_disk_mib, bool persist = false);
 
-    ~server_prompt_cache();
+    // --cache-disk-persist: adopt the folders of an earlier run whose side-car metadata matches fingerprint, and
+    // write the metadata of every folder saved from now on. has_mtmd: the server has an mmproj loaded
+    void adopt_disk(const json & fingerprint, bool has_mtmd);
 
     // prompts shorter than this many tokens are not saved; 0 = save all
     size_t min_tokens = 0;
@@ -756,8 +759,15 @@ struct server_prompt_cache {
 
     void update();
 
+    // shutdown with --cache-disk-persist: hand every RAM entry to disk. Each step gives up one entry's
+    // RAM, spilling it to a folder when it is worth one; throwaway and below-min-mib entries are dropped,
+    // they must not or need not survive the restart anyway
+    void spill_all();
+
     std::string disk_dir;
-    std::unique_ptr<common_file_lock> disk_lock; // lock on <disk_dir>/.lock, held while this folder set is ours
+    // lock on <disk_dir>/.lock, held while this folder set is ours. the folder set is locked for the whole
+    // run, so the lock goes with the cache: router mode loads and unloads models
+    std::unique_ptr<common_file_lock> disk_lock;
     size_t      limit_disk = 0; // bytes, 0 = no limit
     size_t      disk_seq  = 0;
 
@@ -779,6 +789,9 @@ private:
     bool   load_disk(server_prompt_cache_state & st, server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
     bool   over_disk_limit(const server_prompt_cache_state & st) const;
     void   enforce_disk_limit(const server_prompt_cache_state * keep);
+    void   write_disk_meta(const server_prompt_cache_state & st, const llama_tokens & tokens) const;
+    bool   adopt_one(const std::string & dir, const json & fingerprint, bool has_mtmd);
+    json     disk_fingerprint; // null unless --cache-disk-persist
     void   evict_oldest();
     std::list<server_prompt_cache_state>::iterator drop(std::list<server_prompt_cache_state>::iterator it);
 };
