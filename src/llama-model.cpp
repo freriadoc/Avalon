@@ -2061,6 +2061,56 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // Optional in-place BF16 -> Q8_0 conversion for Qwen4 Hyper-Connection weights (LLAMA_HC_Q8=1):
+    // halves HBM bandwidth on BF16 hc_ffn_down/up, enables dp4a + K2/K3 repack, and unlocks TP_ADD_PEER+K1+K2 fusion.
+    if (!ml.no_alloc && arch == LLM_ARCH_QWEN4EXP && getenv("LLAMA_HC_Q8") && atoi(getenv("LLAMA_HC_Q8")) != 0) {
+        int n_conv = 0;
+        size_t bytes_before = 0, bytes_after = 0;
+        std::vector<uint16_t> bf16_buf;
+        std::vector<float>    f32_buf;
+        std::vector<uint8_t>  q8_buf;
+        for (auto & [name, t] : tensors_by_name) {
+            if (!t || t->type != GGML_TYPE_BF16 || !t->data || !t->buffer || ggml_backend_buffer_is_host(t->buffer)) {
+                continue;
+            }
+            if (name.find("hc_") == std::string::npos || t->ne[2] != 1 || t->ne[3] != 1 || (t->ne[0] % 32) != 0) {
+                continue;
+            }
+            const int64_t ne0 = t->ne[0];
+            const int64_t ne1 = t->ne[1];
+            const size_t  n_el = (size_t) ne0 * (size_t) ne1;
+            const size_t  old_nb = ggml_nbytes(t);
+            const size_t  new_nb = (size_t) ne1 * ggml_row_size(GGML_TYPE_Q8_0, ne0);
+            if (new_nb > old_nb) {
+                continue;
+            }
+            bf16_buf.resize(n_el);
+            f32_buf.resize(n_el);
+            q8_buf.resize(new_nb);
+            ggml_backend_tensor_get(t, bf16_buf.data(), 0, old_nb);
+            for (size_t i = 0; i < n_el; ++i) {
+                uint32_t u = (uint32_t) bf16_buf[i] << 16;
+                float v;
+                memcpy(&v, &u, sizeof(float));
+                f32_buf[i] = v;
+            }
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, f32_buf.data(), q8_buf.data(), 0, ne1, ne0, nullptr);
+            t->type  = GGML_TYPE_Q8_0;
+            t->nb[0] = ggml_type_size(GGML_TYPE_Q8_0);
+            t->nb[1] = ggml_row_size(GGML_TYPE_Q8_0, ne0);
+            t->nb[2] = t->nb[1] * ne1;
+            t->nb[3] = t->nb[2] * t->ne[2];
+            ggml_backend_tensor_set(t, q8_buf.data(), 0, new_nb);
+            n_conv++;
+            bytes_before += old_nb;
+            bytes_after  += new_nb;
+        }
+        if (n_conv > 0) {
+            LLAMA_LOG_INFO("%s: LLAMA_HC_Q8=1 converted %d BF16 hc_* tensors to Q8_0 in-place (%.1f -> %.1f MiB)\n",
+                    __func__, n_conv, bytes_before / 1048576.0, bytes_after / 1048576.0);
+        }
+    }
+
     // tensor-parallel: slice the loaded tensors down to this rank, then localize the hparams
     int tp_rank_p   = params.tp_rank;
     int tp_nranks_p = params.tp_nranks;

@@ -325,7 +325,7 @@ static bool qwen4_hc_ensure_repack_k3(ggml_backend_cuda_context & ctx, const ggm
     }
     const int ne0 = (int) w->ne[0];
     const int ne1 = (int) w->ne[1];
-    if (ne0 != 10 * QK8_0 || hc != 4 || n_embd <= 0 || n_embd % 32 != 0 || ne1 != n_embd * hc) {
+    if ((ne0 != 10 * QK8_0 && ne0 != 8 * QK8_0) || hc != 4 || n_embd <= 0 || n_embd % 32 != 0 || ne1 != n_embd * hc) {
         return false;
     }
     ggml_cuda_hc_repack_info cur;
@@ -1705,14 +1705,13 @@ static void qwen4_hc_up_pre_dp4a_launch(int grid, int block, size_t smem, cudaSt
 
 // F2.2 repacked K3: 80 WGs x 20 warps (640 thr), transposed [e_blk, hc=4, nb=10, half, lane] 512B coalesced int4,
 // IB_SPLIT = 5 (2 blocks/warp pre-issued in flight), 8x dp4a per FP32 FMA, in-warp mixed_q8_1 quant (zero s_out LDS).
-template <int T>
-static __global__ void __launch_bounds__(20 * WARP_SIZE, 1) qwen4_hc_up_pre_dp4a_repack(
+template <int T, int NB>
+static __global__ void __launch_bounds__((4 * (NB / 2)) * WARP_SIZE, 1) qwen4_hc_up_pre_dp4a_repack(
         const void * __restrict__ w, const float * __restrict__ lo, const float * __restrict__ xn,
         float * __restrict__ mixed, int n_embd, float scale, block_q8_1 * __restrict__ mixed_q8_1) {
     constexpr int HC = 4;
-    constexpr int NB = 10;
-    constexpr int IB_SPLIT = 5;
-    constexpr int NWARPS = HC * IB_SPLIT; // 20
+    constexpr int IB_SPLIT = NB / 2;
+    constexpr int NWARPS = HC * IB_SPLIT; // 20 (NB=10) or 16 (NB=8)
 
     const int lane = threadIdx.x & 31;
     const int wid  = threadIdx.x >> 5;
@@ -1810,17 +1809,17 @@ static __global__ void __launch_bounds__(20 * WARP_SIZE, 1) qwen4_hc_up_pre_dp4a
     }
 }
 
-template <int T>
+template <int T, int NB = 10>
 static void qwen4_hc_up_pre_dp4a_repack_launch(int n_embd, cudaStream_t stream,
         const void * w, const float * lo, const float * xn, float * mixed,
         int T_run, float scale, block_q8_1 * mixed_q8_1) {
     if constexpr (T > 1) {
         if (T_run < T) {
-            qwen4_hc_up_pre_dp4a_repack_launch<T - 1>(n_embd, stream, w, lo, xn, mixed, T_run, scale, mixed_q8_1);
+            qwen4_hc_up_pre_dp4a_repack_launch<T - 1, NB>(n_embd, stream, w, lo, xn, mixed, T_run, scale, mixed_q8_1);
             return;
         }
     }
-    qwen4_hc_up_pre_dp4a_repack<T><<<n_embd / 32, 20 * WARP_SIZE, 0, stream>>>(
+    qwen4_hc_up_pre_dp4a_repack<T, NB><<<n_embd / 32, (4 * (NB / 2)) * WARP_SIZE, 0, stream>>>(
             w, lo, xn, mixed, n_embd, scale, mixed_q8_1);
 }
 
@@ -2199,9 +2198,14 @@ int ggml_cuda_try_fuse_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * c
         const int warps = q8_1 ? QK8_1 : QWEN4_HC_K3_THREADS / WARP_SIZE;
         const int grid = (n_embd + warps - 1) / warps;
         if (qwen4_hc_dp4a_mode() == 1 && mm->src[0]->type == GGML_TYPE_Q8_0 && n_lo % QK8_1 == 0) {
-            if (n_lo == 10 * QK8_1 && hc == 4 && n_embd % 32 == 0 && qwen4_hc_ensure_repack_k3(ctx, mm->src[0], n_embd, hc)) {
-                qwen4_hc_up_pre_dp4a_repack_launch<QWEN4_HC_MAX_TOKENS>(n_embd, stream, mm->src[0]->data, lo_d,
-                        (const float *) xn->data, (float *) pre->data, T, ggml_get_op_params_f32(pre, 0), q8_1);
+            if ((n_lo == 10 * QK8_1 || n_lo == 8 * QK8_1) && hc == 4 && n_embd % 32 == 0 && qwen4_hc_ensure_repack_k3(ctx, mm->src[0], n_embd, hc)) {
+                if (n_lo == 8 * QK8_1) {
+                    qwen4_hc_up_pre_dp4a_repack_launch<QWEN4_HC_MAX_TOKENS, 8>(n_embd, stream, mm->src[0]->data, lo_d,
+                            (const float *) xn->data, (float *) pre->data, T, ggml_get_op_params_f32(pre, 0), q8_1);
+                } else {
+                    qwen4_hc_up_pre_dp4a_repack_launch<QWEN4_HC_MAX_TOKENS, 10>(n_embd, stream, mm->src[0]->data, lo_d,
+                            (const float *) xn->data, (float *) pre->data, T, ggml_get_op_params_f32(pre, 0), q8_1);
+                }
             } else {
                 const size_t smem_dp4a = (size_t) T * ((q8_1 ? (size_t) QK8_1 * sizeof(float) : 0) + (size_t) (n_lo / QK8_1) * sizeof(block_q8_1));
                 qwen4_hc_up_pre_dp4a_launch<QWEN4_HC_MAX_TOKENS>(grid, warps*WARP_SIZE, smem_dp4a, stream, mm->src[0]->data, lo_d,
