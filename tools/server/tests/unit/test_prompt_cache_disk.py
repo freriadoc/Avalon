@@ -318,13 +318,14 @@ def test_multi_slot(tmp_path, kv_unified, placement):
             assert any(" append, wrote" in l for l in lines), "\n".join(lines)
 
 
-def test_token_limit_does_not_delete_disk_folders(tmp_path):
-    # --cache-ram -1 means no RAM budget, so the token limit is the only one left, and it is meant to bound RAM. A
-    # folder holds none, so eviction under that limit must only ever add to the disk tier: states get spilled into
-    # folders, and nothing that is already on disk goes. Checking the set never shrinks is the claim - a count alone
-    # would pass for any number that happened to be reached.
+def test_eviction_does_not_delete_disk_folders(tmp_path):
+    # eviction must only ever add to the disk tier: states get spilled into folders, and nothing that is already on
+    # disk goes. Checking the set never shrinks is the claim - a count alone would pass for any number that happened
+    # to be reached. (This drove eviction with --cache-ram -1, "no RAM budget", until main started rewriting every
+    # negative --cache-ram to the RAM left after loading; -1 no longer survives to mean anything, so a small budget
+    # drives the evictions instead. The token-limit-only scenario is untestable until that semantic is settled.)
     disk_folder = str(tmp_path / "disk_folder")
-    s = make_server(tmp_path, cache_disk_dir=disk_folder, cache_disk_min_mib=1, cache_ram=-1, n_ctx=2048)
+    s = make_server(tmp_path, cache_disk_dir=disk_folder, cache_disk_min_mib=1, cache_ram=3, n_ctx=2048)
     s.start()
 
     seen = set()
