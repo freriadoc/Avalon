@@ -645,6 +645,21 @@ private:
                         staging.resize(n);
                     }
                     pread_all(fds[o.seg], staging.data(), n, o.off + in_op + k);
+#if defined(__linux__)
+                    // a buffered read leaves the bytes it read in the page cache; parking GiB of
+                    // read-once state there makes the kernel reclaim other data to make room, so
+                    // a load spends its time evicting instead of reading. dropping each chunk's
+                    // pages as soon as they are copied out keeps the load's cache footprint at
+                    // one chunk plus the readahead window, so reclaim never starts on the load's
+                    // behalf. per chunk is the whole point: a single DONTNEED after the loop
+                    // arrives after the peak that triggered the reclaim, and a DONTNEED before
+                    // it finds nothing to drop. O_DIRECT could skip the cache outright but
+                    // demands strict alignment, answers aligned requests short, and collides
+                    // with buffered writes to the same files (tmpfs accepts O_DIRECT and serves
+                    // nonsense) — wrong bytes, silently. fadvise only ever drops clean pages
+                    // (these just are), cannot fail a read and cannot change a byte
+                    posix_fadvise(fds[o.seg], (off_t) (o.off + in_op + k), (off_t) n, POSIX_FADV_DONTNEED);
+#endif
                     f(staging.data(), n, done);
                     k += n;
                     done += n;
