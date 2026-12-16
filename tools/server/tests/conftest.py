@@ -1,5 +1,10 @@
 import os
 import pytest
+
+# main caps the prompt cache by the RAM left after loading: it rewrites every negative --cache-ram, and any budget
+# above the room left, down to what the machine happens to have free. Tests ask for budgets to drive eviction on
+# purpose; a machine-scaled rewrite of them makes the tests flaky on a busy box, so pin the margin negative.
+os.environ.setdefault("GGML_CUDA_MOE_ARENA_MARGIN_MB", "-1048576")
 from filelock import FileLock
 from utils import *
 
