@@ -36,7 +36,9 @@
 #include <fcntl.h>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -103,8 +105,14 @@ void sync_dir(const std::string & dir) {
         throw std::runtime_error("cannot open directory " + dir);
     }
     const BOOL flushed = FlushFileBuffers(h);
+    const DWORD err = GetLastError();
     CloseHandle(h);
     if (!flushed) {
+        // some filesystems (FAT/exFAT, SMB shares) cannot flush a directory handle at all; the
+        // file-level fsyncs already done are all they can offer, so treat "not supported" as done
+        if (err == ERROR_INVALID_FUNCTION || err == ERROR_ACCESS_DENIED) {
+            return;
+        }
         throw std::runtime_error("cannot flush directory " + dir);
     }
 #else
@@ -113,8 +121,14 @@ void sync_dir(const std::string & dir) {
         throw std::runtime_error("cannot open " + dir + ": " + strerror(errno));
     }
     if (::fsync(fd) != 0) {
+        // EINVAL: this filesystem cannot fsync a directory (some FUSE and network mounts) - the
+        // file-level fsyncs already done are all it can offer
+        const int err = errno;
         ::close(fd);
-        throw std::runtime_error("cannot fsync " + dir + ": " + strerror(errno));
+        if (err == EINVAL) {
+            return;
+        }
+        throw std::runtime_error(std::string("cannot fsync ") + dir + ": " + strerror(err));
     }
     ::close(fd);
 #endif
@@ -400,6 +414,9 @@ void pwrite_all(int fd, const void * p, size_t n, uint64_t off) {
             }
             throw std::runtime_error(std::string("write failed: ") + strerror(errno));
         }
+        if (k == 0) {
+            throw std::runtime_error("write made no progress");
+        }
         c += k; n -= k; off += k;
     }
 }
@@ -643,6 +660,9 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
     llama_state_dir_stats st_local;
     llama_state_dir_stats * st = stats ? stats : &st_local;
     memset(st, 0, sizeof(*st));
+    // set once the save has removed the old manifest: until then the folder on disk is still a
+    // complete older save, and a failure must not discard it
+    bool touched = false;
 
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         LLAMA_LOG_ERROR("%s: LLAMA_STATE_SEQ_FLAGS_ON_DEVICE is not supported\n", __func__);
@@ -857,6 +877,7 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
         }
 
         // from here on the folder is invalid until the new manifest is in place
+        touched = true;
         std::filesystem::remove(path_man);
         for (size_t i = mn.segs.size(); i < old.segs.size(); ++i) {
             std::filesystem::remove(seg_path(dir, i));
@@ -940,7 +961,11 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
     } catch (const std::exception & e) {
         LLAMA_LOG_ERROR("%s: failed to save state to %s: %s\n", __func__, dir.c_str(), e.what());
         std::error_code ec;
-        std::filesystem::remove(path_man, ec);
+        // only a save that already removed the manifest may leave an incomplete folder behind;
+        // one that failed earlier never touched the disk, so its still-valid older save stays
+        if (touched) {
+            std::filesystem::remove(path_man, ec);
+        }
         set_reason(st, e.what());
         return 0;
     }
