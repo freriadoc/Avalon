@@ -5,6 +5,10 @@
 // model allows it (qwen4exp QSA: llama_memory_hybrid_idx_context::kpool_fixed). Strata verifies up to 8 tokens
 #define LLAMA_GRAPH_SMALL_MAX_TOKENS 8
 
+// a ubatch of several sequences builds qwen4exp's dense KQ mask ([n_kv, n_tokens], on the host): larger ubatches hold
+// one sequence (llama_memory_hybrid_idx::init_batch), so the mask stays small
+#define LLAMA_GRAPH_MULTI_SEQ_MAX_TOKENS 256
+
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-hparams.h"

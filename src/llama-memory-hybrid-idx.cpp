@@ -158,7 +158,10 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                // the indexer's masks from positions need one sequence in the ubatch (kpool_pos_mode)
+                const uint32_t n_multi_max = mem_idx && unified ? LLAMA_GRAPH_MULTI_SEQ_MAX_TOKENS : 0;
+
+                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, n_multi_max);
             }
 
             if (ubatch.n_tokens == 0) {
