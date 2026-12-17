@@ -224,10 +224,13 @@ Qwen3.8-Flash-Next with `en-fr`, against its former MTP head (drluoto's list alo
 
 Kernel memory settings: the experts fill most of the RAM and are registered with the GPU driver; when the kernel
 compacts memory it moves their pages and the driver stops the GPU until it has remapped them (steps of 0.5 - 2.5 s).
-The installer checks three settings and prints them when they are missing; `AVALON_TUNE=1` writes them once to
+The installer checks four settings and prints them when they are missing; `AVALON_TUNE=1` writes them once to
 `/etc/sysctl.d/99-avalon-mem.conf` (sudo): `vm.compaction_proactiveness = 0`, `vm.watermark_boost_factor = 0`,
-`vm.watermark_scale_factor = 30`. The launcher also runs the server in a systemd scope that never swaps (no root
-needed). Measured here with both: no GPU stall over 10 servers at 64, 32 and 16 GB. Then:
+`vm.watermark_scale_factor = 30`, `vm.compact_unevictable_allowed = 0`. The launcher also runs the server in a systemd
+scope that never swaps (no root needed). Measured here with the first three: no GPU stall over 10 servers at 64, 32 and
+16 GB. The server also locks its experts in RAM (`mlock`), which needs an unlimited memlock limit (`ulimit -l`; the
+installer prints how to lift it): with the fourth setting the kernel's compaction then never moves them (first 19k prompt:
+0.8 - 1.2 s of stalls in 2 servers of 3 unlocked, none locked; `GGML_CUDA_MOE_MLOCK=0` leaves them unlocked). Then:
 
 ```bash
 avalon-server          # OpenAI-compatible API on http://127.0.0.1:8080; extra arguments go to llama-server

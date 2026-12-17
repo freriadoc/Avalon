@@ -3199,6 +3199,28 @@ static std::string moe_cache_pin_refusal(const moe_cache_device & device) {
 #endif
 }
 
+// The registered expert memory (in place or the arena) mlocked, GGML_CUDA_MOE_MLOCK=0 to leave it unlocked. KFD registers
+// host memory without pinning it: each page the kernel's compaction moves evicts every GPU queue of the process until
+// KFD has restored the range, with the HRX runtime (KFD's SVM ranges) as with ROCm (userptr). Compaction leaves mlocked
+// pages alone only with vm.compact_unevictable_allowed=0 (install.sh, AVALON_TUNE=1), and mlock needs ulimit -l; without
+// either nothing changes. MEASURED (RX 7900 XT, kernel 7.0.0-48, 17 Dec.; kfdeat/compact, 4 GiB registered, memory
+// compacted): evicted 650 - 920 ms unlocked, 600 - 4 700 ms mlocked at allowed=1, 0 (HRX) and 30 - 80 ms (ROCm) mlocked
+// at allowed=0. Qwen3.8 server, first 19k prompt: evicted 0 in 3 servers mlocked, 0.8 and 1.2 s in 2 of 3 unlocked (HRX).
+// The pages are anonymous, already resident and kept from swap by the launcher: locking them costs no RAM.
+static void moe_cache_mlock(const void * p, size_t n) {
+#if defined(__linux__)
+    static const bool on = !getenv("GGML_CUDA_MOE_MLOCK") || atoi(getenv("GGML_CUDA_MOE_MLOCK")) != 0;
+    static bool warned = false;
+    if (on && mlock(p, n) != 0 && !warned) {
+        warned = true;
+        GGML_LOG_WARN("[moe-cache] mlock of the experts refused (%s): raise ulimit -l to keep the kernel's compaction from "
+                      "evicting the GPU's queues\n", strerror(errno));
+    }
+#else
+    GGML_UNUSED(p); GGML_UNUSED(n);
+#endif
+}
+
 // one expert tensor registered in place (its range rounded outwards to pages), false if ROCm refuses it. Portable: with
 // several GPUs a range registered for one device's cache is also copied by another (the first GPU's prefetch copies
 // every layer); a range another device of the session registered is not registered again
@@ -3230,6 +3252,7 @@ static bool moe_cache_pin_tensor(const moe_cache_session & session, moe_cache_de
         device.pin_err = err;
         return false;
     }
+    moe_cache_mlock((const void *) ib, ie - ib);
     device.pinned.push_back({ib, ie});
     bytes += ie - ib;
     return true;
@@ -3796,6 +3819,7 @@ static void moe_cache_arena_create(moe_cache_device & device) {
                 refused = true;
                 break;
             }
+            moe_cache_mlock(x.base + x.done, n);
             device.arena_pieces.push_back({x.base + x.done, n});
             x.done += n;
             more = more || x.done < x.bytes;

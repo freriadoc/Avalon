@@ -381,11 +381,13 @@ fi
 # pinned: when the kernel moves one of those pages (compaction), the driver stops every GPU queue of the server until
 # it has remapped it (steps of 0.5 - 2.5 s). No proactive compaction, no burst of reclaim and compaction after each
 # fragmentation event (watermark boost), kswapd woken a little earlier (a prompt's allocations no longer reclaim in the
-# server's own thread). System-wide, once: AVALON_TUNE=1 writes them with sudo.
+# server's own thread), and compaction leaves the pages the server mlocks (its experts) where they are. System-wide,
+# once: AVALON_TUNE=1 writes them with sudo.
 SYSCTL_FILE=/etc/sysctl.d/99-avalon-mem.conf
 SYSCTLS="vm.compaction_proactiveness = 0
 vm.watermark_boost_factor = 0
-vm.watermark_scale_factor = 30"
+vm.watermark_scale_factor = 30
+vm.compact_unevictable_allowed = 0"
 tune_needed=0
 while read -r key _ val; do
     [ "$(sysctl -n "$key" 2>/dev/null)" = "$val" ] || tune_needed=1
@@ -399,6 +401,13 @@ if [ $tune_needed = 1 ]; then
 $SYSCTLS
   run the installer again with AVALON_TUNE=1 to write them to $SYSCTL_FILE (sudo, once)"
     fi
+fi
+# the server mlocks its experts (most of the RAM): beyond the memlock limit they are left unlocked, and compaction can
+# move them again
+if [ "$(ulimit -l)" != unlimited ]; then
+    warn "the memlock limit is $(ulimit -l) KiB: the server cannot lock its experts in RAM (GPU stalls when the kernel
+  compacts memory). To lift it: echo '$USER - memlock unlimited' | sudo tee /etc/security/limits.d/99-avalon-memlock.conf
+  then log in again"
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------
