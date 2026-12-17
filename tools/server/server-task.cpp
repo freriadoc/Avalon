@@ -1948,9 +1948,17 @@ void server_prompt_cache::set_disk(const std::string & dir, int32_t limit_disk_m
     // so the second would delete the first's live folders and then write its own state into the same place, and a
     // manifest that only holds sizes cannot tell the two states apart later. common_file_lock is flock on POSIX and
     // LockFileEx on Windows, opened O_CLOEXEC / _O_NOINHERIT so a tool subprocess the server starts cannot inherit
-    // it. Do not delete .lock from a live cache directory: the lock lives on the file, not on the name, so a new
-    // .lock can be taken by another server
-    disk_lock = std::make_unique<common_file_lock>(disk_dir + "/.lock");
+    // it. The lock file sits NEXT TO the folder set, not inside it: a janitor that removes the directory would take
+    // a lock inside it with it, and a second server would then lock a fresh file and share the namespace. Outside it,
+    // the lock survives the directory and keeps the second server out.
+    {
+        std::filesystem::path dir_path = std::filesystem::path(disk_dir).lexically_normal();
+        // a trailing slash leaves no file name: the lock would then sit inside the folder set again
+        if (!dir_path.has_filename()) {
+            dir_path = dir_path.parent_path();
+        }
+        disk_lock = std::make_unique<common_file_lock>((dir_path.parent_path() / (dir_path.filename().string() + ".lock")).string());
+    }
     bool lock_unavailable = false;
     if (!disk_lock->try_acquire(lock_unavailable)) {
         if (lock_unavailable) {
