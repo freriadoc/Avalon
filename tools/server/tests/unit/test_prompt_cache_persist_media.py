@@ -34,6 +34,8 @@ def make_server(tmp_path, **kwargs):
     s.temperature = 0.0
     s.debug = True
     s.cache_ram = 1
+    # the incremental (append) saves these tests check are the synchronous ones; the default background write writes whole states
+    s.cache_disk_sync_save = True
     s.cache_disk_dir = str(tmp_path / "disk_folder")
     s.cache_disk_min_mib = 1
     fd, s.log_path = tempfile.mkstemp(suffix=".log", dir=tmp_path)

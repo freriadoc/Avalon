@@ -778,8 +778,13 @@ struct server_prompt_cache {
 
     // --cache-disk-all: a state worth a folder gets one as soon as it is saved, and keeps its RAM as well
     bool disk_all = false;
+    bool async_save = true;  // states too big for RAM go through the spill worker (default); --cache-disk-sync-save turns it off
 
     void update();
+
+    // hands a just-filled entry to the spill worker (see spill_to_disk)
+    void   spill_entry(server_prompt_cache_state * cur);
+    void   forget(server_prompt_cache_state * cur);     // drops an entry alloc() just made, unwritable from RAM
 
     // shutdown with --cache-disk-persist: hand every RAM entry to disk. Each step gives up one entry's
     // RAM, spilling it to a folder when it is worth one; throwaway and below-min-mib entries are dropped,

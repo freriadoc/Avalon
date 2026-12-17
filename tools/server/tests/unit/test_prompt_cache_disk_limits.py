@@ -38,6 +38,8 @@ def make_server(tmp_path, **kwargs):
     s.n_slots = 1
     s.debug = True
     s.cache_ram = int(os.environ.get("LLAMA_TEST_CACHE_RAM_MIB", "1"))
+    # the incremental (append) saves these tests check are the synchronous ones; the default background write writes whole states
+    s.cache_disk_sync_save = True
     fd, s.log_path = tempfile.mkstemp(suffix=".log", dir=tmp_path)
     os.close(fd)
     for k, v in kwargs.items():

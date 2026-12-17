@@ -306,6 +306,8 @@ class ServerProcess:
             server_args.extend(["--cache-disk-min-mib", self.cache_disk_min_mib])
         if self.cache_disk_all:
             server_args.append("--cache-disk-all")
+        if getattr(self, "cache_disk_sync_save", False):
+            server_args.append("--cache-disk-sync-save")
         if self.cache_disk_persist:
             server_args.append("--cache-disk-persist")
         if self.override_kv:

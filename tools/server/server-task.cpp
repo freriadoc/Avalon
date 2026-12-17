@@ -2181,8 +2181,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     if (limit_size > 0) {
-        // make room before allocating the new vectors to avoid breaching the limit
-        while (!states.empty() && size() + state_size_new > limit_size) {
+        // make room before allocating the new vectors to avoid breaching the limit. A state too big for RAM that goes
+        // to a folder is spilled right after it is filled (spill_entry), so it never needs the room: evicting the other
+        // entries for it would empty the RAM cache for nothing
+        const bool to_folder = use_disk(state_size_new) && state_size_new > limit_size;
+        while (!to_folder && !states.empty() && size() + state_size_new > limit_size) {
             // nothing left that holds RAM: stop here, folder entries are kept. A state over the RAM limit gets
             // this far only when use_disk() accepts it above, and update() writes its folder
             if (!has_ram_entry()) {
@@ -2808,6 +2811,26 @@ void server_prompt_cache::spill_to_disk(std::list<server_prompt_cache_state>::it
         spill_pending++;
     }
     spill_cv.notify_one();
+}
+
+// drops the entry alloc() just made, when it turns out it cannot be written from RAM
+void server_prompt_cache::forget(server_prompt_cache_state * cur) {
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (&*it == cur) {
+            drop(it);
+            return;
+        }
+    }
+}
+
+// the entry alloc() just made for a state too big for RAM goes to its folder now, from the spill worker
+void server_prompt_cache::spill_entry(server_prompt_cache_state * cur) {
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (&*it == cur) {
+            spill_to_disk(it);
+            return;
+        }
+    }
 }
 
 void server_prompt_cache::spill_worker_main() {
