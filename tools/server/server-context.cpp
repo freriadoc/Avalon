@@ -380,7 +380,8 @@ struct server_slot {
         // a state too big for the RAM cache goes straight to a folder. With --cache-disk-all every state worth a
         // folder does the same as soon as it is saved, and keeps its RAM as well; otherwise a state that fits RAM
         // stays there until the RAM cache evicts it
-        if (prompt_cache.needs_disk(cur_size) || (prompt_cache.disk_all && prompt_cache.use_disk(cur_size))) {
+        // by default a state too big for RAM skips this synchronous write: it takes the RAM path below and goes to the spill worker
+        if ((prompt_cache.needs_disk(cur_size) && !prompt_cache.async_save) || (prompt_cache.disk_all && prompt_cache.use_disk(cur_size))) {
             if (!prompt_cache.save_disk(prompt, ctx_tgt, ctx_dft, id, disk_ref)) {
                 return false;
             }
@@ -431,6 +432,17 @@ struct server_slot {
                     cur->dir_cap[part].clear();
                 }
             }
+        }
+
+        // a state too big for RAM, with the async save (default): it goes to its folder now, from the spill worker. The
+        // copy above is the only wait the request sees; the folder write runs behind it
+        if (prompt_cache.async_save && prompt_cache.needs_disk(cur_size)) {
+            if (cur->dir_cap[0].empty() || (!cur->data.drft.empty() != !cur->dir_cap[1].empty())) {
+                // no layout to spill with: the synchronous save writes the folder from the context instead
+                prompt_cache.forget(cur);
+                return prompt_cache.save_disk(prompt, ctx_tgt, ctx_dft, id, disk_ref);
+            }
+            prompt_cache.spill_entry(cur);
         }
 
         // the new entry may be over the RAM limit (oversized states are kept when writing to disk): write to disk as needed now
@@ -1809,6 +1821,7 @@ private:
                 if (!prompt_cache->disk_dir.empty()) {
                     prompt_cache->disk_min_bytes = 1024ull*1024ull*params_base.cache_disk_min_mib;
                     prompt_cache->disk_all       = params_base.cache_disk_all;
+                    prompt_cache->async_save     = !params_base.cache_disk_sync_save;
                     SRV_INF("prompt states of %d MiB or more are kept on disk in %s (%s, incremental)\n",
                             params_base.cache_disk_min_mib, prompt_cache->disk_dir.c_str(),
                             prompt_cache->disk_all ? "written when saved" : "written when evicted from RAM");

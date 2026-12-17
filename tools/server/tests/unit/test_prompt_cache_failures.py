@@ -76,6 +76,16 @@ def read_log(s):
         return f.read()
 
 
+def wait_for_log(s, text, n=1, timeout=60):
+    # the log keeps every line since start: wait until text has appeared at least n times
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if read_log(s).count(text) >= n:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"'{text}' did not appear {n} time(s) in the server log")
+
+
 def e_folders(disk_folder):
     return sorted(n for n in os.listdir(str(disk_folder)) if n[:1] == "e" and n[1:].isdigit())
 
@@ -119,6 +129,7 @@ def test_folder_set_removed_mid_run_keeps_serving(tmp_path):
     complete(s, prompt("A"))
     complete(s, prompt("B"))
     assert e_folders(disk_folder), "precondition: A was spilled"
+    wait_for_log(s, "spilled e", n=1)                   # settle the background write, then the janitor comes
 
     shutil.rmtree(disk_folder)
     for tag in ("C", "D", "E"):
@@ -142,6 +153,7 @@ def test_lock_outlives_a_removed_folder_set(tmp_path, suffix):
     a.start()
     complete(a, prompt("A"))
     complete(a, prompt("B"))                       # A has spilled something into the folder set
+    wait_for_log(a, "spilled e", n=1)                   # the spill is written in the background: let it finish first
     shutil.rmtree(disk_folder)
 
     (tmp_path / "b").mkdir()
@@ -226,3 +238,29 @@ def test_back_to_back_evictions_all_land_complete(tmp_path):
     spilled = {f"e{i}" for i in re.findall(r"spilled e(\d+) to disk", log)}
     left = set(e_folders(disk_folder))
     assert left <= spilled, f"folders on disk the log never reported as spilled: {sorted(left - spilled)}"
+
+
+@pytest.mark.parametrize("async_save", [False, True])
+def test_oversized_saves_go_through_the_spill_worker_unless_sync_save(tmp_path, async_save):
+    # by default a state too big for RAM is written by the spill worker; --cache-disk-sync-save restores the synchronous
+    # save ("disk state save" lines). The default gives "spilled" lines and no synchronous saves.
+    disk_folder = tmp_path / "disk_folder"
+    s = make_server(tmp_path, cache_disk_dir=str(disk_folder), cache_disk_min_mib=1, cache_ram=1, n_ctx=2048,
+                    cache_disk_sync_save=not async_save)
+    s.start()
+    convs = {k: toks(20 + i, 800) for i, k in enumerate("AB")}
+    for turn in range(2):
+        for name in "AB":
+            body = complete_tokens(s, convs[name])
+            convs[name] = convs[name] + body["tokens"] + toks(200 + turn * 2 + ord(name) % 7, 100)
+    assert serving(s)
+    s.stop()
+
+    log = read_log(s)
+    sync_saves = log.count("disk state save:")
+    spills = log.count("spilled e")
+    assert sync_saves + spills > 0, "nothing reached a folder, so the test proves nothing"
+    if async_save:
+        assert sync_saves == 0, f"{sync_saves} synchronous saves in the default mode"
+    else:
+        assert sync_saves > 0, "no synchronous saves with --cache-disk-sync-save: the comparison proves nothing"
