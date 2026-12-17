@@ -1731,6 +1731,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-disk-sync-save"},
+        "with --cache-disk-dir: a prompt state too big for the RAM cache is written to its folder in the request that saved "
+        "it. The default copies it to RAM and writes it from a background thread, so the request waits only for the copy; "
+        "that copy is a transient RAM cost of the state's size. The background write also writes the whole state (no append "
+        "to the previous folder). --cache-disk-all still saves synchronously",
+        [](common_params & params) {
+            params.cache_disk_sync_save = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-disk-persist"},
         "with --cache-disk-dir: keep the prompt folders across restarts; a folder is reused only if the model, build and context settings are the same (default: disabled, the folders are deleted at startup)",
         [](common_params & params) {
