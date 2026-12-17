@@ -11,6 +11,11 @@
 #include <unordered_set>
 #include <list>
 #include <map>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -698,6 +703,20 @@ struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
+        spill_thread = std::thread(&server_prompt_cache::spill_worker_main, this);
+    }
+
+    // the worker finishes the spills it has queued (their folders are complete on disk, and are adopted or reclaimed
+    // by the next start like any other) and exits
+    ~server_prompt_cache() {
+        {
+            std::lock_guard<std::mutex> lk(spill_mu);
+            spill_stop = true;
+        }
+        spill_cv.notify_all();
+        if (spill_thread.joinable()) {
+            spill_thread.join();
+        }
     }
 
     std::list<server_prompt_cache_state> states;
@@ -782,6 +801,26 @@ private:
     // the RAM cache is dropping this entry and it belongs on disk: write its folder from the buffers it holds, using
     // the layout captured when the state was saved, then give up the RAM. Anything that cannot be written is dropped
     void   spill_to_disk(std::list<server_prompt_cache_state>::iterator it);
+    // async spill: the folder write runs on spill_thread; the entry is out of states until commit_spills() rejoins it
+    struct spill_job {
+        server_prompt_cache_state st;   // owns the state's RAM until the write ends
+        size_t ram_bytes = 0;
+        bool   ok        = false;
+    };
+    void   spill_write(spill_job & job);      // worker thread: touches only the job, never the cache's lists
+    void   spill_worker_main();
+    void   commit_spills();                   // caller holds the cache lock: applies the finished spills
+    void   drain_spills();                    // caller holds the cache lock: waits for all queued spills, then commits
+    bool   make_folder_dir(server_prompt_cache_state & st);
+    std::thread                spill_thread;
+    std::mutex                 spill_mu;
+    std::condition_variable    spill_cv;      // wakes the worker
+    std::condition_variable    spill_done_cv; // wakes drain_spills
+    std::deque<std::unique_ptr<spill_job>> spill_queue;     // waiting for the worker
+    std::deque<std::unique_ptr<spill_job>> spill_finished;  // written, waiting for commit_spills
+    size_t spill_pending = 0;                 // queued or being written
+    size_t spill_ram     = 0;                 // RAM held by spills not yet written (guarded by spill_mu)
+    bool   spill_stop    = false;
     // make this entry's e<id> folder and put the ownership marker down before any state;
     // false if the folder or the marker could not be written (reason already logged)
     bool   new_folder(server_prompt_cache_state & st);

@@ -7,13 +7,32 @@ import tempfile
 import threading
 import time
 
+import random
+import re
+
 import pytest
 from utils import *
+
+N_VOCAB = int(os.environ.get("LLAMA_TEST_N_VOCAB", "128"))
 
 
 # The failure paths of the disk tier: the folder set removed or made unwritable while the server runs, a second server
 # started on a folder whose first owner's directory was deleted, and a server killed mid-save. A failed write must drop
 # the entry and keep serving; a lock must keep a second server out even after the directory it guards is gone.
+
+def toks(seed, n):
+    rng = random.Random(seed)
+    return [rng.randrange(4, N_VOCAB) for _ in range(n)]
+
+
+def complete_tokens(s, prompt_tokens):
+    res = s.make_request("POST", "/completion", data={
+        "prompt": prompt_tokens, "cache_prompt": True, "id_slot": 0, "return_tokens": True,
+        "temperature": 0.0, "top_k": 1, "n_predict": 16, "ignore_eos": True,
+    })
+    assert res.status_code == 200, res.body
+    return res.body
+
 
 def free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -28,7 +47,8 @@ def make_server(tmp_path, **kwargs):
     s.model_hf_file = None
     s.model_file = os.environ["LLAMA_TEST_MODEL"]
     s.n_ctx = 8192
-    s.n_predict = 4
+    s.n_batch = 512
+    s.n_predict = 16
     s.temperature = 0.0
     s.server_slots = True
     s.n_slots = 1
@@ -180,3 +200,29 @@ def test_disk_full_mid_spill_drops_entry_and_keeps_serving(tmp_path):
     assert serving(s)
     assert "dropping the entry" in read_log(s) or "failed" in read_log(s), read_log(s)[-2000:]
     s.stop()
+
+
+def test_back_to_back_evictions_all_land_complete(tmp_path):
+    # the spills run on a worker thread: a burst of evictions must answer every request, write every folder it
+    # reports, and leave no folder without its side-car behind
+    disk_folder = tmp_path / "disk_folder"
+    # a 3 MiB RAM budget against ~2 MiB states: every switch between the two conversations evicts the other to disk
+    s = make_server(tmp_path, cache_disk_dir=str(disk_folder), cache_disk_min_mib=1, cache_ram=3, n_ctx=2048)
+    s.start()
+    # four conversations rotating through one slot, each turn growing: a 3 MiB budget holds two of them, so every
+    # switch evicts one to the folder set
+    convs = {k: toks(10 + i, 600) for i, k in enumerate("ABCD")}
+    for turn in range(3):
+        for name in "ABCD":
+            body = complete_tokens(s, convs[name])
+            convs[name] = convs[name] + body["tokens"] + toks(100 + turn * 4 + ord(name), 100)
+    assert serving(s)
+    s.stop()
+
+    log = read_log(s)
+    assert "failed" not in log.replace("failed (target state)", ""), log[-2000:]
+    assert "spilled e" in log, "nothing spilled, so the test proves nothing"
+    # every folder left on disk is one the log reports as spilled whole: none was left half written by the worker
+    spilled = {f"e{i}" for i in re.findall(r"spilled e(\d+) to disk", log)}
+    left = set(e_folders(disk_folder))
+    assert left <= spilled, f"folders on disk the log never reported as spilled: {sorted(left - spilled)}"

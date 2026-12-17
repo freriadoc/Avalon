@@ -2109,6 +2109,7 @@ size_t server_prompt_cache::free_ram_one() {
 
 void server_prompt_cache::spill_all() {
     while (has_ram_entry() && free_ram_one()) {}
+    drain_spills();
 }
 
     // true if any entry still holds its state in RAM (a folder with no state in RAM holds none)
@@ -2134,6 +2135,8 @@ void server_prompt_cache::evict_oldest() {
 }
 
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+    commit_spills();
+
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -2256,6 +2259,8 @@ size_t server_prompt_cache::best_lcp(const server_tokens & tokens, int lcp_slot,
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, server_disk_ref * ref) {
+    commit_spills();
+
     const int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
 
     float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
@@ -2526,7 +2531,11 @@ static llama_tokens tokens_for_save_dir(const server_tokens & t) {
 bool server_prompt_cache::new_folder(server_prompt_cache_state & st) {
     st.disk_id  = ++disk_seq;
     st.disk_dir = disk_dir + "/e" + std::to_string(st.disk_id);
+    return make_folder_dir(st);
+}
 
+// the folder and its marker for an id already taken (the spill worker gets its id under the cache lock)
+bool server_prompt_cache::make_folder_dir(server_prompt_cache_state & st) {
     std::error_code ec;
     std::filesystem::remove_all(st.disk_dir, ec);
     std::filesystem::create_directories(st.disk_dir, ec);
@@ -2755,9 +2764,14 @@ bool server_prompt_cache::save_disk(const server_prompt & prompt, llama_context 
 // written from the buffers the entry already holds, with no context, and the RAM goes once it is on disk. The layout
 // comes from the capture taken when the state was saved, so this is the folder llama_state_seq_save_dir would have
 // written: reloading it and saving again appends to it, it is not a second format
+// A spill writes a whole state to its folder: seconds on a real disk. Done inline, it stalled the request that
+// admitted the new prompt. So the entry leaves the cache at once, a worker thread writes it, and commit_spills()
+// rejoins it to the cache (under the cache lock) when the write is done. While its spill is in flight the entry is
+// out of the cache, so a request for that conversation re-prefills it. The RAM a spill holds is not counted against
+// --cache-ram; past that budget the caller waits for the spills in flight to be written, so a burst can stall the
+// request that evicts. shortcut: that wait is the one visible cost of the async spill; upgrade if it shows in the logs.
+// The --cache-disk-max-mib cap counts the folders already committed; the spills in flight join it at commit.
 void server_prompt_cache::spill_to_disk(std::list<server_prompt_cache_state>::iterator it) {
-    const int64_t t_start = ggml_time_us();
-
     // every part of the state that is held needs a layout of its own; without one there is no way to lay the folder
     // out without a context, so the entry goes
     if (it->dir_cap[0].empty() || (!it->data.drft.empty() != !it->dir_cap[1].empty())) {
@@ -2767,14 +2781,77 @@ void server_prompt_cache::spill_to_disk(std::list<server_prompt_cache_state>::it
         return;
     }
 
-    server_prompt_cache_state & st = *it;
+    const size_t ram = it->size();
+    {
+        // backpressure: past the RAM budget, a burst of evictions waits for the spills in flight to be written. Dropping
+        // the entry instead would lose it: the shutdown flush queues every entry at once and must keep them all. The
+        // wait cannot deadlock: the worker never takes the cache lock. An entry larger than the budget on its own goes
+        // through once nothing else is in flight
+        std::unique_lock<std::mutex> lk(spill_mu);
+        spill_done_cv.wait(lk, [this, ram] {
+            return limit_size == 0 || spill_ram == 0 || spill_ram + ram <= limit_size;
+        });
+        spill_ram += ram;
+    }
 
-    std::error_code ec;
-    if (!new_folder(st)) {
+    auto job = std::make_unique<spill_job>();
+    job->st        = std::move(*it);
+    job->ram_bytes = ram;
+    states.erase(it);
+
+    // the id is taken here, under the cache lock, so two spills never share a folder; the worker creates the folder
+    job->st.disk_id  = ++disk_seq;
+    job->st.disk_dir = disk_dir + "/e" + std::to_string(job->st.disk_id);
+    {
+        std::lock_guard<std::mutex> lk(spill_mu);
+        spill_queue.push_back(std::move(job));
+        spill_pending++;
+    }
+    spill_cv.notify_one();
+}
+
+void server_prompt_cache::spill_worker_main() {
+    for (;;) {
+        std::unique_ptr<spill_job> job;
+        {
+            std::unique_lock<std::mutex> lk(spill_mu);
+            spill_cv.wait(lk, [this] { return spill_stop || !spill_queue.empty(); });
+            if (spill_queue.empty()) {
+                return;
+            }
+            job = std::move(spill_queue.front());
+            spill_queue.pop_front();
+        }
+
+        // a throw here would end the thread, and with it the process: the job counts as failed, as a failed write does
+        try {
+            spill_write(*job);
+        } catch (const std::exception & e) {
+            SRV_ERR("spill of e%" PRIu64 " failed: %s\n", job->st.disk_id, e.what());
+            std::error_code ec;
+            std::filesystem::remove_all(job->st.disk_dir, ec);
+        } catch (...) {
+            SRV_ERR("spill of e%" PRIu64 " failed\n", job->st.disk_id);
+            std::error_code ec;
+            std::filesystem::remove_all(job->st.disk_dir, ec);
+        }
+
+        std::lock_guard<std::mutex> lk(spill_mu);
+        spill_ram -= job->ram_bytes;
+        spill_pending--;
+        spill_finished.push_back(std::move(job));
+        spill_done_cv.notify_all();
+    }
+}
+
+// the folder write itself: runs on the worker, owns the job's state, reads the cache's settings and nothing else
+void server_prompt_cache::spill_write(spill_job & job) {
+    const int64_t t_start = ggml_time_us();
+    server_prompt_cache_state & st = job.st;
+
+    if (!make_folder_dir(st)) {
+        std::error_code ec;
         std::filesystem::remove_all(st.disk_dir, ec);
-        st.disk_dir.clear();
-        st.disk_id = 0;
-        drop(it);
         return;
     }
 
@@ -2802,9 +2879,8 @@ void server_prompt_cache::spill_to_disk(std::list<server_prompt_cache_state>::it
     }
 
     if (!ok) {
-        SRV_WRN(" - spilling e%" PRIu64 " to disk failed, dropping the entry\n", st.disk_id);
+        std::error_code ec;
         std::filesystem::remove_all(st.disk_dir, ec);
-        drop(it);
         return;
     }
 
@@ -2827,17 +2903,48 @@ void server_prompt_cache::spill_to_disk(std::list<server_prompt_cache_state>::it
         write_disk_meta(st, tokens_for_meta(st.prompt.tokens));
     }
 
+    job.ok = true;
     SRV_WRN(" - spilled e%" PRIu64 " to disk: %.3f MiB, %.0f ms (%d tokens, %zu checkpoints)\n", st.disk_id,
             st.disk_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
             (int) st.prompt.tokens.size(), st.prompt.checkpoints.size());
+}
 
-    // the same rule as in save_disk
-    if (over_disk_limit(st)) {
-        drop(it);
-        return;
+// caller holds the cache lock: the finished spills rejoin the cache, oldest first, the same as the entries they were
+void server_prompt_cache::commit_spills() {
+    std::deque<std::unique_ptr<spill_job>> done;
+    {
+        std::lock_guard<std::mutex> lk(spill_mu);
+        done.swap(spill_finished);
     }
 
-    enforce_disk_limit(&st);
+    // done is in the order the spills were queued, oldest first; pushing each to the front in reverse keeps that order
+    // shortcut: a spill lands at the front, ahead of older disk-only entries; keeping its old place needs its neighbour
+    // kept, upgrade if the disk cap ends up removing freshly spilled folders before stale ones
+    for (auto rit = done.rbegin(); rit != done.rend(); ++rit) {
+        spill_job & job = **rit;
+        server_prompt_cache_state & st = job.st;
+        if (!job.ok) {
+            SRV_WRN(" - spilling e%" PRIu64 " to disk failed, dropping the entry\n", st.disk_id);
+            continue;
+        }
+        // the same rule as before the spills were async
+        if (over_disk_limit(st)) {
+            std::error_code ec;
+            std::filesystem::remove_all(st.disk_dir, ec);
+            continue;
+        }
+        states.push_front(std::move(st));
+        enforce_disk_limit(&states.front());
+    }
+}
+
+// caller holds the cache lock: wait for every queued spill to be written (the worker never takes the cache lock), then commit
+void server_prompt_cache::drain_spills() {
+    {
+        std::unique_lock<std::mutex> lk(spill_mu);
+        spill_done_cv.wait(lk, [this] { return spill_pending == 0; });
+    }
+    commit_spills();
 }
 
 server_prompt_cache_state * server_prompt_cache::keep_ram(const server_disk_ref & ref, const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
@@ -3157,6 +3264,8 @@ void server_prompt_cache::adopt_disk(const json & fingerprint, bool has_mtmd) {
 }
 
 void server_prompt_cache::update() {
+    commit_spills();
+
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
             SRV_TRC("%s", " - cache size limit reached\n");
