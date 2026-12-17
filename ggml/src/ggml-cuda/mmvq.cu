@@ -3526,7 +3526,11 @@ bool ggml_cuda_moe_cache_mmv_gu_down(
     if ((!ghalf && !ggrp) || (getenv("GGML_CUDA_MOE_DOWN_LANES") && atoi(getenv("GGML_CUDA_MOE_DOWN_LANES")) != 8)) {
         return false;
     }
-    const bool dt = dtype == GGML_TYPE_IQ4_NL || dtype == GGML_TYPE_Q2_0 || dtype == GGML_TYPE_IQ4_XS;
+    // Q4_K experts (Qwen4-35B-A3B Q4_K: gate, up and down all Q4_K): the same bodies, GGML_CUDA_MOE_GU_DOWN_Q4K=0 for the
+    // two launches
+    static const bool q4k_on = !getenv("GGML_CUDA_MOE_GU_DOWN_Q4K") || atoi(getenv("GGML_CUDA_MOE_GU_DOWN_Q4K")) != 0;
+    const bool q4k = q4k_on && gtype == GGML_TYPE_Q4_K && dtype == GGML_TYPE_Q4_K && !ghalf;
+    const bool dt = dtype == GGML_TYPE_IQ4_NL || dtype == GGML_TYPE_Q2_0 || dtype == GGML_TYPE_IQ4_XS || q4k;
     if (!dt) {
         return false;
     }
@@ -3563,6 +3567,7 @@ bool ggml_cuda_moe_cache_mmv_gu_down(
     // half-warp rows for all three, the IQ2_S grid in shared memory
     MOE_GU_DOWN_CASES(GGML_TYPE_IQ3_KS, true, false)
     MOE_GU_DOWN_CASES(GGML_TYPE_IQ3_K,  true, false)
+    MOE_GU_DOWN_CASE(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, false, false)
 #if defined(GGML_USE_HIP)
     MOE_GU_DOWN_CASES(GGML_TYPE_IQ2_S,  false, false)
 #else
