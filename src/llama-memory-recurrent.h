@@ -68,6 +68,7 @@ public:
 
     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
     uint32_t size = 0; // total number of cells, shared across all sequences
+    uint32_t n_layer_state = 0; // layers that hold a recurrent state (0: positions are tracked, nothing is stored)
     uint32_t used = 0; // used cells (i.e. at least one seq_id)
 
     // number of recurrent-state snapshots per seq for rollback; tensors are widened to (1 + n_rs_seq) groups
@@ -87,6 +88,7 @@ public:
     // TODO: optimize for recurrent state needs
     struct mem_cell {
         llama_pos pos  = -1;
+        bool      pos_after_embd = false; // pos came from an embedding (image) ubatch: multi-section positions, no 1:1 step
         int32_t   src  = -1; // used to know where states should be copied from
         int32_t   src0 = -1; // like src, but only used when setting the inputs (allowing to copy once)
         int32_t   tail = -1;
