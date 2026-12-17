@@ -151,6 +151,28 @@ bool common_file_lock::acquire(const std::function<bool()> & keep_waiting) {
     }
 }
 
+bool common_file_lock::try_acquire(bool & unavailable) {
+    unavailable = false;
+    if (!lock_path.empty()) {
+        std::error_code ec;
+        auto lock_dir = std::filesystem::path(lock_path).parent_path();
+        if (!lock_dir.empty()) {
+            std::filesystem::create_directories(lock_dir, ec);
+            if (ec) {
+                unavailable = true;
+                return false;
+            }
+        }
+    }
+
+    switch (try_lock()) {
+        case status::acquired: return true;
+        case status::busy:     return false;
+        case status::error:    unavailable = true; return false;
+    }
+    return false;
+}
+
 // the lock file is never deleted: another process could then create a fresh
 // file at the same path and lock that
 void common_file_lock::close() {
