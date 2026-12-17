@@ -15,6 +15,10 @@ public:
     // Also returns false when locking is unavailable.
     bool acquire(const std::function<bool()> & keep_waiting = {});
 
+    // try once, no waiting: false means another process holds the lock, or locking is
+    // unavailable when unavailable is set
+    bool try_acquire(bool & unavailable);
+
     void close();
 
     common_file_lock(const common_file_lock &) = delete;
