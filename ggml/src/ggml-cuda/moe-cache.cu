@@ -4,6 +4,24 @@
 
 #include "moe-cache.cuh"
 
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(GGML_USE_HIP)
+// MSVC host compiler has no GCC __atomic builtins; on x86 a volatile access plus a compiler barrier is acquire/release
+#include <intrin.h>
+#define __ATOMIC_RELAXED 0
+#define __ATOMIC_ACQUIRE 2
+#define __ATOMIC_RELEASE 3
+#define __ATOMIC_ACQ_REL 4
+template <typename T> static inline T __atomic_load_n(const T * p, int) {
+    const T v = *(const volatile T *) p; _ReadWriteBarrier(); return v;
+}
+template <typename T, typename V> static inline void __atomic_store_n(T * p, V v, int) {
+    _ReadWriteBarrier(); *(volatile T *) p = (T) v; _ReadWriteBarrier();
+}
+static inline int __atomic_add_fetch(int * p, int v, int) {
+    return _InterlockedExchangeAdd((volatile long *) p, v) + v;
+}
+#endif
+
 #if defined(GGML_USE_MUSA)
 
 extern "C" size_t ggml_moe_cache_trim(int device) {
@@ -421,7 +439,14 @@ struct moe_cache_config {
     // GGML_CUDA_MOE_CACHE_LFU_WINDOW_DEPTH="d0,w1,d1", "0" for the fixed window. MEASURED: see the commit
     double depth_window[3] = {32768, 2, 250000};
     // deferred admissions (GGML_CUDA_MOE_CACHE_DEFER=0 disables): see moe_hosted_admit_deferred
+#if defined(_WIN32)
+    // off on Windows: the first plan of a pass waited for the fill worker's copies, which never completed while the
+    // hosted block waited for that plan (RTX 3060 Ti, CUDA 12.8: hung at the first token after a 4.7k prompt).
+    // GGML_CUDA_MOE_CACHE_DEFER=1 turns it back on
+    bool defer = false;
+#else
     bool defer = true;
+#endif
     // a pass's deferred admissions can come in bursts (up to ~180 after a long prefill)
     int queue_max = 1024;
     size_t queue_mb = 4096;
@@ -11570,6 +11595,40 @@ static void moe_hosted_server(moe_hosted_state * st) {
         seen = st->last_seq;
     }
     for (;;) {
+#if defined(_WIN32)
+        // Windows (WDDM): a kernel launch or copy can block in the driver while a hosted block of a launched graph
+        // waits for its mailbox, and graph blocks are not counted in server_pending: the graph's thread never reaches
+        // ggml_cuda_moe_hosted_wait (hung at a short prompt's first tokens). Look at the mailbox every millisecond while
+        // idle and serve what nobody serves, then keep serving while publications follow (up to 5 ms apart)
+        bool idle_serve = false;
+        {
+            std::unique_lock<std::mutex> lock(st->server_mu);
+            if (!st->server_cv.wait_for(lock, std::chrono::milliseconds(1),
+                                        [st] { return st->server_stop || st->server_pending > 0; })) {
+                lock.unlock();
+                int64_t last_t = ggml_time_us();
+                while (!st->server_stop.load(std::memory_order_relaxed) && ggml_time_us() - last_t < 5000) {
+                    std::unique_lock<std::mutex> serving(st->serve_mu, std::try_to_lock);
+                    if (!serving.owns_lock()) {
+                        break;   // the graph's thread serves
+                    }
+                    const uint32_t seq = __atomic_load_n(&st->h_mail->seq, __ATOMIC_ACQUIRE);
+                    if (seq != st->last_seq) {
+                        st->last_seq = seq;
+                        moe_hosted_serve_one(st, seq);   // seen untouched: counted in server_pending as by the graph's thread
+                        last_t = ggml_time_us();
+                    } else if (!idle_serve) {
+                        break;   // nothing waiting: back to sleep
+                    }
+                    idle_serve = true;
+                }
+                continue;
+            }
+            if (st->server_stop) {
+                return;
+            }
+        }
+#else
         {
             std::unique_lock<std::mutex> lock(st->server_mu);
             st->server_cv.wait(lock, [st] { return st->server_stop || st->server_pending > 0; });
@@ -11577,6 +11636,7 @@ static void moe_hosted_server(moe_hosted_state * st) {
                 return;
             }
         }
+#endif
         for (;;) {
             if (st->server_stop.load(std::memory_order_relaxed)) {
                 return;
@@ -11751,11 +11811,16 @@ static void moe_hosted_shutdown(moe_cache_session * session) {
 static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_device & device,
                                               const ggml_tensor * gate_w, const ggml_tensor * up_w,
                                               const ggml_tensor * down_w, int n_used, int & slot) {
-    std::lock_guard<std::mutex> lock(st.mu);
-    const auto found = st.slot_of.find(gate_w->data);
-    if (found != st.slot_of.end()) {
-        slot = found->second;
-        return st.layers[slot].get();
+    // st.mu only around the lookup and the insertion: the CUDA calls below wait for the device, and on Windows (WDDM)
+    // they queue behind a launched hosted block that waits for moe_hosted_serve_one, which takes st.mu (deadlock).
+    // Layers are registered by the graph's thread only.
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        const auto found = st.slot_of.find(gate_w->data);
+        if (found != st.slot_of.end()) {
+            slot = found->second;
+            return st.layers[slot].get();
+        }
     }
     std::unique_ptr<moe_hosted_layer> layer(new moe_hosted_layer());
     layer->gate_w = gate_w;
@@ -11865,6 +11930,7 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
         // addresses captured in graphs: one embedding and expert width per session
         GGML_ASSERT(act_bytes <= st.q8_act_bytes && mid_bytes <= st.q8_mid_bytes);
     }
+    std::lock_guard<std::mutex> lock(st.mu);
     slot = (int) st.layers.size();
     st.slot_of[gate_w->data] = slot;
     st.layers.push_back(std::move(layer));
