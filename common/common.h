@@ -676,6 +676,7 @@ struct common_params {
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
 
     bool    cache_ram_set       = false; // --cache-ram given explicitly (otherwise disabled when the model exceeds RAM)
+    int32_t cache_min_tokens     = 0;    // --cache-min-tokens: prompts shorter than this are not kept in the prompt cache
     std::string public_path   = "";                                                                         // NOLINT
     std::string api_prefix    = "";                                                                         // NOLINT
     std::string chat_template = "";                                                                         // NOLINT

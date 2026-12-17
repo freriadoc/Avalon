@@ -671,6 +671,9 @@ struct server_prompt_cache {
     // in bytes, 0 = no limit
     size_t limit_size = 0;
 
+    // prompts shorter than this many tokens are not saved; 0 = save all
+    size_t min_tokens = 0;
+
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
@@ -681,6 +684,9 @@ struct server_prompt_cache {
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+
+    // longest common prefix of tokens with any cached prompt (0 if none)
+    size_t best_lcp(const server_tokens & tokens, int lcp_slot, size_t slot_size) const;
 
     void update();
 };
