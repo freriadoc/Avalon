@@ -1930,6 +1930,12 @@ private:
             }
         }
 
+        // a requested slot that was emptied (e.g. saved and cleared by --cache-idle-slots on a unified KV)
+        // must still be restored from the prompt cache: above, its f_keep is 0/0 and never sets update_cache
+        if (ret != nullptr && task.id_slot != -1 && ret->prompt.tokens.empty()) {
+            update_cache = true;
+        }
+
         // find the slot that has been least recently used
         if (ret == nullptr) {
             int64_t t_last = -1;
