@@ -674,10 +674,25 @@ struct server_prompt_cache_state {
     // are in disk_ckpt_sizes. Losing a state from RAM under memory pressure deletes nothing on disk
     std::string disk_dir;
     uint64_t    disk_id    = 0;
+    // folder taken over from the entry this state replaces (alloc): the spill below appends to it instead of
+    // writing a new one in full
+    bool        disk_append = false;
     uint64_t    disk_gen   = 0;
     size_t      disk_bytes = 0;
     bool        disk_dft   = false;
     std::vector<std::array<size_t, 3>> disk_ckpt_sizes;
+
+    // what a handed-over folder holds, as save_disk sees it: the checkpoint table of the replaced entry (in
+    // disk_ckpt_sizes order) and the token count of the state the folder covers. the spill extending that folder
+    // keeps a checkpoint file only if it matches one of these, the same rule save_disk has. the spill consumes
+    // them: afterwards the folder matches this entry's own table
+    struct disk_ckpt_desc {
+        llama_pos pos_min  = 0;
+        llama_pos pos_max  = 0;
+        int64_t   n_tokens = 0;
+    };
+    std::vector<disk_ckpt_desc> disk_ckpt_descs;
+    size_t disk_ckpt_tokens = 0;
 
     // --cache-media-throwaway: this state came from a prompt containing media that has not been seen often enough to
     // be worth keeping. It holds RAM, it is the first thing evicted, and it never gets a folder: under pressure it is

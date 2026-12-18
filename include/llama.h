@@ -1063,6 +1063,23 @@ extern "C" {
                      const uint8_t * capture,
                           size_t   capture_size);
 
+    // Append a spilling state to a folder an earlier save wrote: the rows the two saves agree on stay where they
+    // are and only the rest of the state goes out, the same way llama_state_seq_save_dir extends a folder from a
+    // context. With no folder there (no readable manifest) or nothing keepable, this writes the folder in full, as
+    // llama_state_dir_spill does. tokens / n_tokens are the new prompt's, so the kept prefix is bounded by the
+    // tokens both saves agree on. stats may be NULL; its mode says which of the two happened, and bytes_written
+    // is what the save put on the wire. A folder must not be read or saved at the same time - see the note above
+    // llama_state_seq_save_dir
+    LLAMA_API size_t llama_state_dir_spill_append(
+                      const char * dir,
+               const llama_token * tokens,
+                          size_t   n_tokens,
+                     const uint8_t * data,
+                          size_t   size,
+                     const uint8_t * capture,
+                          size_t   capture_size,
+           struct llama_state_dir_stats * stats);
+
     // Snapshots of a sequence's state inside the next llama_decode: the state once every token of the sequence before
     // pos[i] is processed, as llama_state_seq_get_data_ext(flags) would return it between two calls. The decode ends a
     // ubatch at each pos (single-sequence batches; equal ubatches in between), so the caller no longer ends its batch
