@@ -1715,6 +1715,42 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
 ggml_tensor * llm_graph_context::build_cvec(
          ggml_tensor * cur,
                  int   il) const {
+    ggml_tensor * dir = cvec->tensor_for(il);
+    if (dir == nullptr) {
+        return cur;
+    }
+
+    if (cvec->mode() == LLAMA_CVEC_MODE_PROJECT) {
+        // h <- h - s (h . v) v, per residual stream of every token; the tensor holds the unit direction v and
+        // s = |d| at load time.
+        //   p    = cur (*) v          (v broadcasts over the stream and token dims)
+        //   dot  = sum_rows(p)        [1, streams*tokens]
+        //   corr = v (x) dot          the outer product, [n_embd, streams*tokens]
+        // ggml_mul cannot broadcast two tensors against each other, so the outer product goes through mul_mat.
+        const bool rank3 = ggml_n_dims(cur) > 2;
+
+        ggml_tensor * v1 = rank3
+                ? ggml_reshape_3d(ctx0, dir, dir->ne[0], 1, 1)
+                : ggml_reshape_2d(ctx0, dir, dir->ne[0], 1);
+
+        ggml_tensor * dot = ggml_sum_rows(ctx0, ggml_mul(ctx0, cur, v1));
+
+        const float s = cvec->layer_scale(il);
+        if (s != 1.0f) {
+            dot = ggml_scale(ctx0, dot, s);
+        }
+
+        ggml_tensor * a = ggml_reshape_2d(ctx0, dir, 1, dir->ne[0]);        // [1, n_embd]
+        ggml_tensor * b = ggml_reshape_2d(ctx0, dot, 1, ggml_nelements(dot)); // [1, streams*tokens]
+
+        ggml_tensor * corr = ggml_mul_mat(ctx0, a, b);                      // [n_embd, streams*tokens]
+        if (rank3) {
+            corr = ggml_reshape_3d(ctx0, corr, dir->ne[0], dot->ne[1], dot->ne[2]);
+        }
+
+        return ggml_sub(ctx0, cur, corr);
+    }
+
     return cvec->apply_to(ctx0, cur, il);
 }
 

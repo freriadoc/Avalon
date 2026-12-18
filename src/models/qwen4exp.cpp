@@ -824,6 +824,12 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
         res_hc = build_hc_combine(res_hc, cur, inject, il);
 
+        // the cvec hook, where the Strata engine's cvec kernel documents this graph's placement: after the layer's
+        // FFN write (the second build_hc_combine), every hc stream of every token gets the control vector applied
+        // (add: h <- h + d, project: h <- h - s (h . v) v, --cvec-mode); tensor_for returns nullptr without a
+        // loaded vector or outside --control-vector-layer-range, so this is a no-op with no vector in use
+        res_hc = build_cvec(res_hc, il);
+
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
     }
