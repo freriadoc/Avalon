@@ -1684,6 +1684,94 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--cache-disk-dir"}, "PATH",
+        "a disk tier for the prompt cache: prompt states are kept as folders here instead of only in RAM. A "
+        "state too large for the RAM cache goes to a folder as soon as it is saved, and one the RAM cache "
+        "evicts goes before it is dropped; --cache-disk-min-mib says which states are worth a folder "
+        "(0 - every state). This server locks the directory for the whole run: a second server given the same "
+        "path does not share it, it runs without a disk tier. Folders left here by an earlier run are removed "
+        "at startup (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.cache_disk_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-max-mib"}, "N",
+        string_format("cap the disk folder at N MiB, deleting the oldest entries (default: %d, 0 - no cap)", params.cache_disk_max_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::runtime_error("--cache-disk-max-mib takes 0 (no cap) or a positive number of MiB\n");
+            }
+            params.cache_disk_max_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-min-mib"}, "N",
+        string_format("with --cache-disk-dir: the smallest prompt state worth keeping on disk. An evicted state smaller "
+                      "than this is dropped instead of written to a folder; larger ones are written to a folder and "
+                      "updated incrementally on later saves. A state too large for the RAM cache goes to a folder as "
+                      "soon as it is saved (default: %d, 0 - every state)",
+                      params.cache_disk_min_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::runtime_error("--cache-disk-min-mib takes 0 (every state) or a positive number of MiB\n");
+            }
+            params.cache_disk_min_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-all"},
+        string_format("with --cache-disk-dir: a saved prompt goes to a folder as soon as it is saved, keeping its place "
+                      "in the RAM cache, instead of only when the RAM cache evicts it. Under memory pressure the "
+                      "state leaves RAM and the folder stays. --cache-disk-min-mib still decides which states are worth a "
+                      "folder (default: %s)",
+                      params.cache_disk_all ? "true" : "false"),
+        [](common_params & params) {
+            params.cache_disk_all = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-sync-save"},
+        "with --cache-disk-dir: a prompt state too big for the RAM cache is written to its folder in the request that saved "
+        "it. The default copies it to RAM and writes it from a background thread, so the request waits only for the copy; "
+        "that copy is a transient RAM cost of the state's size. The background write also writes the whole state (no append "
+        "to the previous folder). --cache-disk-all still saves synchronously",
+        [](common_params & params) {
+            params.cache_disk_sync_save = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-persist"},
+        "with --cache-disk-dir: keep the prompt folders across restarts; a folder is reused only if the model, build and context settings are the same (default: disabled, the folders are deleted at startup)",
+        [](common_params & params) {
+            params.cache_disk_persist = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-min-tokens"}, "N",
+        string_format("do not keep prompts shorter than N tokens in the prompt cache (default: %d, 0 - keep all)", params.cache_min_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--cache-min-tokens must be 0 or greater");
+            }
+            params.cache_min_tokens = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-media-throwaway"}, "N",
+        string_format("keep a prompt that contains media as throwaway: it holds its state in the RAM cache, is evicted "
+                      "before entries that are not throwaway, and is never written to a folder, until the same media "
+                      "prefix has been seen in N distinct prompts (default: %d, 0 - off; 2 keeps a prompt normally "
+                      "from its second sighting, and 1 would never mark anything, so it is rejected)",
+                      params.cache_media_throwaway),
+        [](common_params & params, int value) {
+            if (value < 0 || value == 1) {
+                throw std::runtime_error("invalid --cache-media-throwaway: use 0 for off, 2 or more to promote on the Nth distinct sighting");
+            }
+            params.cache_media_throwaway = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",

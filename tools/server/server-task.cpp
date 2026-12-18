@@ -1,9 +1,35 @@
 #include "server-task.h"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <cinttypes>
+#include <unordered_set>
+
+#include <sys/stat.h>
+#include <cerrno>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include "build-info.h"
 #include "server-chat.h"
 #include "chat.h"
 #include "common.h"
+#include "file-lock.h"
 #include "json-schema-to-grammar.h"
 #include "llama.h"
 #include "sampling.h"
@@ -1891,7 +1917,255 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
+// ---- prompt states on disk (--cache-disk-dir) ----
+
+// the fields that identify a checkpoint, minus its data buffers: an entry that gave up its RAM,
+// and a folder's metadata, hold only these
+static common_prompt_checkpoint ckpt_meta(const common_prompt_checkpoint & c) {
+    common_prompt_checkpoint m;
+    m.n_tokens = c.n_tokens;
+    m.id_task  = c.id_task;
+    m.pos_min  = c.pos_min;
+    m.pos_max  = c.pos_max;
+    return m;
+}
+
+// every buffer of an entry, in a fixed order: main, drft, then each checkpoint's tgt, dft and spec data
+template <class F>
+static void for_each_buffer(server_prompt_cache_state & st, F && f) {
+    f(st.data.main);
+    f(st.data.drft);
+    for (auto & ckpt : st.prompt.checkpoints) {
+        f(ckpt.data_tgt);
+        f(ckpt.data_dft);
+        f(ckpt.data_spec);
+    }
+}
+
+// an e<id> folder name: 'e' and 1..19 digits. A longer name is not counted, because strtoull would
+// saturate and the next id would wrap back onto a folder that is still there
+static bool parse_e_id(const std::string & name, uint64_t & id) {
+    if (name.size() < 2 || name.size() > 20 || name[0] != 'e' ||
+        name.find_first_not_of("0123456789", 1) != std::string::npos) {
+        return false;
+    }
+    id = std::strtoull(name.c_str() + 1, nullptr, 10);
+    return true;
+}
+
+void server_prompt_cache::set_disk(const std::string & dir, int32_t limit_disk_mib, bool persist) {
+    disk_dir  = dir;
+    limit_disk = limit_disk_mib > 0 ? 1024ull*1024ull*limit_disk_mib : 0;
+
+    std::error_code ec;
+    std::filesystem::create_directories(disk_dir, ec);
+    if (ec) {
+        SRV_ERR("cannot create prompt cache disk dir %s: %s, writing to disk disabled\n", disk_dir.c_str(), ec.message().c_str());
+        disk_dir.clear();
+        return;
+    }
+
+    // one server per folder set: two processes pointed at the same directory read the same highest id at startup,
+    // so the second would delete the first's live folders and then write its own state into the same place, and a
+    // manifest that only holds sizes cannot tell the two states apart later. common_file_lock is flock on POSIX and
+    // LockFileEx on Windows, opened O_CLOEXEC / _O_NOINHERIT so a tool subprocess the server starts cannot inherit
+    // it. The lock file sits NEXT TO the folder set, not inside it: a janitor that removes the directory would take
+    // a lock inside it with it, and a second server would then lock a fresh file and share the namespace. Outside it,
+    // the lock survives the directory and keeps the second server out.
+    {
+        std::filesystem::path dir_path = std::filesystem::path(disk_dir).lexically_normal();
+        // a trailing slash leaves no file name: the lock would then sit inside the folder set again
+        if (!dir_path.has_filename()) {
+            dir_path = dir_path.parent_path();
+        }
+        disk_lock = std::make_unique<common_file_lock>((dir_path.parent_path() / (dir_path.filename().string() + ".lock")).string());
+    }
+    bool lock_unavailable = false;
+    if (!disk_lock->try_acquire(lock_unavailable)) {
+        if (lock_unavailable) {
+            // a filesystem that cannot lock (some NFS setups) is not a second server, and saying so saves the search
+            SRV_ERR("prompt cache disk dir %s: cannot lock it, writing to disk disabled\n", disk_dir.c_str());
+        } else {
+            SRV_ERR("prompt cache disk dir %s is held by another server, writing to disk disabled\n", disk_dir.c_str());
+        }
+        disk_lock.reset();
+        disk_dir.clear();
+        return;
+    }
+
+    // folders from an earlier run are not in the cache index, so without --cache-disk-persist they can go. The
+    // directory may hold other things, so a name that only looks like ours is not enough: an e<id> folder goes
+    // only if it holds the marker this code writes. Anything else, and every *.bin, is left alone.
+    // stepping by hand (like dir_disk_usage) so one unreadable entry mid-scan cannot throw and take the
+    // whole startup down with it; the per-entry checks use their own error codes so they cannot poison
+    // the loop's
+    for (auto it = std::filesystem::directory_iterator(disk_dir, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        std::error_code fec;
+        const std::string name = it->path().filename().string();
+
+        // a name too long to parse is not counted: strtoull would saturate and the next id would wrap back to e1
+        uint64_t id = 0;
+        const bool e_folder = it->is_directory(fec) && !fec && parse_e_id(name, id);
+
+        // the marker proves the folder is ours: save_disk and spill_to_disk both write it before any state
+        std::error_code mec;
+        const bool ours = e_folder && std::filesystem::exists(it->path() / disk_marker, mec);
+
+        if (!persist && ours) {
+            std::filesystem::remove_all(it->path(), mec);
+        }
+
+        // every e<id> name counts, kept or deleted, so a new entry never takes the id of a folder still
+        // there. adopt_disk does not count again: this scan already saw every name in the directory
+        if (e_folder) {
+            disk_seq = std::max<uint64_t>(disk_seq, id);
+        }
+    }
+
+    SRV_INF("prompt disk cache enabled: dir %s, disk limit %zu MiB (0 = none)\n", disk_dir.c_str(), limit_disk / (1024*1024));
+}
+
+size_t server_prompt_cache::disk_size() const {
+    size_t res = 0;
+    for (const auto & st : states) {
+        res += st.disk_bytes;
+    }
+    return res;
+}
+
+// over the disk limit: the oldest folder entries go, except keep
+// one entry larger than the whole disk limit: it would take every other entry with it when the limit is enforced,
+// and could never be read back, so it does not stay. size() is 0 for a folder that holds no state in RAM: the
+// folder's own usage is what counts here
+bool server_prompt_cache::over_disk_limit(const server_prompt_cache_state & st) const {
+    if (limit_disk == 0 || st.disk_bytes <= limit_disk) {
+        return false;
+    }
+    SRV_WRN(" - prompt state e%" PRIu64 " (%.3f MiB) is larger than the disk limit (%.3f MiB), dropping it\n",
+            st.disk_id, st.disk_bytes / (1024.0 * 1024.0), limit_disk / (1024.0 * 1024.0));
+    return true;
+}
+
+void server_prompt_cache::enforce_disk_limit(const server_prompt_cache_state * keep) {
+    if (limit_disk == 0) {
+        return;
+    }
+    // states is oldest first, so one walk from the front removes the oldest folders on disk until the set fits;
+    // the running total saves a full rescan per removal
+    size_t total = disk_size();
+    for (auto it = states.begin(); it != states.end() && total > limit_disk; ) {
+        if (&*it == keep || !it->on_disk()) {
+            ++it;
+            continue;
+        }
+        SRV_WRN(" - prompt disk folder limit reached, removing the oldest entry on disk (%.3f MiB)\n",
+                it->disk_bytes / (1024.0 * 1024.0));
+        total -= it->disk_bytes;
+        it = drop(it);
+    }
+}
+
+
+// remove an entry, and its disk folder if it has one; returns the next entry
+std::list<server_prompt_cache_state>::iterator server_prompt_cache::drop(std::list<server_prompt_cache_state>::iterator it) {
+    std::error_code ec;
+    if (it->on_disk()) {
+        std::filesystem::remove_all(it->disk_dir, ec);
+    }
+    return states.erase(it);
+}
+
+// memory pressure: free one entry's RAM, and report the prompt tokens that left the RAM token count with it (0 if
+// nothing held RAM). A write-through entry keeps its folder and loses only its state in RAM; below
+// --cache-disk-min-mib there is no folder, and nothing about such an entry goes to disk, so it is dropped. A
+// throwaway media entry is dropped first whether or not a disk tier is set; with neither, the caller drops the
+// oldest entry quietly
+size_t server_prompt_cache::free_ram_one() {
+    // --cache-media-throwaway: a media state that has not been repeated is the first thing to go - it is not worth
+    // the room a continuing conversation needs, and that is just as true with no folder set to spill anything to
+    auto it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & st) {
+        return st.size() > 0 && st.throwaway;
+    });
+
+    if (it != states.end()) {
+        // the one kind of entry that is never written: no folder was ever made for it, so the state goes and so does it
+        SRV_WRN(" - throwaway prompt state (%.3f MiB) left the RAM cache, dropping the entry\n",
+                it->size() / (1024.0 * 1024.0));
+        const size_t freed = it->prompt.n_tokens();
+        drop(it);
+        return freed;
+    }
+
+    if (disk_dir.empty()) {
+        return 0;
+    }
+
+    it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & st) {
+        return st.size() > 0;
+    });
+
+    if (it == states.end()) {
+        return 0;
+    }
+
+    if (it->on_disk()) {
+        // the folder already holds the state (and stays updatable): only the RAM state goes, nothing is written
+        SRV_WRN(" - disk entry e%" PRIu64 " left the RAM cache (%.3f MiB), its folder is kept\n", it->disk_id,
+                it->size() / (1024.0 * 1024.0));
+        for_each_buffer(*it, [](std::vector<uint8_t> & b) {
+            std::vector<uint8_t>().swap(b);
+        });
+        return it->prompt.n_tokens();
+    }
+
+    if (use_disk(it->size())) {
+        // the entry leaves the RAM cache and belongs on disk: its folder is written from the buffers it holds, and
+        // only then does the RAM go. the token count is read before the spill because a failed
+        // write drops the entry: it would be dangling afterwards
+        const size_t freed = it->prompt.n_tokens();
+        spill_to_disk(it);
+        return freed;
+    }
+
+    // the only way an entry is thrown away rather than kept: --cache-disk-min-mib is above its size
+    SRV_WRN(" - prompt state (%.3f MiB) is below --cache-disk-min-mib, dropping the entry\n",
+            it->size() / (1024.0 * 1024.0));
+    const size_t freed = it->prompt.n_tokens();
+    drop(it);
+
+    return freed;
+}
+
+void server_prompt_cache::spill_all() {
+    while (has_ram_entry() && free_ram_one()) {}
+    drain_spills();
+}
+
+    // true if any entry still holds its state in RAM (a folder with no state in RAM holds none)
+bool server_prompt_cache::has_ram_entry() const {
+    return std::any_of(states.begin(), states.end(), [](const server_prompt_cache_state & st) {
+        return st.size() > 0;
+    });
+}
+
+// memory pressure: free one entry's RAM; if nothing holds RAM any more, the oldest entry goes entirely
+void server_prompt_cache::evict_oldest() {
+    if (free_ram_one()) {
+        return;
+    }
+
+    // nothing left that holds RAM, so the oldest entry is deleted even though it may still hold a folder
+    const auto & oldest = states.front();
+    if (oldest.on_disk()) {
+        SRV_WRN(" - --cache-ram is too small: deleting a prompt folder (%.3f MiB on disk)\n",
+                oldest.disk_bytes / (1024.0 * 1024.0));
+    }
+    drop(states.begin());
+}
+
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+    commit_spills();
+
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -1910,12 +2184,40 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
 
-    // skip over-limit entries to avoid disturbing the cache
+    // over-limit entries reach disk only if they are large enough for a folder (--cache-disk-min-mib). Admitting
+    // one that is not would put it in RAM with nowhere else to go, so the test is use_disk(), not "a dir is set"
     if (limit_size > 0 && state_size_new > limit_size) {
-        SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
+        if (!use_disk(state_size_new)) {
+            SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
+                    state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+            return nullptr;
+        }
+        SRV_TRC(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, will be written to disk\n",
                 state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
-        return nullptr;
     }
+
+    // a state too big for RAM that goes to a folder is spilled right after it is filled (spill_entry), so it never
+    // needs the room: evicting the other entries for it would empty the RAM cache for nothing
+    const bool to_folder = use_disk(state_size_new) && state_size_new > limit_size;
+
+    // a continuing conversation: the new state replaces a contained entry, and when that entry has a folder it
+    // becomes the base the new entry's spill appends to (spill_write) instead of the folder being deleted and the
+    // whole state written again. the longest contained folder entry is the previous turn
+    server_prompt_cache_state * base = nullptr;
+    if (to_folder) {
+        for (auto & st : states) {
+            const int len = st.prompt.tokens.get_common_prefix(prompt.tokens);
+            if (len == (int) st.prompt.tokens.size() && st.on_disk() &&
+                    (!base || base->prompt.tokens.size() < st.prompt.tokens.size())) {
+                base = &st;
+            }
+        }
+    }
+    std::string base_dir;
+    uint64_t base_id = 0, base_gen = 0;
+    std::vector<server_prompt_cache_state::disk_ckpt_desc> base_descs;
+    std::vector<std::array<size_t, 3>> base_sizes;
+    size_t base_tokens = 0;
 
     // remove any cached prompts that are fully contained in the current prompt
     for (auto it = states.begin(); it != states.end();) {
@@ -1924,7 +2226,26 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         if (len == (int) it->prompt.tokens.size()) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
-            it = states.erase(it);
+            if (&*it == base) {
+                // hand the folder over instead of deleting it: drop() removes folders of entries that still name one
+                SRV_TRC(" - folder %s handed to the new entry\n", it->disk_dir.c_str());
+                base_dir = it->disk_dir;
+                base_id  = it->disk_id;
+                base_gen = it->disk_gen;
+                // the folder is the replaced entry's last save: take its checkpoint table with the folder, so
+                // the spill that extends it can keep files with the same rule save_disk has. adoption
+                // reconstructs the same table from meta.json, so adopted folders carry it too. the table only
+                // describes the folder when the entry is not itself waiting to extend another one
+                GGML_ASSERT(!it->disk_append);
+                for (const auto & c : it->prompt.checkpoints) {
+                    base_descs.push_back({ c.pos_min, c.pos_max, c.n_tokens });
+                }
+                base_sizes  = it->disk_ckpt_sizes;
+                base_tokens = it->prompt.tokens.size();
+                it->disk_dir.clear();
+            }
+
+            it = drop(it);
         } else {
             ++it;
         }
@@ -1932,11 +2253,16 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
-        while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
+        while (!to_folder && !states.empty() && size() + state_size_new > limit_size) {
+            // nothing left that holds RAM: stop here, folder entries are kept. A state over the RAM limit gets
+            // this far only when use_disk() accepts it above, and update() writes its folder
+            if (!has_ram_entry()) {
+                break;
+            }
 
-            states.pop_front();
+            SRV_TRC("%s", " - making room for prompt cache entry\n");
+
+            evict_oldest();
         }
     }
 
@@ -1948,6 +2274,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         state_data_tgt.resize(state_size_tgt);
         state_data_dft.resize(state_size_dft);
     } catch (const std::bad_alloc & e) {
+        if (!base_dir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(base_dir, ec);   // nobody owns the handed-over folder any more
+        }
         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
 
         limit_size = std::max<size_t>(1, 0.4*size());
@@ -1970,10 +2300,53 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         },
     });
 
+    if (!base_dir.empty()) {
+        auto & nw = states.back();
+        nw.disk_dir         = std::move(base_dir);
+        nw.disk_id          = base_id;
+        nw.disk_gen         = base_gen;
+        nw.disk_append      = true;
+        nw.disk_ckpt_descs  = std::move(base_descs);
+        nw.disk_ckpt_sizes  = std::move(base_sizes);
+        nw.disk_ckpt_tokens = base_tokens;
+    }
+
     return &states.back();
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+size_t server_prompt_cache::best_lcp(const server_tokens & tokens, int lcp_slot, size_t slot_size) const {
+    if (tokens.size() == 0) {
+        return 0;
+    }
+
+    // mirror load()'s selection rules: an entry that load() would refuse must not ask for the swap
+    // either, or the slot saves its whole state, load() declines the entry, and every such request
+    // pays a full copy and leaves a duplicate behind that the cache then evicts
+    const float f_keep_best = slot_size > 0 ? float(lcp_slot) / slot_size : -1.0f; // empty slot: any cache entry wins
+    const float f_sim_best  = float(lcp_slot) / tokens.size();
+
+    size_t best = 0;
+    for (const auto & st : states) {
+        const int lcp_cur = st.prompt.tokens.get_common_prefix(tokens);
+
+        const float f_keep_cur = float(lcp_cur) / st.prompt.tokens.size();
+        const float f_sim_cur  = float(lcp_cur) / tokens.size();
+
+        // don't trash large prompts
+        if (f_keep_cur < 0.25f) {
+            continue;
+        }
+
+        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+            best = std::max<size_t>(best, (size_t) lcp_cur);
+        }
+    }
+    return best;
+}
+
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, server_disk_ref * ref) {
+    commit_spills();
+
     const int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
 
     float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
@@ -2007,6 +2380,67 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     if (it_best != states.end()) {
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+
+        if (it_best->on_disk() && it_best->size() > 0) {
+            // folder entry that still holds its state in RAM: restore from RAM; the folder stays the entry's state, so the slot keeps its link
+            auto & st = *it_best;
+            const size_t n_tgt = llama_state_seq_set_data_ext(ctx_tgt, st.data.main.data(), st.data.main.size(), id_slot, 0);
+            if (n_tgt != st.data.main.size()) {
+                SRV_ERR("failed to restore state with size %zu\n", st.data.main.size());
+                return false;
+            }
+            if (!st.data.drft.empty()) {
+                GGML_ASSERT(ctx_dft);
+                const size_t n_dft = llama_state_seq_set_data_ext(ctx_dft, st.data.drft.data(), st.data.drft.size(), id_slot, 0);
+                if (n_dft != st.data.drft.size()) {
+                    SRV_WRN("failed to restore state with size %zu\n", st.data.drft.size());
+                    return false;
+                }
+            }
+
+            prompt.tokens      = st.prompt.tokens.clone();
+            prompt.checkpoints = std::move(st.prompt.checkpoints);
+
+            // its RAM state goes: the entry keeps the checkpoints' metadata only, as in the folder
+            st.prompt.checkpoints.clear();
+            for (const auto & c : prompt.checkpoints) {
+                st.prompt.checkpoints.push_back(ckpt_meta(c));
+            }
+            for_each_buffer(st, [](std::vector<uint8_t> & b) {
+                std::vector<uint8_t>().swap(b);
+            });
+
+            SRV_INF(" - disk entry e%" PRIu64 " loaded from RAM, not from its folder\n", st.disk_id);
+
+            if (ref) {
+                ref->id  = st.disk_id;
+                ref->gen = st.disk_gen;
+            }
+            states.splice(states.end(), states, it_best);
+            return true;
+        }
+
+        if (it_best->on_disk()) {
+            const bool ok = load_disk(*it_best, prompt, ctx_tgt, ctx_dft, id_slot);
+            if (!ok) {
+                drop(it_best);
+                if (ref) {
+                    ref->clear();
+                }
+                return false;
+            }
+            if (ref) {
+                ref->id  = it_best->disk_id;
+                ref->gen = it_best->disk_gen;
+            }
+            // the entry stays (its folder is the slot's state now), as the most recent one
+            states.splice(states.end(), states, it_best);
+            return true;
+        }
+
+        if (ref) {
+            ref->clear();
+        }
 
         {
             auto & data = it_best->data.main;
@@ -2044,33 +2478,1176 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         prompt = std::move(it_best->prompt);
 
-        states.erase(it_best);
+        drop(it_best);
     }
 
     return true;
 }
 
-void server_prompt_cache::update() {
-    if (limit_size > 0) {
-        while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
+// ---- write-through disk entries (--cache-disk-min-mib) ----
 
-            states.pop_front();
+// bytes actually used on disk by the files below dir
+static size_t dir_disk_usage(const std::string & dir) {
+    size_t res = 0;
+    std::error_code ec;
+    for (auto it = std::filesystem::recursive_directory_iterator(dir, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+#ifdef _WIN32
+        // shortcut: no st_blocks on Windows, so the limit bounds apparent size there; sparse or
+        // transparently compressed folders would count differently. Upgrade if the disk tier ships
+        // for Windows in earnest
+        // file_size reports a directory as an error: it must not share the loop's own error code, or
+        // the walk stops at the first subfolder and the big segment files inside never get counted
+        std::error_code fec;
+        if (it->is_regular_file(fec) && !fec) {
+            const auto sz = std::filesystem::file_size(it->path(), fec);
+            if (!fec) {
+                res += (size_t) sz;
+            }
+        }
+#else
+        struct stat sb;
+        if (::stat(it->path().c_str(), &sb) == 0 && S_ISREG(sb.st_mode)) {
+            res += (size_t) sb.st_blocks * 512;
+        }
+#endif
+    }
+    return res;
+}
+
+// a folder's entry in its parent has to reach the disk as well as its contents, or a crash can leave the folder
+// holding state with nothing in it that says who wrote it: no later start would adopt it or reclaim it
+static void fsync_dir(const std::string & dir) {
+#ifdef _WIN32
+    // GENERIC_WRITE: FlushFileBuffers fails with ERROR_ACCESS_DENIED on a lesser handle
+    HANDLE h = CreateFileA(dir.c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(h);
+        CloseHandle(h);
+    }
+#else
+    int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (fd >= 0) {
+        fsync(fd);
+        ::close(fd);
+    }
+#endif
+}
+
+static bool write_bin(const std::string & path, const std::vector<uint8_t> & b) {
+#ifdef _WIN32
+    FILE * f = std::fopen(path.c_str(), "wb");  // Windows handles are not inherited by default
+#else
+    FILE * f = std::fopen(path.c_str(), "wbe"); // O_CLOEXEC: a spawned tool must not hold the file open
+#endif
+    if (!f) {
+        return false;
+    }
+    bool ok = std::fwrite(b.data(), 1, b.size(), f) == b.size();
+    // the bytes have to be on the disk before the folder says they are: fclose alone leaves them in the OS cache,
+    // and a power loss can then leave a file of the right size holding nothing
+    ok = (std::fflush(f) == 0) && ok;
+#ifdef _WIN32
+    if (ok) {
+        ok = (_commit(_fileno(f)) == 0);
+    }
+#else
+    if (ok) {
+        ok = (fsync(fileno(f)) == 0);
+    }
+#endif
+    ok = (std::fclose(f) == 0) && ok;
+    return ok;
+}
+
+static bool read_bin(const std::string & path, size_t size, std::vector<uint8_t> & b) {
+    FILE * f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        return false;
+    }
+    b.resize(size);
+    bool ok = std::fread(b.data(), 1, size, f) == size;
+    // the file must hold exactly size bytes
+    ok = ok && std::fgetc(f) == EOF;
+    std::fclose(f);
+    return ok;
+}
+
+static std::string ckpt_path(const std::string & dir, const common_prompt_checkpoint & c, const char * part) {
+    return dir + "/ckpt_" + std::to_string(c.pos_max) + "_" + part + ".bin";
+}
+
+static const char * dir_mode_str(int32_t mode) {
+    switch (mode) {
+        case LLAMA_STATE_DIR_APPEND:          return "append";
+        case LLAMA_STATE_DIR_TRUNCATE_APPEND: return "truncate+append";
+        default:                              return "full";
+    }
+}
+
+// walk the media chunks of a prompt in order: f(chunk, first token index, length) for each one. The same
+// find_chunk + n_tokens + skip walk appears wherever the server reads a prompt's media, and those walks
+// must not drift apart. f returning false stops the walk
+// shortcut: f re-derives the raw tokens if it needs them; a walk that also edited the token vector in
+// place would have to pass it through - only tokens_for_save_dir does, and it captures its own copy
+template<typename F>
+static bool for_each_media_chunk(const server_tokens & t, F && f) {
+    const llama_tokens raw = t.get_raw_tokens();
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] != LLAMA_TOKEN_NULL) {
+            continue;
+        }
+        const auto & chunk = t.find_chunk(i);
+        const size_t n = std::max<size_t>(1, mtmd_input_chunk_get_n_tokens(chunk.get()));
+        if (!f(chunk.get(), i, n)) {
+            return false;
+        }
+        i += n - 1;
+    }
+    return true;
+}
+
+// the tokens for llama_state_seq_save_dir, which only compares them with the previous save's: the positions of a media
+// chunk (LLAMA_TOKEN_NULL) get negative keys hashed from the chunk id, so equal media compare equal, as in
+// server_tokens::get_common_prefix, and the save can be incremental. A token holds 32 bits, so the 64-bit FNV-1a hash
+// of the id is split over the first two positions of the chunk (30 bits each).
+static llama_tokens tokens_for_save_dir(const server_tokens & t) {
+    llama_tokens v = t.get_raw_tokens();
+    for_each_media_chunk(t, [&v](auto chunk, size_t i, size_t n) {
+        const std::string id = mtmd_input_chunk_get_id(chunk);
+        const uint64_t h = fnv1a(14695981039346656037ull, id.data(), id.size());
+        // negative: never a vocab id, never LLAMA_TOKEN_NULL
+        const llama_token key_lo = -2 - (llama_token) (h & 0x3fffffff);
+        const llama_token key_hi = -2 - (llama_token) ((h >> 30) & 0x3fffffff);
+        for (size_t j = i; j < i + n && j < v.size(); ++j) {
+            v[j] = (j == i + 1) ? key_hi : key_lo;
+        }
+        return true;
+    });
+    return v;
+}
+
+// create the e<id> folder and write the ownership marker before any state: a save or spill
+// killed half way leaves a folder that is recognisable as ours, so the next start reclaims it
+// instead of leaking it outside --cache-disk-max-mib forever
+bool server_prompt_cache::new_folder(server_prompt_cache_state & st) {
+    st.disk_id  = ++disk_seq;
+    st.disk_dir = disk_dir + "/e" + std::to_string(st.disk_id);
+    return make_folder_dir(st);
+}
+
+// the folder and its marker for an id already taken (the spill worker gets its id under the cache lock)
+bool server_prompt_cache::make_folder_dir(server_prompt_cache_state & st) {
+    std::error_code ec;
+    std::filesystem::remove_all(st.disk_dir, ec);
+    std::filesystem::create_directories(st.disk_dir, ec);
+    if (ec) {
+        SRV_ERR("cannot create %s: %s\n", st.disk_dir.c_str(), ec.message().c_str());
+        return false;
+    }
+
+    std::ofstream marker(st.disk_dir + "/" + disk_marker, std::ios::binary);
+    if (!marker) {
+        SRV_ERR("cannot write %s/%s\n", st.disk_dir.c_str(), disk_marker);
+        return false;
+    }
+    fsync_dir(st.disk_dir);
+    return true;
+}
+
+// --cache-media-throwaway: the part of a prompt that a later request could reuse - everything up to and including its
+// last media chunk - with each chunk's positions keyed by the chunk id (tokens_for_save_dir), so the same media gives
+// the same key and a different photo gives a different one. 0 means the prompt has no media
+uint64_t server_prompt_cache::media_key(const server_prompt & prompt) {
+    size_t n_media_end = 0;
+    for_each_media_chunk(prompt.tokens, [&prompt, &n_media_end](auto, size_t i, size_t n) {
+        n_media_end = std::min(prompt.tokens.size(), i + n);
+        return true;
+    });
+
+    if (!n_media_end) {
+        return 0;
+    }
+
+    const llama_tokens v = tokens_for_save_dir(prompt.tokens);
+
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n_media_end; ++i) {
+        h = fnv1a(h, &v[i], sizeof(v[i]));
+    }
+
+    return h ? h : 1; // 0 is the "no media" answer, so a real hash of 0 cannot mean that
+}
+
+// does the entry's prompt agree with this prompt everywhere but a tail of plain tokens? get_common_prefix is
+// chunk aware (it compares media chunk ids), so agreement runs as far as the media does; what may still differ
+// is the trailing template text, which a fresh render of the chat template moves around - measured at 7 tokens
+// on the test template. a chunk that reaches into the leftover tail means the media itself changed, and an
+// agreement that covers no media at all is no agreement - every prompt shares the chat template header
+static bool agrees_to_plain_tail(const server_tokens & entry, const server_tokens & prompt) {
+    const size_t lcp = entry.get_common_prefix(prompt);
+    // no early "fully contained means true": a contained entry still has to agree through its media, because
+    // an agreement covering no media is no agreement. the case this closes: a text-only entry a new photo
+    // prompt contains outright (the template's generation header is the same tokens as a mid-conversation
+    // assistant header) - without the media check the conversation's first photo would be cached as normal
+
+    // only a short tail may disagree: the trailing template text that a fresh render of the chat template moves
+    // around, measured at 7 tokens on the test template. a longer disagreement is a fork - the same photo with a
+    // different question - and a fork is a different prompt, however much of the entry it shares
+    // shortcut: assumes that tail stays within 16 tokens; a template rendering a longer generation prompt would
+    // read a continued conversation as a fork, costing the continuation its keeper status, not its folder
+    if (entry.size() - lcp > 16) {
+        return false;
+    }
+
+    bool covers_media = false;
+    // a stopped walk means false, not merely "no further chunks": a chunk at or past the
+    // agreement ends the agreement, and an earlier chunk must not make it true again
+    const bool walk_ok = for_each_media_chunk(entry, [&lcp, &covers_media](auto, size_t i, size_t n) {
+        if (i >= lcp) {
+            return false; // media in the leftover tail
+        }
+        if (i + n > lcp) {
+            return false; // a chunk reaching past the agreement - a different chunk sits at it
+        }
+        covers_media = true;
+        return true;
+    });
+    return walk_ok && covers_media;
+}
+
+// one sighting of a media prefix: true when this prompt is still throwaway - it has been seen fewer than
+// media_throwaway distinct times - and false once it has been seen often enough to be cached normally. The ring
+// remembers the length of the last sighting so that saving the very same prompt again is not counted as a new
+// one. It wraps, so the cost of forgetting an old prefix is one turn of caching for a conversation that outlived it
+bool server_prompt_cache::media_admit(const server_prompt & prompt) {
+    if (media_throwaway == 0) {
+        return false;
+    }
+
+    const uint64_t key = media_key(prompt);
+    if (!key) {
+        return false;
+    }
+
+    const uint32_t size = (uint32_t) prompt.tokens.size();
+
+    for (auto & e : media_ring) {
+        if (e.key != key) {
+            continue;
+        }
+
+        // the same prompt saved again is not a new sighting: prompt_save runs again when an idle slot is saved
+        // as another task starts, when the same request comes back and on a flush, and the slot that holds the
+        // prompt has taken its cache entry over. same prefix at the same length is that prompt; a new turn of
+        // the conversation is longer, a different prompt under the same prefix has another length or key
+        // shortcut: the ring keeps one length per prefix, so two live conversations of different lengths over
+        // the same prefix can let a re-save of the shorter one count - promoting one sighting early; two
+        // different prompts of the SAME length under one prefix count as one sighting - delaying promotion by
+        // one turn. the count also stands when alloc later refuses the save (prompt already contained in a
+        // cached entry): same bound, one folder a turn early
+        if (e.size == size) {
+            return e.n < media_throwaway;
+        }
+
+        e.size = size;
+        if (e.n < media_throwaway) {
+            e.n++;
+        }
+
+        return e.n < media_throwaway;
+    }
+
+    media_ring[media_cur] = { key, 1, size };
+    media_cur = (media_cur + 1) % media_ring.size();
+
+    return 1 < media_throwaway;
+}
+
+// --cache-media-throwaway: does this prompt grow out of an entry the cache already keeps as a normal one? the new
+// turn may have brought another image, so its media prefix is new and would read as a first sighting, but saving it
+// as throwaway would delete the folder of the entry it contains - every save drops the prompts fully contained in
+// it - and demote the whole conversation back to RAM that is evicted first
+bool server_prompt_cache::extends_kept_entry(const server_prompt & prompt) const {
+    for (const auto & st : states) {
+        if (st.throwaway || st.prompt.tokens.size() == 0) {
+            continue;
+        }
+        if (agrees_to_plain_tail(st.prompt.tokens, prompt.tokens)) {
+            return true;
+        }
+    }
+    return false;
+
+}
+
+// the tokens stored in a folder's side-car: plain tokens for a text prompt, the serialized prompt (media chunks
+// included, see server_tokens::serialize) when it has media, so an adopted prompt gets the same chunks back
+static llama_tokens tokens_for_meta(const server_tokens & t) {
+    const llama_tokens raw = t.get_raw_tokens();
+    if (std::find(raw.begin(), raw.end(), LLAMA_TOKEN_NULL) == raw.end()) {
+        return raw;
+    }
+
+    const std::vector<char> bytes = t.serialize();
+    GGML_ASSERT(bytes.size() % sizeof(llama_token) == 0);
+    llama_tokens words(bytes.size() / sizeof(llama_token));
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+    return words;
+
+}
+
+bool server_prompt_cache::save_disk(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, server_disk_ref & ref) {
+    for (const auto & st : states) {
+        if (st.prompt.tokens.get_common_prefix(prompt.tokens) == prompt.tokens.size()) {
+            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+            return false;
         }
     }
 
-    // average size per token
-    const float size_per_token = std::max<float>(1.0f, float(size()) / (std::max<size_t>(1, n_tokens())));
+    // the entry the slot's state came from is updated in place if it is still what the slot loaded or saved, and the
+    // slot's prompt still overlaps it (at least half of its tokens); otherwise a new folder is made and it stays
+    auto it_ref = states.end();
+    if (ref.id != 0) {
+        it_ref = std::find_if(states.begin(), states.end(), [&](const server_prompt_cache_state & st) {
+            return st.on_disk() && st.disk_id == ref.id && st.disk_gen == ref.gen;
+        });
+        if (it_ref != states.end() && 2*it_ref->prompt.tokens.get_common_prefix(prompt.tokens) < it_ref->prompt.tokens.size()) {
+            SRV_INF(" - disk entry e%" PRIu64 " no longer matches the slot's prompt, saving to a new folder\n", ref.id);
+            it_ref = states.end();
+        }
+    }
+
+    // cached prompts fully contained in this one are obsolete
+    for (auto it = states.begin(); it != states.end();) {
+        if (it != it_ref && it->prompt.tokens.get_common_prefix(prompt.tokens) == it->prompt.tokens.size()) {
+            SRV_TRC(" - removing obsolete cached prompt with length %zu\n", it->prompt.tokens.size());
+            it = drop(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (it_ref == states.end()) {
+        states.push_back(server_prompt_cache_state{});
+        if (!new_folder(states.back())) {
+            // the entry is already in the list: leaving it would keep a ghost with no tokens and no state, and
+            // its folder has no marker, so no later start would reclaim it either
+            ref.clear();
+            drop(std::prev(states.end()));
+            return false;
+        }
+    } else {
+        states.splice(states.end(), states, it_ref);
+    }
+
+    auto & st = states.back();
+    const std::string & dir = st.disk_dir;
+
+    // the metadata goes first: a folder that is being changed must not be adopted. the unlink
+    // has to reach the disk before the state below it: POSIX does not promise the remove is
+    // ordered against the later fsyncs, and without this a power loss could bring the old
+    // meta.json back next to new state files
+    if (!disk_fingerprint.is_null()) {
+        std::error_code ec_meta;
+        std::filesystem::remove(dir + "/meta.json", ec_meta);
+        fsync_dir(dir);
+    }
+
+    const int64_t t_start = ggml_time_us();
+
+    // a prefix shared with the folder's previous content: checkpoints within it are unchanged
+    const size_t lcp_old = st.prompt.tokens.get_common_prefix(prompt.tokens);
+
+    const llama_tokens  toks_v = tokens_for_save_dir(prompt.tokens);
+    const llama_token * toks   = toks_v.data();
+
+    llama_state_dir_stats s_tgt = {};
+    llama_state_dir_stats s_dft = {};
+
+    bool ok = llama_state_seq_save_dir(ctx_tgt, id_slot, (dir + "/tgt").c_str(), toks, prompt.tokens.size(), LLAMA_STATE_SEQ_FLAGS_NONE, &s_tgt) > 0;
+    if (ok && ctx_dft) {
+        ok = llama_state_seq_save_dir(ctx_dft, id_slot, (dir + "/dft").c_str(), toks, prompt.tokens.size(), LLAMA_STATE_SEQ_FLAGS_NONE, &s_dft) > 0;
+    }
+
+    // checkpoints: files of the previous save are kept for the checkpoints inside the unchanged prefix
+    std::list<common_prompt_checkpoint> ckpts_meta;
+    std::vector<std::array<size_t, 3>>  ckpt_sizes;
+    std::unordered_set<std::string>     ckpt_files;
+    size_t ckpt_written = 0;
+    for (const auto & c : prompt.checkpoints) {
+        if (!ok) {
+            break;
+        }
+        const std::array<size_t, 3> sz = { c.data_tgt.size(), c.data_dft.size(), c.data_spec.size() };
+
+        bool keep = false;
+        {
+            size_t i = 0;
+            for (const auto & o : st.prompt.checkpoints) {
+                if (o.pos_min == c.pos_min && o.pos_max == c.pos_max && o.n_tokens == c.n_tokens &&
+                    (size_t) c.n_tokens <= lcp_old && i < st.disk_ckpt_sizes.size() && st.disk_ckpt_sizes[i] == sz) {
+                    keep = true;
+                    break;
+                }
+                ++i;
+            }
+        }
+
+        const char * parts[3] = { "tgt", "dft", "spec" };
+        const std::vector<uint8_t> * bufs[3] = { &c.data_tgt, &c.data_dft, &c.data_spec };
+        for (int k = 0; k < 3 && ok; ++k) {
+            const std::string path = ckpt_path(dir, c, parts[k]);
+            ckpt_files.insert(std::filesystem::path(path).filename().string());
+            if (!keep) {
+                ok = write_bin(path, *bufs[k]);
+                ckpt_written += bufs[k]->size();
+            }
+        }
+
+        ckpts_meta.push_back(ckpt_meta(c));
+        ckpt_sizes.push_back(sz);
+    }
+
+    if (!ok) {
+        SRV_WRN("disk state save: e%" PRIu64 " failed (%s), entry dropped\n", st.disk_id,
+                s_tgt.reason[0] ? s_tgt.reason : s_dft.reason[0] ? s_dft.reason : "write error");
+        ref.clear();
+        drop(std::prev(states.end()));
+        return false;
+    }
+
+    // files of checkpoints that are gone
+    {
+        std::error_code ec;
+        // stepped by hand like the startup scan: an entry that vanishes mid-scan (or turns unreadable)
+        // must not throw out of a save
+        for (auto it = std::filesystem::directory_iterator(dir, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            const std::string name = it->path().filename().string();
+            if (name.rfind("ckpt_", 0) == 0 && ckpt_files.count(name) == 0) {
+                std::error_code rec;
+                std::filesystem::remove(it->path(), rec);
+            }
+        }
+        std::error_code dec;
+        if (!ctx_dft) {
+            std::filesystem::remove_all(dir + "/dft", dec);
+        }
+    }
+
+    // the state in RAM is stale now (--cache-disk-all makes a new one through keep_ram)
+    for_each_buffer(st, [](std::vector<uint8_t> & b) {
+        std::vector<uint8_t>().swap(b);
+    });
+
+    st.prompt.tokens      = prompt.tokens.clone();
+    st.prompt.checkpoints = std::move(ckpts_meta);
+    st.disk_ckpt_sizes    = std::move(ckpt_sizes);
+    st.disk_dft           = ctx_dft != nullptr;
+    st.disk_bytes         = dir_disk_usage(dir);
+    st.disk_gen++;
+
+    ref.id  = st.disk_id;
+    ref.gen = st.disk_gen;
+
+    // the side-car is written last, so a folder whose save did not finish is not adopted (its old meta.json was removed above)
+    if (!disk_fingerprint.is_null()) {
+        write_disk_meta(st, tokens_for_meta(st.prompt.tokens));
+    }
+
+    size_t ckpt_total = 0;
+    for (const auto & sz : st.disk_ckpt_sizes) {
+        ckpt_total += sz[0] + sz[1] + sz[2];
+    }
+    const size_t total   = s_tgt.bytes_total + s_dft.bytes_total + ckpt_total;
+    const size_t written = s_tgt.bytes_written + s_dft.bytes_written + ckpt_written;
+
+    // the mode of the target state; the draft's is shown if it differs
+    std::string mode = dir_mode_str(s_tgt.mode);
+    if (ctx_dft && s_dft.mode != s_tgt.mode) {
+        mode += std::string(" (draft: ") + dir_mode_str(s_dft.mode) + ")";
+    }
+    SRV_WRN("disk state save: e%" PRIu64 " %s, wrote %.1f MiB of %.1f MiB, %.0f ms (%d tokens, %zu checkpoints)\n",
+            st.disk_id, mode.c_str(), written / (1024.0 * 1024.0), total / (1024.0 * 1024.0),
+            (ggml_time_us() - t_start) / 1000.0, (int) prompt.tokens.size(), st.prompt.checkpoints.size());
+    if (s_tgt.mode == LLAMA_STATE_DIR_FULL && s_tgt.reason[0]) {
+        SRV_INF(" - e%" PRIu64 " full save: %s\n", st.disk_id, s_tgt.reason);
+    }
+    if (ctx_dft && s_dft.mode == LLAMA_STATE_DIR_FULL && s_dft.reason[0] && s_tgt.mode != LLAMA_STATE_DIR_FULL) {
+        SRV_INF(" - e%" PRIu64 " full save of the draft state: %s\n", st.disk_id, s_dft.reason);
+    }
+
+    if (over_disk_limit(st)) {
+        drop(std::prev(states.end()));
+        ref.clear();   // the save did not leave an entry behind: the caller must not hold on to this one
+        return false;
+    }
+
+    enforce_disk_limit(&st);
+
+    return true;
+}
+
+// the RAM cache is dropping this entry and it belongs on disk (--cache-disk-dir, --cache-disk-min-mib): the folder is
+// written from the buffers the entry already holds, with no context, and the RAM goes once it is on disk. The layout
+// comes from the capture taken when the state was saved, so this is the folder llama_state_seq_save_dir would have
+// written: reloading it and saving again appends to it, it is not a second format
+// A spill writes a whole state to its folder: seconds on a real disk. Done inline, it stalled the request that
+// admitted the new prompt. So the entry leaves the cache at once, a worker thread writes it, and commit_spills()
+// rejoins it to the cache (under the cache lock) when the write is done. While its spill is in flight the entry is
+// out of the cache, so a request for that conversation re-prefills it. The RAM a spill holds is not counted against
+// --cache-ram; past that budget the caller waits for the spills in flight to be written, so a burst can stall the
+// request that evicts. shortcut: that wait is the one visible cost of the async spill; upgrade if it shows in the logs.
+// The --cache-disk-max-mib cap counts the folders already committed; the spills in flight join it at commit.
+void server_prompt_cache::spill_to_disk(std::list<server_prompt_cache_state>::iterator it) {
+    // every part of the state that is held needs a layout of its own; without one there is no way to lay the folder
+    // out without a context, so the entry goes
+    if (it->dir_cap[0].empty() || (!it->data.drft.empty() != !it->dir_cap[1].empty())) {
+        SRV_WRN(" - prompt state (%.3f MiB) has no captured folder layout, dropping the entry\n",
+                it->size() / (1024.0 * 1024.0));
+        drop(it);
+        return;
+    }
+
+    const size_t ram = it->size();
+    {
+        // backpressure: past the RAM budget, a burst of evictions waits for the spills in flight to be written. Dropping
+        // the entry instead would lose it: the shutdown flush queues every entry at once and must keep them all. The
+        // wait cannot deadlock: the worker never takes the cache lock. An entry larger than the budget on its own goes
+        // through once nothing else is in flight
+        std::unique_lock<std::mutex> lk(spill_mu);
+        spill_done_cv.wait(lk, [this, ram] {
+            return limit_size == 0 || spill_ram == 0 || spill_ram + ram <= limit_size;
+        });
+        spill_ram += ram;
+    }
+
+    auto job = std::make_unique<spill_job>();
+    job->st        = std::move(*it);
+    job->ram_bytes = ram;
+    states.erase(it);
+
+    // the id is taken here, under the cache lock, so two spills never share a folder; the worker creates the folder.
+    // an entry that took over the folder of the entry it replaces keeps that folder, and the spill extends it
+    if (!job->st.disk_append) {
+        job->st.disk_id  = ++disk_seq;
+        job->st.disk_dir = disk_dir + "/e" + std::to_string(job->st.disk_id);
+    }
+    {
+        std::lock_guard<std::mutex> lk(spill_mu);
+        spill_queue.push_back(std::move(job));
+        spill_pending++;
+    }
+    spill_cv.notify_one();
+}
+
+// drops the entry alloc() just made, when it turns out it cannot be written from RAM
+void server_prompt_cache::forget(server_prompt_cache_state * cur) {
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (&*it == cur) {
+            drop(it);
+            return;
+        }
+    }
+}
+
+// the entry alloc() just made for a state too big for RAM goes to its folder now, from the spill worker
+void server_prompt_cache::spill_entry(server_prompt_cache_state * cur) {
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (&*it == cur) {
+            spill_to_disk(it);
+            return;
+        }
+    }
+}
+
+void server_prompt_cache::spill_worker_main() {
+    for (;;) {
+        std::unique_ptr<spill_job> job;
+        {
+            std::unique_lock<std::mutex> lk(spill_mu);
+            spill_cv.wait(lk, [this] { return spill_stop || !spill_queue.empty(); });
+            if (spill_queue.empty()) {
+                return;
+            }
+            job = std::move(spill_queue.front());
+            spill_queue.pop_front();
+        }
+
+        // a throw here would end the thread, and with it the process: the job counts as failed, as a failed write does
+        try {
+            spill_write(*job);
+        } catch (const std::exception & e) {
+            SRV_ERR("spill of e%" PRIu64 " failed: %s\n", job->st.disk_id, e.what());
+            std::error_code ec;
+            std::filesystem::remove_all(job->st.disk_dir, ec);
+        } catch (...) {
+            SRV_ERR("spill of e%" PRIu64 " failed\n", job->st.disk_id);
+            std::error_code ec;
+            std::filesystem::remove_all(job->st.disk_dir, ec);
+        }
+
+        std::lock_guard<std::mutex> lk(spill_mu);
+        spill_ram -= job->ram_bytes;
+        spill_pending--;
+        spill_finished.push_back(std::move(job));
+        spill_done_cv.notify_all();
+    }
+}
+
+// the folder write itself: runs on the worker, owns the job's state, reads the cache's settings and nothing else
+void server_prompt_cache::spill_write(spill_job & job) {
+    const int64_t t_start = ggml_time_us();
+    server_prompt_cache_state & st = job.st;
+
+    // a folder handed over from the entry this state replaces stays as it is: the spill below extends it, keeping
+    // the rows the two states agree on. every other spill writes a fresh folder
+    const bool append_base = st.disk_append;
+    st.disk_append = false;
+    SRV_TRC(" - spill of e%" PRIu64 " %s\n", st.disk_id, append_base ? "extends its folder" : "writes a new folder");
+
+    if (append_base) {
+        // the old side-car must not survive to vouch for a half-written extension, as in save_disk
+        if (!disk_fingerprint.is_null()) {
+            std::error_code ec_meta;
+            std::filesystem::remove(st.disk_dir + "/meta.json", ec_meta);
+            fsync_dir(st.disk_dir);
+        }
+
+        // checkpoint files of the replaced turn that the new state no longer lists would pile up in the reused
+        // folder, and the disk limit counts every byte in it
+        std::vector<std::string> keep_ckpt;
+        for (const auto & c : st.prompt.checkpoints) {
+            for (const char * part : { "tgt", "dft", "spec" }) {
+                keep_ckpt.push_back(ckpt_path(st.disk_dir, c, part));
+            }
+        }
+        std::error_code ec_dir;
+        for (const auto & e : std::filesystem::directory_iterator(st.disk_dir, ec_dir)) {
+            const std::string p = e.path().string();
+            if (!ec_dir && p.find("/ckpt_") != std::string::npos
+                    && std::find(keep_ckpt.begin(), keep_ckpt.end(), p) == keep_ckpt.end()) {
+                std::error_code ec_rm;
+                std::filesystem::remove(p, ec_rm);
+            }
+        }
+    } else if (!make_folder_dir(st)) {
+        std::error_code ec;
+        std::filesystem::remove_all(st.disk_dir, ec);
+        return;
+    }
+
+    const llama_tokens toks = tokens_for_save_dir(st.prompt.tokens);
+
+    llama_state_dir_stats s_tgt, s_dft;
+    memset(&s_tgt, 0, sizeof(s_tgt));
+    memset(&s_dft, 0, sizeof(s_dft));
+
+    bool ok = llama_state_dir_spill_append((st.disk_dir + "/tgt").c_str(), toks.data(), st.prompt.tokens.size(),
+            st.data.main.data(), st.data.main.size(), st.dir_cap[0].data(), st.dir_cap[0].size(), &s_tgt) > 0;
+    if (ok && !st.data.drft.empty()) {
+        ok = llama_state_dir_spill_append((st.disk_dir + "/dft").c_str(), toks.data(), st.prompt.tokens.size(),
+                st.data.drft.data(), st.data.drft.size(), st.dir_cap[1].data(), st.dir_cap[1].size(), &s_dft) > 0;
+    }
+
+    // checkpoints: the same files a save writes, from the data the entry holds
+    std::vector<std::array<size_t, 3>> ckpt_sizes;
+    for (auto & c : st.prompt.checkpoints) {
+        if (!ok) {
+            break;
+        }
+        const std::array<size_t, 3> sz = { c.data_tgt.size(), c.data_dft.size(), c.data_spec.size() };
+
+        // the keep rule save_disk has: the handed-over folder holds this exact checkpoint already (same range,
+        // same token count, same recorded sizes) and the checkpoint lies within the tokens the folder covers.
+        // without the keep, every spill rewrites (and re-fsyncs) every checkpoint of the conversation
+        bool keep = false;
+        {
+            size_t i = 0;
+            for (const auto & o : st.disk_ckpt_descs) {
+                if (o.pos_min == c.pos_min && o.pos_max == c.pos_max && o.n_tokens == c.n_tokens &&
+                        (size_t) c.n_tokens <= st.disk_ckpt_tokens &&
+                        i < st.disk_ckpt_sizes.size() && st.disk_ckpt_sizes[i] == sz) {
+                    keep = true;
+                    break;
+                }
+                ++i;
+            }
+        }
+
+        const char * parts[3] = { "tgt", "dft", "spec" };
+        const std::vector<uint8_t> * bufs[3] = { &c.data_tgt, &c.data_dft, &c.data_spec };
+        ckpt_sizes.push_back(sz);
+        for (int k = 0; k < 3 && ok; ++k) {
+            const std::string path = ckpt_path(st.disk_dir, c, parts[k]);
+            // the record is trusted only as far as the file confirms it: a kept checkpoint must really be there
+            // at the recorded size, anything else is written
+            bool here = false;
+            if (keep) {
+                std::error_code ec;
+                const auto have = std::filesystem::file_size(path, ec);
+                here = !ec && (size_t) have == bufs[k]->size();
+            }
+            if (!here) {
+                ok = write_bin(path, *bufs[k]);
+            }
+        }
+    }
+
+    if (!ok) {
+        std::error_code ec;
+        std::filesystem::remove_all(st.disk_dir, ec);
+        return;
+    }
+
+    st.disk_dft        = !st.data.drft.empty();
+    st.disk_ckpt_sizes = std::move(ckpt_sizes);
+    // the hand-over table is consumed: the folder now matches this entry's own checkpoints, and its tokens
+    st.disk_ckpt_descs.clear();
+    st.disk_ckpt_tokens = 0;
+    st.disk_bytes       = dir_disk_usage(st.disk_dir);
+    st.disk_gen++;
+
+    // the RAM goes, and the layout with it: the folder holds the state now, and a later save of this entry goes
+    // through a context and rewrites the folder itself
+    for_each_buffer(st, [](std::vector<uint8_t> & b) {
+        std::vector<uint8_t>().swap(b);
+    });
+    for (int k = 0; k < 2; ++k) {
+        std::vector<uint8_t>().swap(st.dir_cap[k]);
+    }
+
+    // the side-car goes last, so a folder whose spill did not finish is not adopted
+    if (!disk_fingerprint.is_null()) {
+        write_disk_meta(st, tokens_for_meta(st.prompt.tokens));
+    }
+
+    job.ok = true;
+    if (s_tgt.mode == LLAMA_STATE_DIR_FULL) {
+        SRV_WRN(" - spilled e%" PRIu64 " to disk: full, %.3f MiB, %.0f ms (%d tokens, %zu checkpoints)\n", st.disk_id,
+                st.disk_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
+                (int) st.prompt.tokens.size(), st.prompt.checkpoints.size());
+    } else {
+        SRV_WRN(" - spilled e%" PRIu64 " to disk: appended, wrote %.3f MiB of %.3f MiB, %.0f ms (%d tokens, %zu checkpoints)\n",
+                st.disk_id, (s_tgt.bytes_written + s_dft.bytes_written) / (1024.0 * 1024.0),
+                st.disk_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
+                (int) st.prompt.tokens.size(), st.prompt.checkpoints.size());
+    }
+}
+
+// caller holds the cache lock: the finished spills rejoin the cache, oldest first, the same as the entries they were
+void server_prompt_cache::commit_spills() {
+    std::deque<std::unique_ptr<spill_job>> done;
+    {
+        std::lock_guard<std::mutex> lk(spill_mu);
+        done.swap(spill_finished);
+    }
+
+    // done is in the order the spills were queued, oldest first; pushing each to the front in reverse keeps that order
+    // shortcut: a spill lands at the front, ahead of older disk-only entries; keeping its old place needs its neighbour
+    // kept, upgrade if the disk cap ends up removing freshly spilled folders before stale ones
+    for (auto rit = done.rbegin(); rit != done.rend(); ++rit) {
+        spill_job & job = **rit;
+        server_prompt_cache_state & st = job.st;
+        if (!job.ok) {
+            SRV_WRN(" - spilling e%" PRIu64 " to disk failed, dropping the entry\n", st.disk_id);
+            continue;
+        }
+        // the same rule as before the spills were async
+        if (over_disk_limit(st)) {
+            std::error_code ec;
+            std::filesystem::remove_all(st.disk_dir, ec);
+            continue;
+        }
+        states.push_front(std::move(st));
+        enforce_disk_limit(&states.front());
+    }
+}
+
+// caller holds the cache lock: wait for every queued spill to be written (the worker never takes the cache lock), then commit
+void server_prompt_cache::drain_spills() {
+    {
+        std::unique_lock<std::mutex> lk(spill_mu);
+        spill_done_cv.wait(lk, [this] { return spill_pending == 0; });
+    }
+    commit_spills();
+}
+
+server_prompt_cache_state * server_prompt_cache::keep_ram(const server_disk_ref & ref, const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+    size_t checkpoints_size = 0;
+    for (const auto & ckpt : prompt.checkpoints) {
+        checkpoints_size += ckpt.size();
+    }
+
+    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+
+    if (limit_size > 0) {
+        // an entry that cannot fit on its own is not taken into RAM: evicting others for it would not make it fit
+        if (state_size_new > limit_size) {
+            SRV_WRN(" - no room in the RAM cache for disk entry e%" PRIu64 " (%.1f MiB): larger than --cache-ram budget (%.1f MiB)\n",
+                    ref.id, state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+            return nullptr;
+        }
+
+        // make room before the state is taken, as alloc() does; this entry holds no RAM of its own yet, so the
+        // loop can only free RAM held by other entries
+        while (size() + state_size_new > limit_size && has_ram_entry()) {
+            evict_oldest();
+        }
+    }
+
+    // eviction may have erased entries, so the entry is looked up again
+    auto it = std::find_if(states.begin(), states.end(), [&](const server_prompt_cache_state & st) {
+        return st.on_disk() && st.disk_id == ref.id && st.disk_gen == ref.gen;
+    });
+    if (it == states.end()) {
+        return nullptr;
+    }
+
+    try {
+        it->data.main.resize(state_size_tgt);
+        it->data.drft.resize(state_size_dft);
+    } catch (const std::bad_alloc & e) {
+        SRV_WRN(" - no room in RAM for disk entry e%" PRIu64 ": %s\n", it->disk_id, e.what());
+        std::vector<uint8_t>().swap(it->data.main);
+        std::vector<uint8_t>().swap(it->data.drft);
+        return nullptr;
+    }
+
+    // the checkpoints' data is kept too, so a RAM load needs nothing from the folder
+    it->prompt.checkpoints = prompt.checkpoints;
+
+    SRV_INF(" - disk entry e%" PRIu64 " also kept in RAM (%.3f MiB)\n", it->disk_id, it->size() / (1024.0 * 1024.0));
+
+    return &*it;
+}
+
+bool server_prompt_cache::load_disk(server_prompt_cache_state & st, server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+    const int64_t t_start = ggml_time_us();
+
+    // checkpoints first: nothing in the context is touched if one is missing
+    std::list<common_prompt_checkpoint> ckpts;
+    {
+        size_t i = 0;
+        for (const auto & m : st.prompt.checkpoints) {
+            common_prompt_checkpoint c;
+            c.n_tokens = m.n_tokens;
+            c.id_task  = m.id_task;
+            c.pos_min  = m.pos_min;
+            c.pos_max  = m.pos_max;
+            const auto & sz = st.disk_ckpt_sizes.at(i++);
+            if (!read_bin(ckpt_path(st.disk_dir, c, "tgt"),  sz[0], c.data_tgt) ||
+                !read_bin(ckpt_path(st.disk_dir, c, "dft"),  sz[1], c.data_dft) ||
+                !read_bin(ckpt_path(st.disk_dir, c, "spec"), sz[2], c.data_spec)) {
+                SRV_WRN("disk state load: e%" PRIu64 " checkpoint at pos %d unreadable, entry dropped\n", st.disk_id, (int) c.pos_max);
+                return false;
+            }
+            ckpts.push_back(std::move(c));
+        }
+    }
+
+    const size_t n_tgt = llama_state_seq_load_dir(ctx_tgt, id_slot, (st.disk_dir + "/tgt").c_str(), LLAMA_STATE_SEQ_FLAGS_NONE);
+    if (n_tgt == 0) {
+        SRV_WRN("disk state load: e%" PRIu64 " failed (target state), entry dropped, prompt is processed again\n", st.disk_id);
+        return false;
+    }
+
+    size_t n_dft = 0;
+    if (ctx_dft) {
+        if (!st.disk_dft) {
+            SRV_WRN("disk state load: e%" PRIu64 " has no draft state, entry dropped\n", st.disk_id);
+            return false;
+        }
+        n_dft = llama_state_seq_load_dir(ctx_dft, id_slot, (st.disk_dir + "/dft").c_str(), LLAMA_STATE_SEQ_FLAGS_NONE);
+        if (n_dft == 0) {
+            SRV_WRN("disk state load: e%" PRIu64 " failed (draft state), entry dropped, prompt is processed again\n", st.disk_id);
+            return false;
+        }
+    }
+
+    prompt.tokens      = st.prompt.tokens.clone();
+    prompt.checkpoints = std::move(ckpts);
+
+    SRV_WRN("disk state load: e%" PRIu64 " %.1f MiB, %.0f ms (%d tokens, %zu checkpoints)\n", st.disk_id,
+            (n_tgt + n_dft) / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0, prompt.n_tokens(), prompt.checkpoints.size());
+
+    return true;
+}
+
+// side-car metadata of a folder (--cache-disk-persist): the fingerprint, the tokens and the checkpoint table
+// the format of meta.json; adoption refuses anything else, so a folder written by another version is never read
+// with the wrong assumptions (the folder format inside is versioned and checked by the library itself)
+static constexpr int disk_meta_version = 1;
+
+void server_prompt_cache::write_disk_meta(const server_prompt_cache_state & st, const llama_tokens & tokens) const {
+    json ckpts = json::array();
+    size_t i = 0;
+    for (const auto & c : st.prompt.checkpoints) {
+        const auto & sz = st.disk_ckpt_sizes[i++];
+        ckpts.push_back({
+            {"n_tokens", c.n_tokens},
+            {"id_task",  c.id_task},
+            {"pos_min",  c.pos_min},
+            {"pos_max",  c.pos_max},
+            {"sizes",    std::vector<size_t>(sz.begin(), sz.end())},
+        });
+    }
+
+    const json meta = {
+        {"v",           disk_meta_version},
+        {"fingerprint", disk_fingerprint},
+        {"gen",         st.disk_gen},
+        {"dft",         st.disk_dft},
+        {"tokens",      tokens},
+        {"checkpoints", ckpts},
+    };
+
+    const std::string path = st.disk_dir + "/meta.json";
+    std::ofstream out(path + ".tmp", std::ios::binary);
+    out << meta.dump();
+    out.close();
+
+    std::error_code ec;
+    if (!out) {
+        SRV_WRN("disk state save: cannot write %s, the folder will not be adopted after a restart\n", path.c_str());
+        std::filesystem::remove(path + ".tmp", ec);
+        return;
+    }
+    // meta.json is the folder's claim that everything in it is complete, so it has to be the last thing that
+    // reaches the disk: the state and the checkpoints are written by write_bin, which fsyncs them here
+#ifdef _WIN32
+    {
+        int fd = _open((path + ".tmp").c_str(), _O_WRONLY | _O_BINARY);
+        if (fd >= 0) {
+            _commit(fd);
+            _close(fd);
+        }
+    }
+#else
+    {
+        int fd = ::open((path + ".tmp").c_str(), O_WRONLY);
+        if (fd >= 0) {
+            fsync(fd);
+            ::close(fd);
+        }
+    }
+#endif
+    std::filesystem::rename(path + ".tmp", path, ec);
+    // the rename itself has to survive too, as in write_manifest
+    fsync_dir(st.disk_dir);
+}
+
+// --cache-disk-persist: a folder is adopted only if its metadata matches the fingerprint, its checkpoint files have the
+// recorded sizes and its target state is there; anything else is deleted when the folder is ours and left alone
+// otherwise. Nothing is added before every check passed.
+bool server_prompt_cache::adopt_one(const std::string & dir, const json & fingerprint, bool has_mtmd) {
+    // A meta.json is not proof that this code made the folder, and --cache-disk-dir may point at a directory that
+    // holds other things. Only the marker says the folder is ours, so only then may it be deleted; anything else
+    // that fails a check is left alone, as in the no-metadata path of adopt_disk().
+    std::error_code ec_ours;
+    const bool ours = std::filesystem::exists(dir + "/" + disk_marker, ec_ours);
+
+    auto discard = [&](const std::string & why) {
+        if (!ours) {
+            SRV_WRN("prompt cache disk: %s not adopted (%s), left alone\n", dir.c_str(), why.c_str());
+            return false;
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        if (ec) {
+            // saying "deleted" when the folder is still there would send the operator looking in the wrong place
+            SRV_WRN("prompt cache disk: %s not adopted (%s), could not delete: %s\n", dir.c_str(), why.c_str(), ec.message().c_str());
+        } else {
+            SRV_WRN("prompt cache disk: %s not adopted (%s), deleted\n", dir.c_str(), why.c_str());
+        }
+        return false;
+    };
+
+    try {
+        std::ifstream in(dir + "/meta.json", std::ios::binary);
+        const json meta = json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+
+        const int v = meta.contains("v") ? meta.at("v").get<int>() : 0;
+        if (v != disk_meta_version) {
+            return discard("meta version " + std::to_string(v));
+        }
+
+        const json & fp = meta.at("fingerprint");
+        if (fp != fingerprint) {
+            std::string keys;
+            for (const auto & item : fingerprint.items()) {
+                if (!fp.contains(item.key()) || fp[item.key()] != item.value()) {
+                    keys += (keys.empty() ? "" : ", ") + item.key();
+                }
+            }
+            return discard("settings differ: " + keys);
+        }
+
+        const std::string name = std::filesystem::path(dir).filename().string();
+        const uint64_t id  = std::strtoull(name.c_str() + 1, nullptr, 10);
+        const uint64_t gen = meta.at("gen").get<uint64_t>();
+        const bool     dft = meta.at("dft").get<bool>();
+        const llama_tokens tokens = meta.at("tokens").get<llama_tokens>();
+
+        std::error_code ec;
+        if (id == 0 || tokens.empty()) {
+            return discard("no tokens");
+        }
+        if (!std::filesystem::exists(dir + "/tgt/manifest", ec)) {
+            return discard("no target state");
+        }
+        if (dft && !std::filesystem::exists(dir + "/dft/manifest", ec)) {
+            return discard("no draft state");
+        }
+
+        server_prompt_cache_state st;
+        st.prompt.tokens = server_tokens::deserialize(tokens, has_mtmd);
+
+        const char * parts[3] = { "tgt", "dft", "spec" };
+        for (const auto & m : meta.at("checkpoints")) {
+            common_prompt_checkpoint c;
+            c.n_tokens = m.at("n_tokens").get<int64_t>();
+            c.id_task  = m.at("id_task").get<int>();
+            c.pos_min  = m.at("pos_min").get<llama_pos>();
+            c.pos_max  = m.at("pos_max").get<llama_pos>();
+            const auto sz = m.at("sizes").get<std::vector<size_t>>();
+            if (sz.size() != 3) {
+                return discard("bad checkpoint table");
+            }
+            for (int k = 0; k < 3; ++k) {
+                const auto n = std::filesystem::file_size(ckpt_path(dir, c, parts[k]), ec);
+                if (ec || n != sz[k]) {
+                    return discard("checkpoint file missing or short");
+                }
+            }
+            st.prompt.checkpoints.push_back(std::move(c));
+            st.disk_ckpt_sizes.push_back({ sz[0], sz[1], sz[2] });
+        }
+
+        st.disk_dir   = dir;
+        st.disk_id    = id;
+        st.disk_gen   = gen;
+        st.disk_dft   = dft;
+        st.disk_bytes = dir_disk_usage(dir);
+
+        SRV_INF("prompt cache disk: adopted e%" PRIu64 " (%d tokens, %zu checkpoints, %.1f MiB)\n", id,
+                (int) tokens.size(), st.prompt.checkpoints.size(), st.disk_bytes / (1024.0 * 1024.0));
+        states.push_back(std::move(st));
+        return true;
+    } catch (const std::exception & e) {
+        return discard(e.what());
+    }
+}
+
+// --cache-disk-persist: adopt the folders of an earlier run, oldest first so the list keeps the age order
+void server_prompt_cache::adopt_disk(const json & fingerprint, bool has_mtmd) {
+    if (disk_dir.empty()) {
+        return;
+    }
+
+    disk_fingerprint = fingerprint;
+
+    std::vector<std::pair<std::filesystem::file_time_type, std::string>> found;
+    std::error_code ec;
+    for (const auto & f : std::filesystem::directory_iterator(disk_dir, ec)) {
+        const std::string name = f.path().filename().string();
+        uint64_t id = 0;
+        if (!f.is_directory(ec) || !parse_e_id(name, id)) {
+            continue;
+        }
+        // no disk_seq bump here: set_disk counted every name in this directory when it ran
+
+        std::error_code ec_time;
+        const auto t = std::filesystem::last_write_time(f.path() / "meta.json", ec_time);
+        if (ec_time) {
+            // a save that did not finish has no side-car, and goes; the marker says the folder is ours even when the
+            // save died before it wrote any state, so such a folder is reclaimed rather than leaked for ever
+            std::error_code ec_marker;
+            if (std::filesystem::exists(f.path() / disk_marker, ec_marker)) {
+                std::filesystem::remove_all(f.path(), ec_time);
+                if (ec_time) {
+                    SRV_WRN("prompt cache disk: %s has no metadata, could not delete: %s\n", f.path().string().c_str(), ec_time.message().c_str());
+                } else {
+                    SRV_WRN("prompt cache disk: %s has no metadata, deleted\n", f.path().string().c_str());
+                }
+            } else {
+                SRV_WRN("prompt cache disk: %s is not a prompt cache folder, left alone\n", f.path().string().c_str());
+            }
+            continue;
+        }
+        found.push_back({ t, f.path().string() });
+    }
+
+    std::sort(found.begin(), found.end());
+    for (const auto & d : found) {
+        adopt_one(d.second, fingerprint, has_mtmd);
+    }
+
+    enforce_disk_limit(nullptr);
+}
+
+void server_prompt_cache::update() {
+    commit_spills();
+
+    if (limit_size > 0) {
+        while (!states.empty() && size() > limit_size) {
+            SRV_TRC("%s", " - cache size limit reached\n");
+
+            evict_oldest();
+        }
+    }
+
+    // An entry that holds no RAM keeps its tokens but costs nothing here, and --cache-disk-max-mib is what bounds
+    // those. Counting them would make the RAM token limit evict the disk tier, one entry at a time. "Holds RAM"
+    // is the test has_ram_entry() uses: a write-through folder that holds no state in RAM holds neither.
+    const auto holds_ram = [](const server_prompt_cache_state & st) {
+        return st.size() > 0;
+    };
+
+    // average size per token, over the entries that hold RAM. Dividing by n_tokens() would count the tokens of
+    // entries that live on disk and hold no bytes, which makes the average small and the limit below it too loose
+    size_t n_ram_tok = 0;
+    size_t n_ram_bytes = 0;
+    for (const auto & st : states) {
+        if (holds_ram(st)) {
+            n_ram_tok   += st.prompt.n_tokens();
+            n_ram_bytes += st.size();
+        }
+    }
+
+    const float size_per_token = std::max<float>(1.0f, float(n_ram_bytes) / std::max<size_t>(1, n_ram_tok));
 
     // dynamically increase the token limit if it can fit in the memory limit
     const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size/size_per_token) : limit_tokens;
 
     if (limit_tokens > 0) {
-        while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
+        while (true) {
+            // recount every step: a spill's enforce_disk_limit can drop folder entries that still
+            // hold RAM, so a count taken before the loop can already be wrong after the first step
+            size_t n_ram_tokens = 0;
+            for (const auto & st : states) {
+                if (holds_ram(st)) {
+                    n_ram_tokens += st.prompt.n_tokens();
+                }
+            }
+            if (n_ram_tokens <= limit_tokens_cur) {
+                break;
+            }
 
-            states.pop_front();
+            auto it = std::find_if(states.begin(), states.end(), holds_ram);
+            if (it == states.end()) {
+                break;
+            }
+
+            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
+                    limit_tokens, limit_tokens_cur, it->size() / (1024.0 * 1024.0));
+
+            // write it to disk if there is a disk folder; dropping an entry that could have gone there
+            // throws the conversation away. it is used only when nothing was freed, which leaves it valid
+            if (!free_ram_one()) {
+                drop(it);
+            }
         }
     }
 

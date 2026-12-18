@@ -989,6 +989,97 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // [Avalon] Sequence state as a folder on disk, streamed between the context and the files in bounded chunks (the
+    // state is never held whole in RAM). Small metadata goes to <dir>/manifest (written last, by rename); tensor data
+    // goes to one segment file per tensor. When <dir> already holds a save whose tokens share a prefix with tokens, the
+    // KV cache rows of that prefix are kept on disk and only the rows after it are written (append, or truncate and
+    // append); everything else (recurrent state, headers) is rewritten. Pass tokens = NULL to always write in full.
+    // Returns the size of the state (as llama_state_seq_get_size_ext), 0 on failure (the folder is then invalid).
+    // flags must not contain LLAMA_STATE_SEQ_FLAGS_ON_DEVICE.
+    //
+    // One folder takes one writer at a time, and no load may run while a save of the same folder is in progress:
+    // a save rewrites the segment files in place, and a load reading them at the same time can silently return rows
+    // from the middle of two saves. Two saves at once interleave the same way, and whichever manifest is renamed
+    // last describes segments the other one wrote. Nothing here checks it and the folder is not locked, so the
+    // caller has to keep them apart.
+    enum llama_state_dir_mode {
+        LLAMA_STATE_DIR_FULL           = 0,
+        LLAMA_STATE_DIR_APPEND         = 1,
+        LLAMA_STATE_DIR_TRUNCATE_APPEND = 2,
+    };
+
+    struct llama_state_dir_stats {
+        size_t bytes_total;     // size of the state
+        size_t bytes_written;   // bytes written to disk by this save (segments + manifest)
+        int32_t mode;           // enum llama_state_dir_mode
+        char   reason[160];     // why the save was not incremental (empty if it was, or if there was no earlier save)
+        size_t bytes_whole;     // bytes this save rewrites in full whatever the prefix match: the segments that are not
+                                //          stored as KV rows (recurrent state, for instance) plus the manifest, which
+                                //          carries the header bytes. The rest is stored as rows, and an incremental
+                                //          save writes only the rows after the kept prefix of those.
+    };
+
+    LLAMA_API size_t llama_state_seq_save_dir(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                      const char * dir,
+               const llama_token * tokens,
+                          size_t   n_tokens,
+           llama_state_seq_flags   flags,
+    struct llama_state_dir_stats * stats);
+
+    // Load a folder written by llama_state_seq_save_dir into dest_seq_id. Returns the size of the state, 0 on failure
+    // (missing/corrupt manifest, short segment file, or a state that does not fit the context; the sequence is then
+    // left empty or untouched). A save must not run on the same folder at the same time - see the note above
+    // llama_state_seq_save_dir.
+    LLAMA_API size_t llama_state_seq_load_dir(
+            struct llama_context * ctx,
+                    llama_seq_id   dest_seq_id,
+                      const char * dir,
+           llama_state_seq_flags   flags);
+
+    // The manifest that a folder save of this state would write, taken without touching the disk. Keep it next to a
+    // state as it sits in RAM (the bytes of llama_state_seq_get_data_ext), and llama_state_dir_spill turns that pair
+    // back into a folder later, with no context. With dst NULL the required size is returned and nothing is written;
+    // otherwise the bytes go to dst and the size written is returned, 0 on failure or if dst_size is too small.
+    LLAMA_API size_t llama_state_dir_capture(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags,
+                       uint8_t *   dst,
+                         size_t    dst_size);
+
+    // Write a folder from a state captured earlier: data / size are the bytes of llama_state_seq_get_data_ext for
+    // that same state, capture / capture_size the bytes from llama_state_dir_capture. The layout comes from the
+    // capture, so the folder is the one llama_state_seq_save_dir would have written: a reload of it can be appended
+    // to. Returns the state size, 0 on failure (a capture that does not match the state, or a write error). The
+    // folder is made new: nothing already in it is kept.
+    LLAMA_API size_t llama_state_dir_spill(
+                      const char * dir,
+               const llama_token * tokens,
+                          size_t   n_tokens,
+                     const uint8_t * data,
+                          size_t   size,
+                     const uint8_t * capture,
+                          size_t   capture_size);
+
+    // Append a spilling state to a folder an earlier save wrote: the rows the two saves agree on stay where they
+    // are and only the rest of the state goes out, the same way llama_state_seq_save_dir extends a folder from a
+    // context. With no folder there (no readable manifest) or nothing keepable, this writes the folder in full, as
+    // llama_state_dir_spill does. tokens / n_tokens are the new prompt's, so the kept prefix is bounded by the
+    // tokens both saves agree on. stats may be NULL; its mode says which of the two happened, and bytes_written
+    // is what the save put on the wire. A folder must not be read or saved at the same time - see the note above
+    // llama_state_seq_save_dir
+    LLAMA_API size_t llama_state_dir_spill_append(
+                      const char * dir,
+               const llama_token * tokens,
+                          size_t   n_tokens,
+                     const uint8_t * data,
+                          size_t   size,
+                     const uint8_t * capture,
+                          size_t   capture_size,
+           struct llama_state_dir_stats * stats);
+
     // Snapshots of a sequence's state inside the next llama_decode: the state once every token of the sequence before
     // pos[i] is processed, as llama_state_seq_get_data_ext(flags) would return it between two calls. The decode ends a
     // ubatch at each pos (single-sequence batches; equal ubatches in between), so the caller no longer ends its batch

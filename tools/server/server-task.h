@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include "common.h"
 #include "llama.h"
 
@@ -9,9 +11,15 @@
 #include <unordered_set>
 #include <list>
 #include <map>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "file-lock.h" // unique_ptr member needs the complete type wherever server-task.h is used
 
 
 enum server_task_type {
@@ -640,14 +648,65 @@ struct server_prompt_data {
     std::vector<uint8_t> main;
     std::vector<uint8_t> drft;
 
+    // bytes in RAM
     size_t size() const {
         return main.size() + drft.size();
     }
 };
 
+// a slot's link to the write-through disk entry its state was loaded from or last saved to (--cache-disk-min-mib)
+struct server_disk_ref {
+    uint64_t id  = 0; // 0 = none
+    uint64_t gen = 0; // the entry's generation at that time: a later update by another slot makes the link stale
+
+    void clear() { id = 0; gen = 0; }
+};
+
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+
+    // a disk entry: the state lives in the folder disk_dir - {tgt,dft} written by llama_state_seq_save_dir, or by
+    // llama_state_dir_spill out of this entry's own buffers - with the checkpoints as
+    // ckpt_<pos_max>_{tgt,dft,spec}.bin. It got there because the state was too big for the RAM cache, because the RAM
+    // cache evicted it, or, under --cache-disk-all, as soon as it was saved. Only that last kind also holds the state
+    // and the checkpoints' data in RAM; a folder that holds no state in RAM holds nothing and the checkpoint sizes
+    // are in disk_ckpt_sizes. Losing a state from RAM under memory pressure deletes nothing on disk
+    std::string disk_dir;
+    uint64_t    disk_id    = 0;
+    // folder taken over from the entry this state replaces (alloc): the spill below appends to it instead of
+    // writing a new one in full
+    bool        disk_append = false;
+    uint64_t    disk_gen   = 0;
+    size_t      disk_bytes = 0;
+    bool        disk_dft   = false;
+    std::vector<std::array<size_t, 3>> disk_ckpt_sizes;
+
+    // what a handed-over folder holds, as save_disk sees it: the checkpoint table of the replaced entry (in
+    // disk_ckpt_sizes order) and the token count of the state the folder covers. the spill extending that folder
+    // keeps a checkpoint file only if it matches one of these, the same rule save_disk has. the spill consumes
+    // them: afterwards the folder matches this entry's own table
+    struct disk_ckpt_desc {
+        llama_pos pos_min  = 0;
+        llama_pos pos_max  = 0;
+        int64_t   n_tokens = 0;
+    };
+    std::vector<disk_ckpt_desc> disk_ckpt_descs;
+    size_t disk_ckpt_tokens = 0;
+
+    // --cache-media-throwaway: this state came from a prompt containing media that has not been seen often enough to
+    // be worth keeping. It holds RAM, it is the first thing evicted, and it never gets a folder: under pressure it is
+    // dropped instead of spilled. Set where the state is saved, see media_admit
+    bool throwaway = false;
+
+    // the layout a folder save would write for this RAM state (llama_state_dir_capture), so that eviction can spill
+    // it to disk without a context: [0] = target, [1] = draft. Set when the state was saved while --cache-disk-dir
+    // was on; empty when there is no disk tier, when the state has no draft, or when the capture failed
+    std::vector<uint8_t> dir_cap[2];
+
+    bool on_disk() const {
+        return !disk_dir.empty();
+    }
 
     size_t size() const {
         size_t res = data.size();
@@ -664,6 +723,20 @@ struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
+        spill_thread = std::thread(&server_prompt_cache::spill_worker_main, this);
+    }
+
+    // the worker finishes the spills it has queued (their folders are complete on disk, and are adopted or reclaimed
+    // by the next start like any other) and exits
+    ~server_prompt_cache() {
+        {
+            std::lock_guard<std::mutex> lk(spill_mu);
+            spill_stop = true;
+        }
+        spill_cv.notify_all();
+        if (spill_thread.joinable()) {
+            spill_thread.join();
+        }
     }
 
     std::list<server_prompt_cache_state> states;
@@ -674,15 +747,140 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // write evicted entries to dir instead of dropping them; limit_disk_mib = 0 means no disk limit
+    // persist: keep the e<id> folders (they are adopted by adopt_disk) instead of deleting them
+    void set_disk(const std::string & dir, int32_t limit_disk_mib, bool persist = false);
+
+    // --cache-disk-persist: adopt the folders of an earlier run whose side-car metadata matches fingerprint, and
+    // write the metadata of every folder saved from now on. has_mtmd: the server has an mmproj loaded
+    void adopt_disk(const json & fingerprint, bool has_mtmd);
+
+    // prompts shorter than this many tokens are not saved; 0 = save all
+    size_t min_tokens = 0;
+
     size_t size() const;
 
     size_t n_tokens() const;
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    // longest common prefix of tokens with any cached prompt (0 if none)
+    size_t best_lcp(const server_tokens & tokens, int lcp_slot, size_t slot_size) const;
+
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
+              server_disk_ref * ref = nullptr);
+
+    // the smallest state worth keeping on disk (needs disk_dir): an over-RAM state goes straight to a folder instead
+    // of RAM, and an evicted RAM state below this is dropped rather than spilled. 0 = every state
+    size_t disk_min_bytes = 0;
+
+    bool use_disk(size_t state_size) const {
+        // a threshold of 0 means no threshold, as it does for --cache-disk-max-mib (0 - no cap) and
+        // --cache-min-tokens (0 - keep all). The tier is off when no folder is named.
+        return !disk_dir.empty() && state_size >= disk_min_bytes;
+    }
+
+    // too big for the RAM cache and worth keeping: this state goes to a folder as soon as it is saved, with no RAM
+    // copy. Anything that fits the RAM cache stays there and reaches disk only if it is evicted
+    bool needs_disk(size_t state_size) const {
+        return use_disk(state_size) && limit_size > 0 && state_size > limit_size;
+    }
+
+    // write-through save of the slot's state to a folder entry, updating the entry of ref in place when possible
+    bool save_disk(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, server_disk_ref & ref);
+
+    // --cache-disk-all: gives the folder entry just saved by save_disk (ref) room for its state in RAM, sized here
+    // and filled by the caller from the context; nullptr if there is no such entry or it is over the RAM budget
+    server_prompt_cache_state * keep_ram(const server_disk_ref & ref, const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft);
+
+    // --cache-disk-all: a state worth a folder gets one as soon as it is saved, and keeps its RAM as well
+    bool disk_all = false;
+    bool async_save = true;  // states too big for RAM go through the spill worker (default); --cache-disk-sync-save turns it off
+
+    // --cache-media-throwaway N: 0 = off. A prompt containing media is saved as throwaway until the same media prefix
+    // has been seen N distinct times. Returns true when this save is throwaway, and records the sighting either way
+    size_t media_throwaway = 0;
+    bool media_admit(const server_prompt & prompt);
+    bool extends_kept_entry(const server_prompt & prompt) const;
 
     void update();
+
+    // hands a just-filled entry to the spill worker (see spill_to_disk)
+    void   spill_entry(server_prompt_cache_state * cur);
+    void   forget(server_prompt_cache_state * cur);     // drops an entry alloc() just made, unwritable from RAM
+
+    // shutdown with --cache-disk-persist: hand every RAM entry to disk. Each step gives up one entry's
+    // RAM, spilling it to a folder when it is worth one; throwaway and below-min-mib entries are dropped,
+    // they must not or need not survive the restart anyway
+    void spill_all();
+
+    std::string disk_dir;
+    // lock on <disk_dir>/.lock, held while this folder set is ours. the folder set is locked for the whole
+    // run, so the lock goes with the cache: router mode loads and unloads models
+    std::unique_ptr<common_file_lock> disk_lock;
+    size_t      limit_disk = 0; // bytes, 0 = no limit
+    size_t      disk_seq  = 0;
+
+    // written into every e<id> folder as soon as it is created and before any state goes into it, so that a folder
+    // left by a save that died half way is still recognisable as ours and gets reclaimed rather than leaked
+    static constexpr const char * disk_marker = ".prompt-cache";
+
+private:
+    size_t disk_size() const;
+    // free one entry's RAM; returns the prompt tokens removed from the RAM token count, 0 if nothing held RAM
+    size_t free_ram_one();
+    // the RAM cache is dropping this entry and it belongs on disk: write its folder from the buffers it holds, using
+    // the layout captured when the state was saved, then give up the RAM. Anything that cannot be written is dropped
+    void   spill_to_disk(std::list<server_prompt_cache_state>::iterator it);
+    // async spill: the folder write runs on spill_thread; the entry is out of states until commit_spills() rejoins it
+    struct spill_job {
+        server_prompt_cache_state st;   // owns the state's RAM until the write ends
+        size_t ram_bytes = 0;
+        bool   ok        = false;
+    };
+    void   spill_write(spill_job & job);      // worker thread: touches only the job, never the cache's lists
+    void   spill_worker_main();
+    void   commit_spills();                   // caller holds the cache lock: applies the finished spills
+    void   drain_spills();                    // caller holds the cache lock: waits for all queued spills, then commits
+    bool   make_folder_dir(server_prompt_cache_state & st);
+    std::thread                spill_thread;
+    std::mutex                 spill_mu;
+    std::condition_variable    spill_cv;      // wakes the worker
+    std::condition_variable    spill_done_cv; // wakes drain_spills
+    std::deque<std::unique_ptr<spill_job>> spill_queue;     // waiting for the worker
+    std::deque<std::unique_ptr<spill_job>> spill_finished;  // written, waiting for commit_spills
+    size_t spill_pending = 0;                 // queued or being written
+    size_t spill_ram     = 0;                 // RAM held by spills not yet written (guarded by spill_mu)
+    bool   spill_stop    = false;
+    // make this entry's e<id> folder and put the ownership marker down before any state;
+    // false if the folder or the marker could not be written (reason already logged)
+    bool   new_folder(server_prompt_cache_state & st);
+    bool   has_ram_entry() const;
+    bool   load_disk(server_prompt_cache_state & st, server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    bool   over_disk_limit(const server_prompt_cache_state & st) const;
+    void   enforce_disk_limit(const server_prompt_cache_state * keep);
+    void   write_disk_meta(const server_prompt_cache_state & st, const llama_tokens & tokens) const;
+    bool   adopt_one(const std::string & dir, const json & fingerprint, bool has_mtmd);
+    json     disk_fingerprint; // null unless --cache-disk-persist
+    void   evict_oldest();
+    std::list<server_prompt_cache_state>::iterator drop(std::list<server_prompt_cache_state>::iterator it);
+
+    // the part of a prompt the cache could reuse again - everything up to and including its last media chunk, each
+    // chunk keyed by its id (see tokens_for_save_dir), so the same media matches and different media does not.
+    // 0 means the prompt has no media
+    static uint64_t media_key(const server_prompt & prompt);
+
+    // sightings of media prefixes, newest at media_cur. Fixed size so a busy server cannot grow it: forgetting a
+    // prefix costs a continuing conversation one turn of caching, and nothing else. size is the prompt length of
+    // the last sighting, so saving the very same prompt again does not count as a new one
+    struct media_sighting {
+        uint64_t key  = 0;
+        uint32_t n    = 0;
+        uint32_t size = 0;
+    };
+
+    std::vector<media_sighting> media_ring = std::vector<media_sighting>(1u << 16);
+    size_t media_cur = 0;
 };
 
 // used exclusively by router mode
