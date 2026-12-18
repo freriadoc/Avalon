@@ -3132,6 +3132,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--cvec-mode"}, "MODE",
+        "how the control vector is applied per layer: add (h <- h + d) or project (h <- h - s (h . v) v)\n"
+        "note: project removes the component along the unit direction; add is the stock llama.cpp semantics",
+        [](common_params & params, const std::string & value) {
+            if (value == "add") {
+                params.control_vector_mode = LLAMA_CVEC_MODE_ADD;
+            } else if (value == "project") {
+                params.control_vector_mode = LLAMA_CVEC_MODE_PROJECT;
+            } else {
+                throw std::invalid_argument("cvec-mode must be 'add' or 'project'");
+            }
+        }
+    ));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {
