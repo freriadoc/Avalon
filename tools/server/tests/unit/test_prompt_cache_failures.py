@@ -264,3 +264,56 @@ def test_oversized_saves_go_through_the_spill_worker_unless_sync_save(tmp_path, 
         assert sync_saves == 0, f"{sync_saves} synchronous saves in the default mode"
     else:
         assert sync_saves > 0, "no synchronous saves with --cache-disk-sync-save: the comparison proves nothing"
+
+
+def test_async_spill_appends_to_the_folder_of_the_turn_it_replaces(tmp_path):
+    # a conversation is saved when the slot turns to the next task, so two conversations alternate and each turn
+    # saves the previous one. The spill of a longer turn takes over the folder that turn wrote before and keeps
+    # the rows the two states agree on ("appended"); with nothing to extend it writes "full"
+    disk_folder = tmp_path / "disk_folder"
+    s = make_server(tmp_path, cache_disk_dir=str(disk_folder), cache_disk_min_mib=1, cache_ram=1, n_ctx=2048)
+    s.start()
+    convs = {k: toks(20 + i, 800) for i, k in enumerate("XY")}
+    for turn in range(3):
+        for name in "XY":
+            body = complete_tokens(s, convs[name])
+            convs[name] = convs[name] + body["tokens"] + toks(200 + turn * 3 + ord(name) % 5, 100)
+    wait_for_log(s, "spilled e", n=4)                   # X1, Y1, X2, Y2 spilled by the time Y3 is in flight
+    assert serving(s)
+    s.stop()
+
+    log = read_log(s)
+    assert "to disk: full," in log, "a first save had nothing to append to and should have written full"
+    assert "to disk: appended," in log, "the second turn of a conversation did not extend its folder"
+    # turn 3 of X loads the folder turn 2 appended to: two different loads of e1, the older and the extended one
+    assert log.count("disk state load: e1") >= 2, "the extended folder was not reloaded"
+
+
+def test_append_falls_back_to_a_full_write_when_the_folder_is_damaged(tmp_path):
+    # a janitor truncating a segment file must not poison the save: the spill notices the folder no longer matches
+    # the rows it wants to keep, writes the state in full, and leaves a folder that still loads
+    disk_folder = tmp_path / "disk_folder"
+    s = make_server(tmp_path, cache_disk_dir=str(disk_folder), cache_disk_min_mib=1, cache_ram=1, n_ctx=2048)
+    s.start()
+    convs = {k: toks(20 + i, 800) for i, k in enumerate("XY")}
+    body = complete_tokens(s, convs["X"])
+    convs["X"] = convs["X"] + body["tokens"] + toks(200, 100)
+    complete_tokens(s, convs["Y"])                      # the switch to Y spilled X turn 1, full
+    wait_for_log(s, "spilled e", n=1)
+
+    e1 = next(disk_folder.glob("e*"))
+    segs = [f for f in (e1 / "tgt").iterdir() if f.is_file() and f.name != "manifest" and f.stat().st_size > 0]
+    assert segs, "the spilled folder holds no KV segment, so the test proves nothing"
+    kv = max(segs, key=lambda f: f.stat().st_size)      # the KV rows segment, not a small whole-state one
+    os.truncate(kv, kv.stat().st_size // 2)             # damage: the folder cannot keep its rows any more
+
+    body = complete_tokens(s, convs["X"])               # Y -> X: the slot takes X turn 2
+    convs["X"] = convs["X"] + body["tokens"] + toks(300, 100)
+    complete_tokens(s, convs["Y"])                      # X -> Y: X turn 2 spills, and must refuse the damaged folder
+    wait_for_log(s, "spilled e", n=3)                   # X turn 1, Y turn 1, and the X turn 2 spill under test
+    assert serving(s)
+    s.stop()
+
+    log = read_log(s)
+    assert "to disk: appended," not in log, "a spill appended to a folder it should not have trusted"
+    assert log.count("to disk: full,") >= 3, "the damaged folder did not get a fresh full save"

@@ -2196,12 +2196,54 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
                 state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
     }
 
+    // a state too big for RAM that goes to a folder is spilled right after it is filled (spill_entry), so it never
+    // needs the room: evicting the other entries for it would empty the RAM cache for nothing
+    const bool to_folder = use_disk(state_size_new) && state_size_new > limit_size;
+
+    // a continuing conversation: the new state replaces a contained entry, and when that entry has a folder it
+    // becomes the base the new entry's spill appends to (spill_write) instead of the folder being deleted and the
+    // whole state written again. the longest contained folder entry is the previous turn
+    server_prompt_cache_state * base = nullptr;
+    if (to_folder) {
+        for (auto & st : states) {
+            const int len = st.prompt.tokens.get_common_prefix(prompt.tokens);
+            if (len == (int) st.prompt.tokens.size() && st.on_disk() &&
+                    (!base || base->prompt.tokens.size() < st.prompt.tokens.size())) {
+                base = &st;
+            }
+        }
+    }
+    std::string base_dir;
+    uint64_t base_id = 0, base_gen = 0;
+    std::vector<server_prompt_cache_state::disk_ckpt_desc> base_descs;
+    std::vector<std::array<size_t, 3>> base_sizes;
+    size_t base_tokens = 0;
+
     // remove any cached prompts that are fully contained in the current prompt
     for (auto it = states.begin(); it != states.end();) {
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (len == (int) it->prompt.tokens.size()) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
+
+            if (&*it == base) {
+                // hand the folder over instead of deleting it: drop() removes folders of entries that still name one
+                SRV_TRC(" - folder %s handed to the new entry\n", it->disk_dir.c_str());
+                base_dir = it->disk_dir;
+                base_id  = it->disk_id;
+                base_gen = it->disk_gen;
+                // the folder is the replaced entry's last save: take its checkpoint table with the folder, so
+                // the spill that extends it can keep files with the same rule save_disk has. adoption
+                // reconstructs the same table from meta.json, so adopted folders carry it too. the table only
+                // describes the folder when the entry is not itself waiting to extend another one
+                GGML_ASSERT(!it->disk_append);
+                for (const auto & c : it->prompt.checkpoints) {
+                    base_descs.push_back({ c.pos_min, c.pos_max, c.n_tokens });
+                }
+                base_sizes  = it->disk_ckpt_sizes;
+                base_tokens = it->prompt.tokens.size();
+                it->disk_dir.clear();
+            }
 
             it = drop(it);
         } else {
@@ -2210,10 +2252,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     if (limit_size > 0) {
-        // make room before allocating the new vectors to avoid breaching the limit. A state too big for RAM that goes
-        // to a folder is spilled right after it is filled (spill_entry), so it never needs the room: evicting the other
-        // entries for it would empty the RAM cache for nothing
-        const bool to_folder = use_disk(state_size_new) && state_size_new > limit_size;
+        // make room before allocating the new vectors to avoid breaching the limit
         while (!to_folder && !states.empty() && size() + state_size_new > limit_size) {
             // nothing left that holds RAM: stop here, folder entries are kept. A state over the RAM limit gets
             // this far only when use_disk() accepts it above, and update() writes its folder
@@ -2235,6 +2274,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         state_data_tgt.resize(state_size_tgt);
         state_data_dft.resize(state_size_dft);
     } catch (const std::bad_alloc & e) {
+        if (!base_dir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(base_dir, ec);   // nobody owns the handed-over folder any more
+        }
         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
 
         limit_size = std::max<size_t>(1, 0.4*size());
@@ -2256,6 +2299,17 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.drft =*/ std::move(state_data_dft),
         },
     });
+
+    if (!base_dir.empty()) {
+        auto & nw = states.back();
+        nw.disk_dir         = std::move(base_dir);
+        nw.disk_id          = base_id;
+        nw.disk_gen         = base_gen;
+        nw.disk_append      = true;
+        nw.disk_ckpt_descs  = std::move(base_descs);
+        nw.disk_ckpt_sizes  = std::move(base_sizes);
+        nw.disk_ckpt_tokens = base_tokens;
+    }
 
     return &states.back();
 }
@@ -2974,9 +3028,12 @@ void server_prompt_cache::spill_to_disk(std::list<server_prompt_cache_state>::it
     job->ram_bytes = ram;
     states.erase(it);
 
-    // the id is taken here, under the cache lock, so two spills never share a folder; the worker creates the folder
-    job->st.disk_id  = ++disk_seq;
-    job->st.disk_dir = disk_dir + "/e" + std::to_string(job->st.disk_id);
+    // the id is taken here, under the cache lock, so two spills never share a folder; the worker creates the folder.
+    // an entry that took over the folder of the entry it replaces keeps that folder, and the spill extends it
+    if (!job->st.disk_append) {
+        job->st.disk_id  = ++disk_seq;
+        job->st.disk_dir = disk_dir + "/e" + std::to_string(job->st.disk_id);
+    }
     {
         std::lock_guard<std::mutex> lk(spill_mu);
         spill_queue.push_back(std::move(job));
@@ -3044,7 +3101,38 @@ void server_prompt_cache::spill_write(spill_job & job) {
     const int64_t t_start = ggml_time_us();
     server_prompt_cache_state & st = job.st;
 
-    if (!make_folder_dir(st)) {
+    // a folder handed over from the entry this state replaces stays as it is: the spill below extends it, keeping
+    // the rows the two states agree on. every other spill writes a fresh folder
+    const bool append_base = st.disk_append;
+    st.disk_append = false;
+    SRV_TRC(" - spill of e%" PRIu64 " %s\n", st.disk_id, append_base ? "extends its folder" : "writes a new folder");
+
+    if (append_base) {
+        // the old side-car must not survive to vouch for a half-written extension, as in save_disk
+        if (!disk_fingerprint.is_null()) {
+            std::error_code ec_meta;
+            std::filesystem::remove(st.disk_dir + "/meta.json", ec_meta);
+            fsync_dir(st.disk_dir);
+        }
+
+        // checkpoint files of the replaced turn that the new state no longer lists would pile up in the reused
+        // folder, and the disk limit counts every byte in it
+        std::vector<std::string> keep_ckpt;
+        for (const auto & c : st.prompt.checkpoints) {
+            for (const char * part : { "tgt", "dft", "spec" }) {
+                keep_ckpt.push_back(ckpt_path(st.disk_dir, c, part));
+            }
+        }
+        std::error_code ec_dir;
+        for (const auto & e : std::filesystem::directory_iterator(st.disk_dir, ec_dir)) {
+            const std::string p = e.path().string();
+            if (!ec_dir && p.find("/ckpt_") != std::string::npos
+                    && std::find(keep_ckpt.begin(), keep_ckpt.end(), p) == keep_ckpt.end()) {
+                std::error_code ec_rm;
+                std::filesystem::remove(p, ec_rm);
+            }
+        }
+    } else if (!make_folder_dir(st)) {
         std::error_code ec;
         std::filesystem::remove_all(st.disk_dir, ec);
         return;
@@ -3052,11 +3140,15 @@ void server_prompt_cache::spill_write(spill_job & job) {
 
     const llama_tokens toks = tokens_for_save_dir(st.prompt.tokens);
 
-    bool ok = llama_state_dir_spill((st.disk_dir + "/tgt").c_str(), toks.data(), st.prompt.tokens.size(),
-            st.data.main.data(), st.data.main.size(), st.dir_cap[0].data(), st.dir_cap[0].size()) > 0;
+    llama_state_dir_stats s_tgt, s_dft;
+    memset(&s_tgt, 0, sizeof(s_tgt));
+    memset(&s_dft, 0, sizeof(s_dft));
+
+    bool ok = llama_state_dir_spill_append((st.disk_dir + "/tgt").c_str(), toks.data(), st.prompt.tokens.size(),
+            st.data.main.data(), st.data.main.size(), st.dir_cap[0].data(), st.dir_cap[0].size(), &s_tgt) > 0;
     if (ok && !st.data.drft.empty()) {
-        ok = llama_state_dir_spill((st.disk_dir + "/dft").c_str(), toks.data(), st.prompt.tokens.size(),
-                st.data.drft.data(), st.data.drft.size(), st.dir_cap[1].data(), st.dir_cap[1].size()) > 0;
+        ok = llama_state_dir_spill_append((st.disk_dir + "/dft").c_str(), toks.data(), st.prompt.tokens.size(),
+                st.data.drft.data(), st.data.drft.size(), st.dir_cap[1].data(), st.dir_cap[1].size(), &s_dft) > 0;
     }
 
     // checkpoints: the same files a save writes, from the data the entry holds
@@ -3065,11 +3157,41 @@ void server_prompt_cache::spill_write(spill_job & job) {
         if (!ok) {
             break;
         }
+        const std::array<size_t, 3> sz = { c.data_tgt.size(), c.data_dft.size(), c.data_spec.size() };
+
+        // the keep rule save_disk has: the handed-over folder holds this exact checkpoint already (same range,
+        // same token count, same recorded sizes) and the checkpoint lies within the tokens the folder covers.
+        // without the keep, every spill rewrites (and re-fsyncs) every checkpoint of the conversation
+        bool keep = false;
+        {
+            size_t i = 0;
+            for (const auto & o : st.disk_ckpt_descs) {
+                if (o.pos_min == c.pos_min && o.pos_max == c.pos_max && o.n_tokens == c.n_tokens &&
+                        (size_t) c.n_tokens <= st.disk_ckpt_tokens &&
+                        i < st.disk_ckpt_sizes.size() && st.disk_ckpt_sizes[i] == sz) {
+                    keep = true;
+                    break;
+                }
+                ++i;
+            }
+        }
+
         const char * parts[3] = { "tgt", "dft", "spec" };
         const std::vector<uint8_t> * bufs[3] = { &c.data_tgt, &c.data_dft, &c.data_spec };
-        ckpt_sizes.push_back({ c.data_tgt.size(), c.data_dft.size(), c.data_spec.size() });
+        ckpt_sizes.push_back(sz);
         for (int k = 0; k < 3 && ok; ++k) {
-            ok = write_bin(ckpt_path(st.disk_dir, c, parts[k]), *bufs[k]);
+            const std::string path = ckpt_path(st.disk_dir, c, parts[k]);
+            // the record is trusted only as far as the file confirms it: a kept checkpoint must really be there
+            // at the recorded size, anything else is written
+            bool here = false;
+            if (keep) {
+                std::error_code ec;
+                const auto have = std::filesystem::file_size(path, ec);
+                here = !ec && (size_t) have == bufs[k]->size();
+            }
+            if (!here) {
+                ok = write_bin(path, *bufs[k]);
+            }
         }
     }
 
@@ -3081,7 +3203,10 @@ void server_prompt_cache::spill_write(spill_job & job) {
 
     st.disk_dft        = !st.data.drft.empty();
     st.disk_ckpt_sizes = std::move(ckpt_sizes);
-    st.disk_bytes      = dir_disk_usage(st.disk_dir);
+    // the hand-over table is consumed: the folder now matches this entry's own checkpoints, and its tokens
+    st.disk_ckpt_descs.clear();
+    st.disk_ckpt_tokens = 0;
+    st.disk_bytes       = dir_disk_usage(st.disk_dir);
     st.disk_gen++;
 
     // the RAM goes, and the layout with it: the folder holds the state now, and a later save of this entry goes
@@ -3099,9 +3224,16 @@ void server_prompt_cache::spill_write(spill_job & job) {
     }
 
     job.ok = true;
-    SRV_WRN(" - spilled e%" PRIu64 " to disk: %.3f MiB, %.0f ms (%d tokens, %zu checkpoints)\n", st.disk_id,
-            st.disk_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
-            (int) st.prompt.tokens.size(), st.prompt.checkpoints.size());
+    if (s_tgt.mode == LLAMA_STATE_DIR_FULL) {
+        SRV_WRN(" - spilled e%" PRIu64 " to disk: full, %.3f MiB, %.0f ms (%d tokens, %zu checkpoints)\n", st.disk_id,
+                st.disk_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
+                (int) st.prompt.tokens.size(), st.prompt.checkpoints.size());
+    } else {
+        SRV_WRN(" - spilled e%" PRIu64 " to disk: appended, wrote %.3f MiB of %.3f MiB, %.0f ms (%d tokens, %zu checkpoints)\n",
+                st.disk_id, (s_tgt.bytes_written + s_dft.bytes_written) / (1024.0 * 1024.0),
+                st.disk_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
+                (int) st.prompt.tokens.size(), st.prompt.checkpoints.size());
+    }
 }
 
 // caller holds the cache lock: the finished spills rejoin the cache, oldest first, the same as the entries they were

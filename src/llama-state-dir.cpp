@@ -691,6 +691,73 @@ void set_reason(llama_state_dir_stats * st, const std::string & r) {
     }
 }
 
+// shared by the two saves that can extend a folder: the token prefix both manifests agree on. A NULL token is a
+// placeholder for a media position: two different images of the same size have the same placeholder, the same
+// position and the same ext, so a prefix that runs through one proves nothing about the rows below it
+static size_t token_prefix_len(const manifest & old, const llama_token * tokens, size_t n_tokens) {
+    size_t lcp = 0;
+    const size_t n = std::min(old.tokens.size(), n_tokens);
+    while (lcp < n && old.tokens[lcp] == tokens[lcp] && tokens[lcp] != LLAMA_TOKEN_NULL) {
+        ++lcp;
+    }
+    return lcp;
+}
+
+// rows of segment i that the new save (mn) keeps from the folder save it extends (old): pure manifest arithmetic,
+// so a save from a context and a spill-append of a state held in RAM agree on what to keep. The keep rule itself
+// is explained in state_seq_save_dir. 0 plus a non-empty reason: rewrite this segment. The caller still checks a
+// few kept rows against its own copy of the new state
+static uint64_t keep_rows(const manifest & old, const manifest & mn, size_t i, size_t lcp,
+        const std::string & dir, std::string & reason) {
+    const auto & s = mn.segs[i];
+    if (i >= old.segs.size()) {
+        reason = "segment layout changed";
+        return 0;
+    }
+    const auto & o = old.segs[i];
+    if (!o.is_rows || o.name != s.name || o.row_size != s.row_size) {
+        reason = "segment layout changed (" + s.name + ")";
+        return 0;
+    }
+    const row_meta & om = old.metas[o.meta];
+    const row_meta & nm = mn.metas[s.meta];
+    uint64_t m = std::min<uint64_t>({ o.n_rows, s.n_rows, (uint64_t) lcp });
+    for (uint64_t j = 0; j < m; ++j) {
+        if (!row_meta_eq(om, j, nm, j)) {
+            m = j;
+            break;
+        }
+    }
+    int32_t p_min = INT32_MAX;
+    for (uint64_t j = m; j < om.n(); ++j) {
+        p_min = std::min(p_min, om.pos[j]);
+    }
+    for (uint64_t j = m; j < nm.n(); ++j) {
+        p_min = std::min(p_min, nm.pos[j]);
+    }
+    uint64_t r = std::min<uint64_t>({ m, (uint64_t) lcp - 1 });   // the row index bound: a save in row order, so
+    for (uint64_t j = 0; j < r; ++j) {                            // row j is token j. the position bound below
+        if ((int64_t) nm.pos[j] + 1 >= (int64_t) lcp              // covers a save whose rows start past position 0.
+                || nm.pos[j] >= p_min) {                          // a wrapped sliding window has both bounds
+            r = j;                                                // loose at once only with M-RoPE on top of it,
+            break;                                                // where the cell ext carries the token and the
+        }                                                         // row comparison above stops m there.
+    }
+    if (r == 0) {
+        reason = "no row can be kept (" + s.name + ")";
+        return 0;
+    }
+    // std::filesystem, not ::stat: on Windows struct stat's st_size is 32-bit without
+    // _FILE_OFFSET_BITS=64, so a segment of 2 GiB or more would fail with EOVERFLOW
+    std::error_code ec;
+    const auto seg_size = std::filesystem::file_size(seg_path(dir, i), ec);
+    if (ec || seg_size < (std::uintmax_t) o.bytes) {
+        reason = "segment file missing or short (" + s.name + ")";
+        return 0;
+    }
+    return r;
+}
+
 // the manifest a finished walk describes: save and capture build it the same way, so a fix
 // to the segment classification lands in both. the record is spent afterwards, so its
 // headers and bracket metadata move out
@@ -772,13 +839,7 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
 
         size_t lcp = 0;
         if (have_old && tokens) {
-            const size_t n = std::min(old.tokens.size(), n_tokens);
-            // A NULL token is a placeholder for a media position: two different images of the same size have the
-            // same placeholder, the same position and the same ext, so a prefix that runs through one proves
-            // nothing about the rows below it. Stop at the first one.
-            while (lcp < n && old.tokens[lcp] == tokens[lcp] && tokens[lcp] != LLAMA_TOKEN_NULL) {
-                ++lcp;
-            }
+            lcp = token_prefix_len(old, tokens, n_tokens);
         }
 
         // rows to keep per segment
@@ -812,51 +873,18 @@ size_t llama_context::state_seq_save_dir(llama_seq_id seq_id, const char * dir_c
                 set_reason(st, "segment layout changed (" + s.name + ")");
                 continue;
             }
-            // Keep rule. Row j of a save is computed from the tokens and cells the attention can see from it: cells at a
-            // position up to pos[j] (for M-RoPE, same position and a 2D ext not greater than j's). Let m be the first row
-            // that differs between the old and the new save (token, position or ext). Row j < m is kept if pos[j] is
-            // below the position of every row from m on, in either save: no changed row can be seen from it. This is
-            // conservative for M-RoPE: a same-position row is always treated as visible.
-            //
-            // The kept rows are also bounded by their own position, not by the row index: the shared token prefix lcp is
-            // a count of tokens, and row j is only token j when the save starts at position 0. A sliding-window cache
-            // that has wrapped holds rows from a position past 0, and where the cache stores no cell ext there is nothing
-            // in the row metadata to say which token a row holds, so pos[j] is the only thing that can be compared to
-            // lcp. Below lcp-1 only: row j of the KV of the draft (MTP) context depends on token j+1.
-            const row_meta & om = old.metas[o.meta];
-            const row_meta & nm = mn.metas[s.meta];
-            uint64_t m = std::min<uint64_t>({ o.n_rows, s.n_rows, (uint64_t) lcp });
-            for (uint64_t j = 0; j < m; ++j) {
-                if (!row_meta_eq(om, j, nm, j)) {
-                    m = j;
-                    break;
-                }
-            }
-            int32_t p_min = INT32_MAX;
-            for (uint64_t j = m; j < om.n(); ++j) {
-                p_min = std::min(p_min, om.pos[j]);
-            }
-            for (uint64_t j = m; j < nm.n(); ++j) {
-                p_min = std::min(p_min, nm.pos[j]);
-            }
-            uint64_t r = std::min<uint64_t>({ m, (uint64_t) lcp - 1 });   // the row index bound: a save in row order, so
-            for (uint64_t j = 0; j < r; ++j) {                            // row j is token j. the position bound below
-                if ((int64_t) nm.pos[j] + 1 >= (int64_t) lcp              // covers a save whose rows start past position 0.
-                        || nm.pos[j] >= p_min) {                          // a wrapped sliding window has both bounds
-                    r = j;                                                // loose at once only with M-RoPE on top of it,
-                    break;                                                // where the cell ext carries the token and the
-                }                                                         // row comparison above stops m there.
-            }
-            if (r == 0) {
-                set_reason(st, "no row can be kept (" + s.name + ")");
-                continue;
-            }
-            // std::filesystem, not ::stat: on Windows struct stat's st_size is 32-bit without
-            // _FILE_OFFSET_BITS=64, so a segment of 2 GiB or more would fail with EOVERFLOW
-            std::error_code ec;
-            const auto seg_size = std::filesystem::file_size(seg_path(dir, i), ec);
-            if (ec || seg_size < (std::uintmax_t) o.bytes) {
-                set_reason(st, "segment file missing or short (" + s.name + ")");
+            // Keep rule, shared with the spill-append of a state held in RAM (see keep_rows). Row j of a save is
+            // computed from the tokens and cells the attention can see from it: cells at a position up to pos[j] (for
+            // M-RoPE, same position and a 2D ext not greater than j's). Let m be the first row that differs between
+            // the old and the new save (token, position or ext). Row j < m is kept if pos[j] is below the position of
+            // every row from m on, in either save: no changed row can be seen from it. This is conservative for
+            // M-RoPE: a same-position row is always treated as visible. The kept rows are bounded by their own
+            // position too, not only the row index, and below lcp-1 only: row j of the draft (MTP) KV depends on
+            // token j+1.
+            std::string reason;
+            const uint64_t r = keep_rows(old, mn, i, lcp, dir, reason);
+            if (!reason.empty()) {
+                set_reason(st, reason);
                 continue;
             }
 
@@ -1131,6 +1159,222 @@ size_t llama_state_dir_capture(llama_context * ctx, llama_seq_id seq_id, llama_s
     ctx->synchronize();
 
     return ctx->state_dir_capture(seq_id, flags, dst, dst_size);
+}
+
+size_t llama_state_dir_spill_append(const char * dir_c, const llama_token * tokens, size_t n_tokens,
+        const uint8_t * data, size_t size, const uint8_t * capture, size_t capture_size,
+        llama_state_dir_stats * stats) {
+    llama_state_dir_stats st_local;
+    llama_state_dir_stats * st = stats ? stats : &st_local;
+    memset(st, 0, sizeof(*st));
+
+    const std::string dir = dir_c;
+    const std::string path_man = dir + "/manifest";
+    bool touched = false;
+
+    try {
+        if (!data || !capture) {
+            throw std::runtime_error("no state or no capture");
+        }
+
+        manifest mn = manifest_decode(std::vector<uint8_t>(capture, capture + capture_size));
+        mn.tokens.assign(tokens, tokens + n_tokens);
+
+        uint64_t stream = 0;
+        for (const auto & o : mn.ops) {
+            stream += o.size;
+        }
+        if (stream != size) {
+            throw std::runtime_error("the capture covers " + std::to_string(stream) +
+                    " bytes of stream, the state has " + std::to_string(size));
+        }
+
+        std::filesystem::create_directories(dir);
+
+        // the folder an earlier save wrote, if any
+        manifest old;
+        bool have_old = false;
+        {
+            std::vector<uint8_t> b;
+            if (read_file(path_man, b)) {
+                try {
+                    old = manifest_decode(b);
+                    have_old = true;
+                } catch (const std::exception &) {
+                }
+            }
+        }
+
+        size_t lcp = 0;
+        if (have_old && tokens && !old.tokens.empty() && old.flags == mn.flags) {
+            lcp = token_prefix_len(old, tokens, n_tokens);
+        }
+
+        std::vector<uint64_t> keep(mn.segs.size(), 0);
+        bool any_kept = false, any_trunc = false;
+        bool any_rows = false;
+
+        // stream position of each op, so a segment byte can be found in the buffer (rows never straddle ops)
+        std::vector<uint64_t> starts(mn.ops.size());
+        {
+            uint64_t p = 0;
+            for (size_t k = 0; k < mn.ops.size(); ++k) {
+                starts[k] = p;
+                p += mn.ops[k].size;
+            }
+        }
+        auto buf_at = [&](size_t seg, uint64_t so) -> const uint8_t * {
+            for (size_t k = 0; k < mn.ops.size(); ++k) {
+                const auto & o = mn.ops[k];
+                if (o.kind == OP_SEG && (size_t) o.seg == seg && so >= o.off && so < o.off + o.size) {
+                    return data + starts[k] + (so - o.off);
+                }
+            }
+            return nullptr;
+        };
+
+        if (have_old && lcp < 2) {
+            set_reason(st, "no common token prefix with the previous save");
+        }
+        if (have_old && old.flags != mn.flags) {
+            set_reason(st, "different state flags");
+        }
+
+        for (size_t i = 0; i < mn.segs.size(); ++i) {
+            const auto & s = mn.segs[i];
+            if (!s.is_rows) {
+                continue;
+            }
+            any_rows = true;
+            if (!have_old || lcp < 2) {
+                continue;
+            }
+            std::string reason;
+            const uint64_t r = keep_rows(old, mn, i, lcp, dir, reason);
+            if (!reason.empty()) {
+                set_reason(st, reason);
+                continue;
+            }
+
+            // the same spot check the save from a context runs: a few of the kept rows must equal the buffer's
+            // bytes at the same segment offsets (the token prefix is what makes rows reusable, this only catches
+            // a folder that stopped matching)
+            bool same = true;
+            {
+                fd_guard fd;
+                fd.fd = fd_open_ro(seg_path(dir, i).c_str());
+                same = fd.fd >= 0;
+                std::vector<uint64_t> rows = { 0, r - 1 };
+                for (uint64_t q = 1; q <= 6; ++q) {
+                    rows.push_back(r*q/7);
+                }
+                std::vector<uint8_t> a(s.row_size);
+                for (uint64_t j : rows) {
+                    if (!same) {
+                        break;
+                    }
+                    const uint64_t so = j*s.row_size;
+                    const uint8_t * src = buf_at(i, so);
+                    if (!src) {
+                        same = false;
+                        break;
+                    }
+                    try {
+                        pread_all(fd.fd, a.data(), s.row_size, so);
+                    } catch (...) {
+                        // an unreadable row is a mismatch, not a failed spill: the folder gets a fresh full save
+                        same = false;
+                        break;
+                    }
+                    same = memcmp(a.data(), src, s.row_size) == 0;
+                }
+            }
+            if (!same) {
+                set_reason(st, "kept rows differ from the buffer (" + s.name + ")");
+                continue;
+            }
+
+            keep[i]  = r;
+            any_kept = true;
+            any_trunc = any_trunc || lcp < old.tokens.size();
+        }
+
+        if (!any_rows) {
+            set_reason(st, "no KV rows in the state");
+        }
+
+        if (any_kept) {
+            st->mode = any_trunc ? LLAMA_STATE_DIR_TRUNCATE_APPEND : LLAMA_STATE_DIR_APPEND;
+        } else {
+            st->mode = LLAMA_STATE_DIR_FULL;
+        }
+
+        // from here the folder is invalid until the new manifest is in place, as in state_seq_save_dir: the old
+        // manifest goes first, so a spill that dies halfway is never read back over half-new segment bytes
+        touched = true;
+        std::filesystem::remove(path_man);
+        for (size_t i = mn.segs.size(); i < old.segs.size(); ++i) {
+            std::filesystem::remove(seg_path(dir, i));
+        }
+        sync_dir(dir);
+
+        std::vector<fd_guard> fds(mn.segs.size());
+        std::vector<uint64_t> keep_bytes(mn.segs.size(), 0);
+        for (size_t i = 0; i < mn.segs.size(); ++i) {
+            keep_bytes[i] = keep[i] * mn.segs[i].row_size;
+            fds[i].fd = fd_open_rw_create(seg_path(dir, i).c_str());
+            if (fds[i].fd < 0) {
+                throw std::runtime_error("cannot open " + seg_path(dir, i) + ": " + strerror(errno));
+            }
+            if (fd_truncate(fds[i].fd, keep_bytes[i]) != 0) {
+                throw std::runtime_error("cannot truncate " + seg_path(dir, i) + ": " + strerror(errno));
+            }
+        }
+
+        // the ops are the stream in order; the kept bytes are already in the file, only the rest goes out
+        uint64_t written = 0, whole = 0;
+        for (size_t k = 0; k < mn.ops.size(); ++k) {
+            const auto & o = mn.ops[k];
+            if (o.kind == OP_SEG) {
+                const uint64_t from  = std::max<uint64_t>(o.off, keep_bytes[o.seg]);
+                const uint64_t n     = o.off + o.size > from ? o.off + o.size - from : 0;
+                if (n) {
+                    pwrite_all(fds[o.seg].fd, data + starts[k] + (from - o.off), n, from);
+                    written += n;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < mn.segs.size(); ++i) {
+            if (!mn.segs[i].is_rows) {
+                whole += mn.segs[i].bytes; // no KV rows: rewritten in full whatever the prefix match
+            }
+            if (fd_truncate(fds[i].fd, mn.segs[i].bytes) != 0) {
+                throw std::runtime_error("cannot size " + seg_path(dir, i) + ": " + strerror(errno));
+            }
+            fsync_all(fds[i].fd, seg_path(dir, i));
+        }
+
+        const std::vector<uint8_t> enc = manifest_encode(mn);
+        write_manifest(dir, enc);
+        written += enc.size();
+        whole   += enc.size();
+
+        st->bytes_total   = size;
+        st->bytes_written = written;
+        st->bytes_whole   = whole;
+        if (st->mode != LLAMA_STATE_DIR_FULL) {
+            st->reason[0] = 0;
+        }
+        return size;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: failed to spill the state to %s: %s\n", __func__, dir.c_str(), e.what());
+        if (touched) {
+            std::error_code ec;
+            std::filesystem::remove(path_man, ec);
+        }
+        return 0;
+    }
 }
 
 size_t llama_state_dir_spill(const char * dir_c, const llama_token * tokens, size_t n_tokens,
