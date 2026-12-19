@@ -11992,6 +11992,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_set_weights_read_once") == 0) {
         return (void *)ggml_backend_cuda_set_weights_read_once;
     }
+    if (strcmp(name, "ggml_backend_cuda_runtime_is_hrx") == 0) {
+        return (void *)ggml_cuda_runtime_is_hrx;
+    }
+    if (strcmp(name, "ggml_backend_cuda_gdn_commit") == 0) {
+        return (void *)ggml_backend_cuda_gdn_commit;
+    }
+    if (strcmp(name, "ggml_backend_cuda_gdn_commit_wait") == 0) {
+        return (void *)ggml_backend_cuda_gdn_commit_wait;
+    }
     if (strcmp(name, "ggml_backend_cuda_head_screen_prepare") == 0) {
         return (void *)ggml_backend_cuda_head_screen_prepare;
     }

@@ -1444,7 +1444,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
 
     // NVIDIA: the token is picked on the GPU by default (the verification's argmax on the CPU cost 1.8 ms per MTP step
-    // on an EPYC host, +6% per step with it on the GPU); neutral under ROCm, left off there
+    // on an EPYC host, +6% per step with it on the GPU); neutral under ROCm, left off there. HRX too: the logits' copy
+    // to the host after the verification (5 rows of 248,320, ~500 us over PCIe 3.0 with the GPU idle) is gone, the step
+    // -0.6 to -1.6% (Qwen4, DFlash2 at width 5)
     if (!params.sampling.backend_sampling_set) {
         ggml_backend_dev_t gpu = params.devices.empty() ? nullptr : params.devices[0];
         for (size_t i = 0; gpu == nullptr && i < ggml_backend_dev_count(); i++) {
@@ -1455,6 +1457,14 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         if (gpu && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(gpu)), "CUDA") == 0) {
             params.sampling.backend_sampling = true;
             LOG_INF("%s: backend sampling enabled (NVIDIA GPU; -no-bs to disable)\n", __func__);
+        } else if (gpu) {
+            using is_hrx_t = bool (*)();
+            auto is_hrx = (is_hrx_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(gpu),
+                                                                       "ggml_backend_cuda_runtime_is_hrx");
+            if (is_hrx && is_hrx()) {
+                params.sampling.backend_sampling = true;
+                LOG_INF("%s: backend sampling enabled (HRX runtime; -no-bs to disable)\n", __func__);
+            }
         }
     }
 
