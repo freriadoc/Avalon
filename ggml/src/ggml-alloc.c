@@ -1145,6 +1145,16 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
                 const bool may_shrink = borrowed && alloc->live_max * 2 <= cur && cur - alloc->live_max >= ((size_t) 256 << 20);
                 keep_walk = fits && !may_shrink;
             }
+            // and when it is within 8 MiB of the live maximum, the floor of any placement: at most 8 MiB more than a plan,
+            // borrowed buffers included (19 Dec.: with the MoE cache on, a short part's ubatch planned 2 591 blocks in 32 -
+            // 36 ms for 65 MiB against the walk's 68, live maximum 63). GGML_ALLOC_PLAN_SLACK_MB=<n>: n MiB, 0: off
+            static long slack_mb = -1;
+            if (slack_mb < 0) {
+                slack_mb = getenv("GGML_ALLOC_PLAN_SLACK_MB") ? atol(getenv("GGML_ALLOC_PLAN_SLACK_MB")) : 8;
+            }
+            if (plan_fit && !memo_hit && !keep_walk && slack_mb > 0 && walk_total <= alloc->live_max + ((size_t) slack_mb << 20)) {
+                keep_walk = true;
+            }
         }
         if (keep_walk) {
             n_chunks = -1;
