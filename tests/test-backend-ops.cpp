@@ -5204,6 +5204,27 @@ struct test_ssm_conv : public test_case {
     }
 };
 
+// GGML_OP_DFLASH_CONV
+struct test_dflash_conv : public test_case {
+    const int64_t n_embd, n_groups, kernel, n_tokens;
+    const int side, block_size;
+
+    std::string vars() override {
+        return VARS_TO_STR6(n_embd, n_groups, kernel, n_tokens, side, block_size);
+    }
+
+    test_dflash_conv(int64_t n_embd = 2048, int64_t n_groups = 128, int64_t kernel = 2, int64_t n_tokens = 8,
+            int side = 0, int block_size = 8)
+        : n_embd(n_embd), n_groups(n_groups), kernel(kernel), n_tokens(n_tokens), side(side), block_size(block_size) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * hidden  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_groups * kernel * 2, n_tokens);
+        ggml_tensor * base    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, kernel, 2);
+        return ggml_dflash_conv(ctx, hidden, dynamic, base, side, block_size);
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;

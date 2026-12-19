@@ -227,6 +227,9 @@ LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uin
 // the layer inputs of each ubatch's last n_tail rows only, the host buffers holding the batch's last n_tail rows
 // (0: every row). For a DFlash draft whose attention is a sliding window of n_tail positions: it reads only those
 LLAMA_API void    llama_set_embeddings_layer_inp_tail(struct llama_context * ctx, uint32_t n_tail);
+// the layer inputs of a decode whose batch is one ubatch stay on the device only (read there by a DFlash draft,
+// llama_set_dflash_feat_from): no copy to the host buffers, which llama_get_embeddings_layer_inp then refuses
+LLAMA_API void    llama_set_embeddings_layer_inp_dev_only(struct llama_context * ctx, bool dev_only);
 // the batch row of the host layer-input buffers' row 0 (0 without a tail)
 LLAMA_API int32_t llama_get_embeddings_layer_inp_first(struct llama_context * ctx);
 // the next decode of ctx (a DFlash draft's batch of target features) reads them on the device from tgt's last decode:

@@ -4600,10 +4600,17 @@ private:
         }
 
         int ret = 0;
+        bool spec_done = false, spec_ok = true;   // the draft's processing done early (common_speculative_process_early)
         const int64_t dt0 = ggml_time_us(); int64_t dw0 = 0, dw1 = 0;
         queue_tasks.yield_to_queue([&]() {
             dw0 = ggml_time_us();
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            // the draft's processing of the batch queued behind the target's graph, before the host waits for it: the
+            // device goes from the verification to the draft's injection without a host round trip
+            if (ret == 0 && spec && common_speculative_process_early(spec.get())) {
+                spec_ok = common_speculative_process(spec.get(), batch.view);
+                spec_done = true;
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }

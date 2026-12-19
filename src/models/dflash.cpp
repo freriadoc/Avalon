@@ -430,6 +430,13 @@ static ggml_tensor * build_dflash2_conv(
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
     }
+    // LLAMA_DFLASH_CONV_OP=0: the separate nodes below (~9 launches per call) instead of the one node
+    static const bool one_node = !getenv("LLAMA_DFLASH_CONV_OP") || atoi(getenv("LLAMA_DFLASH_CONV_OP")) != 0;
+    if (one_node && base->type == GGML_TYPE_F32 && ggml_is_contiguous(base) && base->ne[0] == hidden_size &&
+            base->ne[1] == kernel_size && base->ne[2] == 2 && hidden_size % group_size == 0 &&
+            dynamic->ne[0] == n_groups * kernel_size * 2) {
+        return ggml_dflash_conv(ctx0, hidden, dynamic, base, side, (int) block_size);
+    }
     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
     ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
@@ -612,9 +619,21 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             // the target's layer inputs copied on the device (llama_set_dflash_feat_from), concatenated here: the
             // verification's rows do not go device -> host -> device
             inp->dflash_src = fsrc;
+            // the target's rows read in place when they can be (no copy on the draft's stream between the
+            // verification and the injection: ~6 us of GPU each under HRX); copied as inputs otherwise
+            bool direct = true;
+            for (int k = 0; k < fsrc->n_src; ++k) {
+                direct = direct && llm_graph_dflash_feat_direct(fsrc, k, n_tokens) != nullptr;
+            }
+            inp->dflash_direct = direct;
             for (int k = 0; k < fsrc->n_src; ++k) {
                 ggml_tensor * f = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, fsrc->src[k]->ne[0], n_tokens);
-                ggml_set_input(f);
+                if (direct) {
+                    ggml_backend_tensor_alloc(fsrc->src[k]->buffer, f,
+                            (void *) llm_graph_dflash_feat_direct(fsrc, k, n_tokens));
+                } else {
+                    ggml_set_input(f);
+                }
                 cb(f, "dflash_feat_dev", -1);
                 inp->dflash_feats.push_back(f);
                 inp_target = inp_target ? ggml_concat(ctx0, inp_target, f, 0) : f;

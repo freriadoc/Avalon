@@ -79,7 +79,12 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
     }
 
-    if (!dflash_feats.empty()) {
+    if (dflash_direct) {
+        // read in place by the graph: the build placed them on the target's rows (checked again by can_reuse)
+        for (size_t k = 0; k < dflash_feats.size(); ++k) {
+            GGML_ASSERT(dflash_feats[k]->data == llm_graph_dflash_feat_direct(dflash_src, (int) k, ubatch->n_tokens));
+        }
+    } else if (!dflash_feats.empty()) {
         // rows [row0, row0 + n) of the batch: the target's rows row_base + row0 + i, on the draft's stream (behind its
         // previous pass, which may still read the memory this pass gives to the inputs; the target synchronized in
         // llama_set_dflash_feat_from)
@@ -102,6 +107,9 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
         GGML_ASSERT(n_embd == embd->ne[0]);
 
         const int64_t n_tokens = ubatch->n_tokens;
+        // placeholder rows (llama_embd_placeholder) hold no values: only the device source above reads them
+        GGML_ASSERT((!ubatch->data || ubatch->data->embd.size() >= (size_t) (n_tokens*n_embd)) &&
+                "placeholder embeddings without a device source");
 
         ggml_backend_tensor_set(embd, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(embd));
     }
@@ -168,8 +176,29 @@ bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     const bool dev = params.cparams.dflash_src && params.cparams.dflash_src->n_src > 0;
     res &= dflash_feats.empty() == !dev;
     res &= dflash_feats.empty() || dflash_feats[0]->ne[1] == params.ubatch.n_tokens;
+    // in place: the same rows of the same tensors (a graph placed on other rows or another buffer is rebuilt)
+    for (size_t k = 0; res && k < dflash_feats.size(); ++k) {
+        const char * p = dev ? llm_graph_dflash_feat_direct(params.cparams.dflash_src, (int) k, params.ubatch.n_tokens) : nullptr;
+        res &= dflash_direct ? (p && dflash_feats[k]->data == p && dflash_feats[k]->buffer == params.cparams.dflash_src->src[k]->buffer)
+                             : p == nullptr;
+    }
 
     return res;
+}
+
+const char * llm_graph_dflash_feat_direct(const llama_dflash_feat_src * src, int k, int64_t n_tokens) {
+    static const bool on = !getenv("LLAMA_DFLASH_FEAT_DIRECT") || atoi(getenv("LLAMA_DFLASH_FEAT_DIRECT")) != 0;
+    if (!on || !src || k >= src->n_src || !src->src[k]) {
+        return nullptr;
+    }
+    const ggml_tensor * s = src->src[k];
+    const int64_t r0 = src->row_base + src->row0;
+    if (!s->buffer || ggml_backend_buffer_is_host(s->buffer) || s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s) ||
+            r0 < 0 || r0 + n_tokens > src->n_rows || !src->backend_dst ||
+            !ggml_backend_supports_buft(src->backend_dst, ggml_backend_buffer_get_type(s->buffer))) {
+        return nullptr;
+    }
+    return (const char *) s->data + r0*s->nb[1];
 }
 
 void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {

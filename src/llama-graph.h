@@ -158,9 +158,16 @@ public:
     // llama_set_dflash_feat_from): one input a layer, on the GPU, instead of embd
     const llama_dflash_feat_src * dflash_src = nullptr;
     std::vector<ggml_tensor *>    dflash_feats;
+    // the feature inputs are the target's rows themselves (tensors placed on its compute buffer, read by the concat in
+    // place: no copy; llm_graph_dflash_feat_direct), not inputs copied into
+    bool dflash_direct = false;
 
     const int64_t n_embd = 0;
 };
+
+// the address of the target's rows [r0, r0 + n_tokens) of a DFlash device feature source's layer k, if the draft's
+// graph may read them in place (LLAMA_DFLASH_FEAT_DIRECT=0: never, copied as inputs); nullptr otherwise
+const char * llm_graph_dflash_feat_direct(const llama_dflash_feat_src * src, int k, int64_t n_tokens);
 
 // similar to llm_graph_input_embd but with an additional hidden state input
 class llm_graph_input_embd_h : public llm_graph_input_i {

@@ -135,6 +135,7 @@ struct llama_context {
     bool share_moe_cache(llama_context & owner);                                            // llama_share_moe_cache
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_tail(uint32_t n_tail);                                    // llama_set_embeddings_layer_inp_tail
+    void set_embeddings_layer_inp_dev_only(bool dev_only) { cparams.embeddings_layer_inp_dev_only = dev_only; }
     bool set_dflash_feat_from(llama_context & tgt, const int32_t * layer_ids, uint32_t n_layers, int64_t row0,
                               int64_t n_rows);                                              // llama_set_dflash_feat_from
     void set_nextn_layer_offset(int32_t offset);
@@ -456,6 +457,7 @@ private:
     std::vector<buffer_view<float>> embd_layer_inp;
     // with cparams.embeddings_layer_inp_tail: the batch row of the host buffers' row 0 (they hold the batch's last rows)
     int64_t embd_layer_inp_first = 0;
+    bool    embd_layer_inp_host_ok = true;   // the host buffers hold the last decode's rows (not left on the device only)
     // the layer inputs of the last decode left on the device (one ubatch holding the whole batch, in order), for a DFlash
     // draft (llama_set_dflash_feat_from); their row 0 is batch row layer_inp_dev_row0. Valid until the next decode
     std::vector<const ggml_tensor *> layer_inp_dev;

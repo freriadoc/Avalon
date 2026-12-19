@@ -714,6 +714,7 @@ llama_context::~llama_context() {
         ggml_backend_event_free(dflash_ev);
         dflash_ev = nullptr;
     }
+    if (dflash_feat_ev) { ggml_backend_event_free(dflash_feat_ev); dflash_feat_ev = nullptr; }
 
     // the first pipeline stage goes first: its copies land in this context's buffers. The boundary buffers before it:
     // they are borrowed from its MoE cache session and from this context's, both destroyed with their schedulers, and
@@ -1568,6 +1569,7 @@ float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
     output_reorder();
 
     GGML_ASSERT(lid < embd_layer_inp.size() && embd_layer_inp[lid].has_data());
+    GGML_ASSERT(embd_layer_inp_host_ok && "the layer inputs were left on the device (llama_set_embeddings_layer_inp_dev_only)");
 
     return embd_layer_inp[lid].data;
 }
@@ -1810,8 +1812,19 @@ bool llama_context::set_dflash_feat_from(llama_context & tgt, const int32_t * la
         dflash_src = {};
         return false;
     }
-    // the target's graph done before the draft's stream copies its rows
-    tgt.synchronize();
+    // the target's graph done before the draft's stream copies its rows: an event on the target's stream, waited for on
+    // the draft's (the draft's decode is queued behind the target's verification, before the host waits for it:
+    // common_speculative_process_early); LLAMA_DFLASH_EARLY=0: the host waits for the target, as before
+    static const bool early = !getenv("LLAMA_DFLASH_EARLY") || atoi(getenv("LLAMA_DFLASH_EARLY")) != 0;
+    if (early && !dflash_feat_ev) {
+        dflash_feat_ev = ggml_backend_event_new(dev);
+    }
+    if (early && dflash_feat_ev) {
+        ggml_backend_event_record(dflash_feat_ev, tgt.layer_inp_dev_backend);
+        ggml_backend_event_wait(dst, dflash_feat_ev);
+    } else {
+        tgt.synchronize();
+    }
     dflash_tgt = &tgt;
     static bool logged = false;
     if (!logged) {
@@ -3862,6 +3875,14 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, const lla
         in_order = ubatch.data->batch_idxs[i] == (int32_t) (token_offset + i);
     }
     const bool whole = token_offset == 0 && n_tokens == n_tokens_all && in_order;
+    // a batch of one ubatch whose rows a DFlash draft reads on the device: no copy to the host (5 copies of the
+    // verification's rows on the target's stream, before the event the draft's injection waits for);
+    // LLAMA_DFLASH_HOST_ROWS=1: copied anyway
+    static const bool host_rows = getenv("LLAMA_DFLASH_HOST_ROWS") && atoi(getenv("LLAMA_DFLASH_HOST_ROWS")) != 0;
+    const bool dev_only = cparams.embeddings_layer_inp_dev_only && whole && !host_rows;
+    if (token_offset == 0) {
+        embd_layer_inp_host_ok = true;
+    }
 
     bool extracted = false;
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
@@ -3888,7 +3909,9 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, const lla
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
         GGML_ASSERT(backend != nullptr);
         const size_t row_bytes = row_floats * sizeof(float);
-        if (tail == 0) {
+        if (dev_only && ggml_is_contiguous(t) && il < layer_inp_dev.size()) {
+            embd_layer_inp_host_ok = false;
+        } else if (tail == 0) {
             const size_t dst_offset = token_offset * row_floats;
             GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
             // Tensor-split backends require a zero source offset.
@@ -6183,8 +6206,13 @@ void llama_set_embeddings_layer_inp_tail(llama_context * ctx, uint32_t n_tail) {
     ctx->set_embeddings_layer_inp_tail(n_tail);
 }
 
+void llama_set_embeddings_layer_inp_dev_only(llama_context * ctx, bool dev_only) {
+    ctx->set_embeddings_layer_inp_dev_only(dev_only);
+}
+
 int32_t llama_get_embeddings_layer_inp_first(llama_context * ctx) {
-    ctx->synchronize();
+    // set by the decode call itself (extract_layer_inputs), on the host: no wait for the device (a DFlash draft queued
+    // behind the target's graph reads it before the host waits; llama_get_embeddings_layer_inp waits for the rows)
     return ctx->get_embeddings_layer_inp_first();
 }
 

@@ -10371,6 +10371,54 @@ void ggml_compute_forward_ple_mix(
 #pragma GCC pop_options
 #endif
 
+// ggml.h: DFlash2's dynamic grouped convolution, the operations of build_dflash2_conv's nodes in their order
+#if !defined(__clang__) && defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+void ggml_compute_forward_dflash_conv(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const ggml_tensor * hidden  = dst->src[0]; // {n_embd, n_tokens}
+    const ggml_tensor * dynamic = dst->src[1]; // {n_groups*kernel*2, n_tokens}
+    const ggml_tensor * base    = dst->src[2]; // {n_embd, kernel, 2}
+
+    const int64_t n_embd   = dst->ne[0];
+    const int64_t n_tokens = dst->ne[1];
+    const int64_t kernel   = base->ne[1];
+    const int64_t n_groups = dynamic->ne[0] / (2*kernel);
+    const int64_t gsize    = n_embd / n_groups;
+    const int     side     = ggml_get_op_params_i32(dst, 0);
+    const int64_t bs       = ggml_get_op_params_i32(dst, 1);
+    const int64_t n_taps   = MIN(kernel, bs);
+
+    const float * hd = (const float *) hidden->data;
+    const float * dd = (const float *) dynamic->data;
+    const float * bd = (const float *) base->data + side*n_embd*kernel;
+    float       * yd = (float *) dst->data;
+
+    for (int64_t t = params->ith; t < n_tokens; t += params->nth) {
+        const int64_t pos = t % bs;
+        const float * dt = dd + t*dynamic->ne[0] + side*n_groups*kernel;
+        for (int64_t c = 0; c < n_embd; c++) {
+            float r = 0.0f;
+            for (int64_t k = 0; k < n_taps; k++) {
+                const float w = dt[k*n_groups + c/gsize] + bd[k*n_embd + c];
+                const float v = pos >= k ? hd[(t - k)*n_embd + c] : 0.0f;
+                const float term = w*v;
+                r = k == 0 ? term : r + term;
+            }
+            yd[t*n_embd + c] = r;
+        }
+    }
+}
+#if !defined(__clang__) && defined(__GNUC__)
+#pragma GCC pop_options
+#endif
+
 // ggml_compute_forward_ssm_scan
 
 static void ggml_compute_forward_ssm_scan_f32(

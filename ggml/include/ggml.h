@@ -611,6 +611,7 @@ extern "C" {
 
         GGML_OP_SSM_CONV_DIL,
         GGML_OP_PLE_MIX,
+        GGML_OP_DFLASH_CONV,
 
         GGML_OP_COUNT,
     };
@@ -2632,6 +2633,20 @@ extern "C" {
             struct ggml_tensor  * conv_w,
             int                   dilation,
             float                 eps);
+
+    // DFlash2's dynamic grouped convolution (one side of it) in one node; per block of block_size tokens:
+    //   w[c, k, t]  = dynamic[c / group_size + n_groups*(k + kernel*side), t] + base[c, k, side]
+    //   result[c, t] = sum over k < min(kernel, block_size) of w[c, k, t] * (t - k in t's block ? hidden[c, t - k] : 0)
+    // hidden: [n_embd, n_tokens], dynamic: [n_groups*kernel*2, n_tokens], base: [n_embd, kernel, 2], all F32 and
+    // contiguous, n_tokens a multiple of block_size. The operations and their order are those of the separate nodes
+    // (llama's build_dflash2_conv: the sum, then each product rounded, added in the order of k).
+    GGML_API struct ggml_tensor * ggml_dflash_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * hidden,
+            struct ggml_tensor  * dynamic,
+            struct ggml_tensor  * base,
+            int                   side,
+            int                   block_size);
 
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,

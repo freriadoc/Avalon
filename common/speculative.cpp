@@ -208,6 +208,13 @@ struct common_speculative_impl {
 
     virtual bool process(const common_batch & batch) = 0;
 
+    // process() may be called right after the target's decode is queued, before the host waits for it
+    // (common_speculative_process_early)
+    virtual bool process_early() const { return false; }
+
+    // draft() reads the prompt's tokens (common_speculative_draft_params::prompt): the n-gram drafters only
+    virtual bool reads_prompt() const { return false; }
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -1023,33 +1030,65 @@ struct draft_len_rule {
     };
     std::vector<state> st;
 
-    void init(int n_seq) {
+    // qwen4: the target is Qwen4-35B-A3B (qwen4exp), whose calibration is the default; otherwise the 24 Nov. one
+    static bool & qwen4_cal() { static bool q = false; return q; }
+    void init(int n_seq, bool qwen4) {
+        qwen4_cal() = qwen4;
+        LOG_INF("draft_len_rule: %s calibration\n", qwen4 ? "Qwen4-35B-A3B's (18 Dec.)" : "the 24 Nov.");
         st.assign(n_seq, state{});
-        static const double G0[] = { 12.70, 14.79, 16.88, 19.11, 21.58 };
+        // the step (ms) for 0 to 7 drafts at a fixed length, Qwen4-35B-A3B: ISTA's IQ3_XXS all on an RX 7900 XT under
+        // HRX, the ggml drafter Q8_0 (18 Dec.; +12 % of the bare step a draft, the 24 Nov. shape counted +16 %). Only its
+        // shape matters: s and c are fitted to the served step. Beyond 7 drafts, its last difference
+        // Other targets (Qwen3.8): the 24 Nov. shape, 0 to 4 drafts, then +2.5 ms a draft
+        static const double G0[] = { 7.07, 7.92, 8.77, 9.66, 10.41, 11.58, 12.73, 13.69 };
+        static const double G0_38[] = { 12.70, 14.79, 16.88, 19.11, 21.58 };
         for (int k = 0; k <= KMAX; ++k) {
-            T[k] = k <= 4 ? G0[k] : G0[4] + 2.5*(k - 4);
+            T[k] = qwen4 ? (k <= 7 ? G0[k] : G0[7] + (G0[7] - G0[6])*(k - 7)) : (k <= 4 ? G0_38[k] : G0_38[4] + 2.5*(k - 4));
+        }
+        // LLAMA_DFLASH_G=<T0,T1,...>: another shape (ms for 0, 1, ... drafts, measured at a fixed length on the served
+        // machine and model); beyond the last given, its last difference
+        if (const char * g = getenv("LLAMA_DFLASH_G")) {
+            int n = 0;
+            for (const char * c = g; *c && n <= KMAX; ++n) {
+                T[n] = atof(c);
+                c = strchr(c, ',');
+                if (!c) { ++n; break; }
+                ++c;
+            }
+            for (int k = n; k <= KMAX; ++k) {
+                T[k] = T[k - 1] + (n >= 2 ? T[n - 1] - T[n - 2] : 2.5);
+            }
+            LOG_INF("draft_len_rule: G from LLAMA_DFLASH_G: %d values, T[1] %.2f, T[7] %.2f ms\n", n, T[1], T[7]);
         }
     }
-    // acceptance by bin of the selector's probability, per draft position (1, 2, 3 and on): DFlash2's own, the drafts of
-    // one block at the same probability are worth less the further they go (0.70 / 0.52 / 0.47 at 0.8 - 0.9). 1,942
-    // windows of 4 fixed drafts recorded with LLAMA_DFLASH_STATS (tg-bench: the essay and the code rewrite after 19k, the
-    // ported drafter, the Q4_0 pack, 24 Nov.), made non-decreasing. LLAMA_DFLASH_CAL=0: the MTP's table (pooled)
+    // acceptance by bin of the selector's probability, per draft position (1, 2, 3 and on): DFlash2's own, measured on
+    // Qwen4-35B-A3B (ISTA's IQ3_XXS, the ggml drafter Q8_0 with the 65K list, 18 Dec.): windows of 7 fixed drafts on 4
+    // short prompts (prose, code generation and rewriting), 1,300 to 1,700 a position, made non-decreasing. The table
+    // measured on our hybrid IQ4_K served no better than this one (19 Dec.). LLAMA_DFLASH_CAL_FILE=<24 numbers>: another
+    // table; LLAMA_DFLASH_CAL=0: the MTP's (pooled)
     static float chance(float p, int j) {
         static const float edge[] = { 0.3f,  0.5f,  0.7f,  0.8f,  0.9f,  0.95f, 0.99f };
         static const float mtp[]  = { 0.27f, 0.33f, 0.41f, 0.51f, 0.69f, 0.73f, 0.79f, 0.96f };
         static const float rate[3][8] = {
+            { 0.11f, 0.28f, 0.47f, 0.52f, 0.70f, 0.71f, 0.94f, 0.98f },
+            { 0.15f, 0.28f, 0.42f, 0.70f, 0.70f, 0.93f, 0.94f, 0.98f },
+            { 0.13f, 0.29f, 0.44f, 0.59f, 0.69f, 0.71f, 0.92f, 0.97f },
+        };
+        // other targets (Qwen3.8): 1,942 windows of 4 fixed drafts (tg-bench, the essay and the code rewrite after 19k,
+        // the ported drafter, the Q4_0 pack, 24 Nov.), made non-decreasing
+        static const float rate_38[3][8] = {
             { 0.25f, 0.38f, 0.44f, 0.61f, 0.70f, 0.88f, 0.90f, 0.98f },
             { 0.14f, 0.37f, 0.46f, 0.55f, 0.55f, 0.65f, 0.81f, 0.96f },
             { 0.08f, 0.24f, 0.30f, 0.43f, 0.47f, 0.73f, 0.83f, 0.98f },
         };
         static const bool cal = !(getenv("LLAMA_DFLASH_CAL") && atoi(getenv("LLAMA_DFLASH_CAL")) == 0);
-        // LLAMA_DFLASH_CAL_FILE=<24 numbers>: another pack's table (positions 1, 2, 3 and on, 8 bins each)
+        // LLAMA_DFLASH_CAL_FILE=<24 numbers>: another table (positions 1, 2, 3 and on, 8 bins each)
         static const float * tab = [] {
             static float t[3][8];
             const char * f = getenv("LLAMA_DFLASH_CAL_FILE");
             FILE * fp = f ? fopen(f, "r") : nullptr;
             if (!fp) {
-                return &rate[0][0];
+                return qwen4_cal() ? &rate[0][0] : &rate_38[0][0];
             }
             int n = 0;
             while (n < 24 && fscanf(fp, "%f", &t[n / 8][n % 8]) == 1) {
@@ -1149,6 +1188,63 @@ struct draft_len_rule {
         }
         a.t_prev = t_now;
         a.ch.clear();
+    }
+};
+
+// TEST LLAMA_DFLASH_RULE=citron (15 Dec.): Citron's draft length (lib/citron/dflash2.rb, AdaptiveWindow), for the
+// comparison with draft_len_rule: until 12 rounds, the drafts before the first of probability < cutoff (0.35); then the
+// count n (0 .. n_max) that maximizes E(tokens, n) / cost(n), E from hit rates per bin of p learned online ((hits + 6 p) /
+// (seen + 6), decay 0.97), cost(n) the round's duration learned per n (EMA 0.2) seeded by a relative shape times a unit
+struct citron_window {
+    static constexpr double REL[8] = { 1.0, 1.20, 1.25, 1.31, 1.52, 1.72, 1.75, 1.69 };
+    double hits[8] = {}, seen[8] = {}, cst[8] = { -1, -1, -1, -1, -1, -1, -1, -1 }, unit = -1.0;
+    int rounds = 0, shortened = 0, lengthened = 0;
+    std::vector<float> selected;
+    int64_t t_start = 0;
+    bool pending0 = false;
+    double cutoff = 0.35;
+
+    static int bucket(float p) { return std::min((int) (p*8), 7); }
+    double cost(int n) const { return cst[n] >= 0.0 ? cst[n] : unit*REL[n]; }
+    int choose(const std::vector<float> & conf) {
+        int baseline = (int) conf.size();
+        for (size_t i = 0; i < conf.size(); ++i) {
+            if (conf[i] < cutoff) { baseline = (int) i; break; }
+        }
+        int count = baseline;
+        if (rounds >= 12) {
+            double survival = 1.0, expected = 1.0;
+            double best = 1.0 / cost(0);
+            count = 0;
+            for (size_t i = 0; i < conf.size(); ++i) {
+                const int b = bucket(conf[i]);
+                survival *= (hits[b] + 6*conf[i]) / (seen[b] + 6);
+                expected += survival;
+                const double r = expected / cost((int) i + 1);
+                if (r > best) { best = r; count = (int) i + 1; }
+            }
+        }
+        shortened  += count < baseline;
+        lengthened += count > baseline;
+        selected.assign(conf.begin(), conf.begin() + count);
+        return count;
+    }
+    void observe(int accepted, double ms) {
+        const int n = (int) selected.size();
+        const double u = ms / REL[n];
+        unit = unit >= 0.0 ? 0.9*unit + 0.1*u : u;
+        cst[n] = 0.8*cost(n) + 0.2*ms;
+        ++rounds;
+        for (int b = 0; b < 8; ++b) { hits[b] *= 0.97; seen[b] *= 0.97; }
+        for (int i = 0; i < std::min(n, accepted + 1); ++i) {
+            const int b = bucket(selected[i]);
+            seen[b] += 1;
+            hits[b] += i < accepted;
+        }
+        if (rounds % 100 == 0) {
+            LOG_INF("citron_window: %d rounds, %d shorter, %d longer; cost %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f ms\n",
+                    rounds, shortened, lengthened, cost(0), cost(1), cost(2), cost(3), cost(4), cost(5), cost(6), cost(7));
+        }
     }
 };
 
@@ -1266,6 +1362,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // LLAMA_DFLASH_ADAPT=0: the whole block always (n_max drafts); otherwise the MTP's variable length (draft_len_rule)
     bool           adapt_on = false;
     draft_len_rule adapt;
+    bool           citron_on = false;   // TEST LLAMA_DFLASH_RULE=citron
+    std::vector<char> fixed_last;      // the sequence's last draft was a fixed one (the server's warm-up)
+    citron_window  cw;
     double         conf = 0.0;   // LLAMA_DFLASH_CONF: Strata's rule alone (our rule off)
 
     // LLAMA_DFLASH_PACK=<a Strata DF2P pack>: the round on the GPU, Strata's drafter (ggml-cuda/dflash2.cu, found through
@@ -1590,12 +1689,26 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const char * cf = getenv("LLAMA_DFLASH_CONF");
             conf = cf ? atof(cf) : 0.0;
             adapt_on = (!ad || atoi(ad) != 0) && this->params.n_max >= 2 && conf <= 0.0;
+            const char * rl = getenv("LLAMA_DFLASH_RULE");
+            if (rl && strcmp(rl, "citron") == 0 && adapt_on && n_seq == 1 && this->params.n_max <= 7) {
+                adapt_on  = false;
+                citron_on = true;
+                if (const char * cc = getenv("LLAMA_DFLASH_CITRON_CUTOFF")) {
+                    cw.cutoff = atof(cc);
+                }
+                LOG_INF("%s: - draft length by Citron's rule (adaptive window, cutoff %.2f), up to %d drafts\n", __func__,
+                        cw.cutoff, this->params.n_max);
+            }
             if (conf > 0.0) {
                 LOG_INF("%s: - draft length by Strata's rule: the product of the drafts' probabilities >= %.2f, up to %d drafts\n",
                         __func__, conf, this->params.n_max);
             }
             if (adapt_on) {
-                adapt.init(n_seq);
+                char arch[32] = {};
+                const llama_model * mt = this->params.ctx_tgt ? llama_get_model(this->params.ctx_tgt) : nullptr;
+                const bool qwen4 = mt && llama_model_meta_val_str(mt, "general.architecture", arch, sizeof(arch)) > 0 &&
+                                   strcmp(arch, "qwen4exp") == 0;
+                adapt.init(n_seq, qwen4);
                 LOG_INF("%s: - variable draft length (the MTP's rule), up to %d drafts\n", __func__, this->params.n_max);
             }
         }
@@ -1684,6 +1797,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
+        if (citron_on) {   // Citron makes its AdaptiveWindow anew for each generation
+            const double cut = cw.cutoff;
+            cw = citron_window{};
+            cw.cutoff = cut;
+        }
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0 || nat.d) {
@@ -1696,6 +1814,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     "Drafts may degrade.\n",
                     __func__, (int) pos_max, N - 1);
         }
+    }
+
+    bool dev_only_set = false;   // llama_set_embeddings_layer_inp_dev_only decided (process)
+
+    bool process_early() const override {
+        // the ggml drafter only (the GPU drafter's own path reads the target's rows on the host)
+        static const bool early = !getenv("LLAMA_DFLASH_EARLY") || atoi(getenv("LLAMA_DFLASH_EARLY")) != 0;
+        static const bool cmp   = getenv("LLAMA_DFLASH_CMP") && atoi(getenv("LLAMA_DFLASH_CMP")) != 0;
+        return early && !nat.d && !cmp;
     }
 
     bool process(const common_batch & batch_in) override {
@@ -1741,6 +1868,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+        // from now on, a target batch of one ubatch leaves its rows on the device: this path reads them there (the ggml
+        // drafter, the device path on, no diagnostic reading them on the host)
+        if (!dev_only_set) {
+            static const bool embd_copy_ = getenv("LLAMA_DFLASH_EMBD_COPY") && atoi(getenv("LLAMA_DFLASH_EMBD_COPY")) != 0;
+            static const bool cmp_       = getenv("LLAMA_DFLASH_CMP") && atoi(getenv("LLAMA_DFLASH_CMP")) != 0;
+            const bool dev_on_ = !(getenv("LLAMA_DFLASH_DEV") && atoi(getenv("LLAMA_DFLASH_DEV")) == 0);
+            llama_set_embeddings_layer_inp_dev_only(this->params.ctx_tgt, dev_on_ && !embd_copy_ && !cmp_ && !nat.d &&
+                    !getenv("LLAMA_DFLASH_CAPTURE") && !df2_no_taps());
+            dev_only_set = true;
+        }
         // the target's host buffers hold the batch's rows from row_first on (its tail, the draft's sliding window)
         const int32_t row_first = llama_get_embeddings_layer_inp_first(ctx_tgt);
         // LLAMA_DFLASH_DEV=0: the features through the host even when the target left them on the device
@@ -1771,7 +1908,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // copies them there (llama_set_dflash_feat_from), the batch's rows are placeholders
                 const bool dev = dev_on && llama_set_dflash_feat_from(ctx_dft, ctx_tgt, target_layer_ids,
                         target_layer_ids_n, i_batch_beg[seq_id] + offset, n_chunk);
-                features_buf.resize((size_t) n_chunk * n_embd_enc);
+                // on the device the rows are placeholders, nothing copied (llama_embd_placeholder; before, 40 KiB a row
+                // copied three times on the host between the verification and the injection; LLAMA_DFLASH_EMBD_COPY=1)
+                static const bool embd_copy = getenv("LLAMA_DFLASH_EMBD_COPY") && atoi(getenv("LLAMA_DFLASH_EMBD_COPY")) != 0;
+                const bool placeholder = dev && !embd_copy;
+                if (!placeholder) {
+                    features_buf.resize((size_t) n_chunk * n_embd_enc);
+                }
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
                 for (uint32_t k = 0; !dev && k < target_layer_ids_n; ++k) {
@@ -1790,7 +1933,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 for (int32_t i = 0; i < n_chunk; ++i) {
                     const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
-                    batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+                    batch_inject.add_embd({ placeholder ? llama_embd_placeholder() : features_buf.data() + (size_t) i * n_embd_enc,
+                            1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                 }
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                 if (rc != 0) {
@@ -1805,6 +1949,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        if (citron_on) {
+            const int64_t t = ggml_time_us();
+            if (cw.pending0 && cw.t_start > 0) {   // a round of no draft: from its draft's start to this one's
+                cw.observe(0, (t - cw.t_start) / 1000.0);
+            }
+            cw.pending0 = false;
+            cw.t_start  = t;
+        }
         static const bool cmp = getenv("LLAMA_DFLASH_CMP") && atoi(getenv("LLAMA_DFLASH_CMP")) != 0;
         if (nat.d && cmp) {
             // the llama.cpp draft first (into a copy), then the GPU drafter's: their prefix in common
@@ -1947,9 +2099,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const float * lattice = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
-                if (adapt_on) {
+                const bool fixed = dp.fixed;
+                if (fixed_last.size() < (size_t) n_seq) {
+                    fixed_last.resize(n_seq, 0);
+                }
+                fixed_last[seq_id] = fixed;
+                if (adapt_on && !fixed) {
                     adapt.begin(seq_id);
                 }
+                const bool want_p = !fixed && (citron_on || getenv("LLAMA_DFLASH_STATS") != nullptr);
+                nat.stat_p.clear();
                 int32_t predecessor = 0;
                 for (int32_t i = 1; i < n_block_tokens; ++i) {
                     const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -1957,7 +2116,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     predecessor = (int32_t) std::distance(scores,
                             std::max_element(scores, scores + selector_top_k));
-                    if (params.p_min > 0.0f || adapt_on) {
+                    if (!fixed && (params.p_min > 0.0f || adapt_on || want_p)) {
                         // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
                         float sum = 0.0f;
                         for (int32_t k = 0; k < selector_top_k; ++k) {
@@ -1969,8 +2128,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         if (adapt_on && !adapt.keep(seq_id, (int) result.size(), 1.0f / sum)) {
                             break;
                         }
+                        nat.stat_p.push_back(1.0f / sum);   // LLAMA_DFLASH_STATS (the ggml drafter too)
                     }
                     result.push_back((llama_token) row[predecessor]);
+                }
+                if (citron_on && !fixed) {
+                    result.resize(cw.choose(nat.stat_p));
+                    nat.stat_p.resize(result.size());
+                    cw.pending0 = result.empty();
                 }
 
                 // DIAGNOSTIC LLAMA_DFLASH_KEEP=k: the block computed at n_max + 1 rows, only its first k drafts kept (the
@@ -1982,7 +2147,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
                 }
-                if (adapt_on && result.empty()) {
+                if (adapt_on && !fixed && result.empty()) {
                     adapt.no_draft(seq_id);
                 }
                 continue;
@@ -2062,6 +2227,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 fflush(nat.stat_f);
             }
             nat.stat_p.clear();
+        }
+        if (citron_on) {
+            if (!is_other && cw.t_start > 0 && !cw.pending0) {
+                cw.observe(n_accepted, (ggml_time_us() - cw.t_start) / 1000.0);
+            }
+            cw.t_start  = 0;
+            cw.pending0 = false;
         }
         if (adapt_on && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             if (is_other) {

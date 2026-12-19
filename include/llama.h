@@ -1113,6 +1113,11 @@ extern "C" {
     LLAMA_API int32_t llama_batch_ext_add_token(struct llama_batch_ext * batch, llama_seq_id seq_id, llama_token id);
     LLAMA_API int32_t llama_batch_ext_add_embd (struct llama_batch_ext * batch, llama_seq_id seq_id, struct llama_embd embd);
 
+    // A row whose values the context reads elsewhere (a DFlash draft reading the target's features on the device,
+    // llama_set_dflash_feat_from): an embedding with this data is recorded without its values, nothing is copied. A
+    // batch holds such rows only; a context that would read their values aborts
+    LLAMA_API const float * llama_embd_placeholder(void);
+
     // Add the token at index idx in the batch to another sequence id. The position will stays the same.
     // Note: this should be called before other _set() functions
     LLAMA_API bool llama_batch_ext_add_seq(

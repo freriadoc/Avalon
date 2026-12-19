@@ -57,6 +57,7 @@
 #include "ggml-cuda/softcap.cuh"
 #include "ggml-cuda/softmax.cuh"
 #include "ggml-cuda/ssm-conv.cuh"
+#include "ggml-cuda/dflash-conv.cuh"
 #include "ggml-cuda/qsa-select.cuh"
 #include "ggml-cuda/qsa-decode.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
@@ -3639,6 +3640,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_PLE_MIX:
             ggml_cuda_op_ple_mix(ctx, dst);
+            break;
+        case GGML_OP_DFLASH_CONV:
+            ggml_cuda_op_dflash_conv(ctx, dst);
             break;
         case GGML_OP_SSM_SCAN:
             ggml_cuda_op_ssm_scan(ctx, dst);
@@ -11657,6 +11661,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_ssm_conv_dil_supported(op);
         case GGML_OP_PLE_MIX:
             return ggml_cuda_ple_mix_supported(op);
+        case GGML_OP_DFLASH_CONV:
+            return true;
         case GGML_OP_CONT:
             return true;
         case GGML_OP_DIAG_MASK_INF:
@@ -12001,8 +12007,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     // the DFlash2 drafter on the GPU (dflash2.cu, Strata's round); none under the HRX runtime: its drafts there have nothing
     // to do with the target's (13 Dec., 7900 XT, Qwen4-35B-A3B: acceptance 0, the first draft never the ggml drafter's, 0.1
     // of the top-16 in common, with or without its graph, the taps through the host or coherent mapped memory; cause not
-    // found). Without these entry points LLAMA_DFLASH_PACK is ignored and the ggml drafter runs on the card
-    if (!ggml_cuda_runtime_is_hrx()) {
+    // found). Without these entry points LLAMA_DFLASH_PACK is ignored and the ggml drafter runs on the card.
+    // GGML_CUDA_DFLASH2_HRX=1 (test, 15 Dec.): offered under HRX too (its kernel arguments at 8 mod 16 were read wrong,
+    // ROCm/hrx-system#3846, fixed upstream by #3875)
+    static const bool df2_hrx = getenv("GGML_CUDA_DFLASH2_HRX") && atoi(getenv("GGML_CUDA_DFLASH2_HRX")) != 0;
+    if (!ggml_cuda_runtime_is_hrx() || df2_hrx) {
         static const struct { const char * n; void * f; } df2[] = {
             { "ggml_backend_cuda_dflash2_init",           (void *) ggml_backend_cuda_dflash2_init },
             { "ggml_backend_cuda_dflash2_free",           (void *) ggml_backend_cuda_dflash2_free },
