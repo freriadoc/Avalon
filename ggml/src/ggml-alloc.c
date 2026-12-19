@@ -1123,7 +1123,33 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
                 n_chunks = pm->n_chunks;
             }
         }
-        const bool memo_hit = n_chunks != -2;
+        bool memo_hit = n_chunks != -2;
+        // a graph whose walk fits the buffer as it stands, and that no placement could make lend part of it back (the
+        // buffer is not borrowed, or even the live maximum would not shrink it): its placement changes no byte of
+        // memory, the walk's own is kept (19 Dec.: a short prompt part, 61 tokens, planned its 2 590 blocks in 32 ms
+        // inside a buffer of 915 MiB, 42 MiB against the walk's 44). GGML_ALLOC_PLAN_FIT=0: planned as before
+        bool keep_walk = false;
+        {
+            static int plan_fit = -1;
+            if (plan_fit < 0) {
+                plan_fit = !getenv("GGML_ALLOC_PLAN_FIT") || atoi(getenv("GGML_ALLOC_PLAN_FIT")) != 0;
+            }
+            struct vbuffer * vb = galloc->buffers[i];
+            if (plan_fit && !memo_hit && vb != NULL && !galloc->shrink_fit) {
+                bool fits = true;
+                for (int c = 0; c < alloc->n_chunks && fits; c++) {
+                    fits = c < GGML_VBUFFER_MAX_CHUNKS && ggml_dyn_tallocr_max_size(alloc, c) <= ggml_vbuffer_chunk_size(vb, c);
+                }
+                const size_t cur = ggml_vbuffer_size(vb);
+                const bool borrowed = galloc->shrink && ggml_moe_cache.borrows && ggml_moe_cache.borrows(galloc->bufts[i]);
+                const bool may_shrink = borrowed && alloc->live_max * 2 <= cur && cur - alloc->live_max >= ((size_t) 256 << 20);
+                keep_walk = fits && !may_shrink;
+            }
+        }
+        if (keep_walk) {
+            n_chunks = -1;
+            memo_hit = true;   // nothing planned, nothing recorded
+        }
         int * order = (int *) malloc((n > 0 ? n : 1)*sizeof(int));
         if (order) {
             order[0] = -1;
