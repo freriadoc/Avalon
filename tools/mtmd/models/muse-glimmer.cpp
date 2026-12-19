@@ -33,8 +33,21 @@ ggml_cgraph * clip_graph_muse_glimmer::build() {
 
     ggml_tensor * sp_mask = build_inp_attn_mask(n_tok, n_tok);
 
-    // patchify via build_inp (conv2d over raw pixels) + bilinear-resized learned pos-emb
-    ggml_tensor * x = build_inp();                                                     // [n_embd, n_tok, 1]
+    // patchify + bilinear-resized learned pos-emb (width x height, as Glimmer 1.5's row-major ij encoding)
+    // Glimmer 1.5 mmproj files carry the two pt=2 temporal slabs as v.patch_embd.weight and v.patch_embd.weight.1:
+    // a still image is the sum of both conv2d slices (build_inp_temporal_merge, n_batch 1). Older files have them folded.
+    // Port of the image part of llama.cpp PR #35153; Avalon has no video input, so its video path is not ported.
+    ggml_tensor * x = nullptr;
+    if (model.patch_embeddings_1 != nullptr) {
+        x = build_inp_temporal_merge();                                         // [n_patches_x, n_patches_y, n_embd, 1]
+        x = ggml_reshape_2d(ctx0, x, n_tok, n_embd);
+        x = ggml_cont(ctx0, ggml_transpose(ctx0, x));                           // [n_embd, n_tok]
+        if (model.patch_bias) {
+            x = ggml_add(ctx0, x, model.patch_bias);                            // as build_inp()
+        }
+    } else {
+        x = build_inp();                                                        // [n_embd, n_tok, 1]
+    }
     x = ggml_add(ctx0, x, resize_position_embeddings(GGML_SCALE_MODE_BILINEAR));
     cb(x, "after_posemb", -1);
 

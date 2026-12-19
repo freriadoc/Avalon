@@ -766,6 +766,7 @@ struct mtmd_context {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
                 } break;
             case PROJECTOR_TYPE_MUSE_GLIMMER:
+            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                 {
                     img_beg = "<|image_start|>";
                     img_end = "<|image_end|>";
