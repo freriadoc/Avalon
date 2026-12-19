@@ -584,8 +584,15 @@ static bool top_k_radix_fused_cuda(int * histograms, size_t hist_count, const fl
                                    ggml_cuda_grid_barrier_max_blocks(BLOCK_SIZE)));
     }
     // at most 32 blocks per row (2048 columns each at 256k): the gather keeps the columns' order, the same result
-    const int blocks_per_row = std::min(top_k_radix_blocks_per_row(ncols), 32);
-    if (blocks_per_row * nrows > cap) {
+    int blocks_per_row = std::min(top_k_radix_blocks_per_row(ncols), 32);
+    // more rows than the resident blocks hold at that width (an indexer's 4 - 6 verified tokens at 64k cells and more:
+    // 4 x 32 > 126 here): fewer blocks per row, each over a longer chunk, instead of the 11 launches of the step kernels.
+    // GGML_CUDA_TOPK_FUSED_SHRINK=0: the step kernels then (as before 15 Dec.)
+    static const bool shrink = !getenv("GGML_CUDA_TOPK_FUSED_SHRINK") || atoi(getenv("GGML_CUDA_TOPK_FUSED_SHRINK")) != 0;
+    if (blocks_per_row * nrows > cap && shrink) {
+        blocks_per_row = cap / nrows;
+    }
+    if (blocks_per_row < 1 || blocks_per_row * nrows > cap) {
         return false;
     }
     const int chunk = (ncols + blocks_per_row - 1) / blocks_per_row;
@@ -834,6 +841,115 @@ static bool top_k_reg_cuda(const float * src, int * dst, int ncols, int nrows, i
 }
 #endif // defined(GGML_USE_HIP)
 
+// A few rows, k <= 16 (the DFlash2 selector: top-8 of the 65k-token head for 8 rows): one block of 1024 threads a row,
+// each thread its best K in registers, then a warp's best K by K rounds of a warp maximum, then the block's from the
+// warps' lists. The same set as the radix selection (key, then the lowest column among equal keys) and its order: the
+// keys above the k-th value by column, then the equal ones by column (the radix gather's). Before: top_k_radix_fused,
+// 8 blocks for 4 passes and their grid barriers, ~140 us; GGML_CUDA_TOPK_SMALL=0 keeps it. Checked against it in a
+// server (top-16 of 248,320 columns, 8 rows, every call of 563 steps): the same columns in the same order; step (ISTA
+// IQ3_XXS, DFlash2, HRX, 3 + 3 runs) -0.085 ms english, -0.05 ms code, same texts
+template <int K>
+__launch_bounds__(1024, 1)
+static __global__ void top_k_small(const float * __restrict__ src, int * __restrict__ dst, const int ncols, const int k) {
+    constexpr int warp_size = 32;
+    static_assert(ggml_cuda_get_physical_warp_size() == warp_size, "wave32");
+    const int row = blockIdx.x, tid = threadIdx.x, lane = tid % warp_size, warp = tid / warp_size;
+    const float * row_src = src + (size_t) row * ncols;
+    // an entry: key << 32 | ~col (the larger the better: higher key, then lower column); 0 = none
+    uint64_t best[K];
+#pragma unroll
+    for (int j = 0; j < K; j++) {
+        best[j] = 0;
+    }
+    for (int col = tid; col < ncols; col += 1024) {
+        const uint64_t e = (uint64_t) top_k_float_to_ordered(row_src[col]) << 32 | (uint32_t) ~col;
+        if (e > best[K - 1]) {
+            uint64_t v = e;
+#pragma unroll
+            for (int j = 0; j < K; j++) {   // insertion, best first
+                const uint64_t hi = max(best[j], v), lo = min(best[j], v);
+                best[j] = hi;
+                v = lo;
+            }
+        }
+    }
+    // K rounds of a warp maximum over the lanes' heads: the warp's best K, best first
+    __shared__ uint64_t wbest[32][K];
+#pragma unroll
+    for (int r = 0; r < K; r++) {
+        uint64_t m = best[0];
+#pragma unroll
+        for (int off = warp_size/2; off > 0; off >>= 1) {
+            m = max(m, (uint64_t) __shfl_xor_sync(0xFFFFFFFF, m, off, warp_size));
+        }
+        if (best[0] == m) {   // the winner (columns differ: a single lane, or all at 0)
+#pragma unroll
+            for (int j = 0; j < K - 1; j++) {
+                best[j] = best[j + 1];
+            }
+            best[K - 1] = 0;
+        }
+        if (lane == 0) {
+            wbest[warp][r] = m;
+        }
+    }
+    __syncthreads();
+    if (warp != 0) {
+        return;
+    }
+#pragma unroll
+    for (int j = 0; j < K; j++) {
+        best[j] = wbest[lane][j];
+    }
+    uint64_t mine = 0;   // lane r: the block's r-th best
+#pragma unroll
+    for (int r = 0; r < K; r++) {
+        uint64_t m = best[0];
+#pragma unroll
+        for (int off = warp_size/2; off > 0; off >>= 1) {
+            m = max(m, (uint64_t) __shfl_xor_sync(0xFFFFFFFF, m, off, warp_size));
+        }
+        if (best[0] == m) {
+#pragma unroll
+            for (int j = 0; j < K - 1; j++) {
+                best[j] = best[j + 1];
+            }
+            best[K - 1] = 0;
+        }
+        if (lane == r) {
+            mine = m;
+        }
+    }
+    // the radix gather's order among the k kept: keys above the k-th first, then the equal ones, each by column
+    const uint32_t kth = (uint32_t) (__shfl_sync(0xFFFFFFFF, mine, k - 1, warp_size) >> 32);
+    const uint32_t key = (uint32_t) (mine >> 32), col = ~(uint32_t) mine;
+    const uint64_t ord = (uint64_t) (key == kth) << 32 | col;
+    int pos = 0;
+#pragma unroll
+    for (int j = 0; j < K; j++) {
+        const uint64_t o = __shfl_sync(0xFFFFFFFF, ord, j, warp_size);
+        pos += j < k && o < ord;
+    }
+    if (lane < k) {
+        dst[(size_t) row * k + pos] = (int) col;
+    }
+}
+
+static bool top_k_small_cuda(const float * src, int * dst, int ncols, int nrows, int k, cudaStream_t stream, const int * n_live) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_TOPK_SMALL"); return !e || atoi(e) != 0; }();
+    if (!on || n_live || k > 16 || k > ncols || nrows > top_k_radix_fused_max_rows ||
+            ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
+        return false;
+    }
+    if (k <= 8) {
+        top_k_small<8><<<nrows, 1024, 0, stream>>>(src, dst, ncols, k);
+    } else {
+        top_k_small<16><<<nrows, 1024, 0, stream>>>(src, dst, ncols, k);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool, char * scratch,
         const float * src, int * dst, int ncols, int nrows, int k, cudaStream_t stream, const int * n_live) {
@@ -852,6 +968,10 @@ static void top_k_radix_cuda(
 #endif // defined(GGML_USE_HIP)
         top_k_radix_row<<<nrows, TOP_K_ROW_THREADS, 0, stream>>>(src, dst, ncols, k, n_live, use_masks);
         CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    if (top_k_small_cuda(src, dst, ncols, nrows, k, stream, n_live)) {
         return;
     }
 
