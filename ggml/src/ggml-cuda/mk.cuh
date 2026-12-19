@@ -93,6 +93,12 @@ struct ggml_cuda_mk {
     // the graph being evaluated: the index of the last node that reads each tensor (through views), set once per
     // evaluation (ggml_cuda_mk_begin_graph)
     std::unordered_map<const ggml_tensor *, int> last_read;
+    // GGML_CUDA_SIDE=1 (trial): a group of nodes on a second stream (ggml_cuda_side_group), joined before the first node
+    // that reads what it writes or writes what it reads or writes (ggml_cuda_mk_side_check)
+    bool side_pending = false;
+    std::vector<range> side_reads, side_writes;
+    cudaEvent_t side_fork = nullptr, side_join = nullptr;
+    int64_t side_forks = 0;
 
     ggml_cuda_mk() { tasks.n = 0; }
 };
@@ -122,6 +128,19 @@ bool ggml_cuda_mk_unit_done(ggml_cuda_mk * mk, const ggml_cgraph * cgraph, int f
 bool ggml_cuda_mk_conflicts(const ggml_cuda_mk * mk, const ggml_tensor * node);
 bool ggml_cuda_mk_unit_conflicts(const ggml_cuda_mk * mk, const ggml_cgraph * cgraph, const int * idx, int n);
 void ggml_cuda_mk_flush(ggml_cuda_mk * mk, cudaStream_t stream);
+// GGML_CUDA_SIDE=1 (trial)
+bool ggml_cuda_side_enabled();
+// the end (exclusive) of a side group starting at node i, or -1: small products (bf16 / f16 / f32 weights, at most 512 rows)
+// of a layer input of at most 8 tokens, and the nodes after them up to the input's first big product (at least 2048 rows)
+int ggml_cuda_side_group(const ggml_cgraph * cgraph, int i);
+// the group [i, end) about to run on `side`, after `stream`'s work
+void ggml_cuda_mk_side_begin(ggml_cuda_mk * mk, const ggml_cgraph * cgraph, int i, int end, cudaStream_t stream, cudaStream_t side);
+// the group launched (`side` is its stream): the join is pending
+void ggml_cuda_mk_side_end(ggml_cuda_mk * mk, cudaStream_t side);
+// before node i: the side group joined if node i or the few after it (which a fused launch may cover) write what it reads or
+// writes, or read what it writes
+void ggml_cuda_mk_side_check(ggml_cuda_mk * mk, const ggml_cgraph * cgraph, int i, cudaStream_t stream);
+void ggml_cuda_mk_side_join(ggml_cuda_mk * mk, cudaStream_t stream);
 // a launcher of a kind the multi-task kernel records that launches its kernel itself (a variant it does not record, or
 // the recorder declined it: full, classes that do not mix): the pending tasks first. The evaluation let the unit chain
 // behind them as a task and does not flush before it; launched before them, it would read what they have not written

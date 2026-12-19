@@ -12798,6 +12798,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // ne[2] > 65535 exceeds the CUDA gridDim.y limit (#27901)
     test_cases.emplace_back(new test_rms_norm_mul_rope({4, 1, 65536, 1}, 1e-6f, false, false, false, GGML_ROPE_TYPE_NORMAL));
     test_cases.emplace_back(new test_rms_norm_mul_rope({4, 1, 65536, 1}, 1e-6f, false, true,  false, GGML_ROPE_TYPE_NEOX));
+    for (int side : {0, 1}) {
+        for (int bs : {1, 2, 8}) {
+            test_cases.emplace_back(new test_dflash_conv(2048, 128, 2, 16, side, bs));
+        }
+        test_cases.emplace_back(new test_dflash_conv(256, 16, 3, 12, side, 4));
+        test_cases.emplace_back(new test_dflash_conv(2048, 128, 2, 8, side, 8));
+    }
+
     for (int64_t d_conv : {3, 4, 7, 9}) {
         for (int64_t d_inner: {1024, 1536, 2048}) {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
@@ -14526,6 +14534,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_F32, 2560, 3, {128, 512, 0, 0}));
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_F32, 2560, 1, {128, 512, 0, 0}));
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_F16, 256, 2, {64, 48, 7, 0}));
+    // BF16 groups up to 8 columns, where a product alone would take mmf (qwen4exp's K / V, indexer Q / K, beta / alpha)
+    test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_BF16, 2048, 4, {512, 512, 0, 0}));
+    test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_BF16, 2048, 5, {512, 128, 0, 0}));
+    test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_BF16, 2048, 8, {32, 32, 0, 0}));
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_BF16, 512, 8, {24, 16, 40, 8}));
     test_cases.emplace_back(new test_gated_norm({128, 48, 1, 1}));
     test_cases.emplace_back(new test_gated_norm({128, 48, 3, 1}));

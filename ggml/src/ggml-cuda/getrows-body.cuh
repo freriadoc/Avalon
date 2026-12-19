@@ -19,6 +19,8 @@ struct get_rows_q_args {
 
 #define GET_ROWS_Q_ROWS_PER_BLOCK 8   // rows per block of 256 threads
 
+static __device__ __forceinline__ void get_rows_q_copy(const get_rows_q_args & a, int i10, int i11, int i12, int i01, int lane);
+
 // row r of the gather (i10 + ne10*(i11*ne12 + i12), as k_get_rows' grid), by a warp (lane 0 .. 31)
 static __device__ __forceinline__ void get_rows_q_row(const get_rows_q_args & a, const int r, const int lane) {
     if (r >= a.n_rows) {
@@ -34,6 +36,12 @@ static __device__ __forceinline__ void get_rows_q_row(const get_rows_q_args & a,
     if (i01 == -2) {
         return;   // a row past the attention's KV length (ggml_qsa_decode): never read
     }
+    get_rows_q_copy(a, i10, i11, i12, i01, lane);
+}
+
+// the copy of source row i01 to output row (i10, i11, i12)
+static __device__ __forceinline__ void get_rows_q_copy(const get_rows_q_args & a, const int i10, const int i11, const int i12,
+        const int i01, const int lane) {
     half * dst_row = a.dst + i10*a.s1 + i11*a.s2 + i12*a.s3;
     const char * src0_row = (const char *) a.src0 + i01*a.nb01 + i11*a.nb02 + i12*a.nb03;
     const bool q8 = a.type == GGML_TYPE_Q8_0;

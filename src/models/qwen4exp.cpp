@@ -293,6 +293,21 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         }
         LLAMA_LOG_INFO("%s: Qwen4-35B-A3B: expert tail skip off (GGML_CUDA_MOE_TAIL_SKIP=7 turns it on)\n", __func__);
     }
+    // Qwen4-35B-A3B: the side group (GGML_CUDA_SIDE: a layer's small products and the indexer's chain on a second stream
+    // beside its big products; under HRX only, ggml-cuda) on by default; not for Qwen3.8 (a replay hung). A value set by the
+    // user is kept (GGML_CUDA_SIDE=0 turns it off)
+    static bool side_here = false;
+    if (type == LLM_TYPE_35B_A3B && (side_here || !getenv("GGML_CUDA_SIDE"))) {
+        if (!side_here) {
+#ifdef _WIN32
+            _putenv_s("GGML_CUDA_SIDE", "1");
+#else
+            setenv("GGML_CUDA_SIDE", "1", 0);
+#endif
+            side_here = true;
+        }
+        LLAMA_LOG_INFO("%s: Qwen4-35B-A3B: side group on under HRX (GGML_CUDA_SIDE=0 turns it off)\n", __func__);
+    }
 }
 
 void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {

@@ -227,7 +227,149 @@ static __global__ void k_mk_chain256(const ggml_cuda_mk_tasks T, const int n_sta
     }
 }
 
+// the indexer key's chain of a few tokens (a verification) in one compact kernel: store of the raw keys (Q8_0, the
+// pooled half zero), mean of each completed pool's 4 members, its norm, weight, rotation (NeoX, interleaved M-RoPE, no
+// YaRN) and Q8_0 store; a wave a token, then a wave a pool, the reads that do not wait for the store issued first. The
+// same arithmetic as the chain's kinds with the wave rope (rope.cu). The chain kernel took 16.9 us on 2 blocks, ~3/4 of
+// it the fetch of its cold code (24 KiB; its second pass in the same launch: 3.9 us); this one 8.0 us (3.7 launched again
+// right after: its code warm). Qwen4 width 5 under HRX: -90 us a verification. GGML_CUDA_IDX_POOL=0: the chain
+struct idx_pool_args {
+    const float * k_raw; int n_tok; int k_raw_stride;                       // the raw keys, floats between tokens
+    const int64_t * k_idx; block_q8_0 * cache; int row_blocks;               // their cache rows (raw | pooled blocks)
+    const int32_t * ids; int n_new; const char * members; int member_stride; // the pools' member rows (bytes)
+    float * pooled; float scale, bias;                                       // the means (the gather's output)
+    const float * norm; float eps;
+    const int32_t * pos; uint64_t ksel; float theta_scale;                   // position section of each pair (2 bits)
+    const int64_t * row_idx; block_q8_0 * dst_q8; int dst_stride;            // the pooled keys' cache rows (blocks)
+};
+
+static __global__ void __launch_bounds__(256, 1) k_idx_pool(const idx_pool_args a) {
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int w    = threadIdx.x / WARP_SIZE;
+    float   raw[4];
+    int64_t dst_row = 0;
+    if (w < a.n_tok) {
+        dst_row = a.k_idx[w];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            raw[j] = a.k_raw[w*a.k_raw_stride + j*WARP_SIZE + lane];
+        }
+    }
+    int     mem[4];
+    float   nw[4];
+    int     ppos = 0;
+    int64_t prow = 0;
+    if (w < a.n_new) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            mem[k] = a.ids[w*4 + k];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            nw[j] = a.norm[j*WARP_SIZE + lane];
+        }
+        ppos = a.pos[w + a.n_new*(int) ((a.ksel >> (2*lane)) & 3)];
+        prow = a.row_idx[w];
+    }
+    if (w < a.n_tok) {
+        block_q8_0 * y = a.cache + dst_row*a.row_blocks;
+        quantize_warp_q8_0_n<4>(raw, y, lane, 4);
+#pragma unroll
+        for (int b = 4; b < 8; ++b) {
+            y[b].qs[lane] = 0;
+            if (lane == 0) {
+                y[b].d = 0.0f;
+            }
+        }
+    }
+    __syncthreads();   // the stored rows seen by the block's other waves (workgroup-scope fences)
+    if (w >= a.n_new) {
+        return;
+    }
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const block_q8_0 * r = (const block_q8_0 *) (a.members + (int64_t) mem[k]*a.member_stride) + j;
+            const float x = r->qs[lane]*__half2float(r->d);
+            sum = k == 0 ? x : sum + x;
+        }
+        v[j] = sum*a.scale + a.bias;
+        a.pooled[w*4*WARP_SIZE + j*WARP_SIZE + lane] = v[j];
+    }
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        ss += v[j]*v[j];
+    }
+    ss = warp_reduce_sum(ss);
+    const float sc = rsqrtf(ss/(4*WARP_SIZE) + a.eps);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[j] = sc*v[j]*nw[j];
+    }
+    float s;
+    float c;
+    sincosf(ppos*powf(a.theta_scale, (2*lane)/2.0f), &s, &c);
+    const float x0 = v[0];
+    const float x1 = v[1];
+    v[0] = x0*c - x1*s;
+    v[1] = x0*s + x1*c;
+    quantize_warp_q8_0_n<4>(v, a.dst_q8 + prow*a.dst_stride, lane, 4);
+}
+
+// the chain of tasks k_idx_pool computes, read into its arguments, or false
+static bool mk_idx_pool_args(const ggml_cuda_mk_tasks & T, idx_pool_args & p) {
+    static const bool on = !getenv("GGML_CUDA_IDX_POOL") || atoi(getenv("GGML_CUDA_IDX_POOL")) != 0;
+    if (!on || T.n != 3 || T.t[0].kind != GGML_CUDA_MK_SR_Q8 || T.t[1].kind != GGML_CUDA_MK_GR_MEAN ||
+            T.t[2].kind != GGML_CUDA_MK_ROPE || T.t[0].stage != 0 || T.t[1].stage != 1 || T.t[2].stage != 2) {
+        return false;
+    }
+    const set_rows_q8_args       & s = T.t[0].p.sr_q8;
+    const get_rows_mean_args     & g = T.t[1].p.gr_mean;
+    const rms_norm_mul_rope_args & r = T.t[2].p.rope;
+    const int n_tok = (int) s.ne01.z;
+    if (s.ne00.z != 8*QK8_0 || s.ne_valid != 4*QK8_0 || s.ne02.z != 1 || s.ne_total != 8*(int64_t) n_tok || n_tok > 8 ||
+            s.s01 != 4*QK8_0 || s.s10 != 1 || !s.idx64 || s.s1 != 8*(int64_t) sizeof(block_q8_0)) {
+        return false;
+    }
+    const int n_new = (int) g.n_out;
+    if (g.type != GGML_TYPE_Q8_0 || g.ne00 != 4*QK8_0 || g.n_group != 4 || n_new < 1 || n_new > 8 || g.nb01 > INT_MAX) {
+        return false;
+    }
+    if (r.x != g.dst || r.ncols != 4*WARP_SIZE || r.n_rows != 1 || r.n_samples != 1 || r.n_channels != n_new ||
+            r.s02 != 4*WARP_SIZE || r.mul_ncols_packed.z != 4*WARP_SIZE || r.mul_nrows_packed.z != 1 ||
+            r.mul_nchannels_packed.z != 1 || r.mul_nsamples_packed.z != 1 || r.n_dims != 2*WARP_SIZE || !r.is_neox ||
+            r.ext_factor != 0.0f || r.freq_scale != 1.0f || r.attn_factor != 1.0f || r.freq_factors != nullptr ||
+            r.fwht_scale != 0.0f || r.dst_q8 == nullptr || r.row_indices == nullptr || (r.mrope != 0 && r.mrope != 2)) {
+        return false;
+    }
+    uint64_t ksel = 0;
+    if (r.mrope == 2) {
+        const int sect_dims = r.sections.v[0] + r.sections.v[1] + r.sections.v[2] + r.sections.v[3];
+        for (int pr = 0; pr < WARP_SIZE; ++pr) {
+            const int sector = pr % sect_dims;
+            const int k = sector % 3 == 1 && sector < 3*r.sections.v[1] ? 1 :
+                          sector % 3 == 2 && sector < 3*r.sections.v[2] ? 2 :
+                          sector % 3 == 0 && sector < 3*r.sections.v[0] ? 0 : 3;
+            ksel |= (uint64_t) k << (2*pr);
+        }
+    }
+    p = { s.src0, n_tok, (int) s.s01, (const int64_t *) s.idx, s.dst, 8,
+          g.ids, n_new, (const char *) g.src0, (int) g.nb01, g.dst, g.scale, g.bias,
+          r.mul, r.eps, r.pos, ksel, r.theta_scale, r.row_indices, r.dst_q8, r.set_rows_stride };
+    return true;
+}
+
 static void mk_launch_chain256(const ggml_cuda_mk_tasks & T, int n_stages, cudaStream_t stream) {
+    idx_pool_args ip;
+    if (mk_idx_pool_args(T, ip)) {
+        k_idx_pool<<<1, 256, 0, stream>>>(ip);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const size_t smem = (32 + 256) * sizeof(float);
     static int cap = 0;
     if (cap == 0) {
@@ -936,4 +1078,127 @@ void ggml_cuda_mk_flush(ggml_cuda_mk * mk, cudaStream_t stream) {
     mk->stage_reads.clear();
     mk->stage_writes.clear();
     mk->n_stages = 1;
+}
+
+
+bool ggml_cuda_side_enabled() {
+    // HRX only: under ROCm the second stream shares a hardware queue (a Qwen3.8 server hung, Qwen4's step +10 %)
+    static const bool on = getenv("GGML_CUDA_SIDE") && atoi(getenv("GGML_CUDA_SIDE")) != 0 && ggml_cuda_runtime_is_hrx();
+    return on;
+}
+
+int ggml_cuda_side_group(const ggml_cgraph * cgraph, int i) {
+    const auto small = [](const ggml_tensor * n, const ggml_tensor * x) {
+        return n->op == GGML_OP_MUL_MAT && n->src[1] == x && n->ne[0] <= 512 &&
+               (n->src[0]->type == GGML_TYPE_BF16 || n->src[0]->type == GGML_TYPE_F16 || n->src[0]->type == GGML_TYPE_F32);
+    };
+    const ggml_tensor * n = cgraph->nodes[i];
+    const ggml_tensor * x = n->src[1];
+    if (n->op != GGML_OP_MUL_MAT || !x || x->type != GGML_TYPE_F32 || x->ne[1] > 8 || x->ne[2] != 1 || x->ne[3] != 1 ||
+            !small(n, x)) {
+        return -1;
+    }
+    for (int k = i + 1; k < cgraph->n_nodes && k <= i + 40; k++) {
+        const ggml_tensor * m = cgraph->nodes[k];
+        if (m->op == GGML_OP_MUL_MAT_ID) {
+            return -1;
+        }
+        if (m->op == GGML_OP_MUL_MAT) {
+            if (m->src[1] == x && m->ne[0] >= 2048) {
+                return k;
+            }
+            if (!small(m, x)) {
+                return -1;
+            }
+        }
+    }
+    return -1;
+}
+
+void ggml_cuda_mk_side_begin(ggml_cuda_mk * mk, const ggml_cgraph * cgraph, int i, int end, cudaStream_t stream, cudaStream_t side) {
+    if (!mk->side_fork) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&mk->side_fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&mk->side_join, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(mk->side_fork, stream));
+    CUDA_CHECK(cudaStreamWaitEvent(side, mk->side_fork, 0));
+    mk->side_reads.clear();
+    mk->side_writes.clear();
+    const auto inside = [&](const ggml_tensor * t) {
+        for (; t; t = t->view_src) {
+            for (int k = i; k < end; k++) {
+                if (cgraph->nodes[k] == t) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    for (int k = i; k < end; k++) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        if (mk_is_noop(n)) {
+            continue;
+        }
+        if (n->data) {
+            mk->side_writes.push_back(mk_range_of(n));
+        }
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            const ggml_tensor * s = n->src[j];
+            if (s && s->data && !inside(s)) {
+                mk->side_reads.push_back(mk_range_of(s));
+            }
+        }
+    }
+    if (mk->side_forks++ % 2000 == 0) {
+        fprintf(stderr, "SIDE: forks %lld (nodes %d .. %d: %s .. %s)\n", (long long) mk->side_forks, i, end - 1,
+            cgraph->nodes[i]->name, cgraph->nodes[end - 1]->name);
+    }
+}
+
+void ggml_cuda_mk_side_end(ggml_cuda_mk * mk, cudaStream_t side) {
+    CUDA_CHECK(cudaEventRecord(mk->side_join, side));
+    mk->side_pending = true;
+}
+
+void ggml_cuda_mk_side_join(ggml_cuda_mk * mk, cudaStream_t stream) {
+    if (mk->side_pending) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, mk->side_join, 0));
+        mk->side_pending = false;
+    }
+}
+
+void ggml_cuda_mk_side_check(ggml_cuda_mk * mk, const ggml_cgraph * cgraph, int i, cudaStream_t stream) {
+    if (!mk->side_pending || mk_is_noop(cgraph->nodes[i])) {
+        return;
+    }
+    const auto overlaps = [](const ggml_cuda_mk::range & a, const ggml_cuda_mk::range & b) {
+        return a.lo < b.hi && b.lo < a.hi;
+    };
+    const auto conflicts = [&](const ggml_tensor * n) {
+        if (n->data) {
+            const ggml_cuda_mk::range w = mk_range_of(n);
+            for (const auto & r : mk->side_reads)  { if (overlaps(w, r)) { return true; } }
+            for (const auto & r : mk->side_writes) { if (overlaps(w, r)) { return true; } }
+        }
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            const ggml_tensor * s = n->src[j];
+            if (s && s->data) {
+                const ggml_cuda_mk::range r = mk_range_of(s);
+                for (const auto & w : mk->side_writes) { if (overlaps(r, w)) { return true; } }
+            }
+        }
+        return false;
+    };
+    // node i and the next 8 computed nodes: a fused launch at i may cover them
+    for (int k = i, seen = 0; k < cgraph->n_nodes && seen < 9; k++) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        if (mk_is_noop(n)) {
+            continue;
+        }
+        seen++;
+        if (conflicts(n)) {
+            ggml_cuda_mk_side_join(mk, stream);
+            return;
+        }
+    }
 }
