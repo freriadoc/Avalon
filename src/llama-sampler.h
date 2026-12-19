@@ -20,6 +20,9 @@ struct llama_sampler_chain {
     bool init_res = false;
 
     uint32_t n_nodes = 0;
+    // the backend graph's ops and shapes (probe graph): chains of equal keys take the same scheduler memory, so a
+    // request's own chain (seed, temperature) does not need a new reservation
+    uint64_t shape_key = 0;
 
     struct info {
         bool is_backend;
@@ -37,9 +40,15 @@ struct llama_sampler_chain {
     mutable int64_t t_sample_us;
 
     mutable int32_t n_sample;
+
+    // unique to this chain for the life of the process (llama_sampler_chain_uid): graphs kept by a context are told
+    // apart by it, not by the chain's address, which a chain freed then made again can take
+    uint64_t uid = 0;
 };
 
+uint64_t llama_sampler_chain_uid(const llama_sampler * sampler);
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
+uint64_t llama_sampler_backend_shape_key(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
 
 struct llama_sampler * llama_sampler_init_dry_testing(

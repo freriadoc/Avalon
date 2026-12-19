@@ -241,7 +241,28 @@ struct common_sampler {
     // ~36 us a row on RDNA3); shared by the requests with the same biases unless owned
     struct llama_sampler * chain_backend = nullptr;
     bool chain_backend_owned = false;
+
+    // the settings the chain was made from, and the pool it goes back to when freed (common_sampler_init_pooled)
+    std::string           chain_key;
+    common_sampler_pool * pool = nullptr;
 };
+
+// every setting that shapes the chain (its samplers, their parameters, the biases, the seed)
+static std::string common_sampler_chain_key(const common_params_sampling & p, const std::vector<llama_logit_bias> & merged) {
+    std::string k;
+    const auto add = [&](const void * d, size_t n) { k.append((const char *) d, n); };
+#define CSK(x) add(&(x), sizeof(x))
+    CSK(p.seed); CSK(p.n_probs); CSK(p.min_keep); CSK(p.top_k); CSK(p.top_p); CSK(p.min_p); CSK(p.xtc_probability);
+    CSK(p.xtc_threshold); CSK(p.typ_p); CSK(p.temp); CSK(p.dynatemp_range); CSK(p.dynatemp_exponent);
+    CSK(p.penalty_last_n); CSK(p.penalty_repeat); CSK(p.penalty_freq); CSK(p.penalty_present); CSK(p.dry_multiplier);
+    CSK(p.dry_base); CSK(p.dry_allowed_length); CSK(p.dry_penalty_last_n); CSK(p.adaptive_target);
+    CSK(p.adaptive_decay); CSK(p.mirostat); CSK(p.top_n_sigma); CSK(p.mirostat_tau); CSK(p.mirostat_eta);
+    for (const auto s : p.samplers) { CSK(s); }
+    for (const auto & b : merged) { CSK(b.token); CSK(b.bias); }
+#undef CSK
+    for (const auto & s : p.dry_sequence_breakers) { k += s; k += '\0'; }
+    return k;
+}
 
 std::string common_params_sampling::print() const {
     char result[1024];
@@ -604,7 +625,40 @@ struct common_sampler * common_sampler_init(
         }
     }
 
+    result->chain_key = common_sampler_chain_key(params, merged);
+
     return result;
+}
+
+struct common_sampler * common_sampler_init_pooled(
+        const struct llama_model * model,
+        struct common_params_sampling & params,
+        common_sampler_pool * pool) {
+    auto * result = common_sampler_init(model, params);
+    // the backend chain of a sampled request is the chain itself, its inputs its own tensors: a new chain each request
+    // rebuilt every graph its context keeps (~20 at a draft of 7, 10 - 20 ms each, 18 Dec.). A chain of the same
+    // settings from one of the slot's past requests is taken back and reset instead (a new random seed if none given)
+    if (result && pool && params.backend_sampling && !result->greedy_argmax) {
+        result->pool = pool;
+        auto & c = pool->chains;
+        for (size_t i = 0; i < c.size(); i++) {
+            if (c[i].first == result->chain_key) {
+                llama_sampler_free(result->chain);
+                result->chain = c[i].second;
+                c.erase(c.begin() + i);
+                llama_sampler_reset(result->chain);
+                result->rng.seed(llama_sampler_get_seed(result->chain) ^ 0x9e3779b9u);
+                break;
+            }
+        }
+    }
+    return result;
+}
+
+common_sampler_pool::~common_sampler_pool() {
+    for (auto & e : chains) {
+        llama_sampler_free(e.second);
+    }
 }
 
 void common_sampler_free(struct common_sampler * gsmpl) {
@@ -614,6 +668,16 @@ void common_sampler_free(struct common_sampler * gsmpl) {
 
     llama_sampler_free(gsmpl->grmr);
     llama_sampler_free(gsmpl->rbudget);
+    if (gsmpl->pool && gsmpl->chain) {
+        // kept for the slot's next requests of the same settings; the oldest of more than 4 is freed
+        auto & c = gsmpl->pool->chains;
+        c.emplace_back(std::move(gsmpl->chain_key), gsmpl->chain);
+        gsmpl->chain = nullptr;
+        if (c.size() > 4) {
+            llama_sampler_free(c.front().second);
+            c.erase(c.begin());
+        }
+    }
     llama_sampler_free(gsmpl->chain);
     if (gsmpl->chain_backend_owned) {
         llama_sampler_free(gsmpl->chain_backend);
@@ -694,6 +758,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .greedy_bias   = */ gsmpl->greedy_bias,
         /* .chain_backend = */ gsmpl->chain_backend_owned ? llama_sampler_clone(gsmpl->chain_backend) : gsmpl->chain_backend,
         /* .chain_backend_owned = */ gsmpl->chain_backend_owned,
+        /* .chain_key           = */ gsmpl->chain_key,
     };
 }
 
@@ -848,6 +913,17 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    // a token sampled by the backend without its candidates (greedy): nothing to read. set_logits made a candidate of
+    // every vocabulary entry from the logits, which the backend's sampling had not copied (248,320 a row, ~50 us)
+    if (const llama_token id_be = llama_get_sampled_token_ith(ctx, idx); id_be != LLAMA_TOKEN_NULL &&
+        llama_get_sampled_logits_ith(ctx, idx) == nullptr && llama_get_sampled_probs_ith(ctx, idx) == nullptr) {
+        GGML_ASSERT(!gsmpl->grmr && "using grammar in combination with backend sampling is not supported");
+        gsmpl->cur.resize(1);
+        gsmpl->cur[0] = llama_token_data{id_be, 0.0f, 1.0f};
+        gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
+        return id_be;
+    }
 
     gsmpl->set_logits(ctx, idx);
 

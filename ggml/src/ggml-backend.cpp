@@ -1092,7 +1092,9 @@ struct ggml_backend_sched_plan {
     bool moe_prompt_graph = false;
 };
 
-#define GGML_SCHED_MAX_PLANS 8
+// as many as the small graphs a context keeps (LLAMA_GRAPH_SMALL_MAX_SHAPES): at 8, the prompt's tail lost its plan to
+// the 8 verification sizes of a DFlash2 draft of 7 at every request (12 - 13 ms, 18 Dec.)
+#define GGML_SCHED_MAX_PLANS 32
 
 static void ggml_backend_sched_plan_free(struct ggml_backend_sched_plan * p);
 
@@ -3507,6 +3509,11 @@ static void ggml_backend_sched_galloc_new(struct ggml_backend_sched * sched, ggm
     }
     sched->galloc_main  = ggml_gallocr_new_n(bufts, n_backends);
     sched->galloc_small = ggml_backend_sched_small_alloc_on() ? ggml_gallocr_new_n(bufts, n_backends) : nullptr;
+    if (sched->galloc_small) {
+        // the DFlash2 draft's block (its attention over the context) needed 9.65 then 10.15 MiB from a 40-token prompt
+        // to a 65k one: every graph of its draft injections was built again (18 Dec.)
+        ggml_gallocr_set_regrow_margin(sched->galloc_small, true);
+    }
     sched->galloc       = sched->galloc_main;
     sched->plan_galloc  = nullptr;
 }

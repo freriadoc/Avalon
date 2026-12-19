@@ -2213,7 +2213,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
-        if (nat.d && !is_other) {
+        // a fixed draft (the server's warm-up): no statistics, the length rules learn nothing from it
+        if (!is_other && seq_id >= 0 && (size_t) seq_id < fixed_last.size() && fixed_last[seq_id]) {
+            fixed_last[seq_id] = 0;
+            nat.stat_p.clear();
+            if (citron_on) {
+                cw.t_start  = 0;
+                cw.pending0 = false;
+            }
+            if (adapt_on && seq_id < (llama_seq_id) n_seq) {
+                adapt.no_draft(seq_id);
+            }
+            return;
+        }
+        if (!is_other) {
             static const char * sf = getenv("LLAMA_DFLASH_STATS");
             if (sf && !nat.stat_f) {
                 nat.stat_f = fopen(sf, "a");
@@ -3026,8 +3039,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
+                // the server's warm-up: n_max drafts, no rule, no statistics
+                const bool fixed = dparams.at(seq_id).fixed;
+
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                if (!fixed && cur_p->data[0].p < params.p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -3035,7 +3051,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 bool adapt_last = false;   // kept, but the next draft could not be: not computed
-                if (adapt_on) {
+                if (adapt_on && !fixed) {
                     auto & a = adapt[seq_id];
                     const size_t j = dparams.at(seq_id).result->size();   // drafted so far
                     const float  q = mtp_chance(cur_p->data[0].p);
@@ -3055,7 +3071,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                                                                                 adapt_c*a.m);
                 }
 
-                if (stat_f) {
+                if (stat_f && !fixed) {
                     stat_p[seq_id].push_back(cur_p->data[0].p);
                     stat_p[seq_id].push_back(cur_p->size > 1 ? cur_p->data[0].logit - cur_p->data[1].logit : 99.0f);
                 }
@@ -3257,6 +3273,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
 // state of self-speculation (simple implementation, not ngram-map)
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+    bool reads_prompt() const override { return true; }
+
     common_params_speculative_ngram_map params;
 
     // shared across all sequences
@@ -3302,6 +3320,8 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
 };
 
 struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
+    bool reads_prompt() const override { return true; }
+
     // n_seq configs
     std::vector<common_ngram_map> config;
 
@@ -3356,6 +3376,8 @@ struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
 };
 
 struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+    bool reads_prompt() const override { return true; }
+
     common_params_speculative_ngram_mod params;
 
     // shared across all sequences
@@ -3531,6 +3553,8 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 };
 
 struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+    bool reads_prompt() const override { return true; }
+
     common_params_speculative_ngram_cache params;
 
     uint16_t n_draft;
@@ -4339,6 +4363,30 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
     }
+}
+
+bool common_speculative_reads_prompt(common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+    for (auto & impl : spec->impls) {
+        if (impl->reads_prompt()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool common_speculative_process_early(common_speculative * spec) {
+    if (spec == nullptr || spec->impls.empty()) {
+        return false;
+    }
+    for (auto & impl : spec->impls) {
+        if (!impl->process_early()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {

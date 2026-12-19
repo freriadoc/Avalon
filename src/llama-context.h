@@ -13,6 +13,7 @@
 
 #include <array>
 #include <map>
+#include <set>
 #include <vector>
 
 struct llama_model;
@@ -469,13 +470,17 @@ private:
     llama_context *       dflash_tgt = nullptr;      // the context those rows belong to
     ggml_backend_event_t  dflash_ev  = nullptr;      // recorded on this context's stream after its copies of them
     ggml_backend_event_t  dflash_wait_ev = nullptr;  // (the target) a draft's event to wait for before the next decode
+    ggml_backend_event_t  dflash_feat_ev = nullptr;  // recorded on the target's stream after its graph, waited for by this one's
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
         // the samplers at the last scheduler reservation: setting one of them again needs no new one
-        std::map<llama_seq_id, llama_sampler *> samplers_reserved;
+        // the shape keys (llama_sampler_backend_shape_key) of the samplers the reservations were made with: a chain of
+        // one of these shapes needs no new one (greedy and sampled requests in turn reserved the worst case each time,
+        // and lost every graph kept, 18 Dec.)
+        std::map<llama_seq_id, std::set<uint64_t>> samplers_reserved;
 
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};
@@ -548,7 +553,7 @@ private:
     // the graphs of small ubatches (decoding, speculative verification and drafting), one per shape, kept built
     // with their split and allocation (ggml_backend_sched_plan_*): a change of shape replays the graph of the new
     // shape instead of building, splitting and allocating it again; most recently used first
-    std::vector<std::pair<uint32_t, llm_graph_result_ptr>> gf_res_small;
+    std::vector<std::pair<uint64_t, llm_graph_result_ptr>> gf_res_small;
     llm_graph_result * get_gf_res_small(const llama_ubatch & ubatch);
     void reset_graph_results();
 

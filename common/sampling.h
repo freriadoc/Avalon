@@ -41,6 +41,19 @@ struct common_sampler * common_sampler_init(
         const struct llama_model * model,
         struct common_params_sampling & params);
 
+// the sampled chains of a server slot's past requests, for its next ones of the same settings: a context's graphs are
+// built with its samplers' chains, a new chain each request had them all built again
+struct common_sampler_pool {
+    std::vector<std::pair<std::string, struct llama_sampler *>> chains;
+    ~common_sampler_pool();
+};
+
+// common_sampler_init, taking a pooled chain of the same settings; the sampler's chain goes back to the pool when freed
+struct common_sampler * common_sampler_init_pooled(
+        const struct llama_model * model,
+        struct common_params_sampling & params,
+        common_sampler_pool * pool);
+
 void common_sampler_free(struct common_sampler * gsmpl);
 
 // if is_generated is true, the token is accepted by the sampling chain, the reasoning budget sampler, and the grammar sampler

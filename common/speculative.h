@@ -85,6 +85,10 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // the server's warm-up at load: n_max drafts exactly (no length rule, no threshold), and the length rules learn
+    // nothing from the step (its graphs are built and captured for the first time)
+    bool fixed = false;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -94,6 +98,14 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// true if a drafter reads common_speculative_draft_params::prompt (the n-gram ones): the others draft without it, and the
+// server does not copy the slot's whole context into it at each step (65k tokens: 39 us of the step's host path)
+bool common_speculative_reads_prompt(common_speculative * spec);
+
+// true if common_speculative_process() may be called as soon as the target's decode is queued, before the host waits
+// for it (the ggml DFlash draft: it reads the target's features on the device behind an event; LLAMA_DFLASH_EARLY=0)
+bool common_speculative_process_early(common_speculative * spec);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);

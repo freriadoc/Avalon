@@ -78,6 +78,9 @@ GGML_API bool ggml_gallocr_reserve_n(
 // while set, a (re)reservation also shrinks buffers borrowed from a cache (ggml_moe_cache.borrows)
 // when the graph needs less; set it only for graphs about to run, not for worst-case reservations
 GGML_API void ggml_gallocr_set_shrink(ggml_gallocr_t galloc, bool shrink);
+// a buffer that grows again takes a margin of a quarter of its need (4 MiB at most): the small graphs' allocator, whose
+// growth (a draft's attention over a longer context) loses every graph kept in it (each built and captured again)
+GGML_API void ggml_gallocr_set_regrow_margin(ggml_gallocr_t galloc, bool on);
 // while set with shrink, a borrowed buffer is cut to what the graph needs whenever that returns 256 MiB or more, not
 // only at half (the first graph after a reservation: the worst case of the ubatch, a shorter prompt needs less)
 GGML_API void ggml_gallocr_set_shrink_fit(ggml_gallocr_t galloc, bool fit);

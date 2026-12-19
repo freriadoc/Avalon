@@ -1511,13 +1511,21 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+llm_graph_input_sampling::llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
+        samplers(std::move(samplers)) {
+    for (const auto & [seq_id, sampler] : this->samplers) {
+        uids[seq_id] = llama_sampler_chain_uid(sampler);
+    }
+}
+
 bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
     if (samplers.size() != params.samplers.size()) {
         return false;
     }
 
     for (const auto & [seq_id, sampler] : params.samplers) {
-        if (samplers[seq_id] != sampler) {
+        const auto it = uids.find(seq_id);
+        if (samplers[seq_id] != sampler || it == uids.end() || it->second != llama_sampler_chain_uid(sampler)) {
             return false;
         }
     }
@@ -4288,7 +4296,8 @@ void llm_graph_context::build_sampling() const {
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+    // (only when the ubatch outputs no row: a copy of all the logits otherwise, 19.6 us for 5 rows of 248,320 on RDNA3)
+    ggml_tensor * logits_t = res->t_logits->ne[1] > 0 ? res->t_logits : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
 
     for (const auto & entry : samplers) {
         if (entry.second->iface->backend_reset) {

@@ -161,6 +161,9 @@ struct server_task {
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
     bool                    cli = false;
+
+    // the server's warm-up at load (post_spec_warmup): every draft length once, all accepted; no one reads its result
+    bool spec_warm = false;
     std::string             cli_prompt;
     std::vector<raw_buffer> cli_files;
 

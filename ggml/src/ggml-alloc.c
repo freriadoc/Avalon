@@ -537,6 +537,7 @@ struct ggml_gallocr {
     int n_leafs;
 
     bool shrink; // see ggml_gallocr_set_shrink
+    bool regrow_margin; // see ggml_gallocr_set_regrow_margin
     bool shrink_fit; // see ggml_gallocr_set_shrink_fit
 
     // the blocks of a reservation's walk, recorded for the offline placement (ggml_gallocr_plan)
@@ -1466,6 +1467,11 @@ static bool ggml_gallocr_reserve_n_impl(
                 if (borrowed && cur_chunk_size > 0 && chunk->max_size > cur_chunk_size) {
                     const size_t margin = MIN(cur_chunk_size, (size_t) 128 << 20);
                     chunk->max_size = MAX(chunk->max_size, MIN(cur_chunk_size + margin, galloc->buf_tallocs[i]->max_chunk_size));
+                } else if (galloc->regrow_margin && cur_chunk_size > 0 && chunk->max_size > cur_chunk_size) {
+                    // a small graphs' allocator that grows again (ggml_gallocr_set_regrow_margin): a quarter more than
+                    // needed, 1 to 4 MiB (the host buffer of the draft's inputs grew from 0.07 to 0.10 MiB)
+                    const size_t margin = MIN(MAX(chunk->max_size / 4, (size_t) 1 << 20), (size_t) 4 << 20);
+                    chunk->max_size = MIN(chunk->max_size + margin, MAX(chunk->max_size, galloc->buf_tallocs[i]->max_chunk_size));
                 }
                 chunk->max_size = MAX(chunk->max_size, cur_chunk_size);
             }
@@ -1532,6 +1538,10 @@ bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, c
 
 uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc) {
     return galloc->generation;
+}
+
+void ggml_gallocr_set_regrow_margin(ggml_gallocr_t galloc, bool on) {
+    galloc->regrow_margin = on;
 }
 
 void ggml_gallocr_set_shrink(ggml_gallocr_t galloc, bool shrink) {

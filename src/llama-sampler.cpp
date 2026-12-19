@@ -9,6 +9,7 @@
 
 #include <array>
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cfloat>
 #include <chrono>
@@ -798,6 +799,20 @@ static bool llama_sampler_chain_backend_init(
 
     auto probe = llama_sampler_backend_probe_graph(smpl, 128*1024, GGML_DEFAULT_GRAPH_SIZE, false);
     chain->n_nodes = llama_sampler_backend_probe_n_nodes(probe);
+    {
+        uint64_t h = 1469598103934665603ull ^ chain->n_nodes;
+        const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        for (auto * t = ggml_get_first_tensor(probe.ctx.get()); t; t = ggml_get_next_tensor(probe.ctx.get(), t)) {
+            mix((uint64_t) t->op);
+            mix((uint64_t) t->type);
+            mix((uint64_t) t->flags);
+            mix(t->view_src != nullptr);
+            for (int d = 0; d < GGML_MAX_DIMS; d++) {
+                mix((uint64_t) t->ne[d]);
+            }
+        }
+        chain->shape_key = h;
+    }
 
     chain->init_res = res;
     return res;
@@ -901,7 +916,7 @@ static struct llama_sampler_i llama_sampler_chain_i = {
 };
 
 struct llama_sampler * llama_sampler_chain_init(struct llama_sampler_chain_params params) {
-    return llama_sampler_init(
+    auto * res = llama_sampler_init(
         /* .iface = */ &llama_sampler_chain_i,
         /* .ctx   = */ new llama_sampler_chain {
             /* .params               = */ params,
@@ -910,12 +925,32 @@ struct llama_sampler * llama_sampler_chain_init(struct llama_sampler_chain_param
             /* .init_n_outputs       = */ 0,
             /* .init_res             = */ false,
             /* .n_nodes              = */ 0,
+            /* .shape_key            = */ 0,
             /* .samplers             = */ {},
             /* .cur                  = */ {},
             /* .t_sample_us          = */ 0,
             /* .n_sample             = */ 0,
         }
     );
+    static std::atomic<uint64_t> n_chains{0};
+    ((llama_sampler_chain *) res->ctx)->uid = ++n_chains;
+    return res;
+}
+
+uint64_t llama_sampler_chain_uid(const llama_sampler * sampler) {
+    GGML_ASSERT(sampler != nullptr && sampler->iface == &llama_sampler_chain_i);
+    return ((const llama_sampler_chain *) sampler->ctx)->uid;
+}
+
+
+uint64_t llama_sampler_backend_shape_key(const llama_sampler * sampler) {
+    GGML_ASSERT(sampler != nullptr);
+    GGML_ASSERT(sampler->iface == &llama_sampler_chain_i);
+
+    const auto * chain = (const llama_sampler_chain *) sampler->ctx;
+    GGML_ASSERT(chain->is_init);
+
+    return chain->shape_key;
 }
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler) {

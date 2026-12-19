@@ -90,8 +90,10 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
-// the graphs of small ubatches kept, one per shape (LLAMA_GRAPH_SMALL_MAX_TOKENS, llama_context::gf_res_small)
-#define LLAMA_GRAPH_SMALL_MAX_SHAPES 8
+// the graphs of small ubatches kept, one per shape (LLAMA_GRAPH_SMALL_MAX_TOKENS, llama_context::gf_res_small): 16, a
+// DFlash2 draft of 7 verifies 1 to 8 tokens and injects as many (and the prompt's tail): at 8, the shapes evicted each
+// other and were built again (10 - 20 ms each, 18 Dec.); 32 for a greedy and a sampled chain in turn (the graphs of each)
+#define LLAMA_GRAPH_SMALL_MAX_SHAPES 32
 
 // the memory of the last stage of a pipeline over several GPUs (the default, LLAMA_STAGES=0 turns it off), paired with its first stage's: a batch
 // goes to the own memory only (each stage splits and applies it itself, in its decode), every sequence and state operation
@@ -1008,7 +1010,9 @@ void llama_context::sched_reserve() {
     } else {
         gf_res_reserve.reset(new llm_graph_result(cap_nodes));
     }
-    sampling.samplers_reserved = sampling.samplers;
+    for (const auto & [seq_id, sampler] : sampling.samplers) {
+        sampling.samplers_reserved[seq_id].insert(llama_sampler_backend_shape_key(sampler));
+    }
     gf_res_prev_active = nullptr;
 
     const bool moe_cache_eligible = llama_model_has_cacheable_moe_weights(
@@ -2037,10 +2041,12 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampling.samplers[seq_id] = sampler;
 
-        // the reservation made with this very sampler still holds (a server slot gives its shared greedy chain back at
-        // each request, having taken it off at the previous one's release)
+        // the reservation made with a chain of the same backend graph (ops and shapes) still holds: a server slot gives
+        // its shared greedy chain back at each request, and a sampled request brings a chain of its own (seed) of the
+        // same shape (each new chain made the next request reserve the worst case again, ~0.2 - 0.35 s before its
+        // first token, 18 Dec.)
         const auto it = sampling.samplers_reserved.find(seq_id);
-        if (it == sampling.samplers_reserved.end() || it->second != sampler) {
+        if (it == sampling.samplers_reserved.end() || it->second.count(llama_sampler_backend_shape_key(sampler)) == 0) {
             sched_need_reserve = true;
         }
 
@@ -2818,6 +2824,7 @@ void llama_context::stage_end() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // TEMPORARY host timeline: batch rows, + 1000 for embeddings
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -4098,7 +4105,21 @@ llm_graph_result * llama_context::get_gf_res_small(const llama_ubatch & ubatch) 
     // and the kind of input: a DFlash draft's KV injection (embeddings, from the host or the device) and its block (tokens),
     // of the same size and without outputs, rebuilt each other's graph at every step
     const uint32_t kind = (ubatch.embd ? 1u : 0u) + (dflash_src.n_src > 0 ? 2u : 0u);
-    const uint32_t key = (ubatch.n_tokens * (LLAMA_GRAPH_SMALL_MAX_TOKENS + 1) + (uint32_t) std::min<int64_t>(n_outputs, LLAMA_GRAPH_SMALL_MAX_TOKENS)) * 4 + kind;
+    uint64_t key = (ubatch.n_tokens * (LLAMA_GRAPH_SMALL_MAX_TOKENS + 1) + (uint32_t) std::min<int64_t>(n_outputs, LLAMA_GRAPH_SMALL_MAX_TOKENS)) * 4 + kind;
+    // and the samplers of the graph (backend sampling): a greedy and a sampled chain in turn each had the graphs of the
+    // other rebuilt (their inputs are the chain's own tensors), 18 Dec.
+    for (const auto & [seq_id, smpl] : sampling.samplers) {
+        key ^= (llama_sampler_chain_uid(smpl) * 0xBF58476D1CE4E5B9ull + (uint64_t) seq_id) & ~0xFFFFull;
+    }
+    // and a DFlash draft's feature rows read in place: an injection after the prompt's tail and one after a verification
+    // of the same size read the target's features at two places (two graphs of the target), and rebuilt each other's
+    // graph twice a request (7 - 10 ms each, 18 Dec.)
+    if (dflash_src.n_src > 0) {
+        const char * p = llm_graph_dflash_feat_direct(&dflash_src, 0, ubatch.n_tokens);
+        if (p) {
+            key ^= (uint64_t) (uintptr_t) p * 0x9E3779B97F4A7C15ull & ~0xFFFFull;
+        }
+    }
     for (size_t i = 0; i < gf_res_small.size(); i++) {
         if (gf_res_small[i].first == key) {
             std::rotate(gf_res_small.begin(), gf_res_small.begin() + i, gf_res_small.begin() + i + 1);
