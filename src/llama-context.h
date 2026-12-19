@@ -152,7 +152,8 @@ struct llama_context {
                  size_t   len,
                 int32_t   n_embd,
                 int32_t   il_start,
-                int32_t   il_end);
+                int32_t   il_end,
+                int32_t   mode);
 
     // the row from which the KV cache is lent to the MoE expert cache, given to the memory module
     void kv_lent_from_update();
