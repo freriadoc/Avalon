@@ -1,0 +1,29 @@
+<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>user
+Here are excerpts of Python code from llama.cpp (gguf-py, the GGUF file library, its scripts, and the model converters).
+
+# ===== gguf/gguf_reader.py =====
+#
+# GGUF file reading/modification support. For API usage information,
+# please see the files scripts/ for some fairly simple examples.
+#
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from collections import OrderedDict
+from typing import Any, Literal, NamedTuple, TypeVar, Union
+
+import numpy as np
+import numpy.typing as npt
+
+from .quants import quant_shape_to_byte_shape
+
+if __name__ == "__main__":
+
+
+Task: using the classes and conventions shown above, write a complete Python 3 module `gguf_inspect.py`: a command-line tool that opens a GGUF file, lists its metadata keys and tensors, computes per-tensor-type size statistics, checks tensor alignment and offsets, and prints the report as a table or as JSON. Include argparse, type hints, dataclasses, error handling, and pytest unit tests. Output only the code.<|im_end|>
+<|im_start|>assistant
+<think></think>
