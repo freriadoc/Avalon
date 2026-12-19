@@ -14,6 +14,11 @@ struct gdn_replay_args {
     int64_t     row;     // floats per token row: k [S_v*n_k_heads], v [S_v*H], g [H*(KDA ? S_v : 1)], beta [H]
     int64_t     w;       // token rows per half
     int64_t     n_k_heads;
+    // 0: replay then the window; 1: commit only (the prefix replayed, the state after it written, no window: the
+    // commits of all layers run at the start of the graph, ggml_cuda_gdn_precommit); 2: the window on the committed
+    // state (no prefix, no state write when deferred)
+    int         mode;
+    int         imm[2];  // with ctl null: { n_prefix, read_half }, defer (the commit made apart, ggml_cuda_gdn_commit_async)
 };
 
 struct gated_delta_net_args {
@@ -24,7 +29,21 @@ struct gated_delta_net_args {
     float scale; int64_t state_slot_stride; int K; const int32_t * state_ids; int64_t state_row_stride;
     gdn_replay_args rp;
     int gz, nwarps;   // the grid's z (column blocks) and the warps of a block
+    int st_slc;       // GGML_CUDA_GDN_STORE_SLC: the state written slc dlc (RDNA3)
 };
+
+// TEST (16 Dec.): the state written just before the FFN of the layer leaves dirty L2 lines the gate's reads write back
+// (bench: gate 37.2 -> 40.8 us after 2 MiB written; slc dlc 39.4)
+static __device__ __forceinline__ void gdn_store_state(float * p, const float x, const int slc) {
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+    if (slc) {
+        asm volatile("global_store_b32 %0, %1, off slc dlc" :: "v"(p), "v"(x) : "memory");
+        return;
+    }
+#endif
+    GGML_UNUSED(slc);
+    *p = x;
+}
 
 // head h_idx, sequence, column block bz, warp ty of nwarps, lane
 template <int S_v, bool KDA, bool keep_rs_t, int cols_per_warp, bool replay>
@@ -106,9 +125,13 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
     const int64_t off_g  = off_v + (int64_t) S_v * H;
     const int64_t off_b  = off_g + (KDA ? (int64_t) S_v : 1) * H;
     if constexpr (replay) {
-        const int     n_prefix  = rp.ctl[0];
-        const int     read_half = rp.ctl[1];
-        defer = rp.ctl[2] != 0;
+        const int     n_prefix  = rp.mode == 2 ? 0 : rp.ctl ? rp.ctl[0] : rp.imm[0];
+        const int     read_half = rp.ctl ? rp.ctl[1] : rp.imm[1];
+        defer = rp.ctl ? rp.ctl[2] != 0 : true;
+        // nothing to commit and the state already in place
+        if (rp.mode == 1 && n_prefix == 0 && curr_state - col * S_v == state) {
+            return;
+        }
         const float * st_rd = rp.stash + (int64_t) read_half * rp.w * rp.row;
         st_wr = rp.stash + (int64_t) (1 - read_half) * rp.w * rp.row;
         for (int t = 0; t < n_prefix; t++) {
@@ -153,11 +176,12 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
                 }
             }
         }
-        if (defer) {
+        // the state to commit, unless nothing was replayed onto it in place (committed apart: ggml_cuda_gdn_commit_async)
+        if (defer && rp.mode != 2 && !(n_prefix == 0 && curr_state - col * S_v == state)) {
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 const int i          = r * lanes_per_col + lane_in_col;
-                state[col * S_v + i] = s_shard[r];
+                gdn_store_state(&state[col * S_v + i], s_shard[r], a.st_slc);
             }
         }
     }
@@ -296,7 +320,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 const int i          = r * lanes_per_col + lane_in_col;
-                state[col * S_v + i] = s_shard[r];
+                gdn_store_state(&state[col * S_v + i], s_shard[r], a.st_slc);
             }
         }
     }

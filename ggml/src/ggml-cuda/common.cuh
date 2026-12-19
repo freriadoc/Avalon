@@ -1710,6 +1710,8 @@ struct ggml_backend_cuda_context {
     // (gated delta net, cached ssm_conv: ggml_cuda_gdn_state_gather_of), the pooled keys of the lightning indexer
     // (ggml_cuda_gathered_rows_of); reset at the start of every graph
     std::unordered_set<const ggml_tensor *> gdn_gathers;
+    // the deferred commits of the gated delta nets made at the start of the graph (ggml_cuda_gdn_precommit)
+    bool gdn_precommit = false;
     // the l2 norm of q and k (its SCALE node, GGML_TENSOR_FLAG_ELIDED) that a prompt batch's convolution wrote in the
     // q and k channels of its own output (the tensor): the gated delta net reads them there
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> conv_qk_inplace;

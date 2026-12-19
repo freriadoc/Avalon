@@ -44,6 +44,8 @@ static void launch_gated_delta_net(
 
     gated_delta_net_args a;
     a.q = q_d; a.k = k_d; a.v = v_d; a.g = g_d; a.beta = b_d; a.curr_state = s_d; a.dst = dst_d; a.state = state_d;
+    static const int st_slc = [] { const char * e = getenv("GGML_CUDA_GDN_STORE_SLC"); return e == nullptr ? 1 : atoi(e); }();
+    a.st_slc = st_slc;
     a.H = H; a.n_tokens = n_tokens; a.n_seqs = n_seqs; a.sq1 = sq1; a.sq2 = sq2; a.sq3 = sq3; a.sv1 = sv1; a.sv2 = sv2; a.sv3 = sv3;
     a.sb1 = sb1; a.sb2 = sb2; a.sb3 = sb3;
     a.neqk1_magic = init_fastdiv_values(neqk1); a.rq3_magic = init_fastdiv_values(rq3);
@@ -80,7 +82,7 @@ static void launch_gated_delta_net(
 bool ggml_cuda_elided_rescued(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node);   // ggml-cuda.cu
 
 static void ggml_cuda_op_gated_delta_net_impl(
-        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache, int mode = 0) {
     ggml_tensor * src_q     = dst->src[0];
     ggml_tensor * src_k     = dst->src[1];
     ggml_tensor * src_v     = dst->src[2];
@@ -187,6 +189,23 @@ static void ggml_cuda_op_gated_delta_net_impl(
         rp.ctl   = (const int *) dst->src[7]->data;
         rp.row   = stash->ne[0];
         rp.w     = stash->ne[1] / 2;
+        // the commits made at the start of the graph (ggml_cuda_gdn_precommit): the prefix alone, then the window
+        // on the committed state, read where the commit wrote it
+        rp.mode  = mode;
+        if (mode != 0) {
+            GGML_ASSERT(cache != nullptr && !wmma && !kda && n_seqs == 1);
+        }
+        if (mode == 1) {
+            launch_gated_delta_net<false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                S_v, H, /*n_tokens=*/0, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, state_ids, state_row_stride, rp, stream);
+            return;
+        }
+        if (mode == 2) {
+            s_d              = state_d;
+            state_ids        = nullptr;
+            state_row_stride = 0;
+        }
         // the replayed k rows are read by key head with the q/k head size
         GGML_ASSERT(src_k->ne[0] == S_v);
         if (wmma) {
@@ -286,6 +305,112 @@ static void ggml_cuda_op_gated_delta_net_impl(
     }
 }
 
+// the commits of all layers in one launch (ggml_cuda_gdn_commit_async): the replay of a layer kernel without its
+// window (mode 1), the layer from blockIdx.y
+constexpr int gdn_commit_max_layers = 96;
+struct gdn_commit_layers {
+    float * state[gdn_commit_max_layers];
+    float * stash[gdn_commit_max_layers];
+};
+
+template <int S_v>
+__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
+gated_delta_net_commit_cuda(const gated_delta_net_args a0, const gdn_commit_layers L, const int n_layers, const int lpb) {
+    // lpb layers per block, one after the other: few blocks, all resident at once, so that the draft's small kernels
+    // on another queue still find room on the CUs
+    for (int l = blockIdx.y * lpb; l < (int) (blockIdx.y + 1) * lpb && l < n_layers; l++) {
+        gated_delta_net_args a = a0;
+        a.curr_state = L.state[l];
+        a.state      = L.state[l];
+        a.rp.stash   = L.stash[l];
+        gated_delta_net_body<S_v, false, false, gdn_cols_per_warp, true>(a, blockIdx.x, 0, blockIdx.z, threadIdx.y,
+                                                                         blockDim.y, threadIdx.x);
+    }
+}
+
+static struct {
+    cudaStream_t stream  = nullptr;
+    cudaEvent_t  done    = nullptr;
+    bool         pending = false;
+} g_gdn_commit[GGML_CUDA_MAX_DEVICES];
+
+bool ggml_cuda_gdn_commit_async(int device, float * const * states, float * const * stashes, int n_layers,
+        int S_v, int H, int n_k_heads, int64_t row, int64_t w, int n_prefix, int half) {
+    // under HRX only by default (a stream of its own is a hardware queue more under ROCm, untried on RDNA2):
+    // GGML_CUDA_GDN_COMMIT_ASYNC=0 off, 2 under any runtime
+    static const int  mode_env = getenv("GGML_CUDA_GDN_COMMIT_ASYNC") ? atoi(getenv("GGML_CUDA_GDN_COMMIT_ASYNC")) : 1;
+    static const bool on       = mode_env >= 2 || (mode_env == 1 && ggml_cuda_runtime_is_hrx());
+    if (!on || n_layers <= 0 || n_layers > gdn_commit_max_layers || S_v != 128 || n_prefix <= 0 ||
+            device < 0 || device >= GGML_CUDA_MAX_DEVICES || H % n_k_heads != 0) {
+        return false;
+    }
+    auto & c = g_gdn_commit[device];
+    ggml_cuda_set_device(device);
+    if (c.stream == nullptr) {
+        // normal priority, no queue of its own asked (ggml_cuda_stream_create): under HRX the primary queue
+        if (ggml_cuda_stream_create(&c.stream, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&c.done, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            c.stream = nullptr;
+            return false;
+        }
+        GGML_LOG_INFO("%s: the gated delta nets' deferred commits on a stream of their own, as soon as the tokens are accepted\n", __func__);
+    }
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    const int nsm       = ggml_cuda_info().devices[device].nsm;
+    // as launch_gated_delta_net for a window of several tokens (the same arithmetic as the replay inside the layer kernel)
+    int num_warps = 4;
+    while (num_warps > 1 && H * (S_v / (gdn_cols_per_warp * num_warps)) < nsm) {
+        num_warps /= 2;
+    }
+    gated_delta_net_args a = {};
+    a.H = H; a.n_tokens = 0; a.n_seqs = 1;
+    a.neqk1_magic = init_fastdiv_values(n_k_heads); a.rq3_magic = init_fastdiv_values(1);
+    a.scale = 1.0f / sqrtf((float) S_v); a.K = 1;
+    static const int st_slc = [] { const char * e = getenv("GGML_CUDA_GDN_STORE_SLC"); return e == nullptr ? 1 : atoi(e); }();
+    a.st_slc = st_slc;
+    a.rp.ctl = nullptr; a.rp.row = row; a.rp.w = w; a.rp.n_k_heads = n_k_heads; a.rp.mode = 1;
+    a.rp.imm[0] = n_prefix; a.rp.imm[1] = half;
+    // GGML_CUDA_GDN_COMMIT_LPB: layers per block (1: a block per layer and column block)
+    static const int lpb_env = getenv("GGML_CUDA_GDN_COMMIT_LPB") ? atoi(getenv("GGML_CUDA_GDN_COMMIT_LPB")) : 0;
+    const int lpb = lpb_env > 0 ? std::min(lpb_env, n_layers) : n_layers;
+    dim3 grid(H, (n_layers + lpb - 1) / lpb, (S_v + gdn_cols_per_warp * num_warps - 1) / (gdn_cols_per_warp * num_warps));
+    dim3 block(warp_size <= S_v ? warp_size : S_v, num_warps, 1);
+    a.gz = (int) grid.z; a.nwarps = num_warps;
+    gdn_commit_layers L;
+    for (int l = 0; l < n_layers; l++) {
+        L.state[l] = states[l];
+        L.stash[l] = stashes[l];
+    }
+    gated_delta_net_commit_cuda<128><<<grid, block, 0, c.stream>>>(a, L, n_layers, lpb);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaEventRecord(c.done, c.stream));
+    c.pending = true;
+    return true;
+}
+
+void ggml_cuda_gdn_commit_join(int device, cudaStream_t stream, const ggml_cgraph * cgraph) {
+    auto & c = g_gdn_commit[device];
+    if (!c.pending) {
+        return;
+    }
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, c.done, 0));
+            c.pending = false;
+            return;
+        }
+    }
+}
+
+void ggml_cuda_gdn_commit_wait(int device) {
+    auto & c = g_gdn_commit[device];
+    if (c.stream != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaEventSynchronize(c.done));
+    }
+}
+
 // whether launch_gated_delta_net records this node's kernel in the multi-task kernel (its conditions, mk.cuh)
 bool ggml_cuda_gdn_mk_recordable(const ggml_tensor * dst) {
     const ggml_tensor * v = dst->src[2];
@@ -312,7 +437,12 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 
 void ggml_cuda_op_gated_delta_net_fused_cache(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache) {
-    ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache);
+    ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache, ctx.gdn_precommit && dst->src[6] != nullptr ? 2 : 0);
+}
+
+void ggml_cuda_op_gated_delta_net_commit(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache) {
+    ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache, 1);
 }
 
 const ggml_tensor * ggml_cuda_gdn_state_gather_of(const ggml_backend_cuda_context & ctx, const ggml_tensor * state) {

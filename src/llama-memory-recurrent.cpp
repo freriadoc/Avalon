@@ -161,6 +161,33 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     if (gdn_replay) {
         LLAMA_LOG_INFO("%s: gated delta net states committed by replay: S without rollback planes, windows of up to %u tokens kept as inputs\n", __func__, gdn_w);
+        // the commits made apart (gdn_commit_now): every state on one device of a backend that offers them
+        const ggml_tensor * ref = nullptr;
+        bool one_device = true;
+        for (int i = 0; i < n_layer; i++) {
+            if (s_l[i] == nullptr) {
+                continue;
+            }
+            if (s_l[i]->buffer == nullptr || ggml_backend_buffer_is_host(s_l[i]->buffer) || hparams.no_alloc) {
+                one_device = false;
+                break;
+            }
+            if (ref == nullptr) {
+                ref = s_l[i];
+            } else if (ggml_backend_buffer_get_type(s_l[i]->buffer) != ggml_backend_buffer_get_type(ref->buffer)) {
+                one_device = false;
+            }
+        }
+        ggml_backend_dev_t dev = one_device && ref ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ref->buffer)) : nullptr;
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg != nullptr) {
+            gdn_commit_fn      = (decltype(gdn_commit_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_gdn_commit");
+            gdn_commit_wait_fn = (decltype(gdn_commit_wait_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_gdn_commit_wait");
+            if (gdn_commit_fn == nullptr || gdn_commit_wait_fn == nullptr) {
+                gdn_commit_fn      = nullptr;
+                gdn_commit_wait_fn = nullptr;
+            }
+        }
     }
 
     {
@@ -177,6 +204,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 }
 
 void llama_memory_recurrent::clear(bool data) {
+    gdn_commit_wait();
     for (int32_t i = 0; i < (int32_t) size; ++i) {
         cells[i].pos = -1;
         cells[i].seq_id.clear();
@@ -198,7 +226,46 @@ void llama_memory_recurrent::clear(bool data) {
     replay_half = 0;
 }
 
+void llama_memory_recurrent::gdn_commit_now() {
+    if (!gdn_replay || replay_n == 0 || gdn_commit_fn == nullptr || cells.empty() || cells[0].tail < 0) {
+        return;
+    }
+    std::vector<float *> states;
+    std::vector<float *> stashes;
+    const ggml_tensor * ref = nullptr;
+    int64_t row = 0;
+    for (size_t i = 0; i < s_l.size(); i++) {
+        if (s_l[i] == nullptr) {
+            continue;
+        }
+        if (ref == nullptr) {
+            ref = s_l[i];
+            row = st_l[i]->ne[0];
+        }
+        states.push_back((float *) ((char *) s_l[i]->data + (size_t) cells[0].tail * s_l[i]->nb[1]));
+        stashes.push_back((float *) st_l[i]->data);
+    }
+    const int S_v = (int) hparams.ssm_d_state;
+    if (ref != nullptr && gdn_commit_fn(ref, states.data(), stashes.data(), (int) states.size(), S_v,
+            (int) hparams.ssm_dt_rank, (int) hparams.ssm_n_group, row, (int64_t) gdn_w, (int) replay_n, (int) replay_half)) {
+        replay_n = 0;
+    }
+}
+
+void llama_memory_recurrent::gdn_commit_wait() const {
+    if (gdn_commit_wait_fn != nullptr) {
+        for (const ggml_tensor * s : s_l) {
+            if (s != nullptr) {
+                gdn_commit_wait_fn(s);
+                return;
+            }
+        }
+    }
+}
+
 void llama_memory_recurrent::gdn_ctl_take(int32_t * ctl, uint32_t n_seq_tokens) {
+    // the kept tokens not committed yet (no seq_rm since the last graph): now, the graph waits for it
+    gdn_commit_now();
     const bool defer = n_seq_tokens <= gdn_w;
     ctl[0] = (int32_t) replay_n;
     ctl[1] = (int32_t) replay_half;
@@ -212,6 +279,16 @@ void llama_memory_recurrent::gdn_ctl_take(int32_t * ctl, uint32_t n_seq_tokens) 
 }
 
 bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    const bool ok = seq_rm_impl(seq_id, p0, p1);
+    // a speculative step's tokens are known once the rejected ones are removed (the tail from p0 > 0): their commit now,
+    // while the draft runs
+    if (ok && seq_id >= 0 && p0 > 0 && p1 < 0) {
+        gdn_commit_now();
+    }
+    return ok;
+}
+
+bool llama_memory_recurrent::seq_rm_impl(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     uint32_t new_head = size;
 
     if (p0 < 0) {
@@ -978,6 +1055,7 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
 }
 
 void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
+    gdn_commit_wait();
     const uint32_t s_trans = 0;
     const uint32_t n_layer = hparams.n_layer();
 
@@ -1183,6 +1261,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
 }
 
 bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell_count) {
+    gdn_commit_wait();
     uint32_t s_trans;
     uint32_t n_layer;
     io.read(&s_trans, sizeof(s_trans));

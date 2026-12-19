@@ -4940,6 +4940,56 @@ static int ggml_cuda_try_gdn_cache_fusion(
     fused_state_cpy.slot_stride = K > 1 ? (int64_t) (dst->nb[2] / sizeof(float)) : 0;
     return skip;
 }
+static bool ggml_cuda_fusion_disabled();
+
+// the deferred commits of the gated delta nets (ggml_gated_delta_net_set_replay) of a verification pass made at the
+// start of the graph, one kernel per layer, instead of inside each layer's kernel: the 2 MiB state a layer writes
+// otherwise sits dirty in the L2 right before its FFN, whose reads write it back (gate 37.4 -> 43.7 us after a GDN
+// layer, 16 Dec.). As Citron's qwen4_delta_commit. Only when every replayed node takes its state through an absorbed
+// gather of the cache rows and writes it there (the fused cache), outside the chunked kernels.
+// GGML_CUDA_GDN_PRECOMMIT=1 (off by default: 16 Dec., verification of width 5, +235 us per graph, the commits
+// 30 x 6.5 us against a gate gain of 0 - 1.3 us after a GDN layer)
+static void ggml_cuda_gdn_precommit(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
+    static const bool on = getenv("GGML_CUDA_GDN_PRECOMMIT") && atoi(getenv("GGML_CUDA_GDN_PRECOMMIT")) != 0;
+    if (!on || ggml_cuda_fusion_disabled()) {
+        return;
+    }
+    std::vector<const ggml_tensor *> gathers;
+    std::vector<std::pair<int, ggml_cuda_gated_delta_net_fused_cache>> todo;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        ggml_tensor * n = cgraph->nodes[i];
+        if (n->op == GGML_OP_GET_ROWS && ggml_cuda_gdn_absorbs_gather(cgraph, i)) {
+            gathers.push_back(n);
+            continue;
+        }
+        if (n->op != GGML_OP_GATED_DELTA_NET || n->src[6] == nullptr) {
+            continue;
+        }
+        ggml_cuda_gated_delta_net_fused_cache fc;
+        if (ggml_get_op_params_i32(n, 0) != 1 || n->src[3]->ne[0] != 1 || n->src[2]->ne[3] != 1 ||
+                ggml_cuda_gdn_wmma_usable(n) || ggml_cuda_try_gdn_cache_fusion(cgraph, i, fc) <= 0) {
+            return;
+        }
+        const ggml_tensor * t = n->src[5];
+        while (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->view_offs == 0) {
+            t = t->src[0];
+        }
+        if (std::find(gathers.begin(), gathers.end(), t) == gathers.end()) {
+            return;
+        }
+        todo.push_back({ i, fc });
+    }
+    if (todo.empty()) {
+        return;
+    }
+    for (const ggml_tensor * g : gathers) {
+        ctx.gdn_gathers.insert(g);
+    }
+    for (auto & [i, fc] : todo) {
+        ggml_cuda_op_gated_delta_net_commit(ctx, cgraph->nodes[i], fc);
+    }
+    ctx.gdn_precommit = true;
+}
 
 // match ssm_scan + the strided cpy that scatters its state snapshots into the cache, so the kernel writes them and skips the cpy
 static int ggml_cuda_try_ssm_scan_cache_fusion(
@@ -9058,6 +9108,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
 
+    // a graph with a gated delta net after the deferred commits made apart (ggml_cuda_gdn_commit_async): it waits for
+    // them, outside any capture
+    ggml_cuda_gdn_commit_join(cuda_ctx->device, cuda_ctx->stream(), cgraph);
+
     // the q8_1 reuse buffer (ggml_cuda_q8_1_reuse): allocated here, never inside a graph capture;
     // 1 MiB holds the activations of up to 64 rows of 10240 (larger ones are not reused)
     if (!cuda_ctx->q8_1_reuse.buf) {
@@ -11569,6 +11623,23 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     return features.data();
 
     GGML_UNUSED(reg);
+}
+
+// the gated delta nets' deferred commits made apart, from llama_memory_recurrent (gated_delta_net.cuh); ref: a tensor of
+// the device's states
+static bool ggml_backend_cuda_gdn_commit(const ggml_tensor * ref, float * const * states, float * const * stashes,
+        int n_layers, int S_v, int H, int n_k_heads, int64_t row, int64_t w, int n_prefix, int half) {
+    if (ref == nullptr || ref->buffer == nullptr || !ggml_backend_buffer_is_cuda(ref->buffer)) {
+        return false;
+    }
+    const int device = ((const ggml_backend_cuda_buffer_context *) ref->buffer->context)->device;
+    return ggml_cuda_gdn_commit_async(device, states, stashes, n_layers, S_v, H, n_k_heads, row, w, n_prefix, half);
+}
+
+static void ggml_backend_cuda_gdn_commit_wait(const ggml_tensor * ref) {
+    if (ref != nullptr && ref->buffer != nullptr && ggml_backend_buffer_is_cuda(ref->buffer)) {
+        ggml_cuda_gdn_commit_wait(((const ggml_backend_cuda_buffer_context *) ref->buffer->context)->device);
+    }
 }
 
 // GGML_CUDA_DRAFT_HEAD_SCREEN: the 2-bit screening copy of an MTP draft's cut LM head, built when the model is loaded

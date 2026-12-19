@@ -120,6 +120,17 @@ public:
     // the control of the next graph's replay (n_prefix, read_half, defer), and the state it leaves (once per graph)
     void gdn_ctl_take(int32_t * ctl, uint32_t n_seq_tokens);
 
+    // the commit of the replay_n kept tokens made apart, as soon as they are known (after a speculative step's
+    // seq_rm, else before the next graph): one kernel on a stream of its own (ggml_backend_cuda_gdn_commit), the next
+    // graph waits for it; then nothing is left to replay. GGML_CUDA_GDN_COMMIT_ASYNC=0: the next graph replays
+    void gdn_commit_now();
+    // the host waits for that commit before touching the states
+    void gdn_commit_wait() const;
+    bool (*gdn_commit_fn)(const ggml_tensor *, float * const *, float * const *, int, int, int, int, int64_t, int64_t,
+                          int, int) = nullptr;
+    void (*gdn_commit_wait_fn)(const ggml_tensor *) = nullptr;
+    bool seq_rm_impl(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+
     // per layer
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;
