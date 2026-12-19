@@ -38,8 +38,9 @@ Each length comes in two forms:
 Common to every run:
 ```
 llama-server -m <model> -c 262144 -b 32768 -fa on -ctk q8_0 -ctv q8_0 --jinja --parallel 1 --cache-ram 0
-GGML_CUDA_QSA_ATTN=3 GGML_CUDA_MOE4=1 GGML_CUDA_MOE_TAIL_SKIP=0
 ```
+The runs also set `GGML_CUDA_QSA_ATTN=3 GGML_CUDA_MOE4=1 GGML_CUDA_MOE_TAIL_SKIP=0`: the defaults on AMD cards since
+the build that published these curves.
 
 The models:
 
@@ -54,16 +55,18 @@ The drafters:
   ```
   -md Qwen4-35B-A3B-DFlash2-Q8_0-FR65k.gguf --spec-type draft-dflash --spec-draft-n-max 7 -ngld 99 -ubd 256
   ```
-  The variable-length rule uses `LLAMA_DFLASH_CAL_FILE=dflash2-cal/<model>.cal` and `LLAMA_DFLASH_G`:
-  - ISTA: `LLAMA_DFLASH_G=7.07,7.92,8.77,9.66,10.41,11.58,12.73,13.69`
-  - hybrid: `LLAMA_DFLASH_G=9.53,10.80,12.07,13.38,14.41,15.57,16.72,17.83`
+  The variable-length rule used ISTA's calibration for both models (`LLAMA_DFLASH_CAL_FILE=dflash2-cal/ista-iq3_xxs.cal`,
+  `LLAMA_DFLASH_G=7.07,7.92,8.77,9.66,10.41,11.58,12.73,13.69`), now the default for Qwen4-35B-A3B: no variable
+  needed. The hybrid's own table (`dflash2-cal/avalon-hybrid-iq4k.cal`, `LLAMA_DFLASH_G=9.53,10.80,12.07,13.38,14.41,
+  15.57,16.72,17.83`) served no better (code 262.1 against 262.4 t/s, prose 175.2 against 177.1, mean over all lengths).
 - **MTP**:
   ```
   -md mtp-Qwen4-35B-A3B-shared-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 4 -ubd 1024 --spec-draft-vocab data/draft-vocab/en-fr.bin -ctkd q8_0 -ctvd q8_0
   ```
 
-The Avalon numbers come from a development build ahead of `main` and from the HRX runtime. `GGML_CUDA_MOE4`,
-`GGML_CUDA_QSA_ATTN` and `LLAMA_DFLASH_G` are not in `main` yet; `main` ignores them.
+The Avalon numbers come from the HRX runtime (`AVALON_HRX=1` in the installer) and the build of `main` that published
+these curves (its MoE block of a few tokens in 4 kernels, the QSA attention in place and the DFlash2 calibration are the
+defaults there).
 
 **Citron** (`1dae5ce`):
 ```
