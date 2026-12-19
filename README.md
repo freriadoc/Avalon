@@ -238,12 +238,14 @@ avalon-server          # OpenAI-compatible API on http://127.0.0.1:8080; extra a
 
 **HRX runtime (option, Linux).** [HRX](https://github.com/ROCm/hrx-system) is AMD's experimental HIP runtime (not an
 official ROCm component). `AVALON_HRX=1` downloads our build of it (the branch
-[`avalon-1213`](https://github.com/freriadoc/hrx-system/tree/avalon-1213): the prompt ring's copies on the SDMA copy
-engine, one GPU queue at start; glibc 2.27 or later, SHA-256 checked) and the launcher preloads it in place of ROCm's
-`libamdhip64.so.7`; `AVALON_HRX=0 avalon-server` goes back to ROCm's for one start. Measured on an RX 7900 XT (13 Dec.):
-generation step −7.4 % with Qwen3.8-Flash-Next (21.2 against 22.9 ms), −11 % with Qwen4-35B-A3B (12.3 against 13.9 ms),
-prompt processing equal, nothing busy at idle. Measured on a gfx1100 only; the DFlash2 GPU drafter (`LLAMA_DFLASH_PACK`) is
-off under HRX (the ggml drafter runs instead). Our report and prototype motivated HRX's per-device queue policy
+[`avalon-1219`](https://github.com/freriadoc/hrx-system/tree/avalon-1219): HRX upstream of 15 Dec. and the prompt ring's
+copies on the SDMA copy engine, on a queue of their own; glibc 2.27 or later, SHA-256 checked) and the launcher preloads it
+in place of ROCm's `libamdhip64.so.7`; `AVALON_HRX=0 avalon-server` goes back to ROCm's for one start. Measured on an RX
+7900 XT (19 Dec.): generation step −9 % with Qwen3.8-Flash-Next (20.8 against 22.7 – 22.9 ms, MTP), −17 to −19 % with
+Qwen4-35B-A3B (DFlash2 drafter, 256-token prompts: 8.8 against 10.6 ms in prose, 10.2 against 12.6 in code), prompt
+processing equal at 4k tokens (5 139 / 5 187 against 5 148 / 5 045 t/s). Under HRX, sampling runs on the card by default
+(`-no-bs` turns it off). Measured on a gfx1100 only; the DFlash2 GPU drafter (`LLAMA_DFLASH_PACK`) is off under HRX (the
+ggml drafter runs instead). Our report and prototype motivated HRX's per-device queue policy
 ([ROCm/hrx-system#3778](https://github.com/ROCm/hrx-system/pull/3778): "The queue footprint reported in #3695 and
 @freriadoc's prototype in #3731 motivated the per-device resource policy").
 
