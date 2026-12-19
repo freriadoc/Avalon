@@ -2609,7 +2609,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
         return false;
     }
 
-    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
+    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > ggml_cuda_mmid_mmvq_max(src0->type, cc)) {
         return false;
     }
 
@@ -3113,7 +3113,7 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
 
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
         if (ggml_is_quantized(src0->type)) {
-            if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+            if (dst->ne[2] <= ggml_cuda_mmid_mmvq_max(src0->type, cc)) {
                 return false;
             }
         } else if (GGML_CUDA_CC_IS_AMD(cc)) {
@@ -3141,7 +3141,7 @@ bool ggml_cuda_mul_mat_id_uses_mmq(const ggml_tensor * dst) {
     }
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
-        if (ggml_is_quantized(src0->type) ? dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc) : GGML_CUDA_CC_IS_AMD(cc)) {
+        if (ggml_is_quantized(src0->type) ? dst->ne[2] <= ggml_cuda_mmid_mmvq_max(src0->type, cc) : GGML_CUDA_CC_IS_AMD(cc)) {
             return false;
         }
     }
@@ -3168,7 +3168,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
         if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
             if (ggml_is_quantized(src0->type)) {
-                const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
+                const int mmvq_mmid_max = ggml_cuda_mmid_mmvq_max(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
                     return;
@@ -8542,6 +8542,119 @@ static void ggml_cuda_elided_release(ggml_backend_cuda_context * cuda_ctx) {
     cuda_ctx->elided_rescues.clear();
 }
 
+// GGML_CUDA_MOE_IDS_GROUPED: the down tensor of each MoE block, by its ids (the MUL_MAT_ID on the same ids whose input is the
+// output of the first: up / gate n_embd -> n_ff, down n_ff -> n_embd), for one plan a layer (mmvq.cu), made per graph
+static thread_local std::unordered_map<const ggml_tensor *, const ggml_tensor *> g_mmid_down;
+const ggml_tensor * ggml_cuda_mmid_down_of(const ggml_tensor * ids) {
+    const auto it = g_mmid_down.find(ids);
+    return it == g_mmid_down.end() ? nullptr : it->second;
+}
+static void ggml_cuda_mmid_down_scan(const ggml_cgraph * cgraph) {
+    g_mmid_down.clear();
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> first;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op != GGML_OP_MUL_MAT_ID) {
+            continue;
+        }
+        const ggml_tensor * ids = n->src[2];
+        const auto it = first.find(ids);
+        if (it == first.end()) {
+            first[ids] = n->src[0];
+        } else if (n->src[0]->ne[0] == it->second->ne[1] && n->src[0]->ne[1] == it->second->ne[0]) {
+            g_mmid_down[ids] = n->src[0];
+        }
+    }
+}
+
+// GGML_CUDA_MOE4: qwen4exp's MoE block, nodes ffn_moe_logits-<il> to ffn_out-<il>, of 1 to 8 tokens, in the 4 kernels of
+// ggml_cuda_moe4 (mmvq.cu), experts on the device or served by the expert cache; the index of ffn_out-<il>, or -1. On by
+// default on HIP (19 Dec., Fred: the 19 Dec. curves ran with it), off on NVIDIA where it is not measured; 0 / 1 force
+static int ggml_cuda_moe4_match(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, ggml_cuda_moe4_args & a) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_MOE4");
+#if defined(GGML_USE_HIP)
+        return !e || atoi(e) != 0;
+#else
+        return e && atoi(e) != 0;
+#endif // defined(GGML_USE_HIP)
+    }();
+    const ggml_tensor * lg = cgraph->nodes[i];
+    if (!on || lg->op != GGML_OP_MUL_MAT || strncmp(lg->name, "ffn_moe_logits-", 15) != 0) {
+        return -1;
+    }
+    const std::string il = lg->name + 15;
+    const ggml_tensor * x = lg->src[1], * router = lg->src[0];
+    const int64_t T = lg->ne[1];
+    if (T < 1 || T > 8 || lg->ne[0] != 256 || lg->ne[2] != 1 || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
+            x->ne[0] != 2048 || (router->type != GGML_TYPE_BF16 && router->type != GGML_TYPE_F32) || !ggml_is_contiguous(router) ||
+            ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
+        return -1;
+    }
+    const ggml_tensor * gate = nullptr, * up = nullptr, * down = nullptr, * sg = nullptr, * su = nullptr, * sd = nullptr, * sr = nullptr;
+    const ggml_tensor * out = nullptr;
+    int end = -1;
+    for (int k = i + 1; k < cgraph->n_nodes && k <= i + 80 && end < 0; k++) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        const std::string nm = n->name;
+        if      (nm == "ffn_moe_gate-" + il && n->op == GGML_OP_MUL_MAT_ID) gate = n->src[0];
+        else if (nm == "ffn_moe_up-" + il && n->op == GGML_OP_MUL_MAT_ID)   up = n->src[0];
+        else if (nm == "ffn_moe_down-" + il && n->op == GGML_OP_MUL_MAT_ID) down = n->src[0];
+        else if (nm == "ffn_gate-" + il && n->op == GGML_OP_MUL_MAT)        sg = n->src[0];
+        else if (nm == "ffn_up-" + il && n->op == GGML_OP_MUL_MAT)          su = n->src[0];
+        else if (nm == "ffn_shexp-" + il && n->op == GGML_OP_MUL_MAT)       sd = n->src[0];
+        else if (nm == "shared_expert_gate-" + il && n->op == GGML_OP_MUL_MAT) sr = n->src[0];
+        else if (nm == "ffn_out-" + il && n->op == GGML_OP_ADD) { out = n; end = k; }
+    }
+    if (end < 0 || !gate || !up || !down || !sg || !su || !sd || !sr) {
+        return -1;
+    }
+    // every node of the range reads the range, the input or weights (nothing else of the graph is computed there)
+    std::unordered_set<const ggml_tensor *> in_range;
+    for (int k = i; k <= end; k++) {
+        in_range.insert(cgraph->nodes[k]);
+    }
+    for (int k = i + 1; k <= end; k++) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            const ggml_tensor * s = n->src[j];
+            // the products' scratch (ggml_cuda_add_mmq_scratch, from 5 tokens on): memory for MMQ, which MOE4 replaces
+            if (!s || (j == GGML_SCHED_SCRATCH_SRC && n->op == GGML_OP_MUL_MAT_ID)) continue;
+            const ggml_tensor * r = s;
+            while (r->view_src && !in_range.count(r)) r = r->view_src;
+            const bool weight = r->buffer && ggml_backend_buffer_get_usage(r->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+            if (!in_range.count(s) && !in_range.count(r) && !weight && r != x && s != x && r != (x->view_src ? x->view_src : x)) {
+return -1;
+            }
+        }
+    }
+    const auto host = [](const ggml_tensor * t) { return !t->buffer || ggml_backend_buffer_is_host(t->buffer); };
+    const auto rows_ok = [](const ggml_tensor * t, int64_t ne0, int64_t ne1, int64_t ne2) {
+        return t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == ne2 && t->ne[3] == 1 && t->nb[1] == ggml_row_size(t->type, ne0);
+    };
+    // experts in host memory: served by the expert cache (the card plans from its table), all three or none
+    const bool cached = host(gate) && host(up) && host(down);
+    if (((host(gate) || host(up) || host(down)) && !cached) || host(sg) || host(su) || host(sd) || host(sr) || host(router) ||
+            gate->type != up->type || !ggml_cuda_moe4_supported(gate->type, down->type) ||
+            sg->type != GGML_TYPE_Q8_0 || su->type != GGML_TYPE_Q8_0 || sd->type != GGML_TYPE_Q8_0 || sr->type != GGML_TYPE_F32 ||
+            !rows_ok(gate, 2048, 512, 256) || !rows_ok(up, 2048, 512, 256) || !rows_ok(down, 512, 2048, 256) ||
+            !rows_ok(sg, 2048, 512, 1) || !rows_ok(su, 2048, 512, 1) || !rows_ok(sd, 512, 2048, 1) || ggml_nelements(sr) != 2048 ||
+            out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) || out->ne[0] != 2048 || out->ne[1] != T) {
+        return -1;
+    }
+    a = {};
+    a.x = (const float *) x->data; a.router = router->data; a.router_bf16 = router->type == GGML_TYPE_BF16;
+    a.shared_router = (const float *) sr->data;
+    a.gate = gate->data; a.up = up->data; a.gu_type = gate->type; a.gate_nb2 = gate->nb[2]; a.up_nb2 = up->nb[2];
+    a.down = down->data; a.down_type = down->type; a.down_nb2 = down->nb[2];
+    a.sgate = sg->data; a.sup = su->data; a.sdown = sd->data;
+    a.out = (float *) out->data; a.T = (int) T;
+    if (cached && !ggml_cuda_moe4_cache_args(ctx, gate, up, down, (int) T, a)) {
+        return -1;
+    }
+    return end;
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     struct elided_guard {
         ggml_backend_cuda_context * c;
@@ -8861,6 +8974,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // the deferred router, before anything but the top-k after it reads its logits
                 if (cuda_ctx->router_pending && i != cuda_ctx->router_next && ggml_cuda_router_read(*cuda_ctx, node)) {
                     ggml_cuda_router_flush(*cuda_ctx);
+                }
+                // GGML_CUDA_MOE4: the whole MoE block in 4 kernels
+                {
+                    ggml_cuda_moe4_args m4;
+                    const int end = cuda_ctx->router_pending ? -1 : ggml_cuda_moe4_match(*cuda_ctx, cgraph, i, m4);
+                    if (end > i) {
+                        if (cuda_ctx->mk) {
+                            ggml_cuda_mk_flush(cuda_ctx->mk, cuda_ctx->stream());
+                        }
+                        ggml_cuda_moe4(*cuda_ctx, m4);
+                        written(i, end);
+                        i = end;
+                        continue;
+                    }
                 }
                 // a MoE router whose top-k the hosted block's entry kernel computes: computed by that kernel too
                 if (!cuda_ctx->router_pending && ggml_cuda_router_defer_ok(cgraph, i)) {
@@ -9221,7 +9348,7 @@ static size_t ggml_cuda_mul_mat_scratch_size(const ggml_tensor * dst, int device
             return 0;
         }
         if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE &&
-                (ggml_is_quantized(src0->type) ? dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc) : GGML_CUDA_CC_IS_AMD(cc))) {
+                (ggml_is_quantized(src0->type) ? dst->ne[2] <= ggml_cuda_mmid_mmvq_max(src0->type, cc) : GGML_CUDA_CC_IS_AMD(cc))) {
             return 0;
         }
         if (!ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/ src0->ne[2])) {

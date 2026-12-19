@@ -25,6 +25,12 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     return 0;
 }
 
+bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
+                               const ggml_tensor * down, int n_tokens, ggml_cuda_moe4_args & a) {
+    (void) ctx; (void) gate; (void) up; (void) down; (void) n_tokens; (void) a;
+    return false;
+}
+
 void ggml_cuda_moe_hosted_flush(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
     (void) ctx; (void) node;
 }
@@ -561,6 +567,10 @@ struct moe_arena_readers {
 };
 
 struct moe_cache_device {
+    // GGML_CUDA_MOE4 with the cache: the hosted layers run the MOE4 kernels (moe_hosted_serve_one); passes whose end
+    // admitted nothing (moe_hosted_admit_deferred)
+    bool moe4 = false;
+    long long moe4_throttled = 0;
     // the largest piece the device lends while the prefetch holds its zones, set once with the zones (the bands: all of their
     // free room; pools apart: one pool's, 1 GiB at most), the compute buffers' chunk (moe_cache_largest_lend)
     std::atomic<size_t> largest_lend_bytes{0};
@@ -7996,7 +8006,8 @@ struct moe_hosted_mailbox {
     uint32_t seq;
     uint32_t slot;
     uint32_t n_tokens;
-    uint32_t pad[13];
+    uint32_t dev;        // 2: the MOE4 kernels (GGML_CUDA_MOE4 with the cache), 0: the hosted kernels
+    uint32_t pad[12];
 };
 
 struct moe_hosted_layer {
@@ -8186,7 +8197,7 @@ struct moe_hosted_state {
     // DIAGNOSTIC (GGML_CUDA_MOE_TIMELINE): host times per layer (seq % MOE_TL_RING): publication seen, plan flag
     // written, CPU rows' flag written (ns); sums of the derived intervals; the host's stream queries
     std::vector<int64_t> tl_host;
-    double tl_sum[36] = {0};
+    double tl_sum[56] = {0};
     double tlk_sum[8][10] = {};   // EXPERT SPLIT: per other card, its chain (moe_tl_account)
     int64_t tl_n = 0, tl_nw = 0, tl_q_n = 0, tl_q_ns = 0;
     double tl_tick_ns = 0;
@@ -8938,6 +8949,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
         *d_expect = value;
         mail->slot     = slot;
         mail->n_tokens = (uint32_t) n_tokens;
+        mail->dev      = 0;
         if (tl) {
             tl[(value % MOE_TL_RING) * MOE_TL_W + 2] = 0;
             tl[(value % MOE_TL_RING) * MOE_TL_W + 3] = 0;
@@ -9499,7 +9511,17 @@ static void moe_hosted_admit_deferred(moe_hosted_state & st, moe_hosted_layer & 
                    moe_arena_absent_locked(device, *device.pools[k.pool], k.key);
         }), c.end());
     }
-    if (layer.layer_number == device.main_last) {   // the pass's end: all of them, in order
+    const bool pending = !std::all_of(device.queue.begin(), device.queue.end(),
+                                      [](const moe_cache_job & j) { return j.rewarm; });
+    static const bool dev_throttle = !getenv("GGML_CUDA_MOE4_THROTTLE") || atoi(getenv("GGML_CUDA_MOE4_THROTTLE")) != 0;
+    if (layer.layer_number == device.main_last && device.moe4 && dev_throttle && pending) {
+        // MOE4 with the cache: the pass's first plan does not wait for these admissions as the hosted kernels' does
+        // (moe_hosted_plan; that wait throttled them to the fills); the previous pass's still copying, this pass admits
+        // none at its end (without it, with the card's plan, the queue filled up, ~1 000 jobs, and the hits fell from 81
+        // to 55 - 60 % in half the runs)
+        c.clear();
+        device.moe4_throttled++;
+    } else if (layer.layer_number == device.main_last) {   // the pass's end: all of them, in order
         for (const auto & k : c) {
             admit(k);
         }
@@ -9902,7 +9924,12 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
             }
             moe_arena_restore_start_locked(session, device);
         }
-        if (defer && layer.layer_number == device.main_first) {
+        if (defer && layer.layer_number == device.main_first && device.moe4) {
+            // MOE4 with the cache: no wait for the previous pass's admissions (moe_hosted_admit_deferred throttles them
+            // instead). Taken off when MOE4 hung (15 Dec.), whose cause was the graph's output copies on an SDMA ring
+            // (ggml_cuda_moe4_cache_args): the wait was not measured since
+            device.deferred.clear();
+        } else if (defer && layer.layer_number == device.main_first) {
             device.deferred.clear();   // a new pass, a new list
             // the previous pass's admissions land before this one computes (they copied during the draft); not the
             // restoration, which keeps one job queued until it ends (waiting for it held the answer's first pass for
@@ -10119,7 +10146,7 @@ static void moe_split_cards_release(moe_hosted_state * st, moe_hosted_layer * la
 }
 
 static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int rows, int n_tokens, uint32_t seq,
-                            int32_t * cpu_rows, int n_cpu) {
+                            int32_t * cpu_rows, int n_cpu, bool allow_kernel_copy = true) {
     if (!st->split_cards.empty() && layer->h_plan2k) {
         memset(layer->h_plan2k, 0, (size_t) MOE_SPLIT_MAX_CARDS * 3 * rows * sizeof(uint64_t));
     }
@@ -10147,7 +10174,8 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
             const void * key = layer->gate_w->data;
             const int idx = layer->pool_index;
             const double rate = st->pcie_bytes_per_us;   // bytes per microsecond
-            const bool by_kernel = moe_split_copy_by_kernel();
+            // the MOE4 kernels (host plan) have no kernel copy: the fill thread copies
+            const bool by_kernel = allow_kernel_copy && moe_split_copy_by_kernel();
             // a packed layer fills an entry in one copy (the fill's whole job): one copy and one tensor per moved expert
             // in the model, not three (the model was fitted before the packing)
             bool packed = false;
@@ -10306,7 +10334,7 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
                 const uint64_t entry = moe_cache_entry_addr(*pool, x.slot);
                 // kernel copy: a packed entry registered in place (mapped), aligned for 16-byte reads
                 const void * src_dev = nullptr;
-                if (moe_split_copy_by_kernel() && job.whole && n_fetch < MOE_SPLIT_FETCH_MAX && job.bytes % 16 == 0 &&
+                if (by_kernel && job.whole && n_fetch < MOE_SPLIT_FETCH_MAX && job.bytes % 16 == 0 &&
                         (uintptr_t) job.source[0] % 16 == 0 && entry % 16 == 0) {
                     const uintptr_t b = (uintptr_t) job.source[0], e = b + job.bytes;
                     for (const auto & range : device.pinned) {
@@ -10746,6 +10774,42 @@ static void moe_tl_account(moe_hosted_state * st, uint32_t seq) {
             st->tl_sum[8 + c] += late;
             st->tl_sum[10 + c] += copy_wait;
         }
+        // MOE4 (the down kernel's start stamped): plan seen -> gate, gate, split wait, -> second gate, second gate, down
+        // -> merge reached, merge's wait, flag seen -> next publication
+        if (gp[14] && gp[11] >= ge2 && gp[14] >= gp[11] && gp[4] >= gp[14] && gm >= gp[4]) {
+            double * b = st->tl_sum;
+            b[36] += 1;
+            b[37] += (double) (gp[11] - ge2) * k;
+            if (gp[12] && gp[13] >= gp[12] && gp[14] >= gp[13]) {
+                b[46] += 1;
+                b[38] += (double) (gp[12] - gp[11]) * k;
+                b[39] += (double) gp[3] * k;
+                b[40] += (double) (gp[13] - gp[12]) * k - (double) gp[3] * k;
+                b[41] += (double) (gp[14] - gp[13]) * k;
+            } else {
+                b[47] += (double) (gp[14] - gp[11]) * k;
+            }
+            b[42] += (double) (gp[4] - gp[14]) * k;
+            b[43] += (double) (gm - gp[4]) * k;
+            b[44] += seg_gpu;
+            b[45] += win_host;
+            // after the merge: flag seen -> down's end -> next input's start -> next plan's start -> publication
+            // DIAGNOSTIC: the down kernel's last dispatched block started after the CPU rows' flag was seen, or before
+            if (gp[9] && gp[14]) {
+                b[53] += 1;
+                if (gp[9] > gm) {
+                    b[54] += 1;
+                    b[55] += (double) (gp[9] - gm) * k;
+                }
+            }
+            if (gp[8] >= gm && gp[15] >= gp[8] && gs[5] >= gp[15] && gs1 >= gs[5]) {
+                b[48] += 1;
+                b[49] += (double) (gp[8] - gm) * k;
+                b[50] += (double) (gp[15] - gp[8]) * k;
+                b[51] += (double) (gs[5] - gp[15]) * k;
+                b[52] += (double) (gs1 - gs[5]) * k;
+            }
+        }
         st->tl_sum[12] += late > 0 ? late : 0;
         st->tl_sum[13] += copy_wait;
         st->tl_sum[16] += (double) (gp[4] - ge2) * k - copy_wait;
@@ -10816,6 +10880,25 @@ static void moe_tl_account(moe_hosted_state * st, uint32_t seq) {
         GGML_LOG_INFO("moe timeline: GPU work in the window (plan seen -> merge, without the moved expert wait) %.1f us, "
                 "CPU window %.1f us; in the late layers without copy wait: GPU work %.1f us\n",
                 a[16] / nw / 1e3, a[17] / nw / 1e3, a[7] ? a[15] / a[7] / 1e3 : 0.0);
+        if (a[36] > 0) {
+            const double m = a[36] * 1e3, ms = std::max(1.0, a[46]) * 1e3;
+            GGML_LOG_INFO("moe timeline: MOE4, us per layer with CPU rows (%lld, %lld with SPLIT): plan seen -> gate %.1f; "
+                    "[SPLIT: gate %.1f, moved experts' wait %.1f, -> gate again %.1f, gate again %.1f]; [no SPLIT: gate %.1f]; "
+                    "down start -> merge reached %.1f; merge's wait %.1f; flag seen -> next publication %.1f; CPU host window %.1f\n",
+                    (long long) a[36], (long long) a[46], a[37] / m, a[38] / ms, a[39] / ms, a[40] / ms, a[41] / ms,
+                    a[47] / std::max(1.0, a[36] - a[46]) / 1e3, a[42] / m, a[43] / m, a[44] / m, a[45] / m);
+            if (a[48] > 0) {
+                const double q = a[48] * 1e3;
+                GGML_LOG_INFO("moe timeline: MOE4 after the merge, us per layer (%lld): flag seen -> down's end %.1f; -> next "
+                        "input's start (the rest of the layer) %.1f; input kernel %.1f; plan start -> publication %.1f\n",
+                        (long long) a[48], a[49] / q, a[50] / q, a[51] / q, a[52] / q);
+            }
+            if (a[53] > 0) {
+                GGML_LOG_INFO("moe timeline: MOE4 down kernel's last block started after the CPU rows' flag seen in %.1f %% of "
+                        "%lld layers, by %.1f us on average\n", 100 * a[54] / a[53], (long long) a[53],
+                        a[54] > 0 ? a[55] / a[54] / 1e3 : 0.0);
+            }
+        }
         const double w0 = std::max(1.0, a[27]), w1 = std::max(1.0, a[28]), w2 = std::max(1.0, a[29]);
         GGML_LOG_INFO("moe timeline: GPU segment after the merge, us: warmed %.1f (%.1f %% of the layers with CPU rows, merge "
                 "wait %.1f us, %.2f MiB read in %.1f us, warm-up end - flag seen %.1f us); waited > 2 us, not warmed %.1f "
@@ -10964,6 +11047,10 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
             }
         }
     }
+    // mailbox dev: 0 the hosted kernels, 2 the MOE4 kernels (GGML_CUDA_MOE4 with the cache: no tail skip, SPLIT without
+    // the kernel copy)
+    const uint32_t mode = __atomic_load_n(&st->h_mail->dev, __ATOMIC_RELAXED);
+    st->device->moe4 = mode != 0;   // read by moe_hosted_plan and moe_hosted_admit_deferred
     int n_cpu = moe_hosted_plan(*st, *layer, layer->h_ids, rows, layer->h_plan, cpu_rows.data(), &layer->h_flags[0], seq);
     // DIAGNOSTIC GGML_CUDA_MOE_PLAN_TAIL=0: the plan's bookkeeping right after it, before the CPU rows (as before 18 Nov.)
     static const bool tail_late = !getenv("GGML_CUDA_MOE_PLAN_TAIL") || atoi(getenv("GGML_CUDA_MOE_PLAN_TAIL")) != 0;
@@ -10971,11 +11058,13 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
         moe_hosted_plan_tail(*st);
     }
     const int64_t ppa = moe_pp_on() ? ggml_time_us() : 0;
-    n_cpu = moe_hosted_tail_skip(*st, *layer, rows, cpu_rows.data(), n_cpu);
+    if (mode == 0) {
+        n_cpu = moe_hosted_tail_skip(*st, *layer, rows, cpu_rows.data(), n_cpu);
+    }
     const int64_t ppb = moe_pp_on() ? ggml_time_us() : 0;
     const int64_t t_cal = st->cal_left > 0 && n_tokens >= 2 && moe_split_enabled() ? ggml_time_us() : 0;
     int64_t t_reads = 0;   // ARENA: the CPU rows' reads of the file, out of the calibration (the model times the compute)
-    n_cpu = moe_hosted_split(st, layer, rows, n_tokens, seq, cpu_rows.data(), n_cpu);
+    n_cpu = moe_hosted_split(st, layer, rows, n_tokens, seq, cpu_rows.data(), n_cpu, mode == 0);
     if (n_cpu > 0) {
         // the distinct CPU experts, and those first brought by a token past the first (cpu_rows ascend: token-major)
         int distinct = 0, later = 0;
@@ -11751,12 +11840,18 @@ static void moe_hosted_shutdown(moe_cache_session * session) {
 static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_device & device,
                                               const ggml_tensor * gate_w, const ggml_tensor * up_w,
                                               const ggml_tensor * down_w, int n_used, int & slot) {
-    std::lock_guard<std::mutex> lock(st.mu);
+    std::unique_lock<std::mutex> lock(st.mu);
     const auto found = st.slot_of.find(gate_w->data);
     if (found != st.slot_of.end()) {
         slot = found->second;
         return st.layers[slot].get();
     }
+    // a new layer (first pass only): st.mu released while its buffers are made. The cudaMemcpy and memsets below
+    // synchronize, and under HRX a synchronous copy waits for every stream of the context, the previous hosted block's
+    // kernel included, which waits for the serving thread, which takes st.mu to read its layer: a deadlock at the
+    // warm-up (18 Dec., 2 HRX servers in ~24, GPU at 100 %). One thread registers (the card's graph thread), st.mu only
+    // guards the lookup and the insertion against the serving thread.
+    lock.unlock();
     std::unique_ptr<moe_hosted_layer> layer(new moe_hosted_layer());
     layer->gate_w = gate_w;
     layer->up_w = up_w;
@@ -11865,6 +11960,7 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
         // addresses captured in graphs: one embedding and expert width per session
         GGML_ASSERT(act_bytes <= st.q8_act_bytes && mid_bytes <= st.q8_mid_bytes);
     }
+    lock.lock();
     slot = (int) st.layers.size();
     st.slot_of[gate_w->data] = slot;
     st.layers.push_back(std::move(layer));
@@ -14501,6 +14597,77 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         ctx.curr_stream_no = 1;
     }
     return 3;
+}
+
+// GGML_CUDA_MOE4 with the cache: the MOE4 kernels publish the layer's ids in the hosted mailbox and wait for the host's
+// plan (moe_hosted_serve_one, mailbox dev 2), compute the resident rows and add the CPU rows. One device
+bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
+                               const ggml_tensor * down, int n_tokens, ggml_cuda_moe4_args & a) {
+    if (g_session_stack.empty() || !g_session_stack.back().active || n_tokens < 1 || n_tokens > 8) {
+        return false;
+    }
+    moe_cache_session & session = *g_session_stack.back().active;
+    if (session.devices.size() != 1 || session.devices[0]->logical != ctx.device) {
+        return false;
+    }
+    moe_cache_device & device = *session.devices[0];
+    moe_hosted_state * st = moe_hosted_state_for(session, device);
+    if (!st) {
+        return false;
+    }
+    int slot = -1;
+    moe_hosted_layer * layer = moe_hosted_register(*st, device, gate, up, down, 8, slot);
+    if (!layer || 8 * n_tokens > moe_hosted_max_rows()) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(session.mu);
+        if (session.stopping || device.dead.load() || layer->pool_index < 0 || layer->pool_index >= (int) device.pools.size()) {
+            return false;
+        }
+        moe_cache_pool & pool = *device.pools[layer->pool_index];
+        if (!pool.slab || pool.gpu_base != layer->base) {
+            return false;
+        }
+        // SPLIT: the host moves experts of the CPU rows to the card (moe_hosted_split), k_moe4_split waits for their
+        // copies (h_flags[24]) after the resident rows' gate
+        if (moe_split_enabled() && n_tokens >= 2 && layer->m_plan2) {
+            a.hplan2 = layer->m_plan2;
+            a.split_flag = layer->m_flags + 24;
+        }
+        a.hplan = layer->m_plan;
+        a.hflag = layer->m_flags;
+        a.tl = g_tl_m;
+        a.roff[0] = pool.role_offset[MOE_ROLE_UP];
+        a.roff[1] = pool.role_offset[MOE_ROLE_GATE];
+        a.roff[2] = pool.role_offset[MOE_ROLE_DOWN];
+    }
+    a.h_act8 = layer->m_act8;
+    a.h_ids = layer->m_ids;
+    a.h_res = layer->m_res;
+    a.h_flag = layer->m_flags + 16;
+    a.d_seq = st->d_seq;
+    a.d_expect = layer->d_expect;
+    a.mail = (uint32_t *) st->m_mail;
+    a.slot = (uint32_t) slot;
+#if defined(GGML_USE_HIP)
+    // as for the other hosted blocks (moe_hosted_launch): until the stream is synchronized, the graph's output copies
+    // are made by a kernel. An output copy waiting for this graph on an SDMA ring held the cache's fills queued behind
+    // it while the card waited for one of them (15 Dec.: 3 hangs, a fill in flight, the card in k_moe4_plan or
+    // k_moe4_split)
+    ctx.split_wait_queued = true;
+    ctx.split_wait_captured = true;
+#endif
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(ctx.stream(), &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
+        {
+            std::lock_guard<std::mutex> lock(st->server_mu);
+            st->server_pending++;
+        }
+        st->server_cv.notify_one();
+    }
+    (void) cudaGetLastError();
+    return true;
 }
 
 void ggml_cuda_moe_hosted_flush(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {

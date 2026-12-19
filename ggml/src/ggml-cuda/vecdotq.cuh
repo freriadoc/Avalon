@@ -123,6 +123,21 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     return s * 0x01010101;
 }
 
+#if defined(GGML_USE_HIP)
+// bytewise negation of the grid word g where its 4 sign bits s4 (bit k for byte k) are set, as Citron (kazuho/citron, MIT,
+// tile_dot.glsl): the bits spread to the bytes' bit 0 by a 24-bit multiply (full rate on RDNA3, a 32-bit one is quarter
+// rate), the mask 0xff per byte as (x << 8) - x, then (g ^ m) + 1 per byte (no grid byte is 0: no carry crosses a byte).
+// __vcmpne4 / __vsub4 are emulated under HIP (vendors/hip.h)
+static __device__ __forceinline__ int ggml_cuda_neg_bytes(const uint32_t g, const uint32_t s4) {
+    const uint32_t one = __umul24(s4 & 0xF, 0x00204081u) & 0x01010101u;
+    return (int) ((g ^ ((one << 8) - one)) + one);
+}
+// the 8 signs of a ksigns group (7 bits stored, the 8th their parity), bit k for value k
+static __device__ __forceinline__ uint32_t ggml_cuda_ksigns8(const uint8_t v) {
+    return v ^ ((__popc(v) & 1) << 7);
+}
+#endif
+
 // VDR = vec dot ratio, how many contiguous integers each thread processes when the vec dot kernel is called
 // MMVQ = mul_mat_vec_q, MMQ = mul_mat_q
 
@@ -1135,6 +1150,14 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
 #pragma unroll
     for (int k0 = 0; k0 < 8; k0 += 2) {
         const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[k0/2]];
+#if defined(GGML_USE_HIP)
+        const uint32_t s8 = ggml_cuda_ksigns8(aux32 >> (7 * k0 / 2));
+        const int grid0 = ggml_cuda_neg_bytes(grid_pos.x, s8);
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, k0 + 0);
+        sumi = ggml_cuda_dp4a(grid0, u0, sumi);
+
+        const int grid1 = ggml_cuda_neg_bytes(grid_pos.y, s8 >> 4);
+#else
         const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
 
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1144,6 +1167,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
 
         const int signs1 = __vcmpne4(signs & 0x80402010, 0);
         const int grid1 = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, k0 + 1);
         sumi = ggml_cuda_dp4a(grid1, u1, sumi);
     }
@@ -1172,6 +1196,13 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l0/2] & 0x1FF];
+#if defined(GGML_USE_HIP)
+        const uint32_t s8 = ggml_cuda_ksigns8(q2[l0/2] >> 9);
+        const int grid_l = ggml_cuda_neg_bytes(grid_pos.x, s8);
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
+
+        const int grid_h = ggml_cuda_neg_bytes(grid_pos.y, s8 >> 4);
+#else
         const uint32_t signs = unpack_ksigns(q2[l0/2] >> 9);
 
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1180,6 +1211,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
 
         const int signs1 = __vcmpne4(signs & 0x80402010, 0);
         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
 
         if (l0 < 4) {
@@ -1266,6 +1298,14 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
+#if defined(GGML_USE_HIP)
+        const uint32_t s8 = ggml_cuda_ksigns8(aux32 >> (7*l0/2));
+        const int grid_l = ggml_cuda_neg_bytes(grid_pos.x, s8);
+
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
+
+        const int grid_h = ggml_cuda_neg_bytes(grid_pos.y, s8 >> 4);
+#else
         const uint32_t signs = unpack_ksigns(aux32 >> (7*l0/2));
 
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1275,6 +1315,7 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 
         const int signs1 = __vcmpne4(signs & 0x80402010, 0);
         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
 
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
 
@@ -1297,15 +1338,37 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
 
     const block_iq3_s * bq3 = (const block_iq3_s *) vbq + kbx;
 
+    const int qh = bq3->qh[iqs/2];
+    int sumi = 0;
+#if defined(GGML_USE_HIP)
+    // the signs as Citron (kazuho/citron, MIT, tile_dot.glsl): the 4 sign bits of a grid word spread to its bytes' low bits,
+    // each byte negated by xor and add (no grid byte is 0, so no carry crosses a byte); __vcmpne4 and __vsub4 are
+    // emulated under HIP (vendors/hip.h). RX 7900 XT, down of the routed experts at Citron's shape, 5 tokens: 38.4 -> 28.6 us
+    const uint32_t lo    = get_int_b2(bq3->qs, iqs + 0);
+    const uint32_t hi    = get_int_b2(bq3->qs, iqs + 1);
+    const uint32_t signs = get_int_b2(bq3->signs, iqs/2);
+    // two chains of 4 dp4a instead of one of 8 (integer sums: the same result). 16 Dec.: the MOE4 down at T = 5 on served
+    // routings, with the shared expert's loop unrolled: 27.2 -> 24.8 us at the bench (Citron's shader, ACO: 22.0)
+    int sum2 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t pair = ((j < 2 ? lo : hi) >> (16*(j % 2))) & 0xFFFF;
+        const uint32_t a = iq3s_grid[(pair & 0xFF) | (((qh >> (2*j))     & 1) << 8)];
+        const uint32_t c = iq3s_grid[(pair >> 8)   | (((qh >> (2*j + 1)) & 1) << 8)];
+        const uint32_t sa = (((signs >> (8*j))     & 0xF) * 0x00204081u) & 0x01010101u;
+        const uint32_t sc = (((signs >> (8*j + 4)) & 0xF) * 0x00204081u) & 0x01010101u;
+        int & acc = j < 2 ? sumi : sum2;
+        acc = ggml_cuda_dp4a((int) ((a ^ (sa*0xFF)) + sa), get_int_b4(bq8_1[iqs/2].qs, 2*j + 0), acc);
+        acc = ggml_cuda_dp4a((int) ((c ^ (sc*0xFF)) + sc), get_int_b4(bq8_1[iqs/2].qs, 2*j + 1), acc);
+    }
+    sumi += sum2;
+#else
     const int2      qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
     const uint8_t * qs        = (const uint8_t *) &qs_packed;
-
-    const int qh = bq3->qh[iqs/2];
 
     const int       signs_packed_32 = get_int_b2(bq3->signs, iqs/2);
     const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
 
-    int sumi = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int2 grid_pos = make_int2(
@@ -1324,6 +1387,7 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
         sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
         sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
     }
+#endif
 
     sumi *= 1 + 2*((bq3->scales[iqs/4] >> ((iqs << 1) & 0x04)) & 0x0F);
 

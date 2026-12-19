@@ -33,6 +33,37 @@ void ggml_cuda_op_mul_mat_vec_q(
 // modulo act_rows without act_ids). act_q8 uses the padded q8_1 layout of quantize_row_q8_1_cuda. groups (optional, from
 // 2 tokens: max_group, the most rows an entry can have): the routed rows of each entry in chunks of at most
 // MOE_GROUP_COLS (moe_group_list), each chunk computed by one warp that decodes the weights once for its rows.
+// GGML_CUDA_MOE4 (on by default on HIP): qwen4exp's MoE block of 1 to 8 tokens in 4 kernels (Citron's), experts on the device
+struct ggml_cuda_moe4_args {
+    const float * x; const void * router; bool router_bf16; const float * shared_router;
+    const void * gate; const void * up; ggml_type gu_type; uint64_t gate_nb2, up_nb2;
+    const void * down; ggml_type down_type; uint64_t down_nb2;
+    const void * sgate; const void * sup; const void * sdown;
+    float * out; int T;
+    // with the expert cache (moe-cache.cu, ggml_cuda_moe4_cache_args): the card plans from the entries the host publishes
+    // (table[expert]: the entry's address, 0 when not resident; role offsets up, gate, down), hands the host the ids and
+    // its CPU rows (mail words: seq, slot, n_tokens, dev, mask lo, mask hi) and adds the rows the host computed (res)
+    const uint64_t * table; uint64_t roff[3];
+    void * h_act8; int32_t * h_ids; const float * h_res; const uint32_t * h_flag;
+    uint32_t * d_seq; uint32_t * d_expect; uint32_t * mail; uint32_t slot;
+    // DIAGNOSTIC GGML_CUDA_MOE4_VERIFY=1: each expert's first 64 bytes of gate and down (fp[e][2][64]), compared with the
+    // weights the card read, after it read them; mismatches counted in fp_bad
+    const uint8_t * fp; unsigned int * fp_bad;
+    const uint32_t * defer_wait;
+    const uint64_t * hplan; const uint32_t * hflag;   // the host's plan (cache, default)
+    const uint64_t * hplan2; const uint32_t * split_flag;   // SPLIT with the host's plan (2 tokens or more)
+    unsigned long long * tl;   // DIAGNOSTIC: GGML_CUDA_MOE_TIMELINE's stamps (host plan only)   // the pass's first layer (cache): the previous pass's admissions landed when 0
+};
+bool ggml_cuda_moe4_supported(ggml_type gu_type, ggml_type down_type);
+void ggml_cuda_moe4(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a);
+// the cache's part of the arguments for these expert tensors (host weights); false when the cache cannot serve them
+bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
+                               const ggml_tensor * down, int n_tokens, ggml_cuda_moe4_args & a);
+
+// GGML_CUDA_MOE_IDS_GROUPED (temporary): the most tokens of a MUL_MAT_ID sent to mmvq
+int ggml_cuda_mmid_mmvq_max(ggml_type type, int cc);
+bool ggml_cuda_mmid_grouped_on();
+
 void ggml_cuda_moe_cache_mmv(
     ggml_type type0, const char * act_q8, const uint64_t * entries_dev, const int32_t * act_ids_dev,
     float * dst_dev, int64_t n_in, int64_t n_out, int64_t n_hits, int64_t act_rows, cudaStream_t stream,
