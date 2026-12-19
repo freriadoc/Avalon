@@ -10,6 +10,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -191,7 +192,14 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
+    // allow_topk: the candidates may be the context's summary of the row (vocab top-k), when the chain's result depends
+    // only on the logits listed there (topk_chain_k)
+    void set_logits(struct llama_context * ctx, int idx, bool allow_topk = false) {
+        const bool rbudget_forcing = rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING;
+        if (allow_topk && !rbudget_forcing && vtopk_gate != VTOPK_GATE_NONE && set_logits_topk(ctx, idx)) {
+            return;
+        }
+
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -236,12 +244,330 @@ struct common_sampler {
     bool greedy_argmax = false;
     std::vector<llama_logit_bias> greedy_bias;
 
+    // tensor-parallel vocab top-k (LLAMA_TP_VOCAB_TOPK): exact summary fast-path when the chain begins (after optional
+    // sparse logit_bias, monotone non-increasing penalties, and/or temperature > 0) with a truncating gate (top_k <= 128,
+    // min_p, or top_p) whose exact surviving candidate set is provably contained in the 2*K summary.
+    enum vtopk_gate_kind {
+        VTOPK_GATE_NONE  = 0,
+        VTOPK_GATE_TOP_K = 1,
+        VTOPK_GATE_MIN_P = 2,
+        VTOPK_GATE_TOP_P = 3,
+    };
+    int32_t         topk_chain_k    = 0;
+    vtopk_gate_kind vtopk_gate      = VTOPK_GATE_NONE;
+    float           vtopk_p         = 0.0f;
+    float           vtopk_temp      = 1.0f;
+    int32_t         vtopk_min_keep  = 1;
+    bool            vtopk_penalties = false;
+    int32_t         vtopk_n_vocab   = 0;
+    std::vector<llama_logit_bias> chain_bias;   // the chain's biases, by token (one entry a token)
+
+    static float bias_of(const std::vector<llama_logit_bias> & bias, llama_token id) {
+        auto it = std::lower_bound(bias.begin(), bias.end(), id, [](const llama_logit_bias & b, llama_token t) {
+            return b.token < t;
+        });
+        return it != bias.end() && it->token == id ? it->bias : 0.0f;
+    }
+
+    // the largest positive bias of a biased token not among the candidates (its logit is at most the summary's bound)
+    static float bias_out_max(const std::vector<llama_logit_bias> & bias, const llama_token * ids, int32_t n) {
+        float m = 0.0f;
+        for (const auto & b : bias) {
+            if (b.bias <= m) {
+                continue;
+            }
+            bool in = false;
+            for (int32_t k = 0; k < n && !in; ++k) {
+                in = ids[k] == b.token;
+            }
+            if (!in) {
+                m = b.bias;
+            }
+        }
+        return m;
+    }
+
+    bool set_logits_topk(struct llama_context * ctx, int idx);
+    void verify_topk(struct llama_context * ctx, int idx);
+
     // the chain the backend runs (backend sampling), when it differs from chain: greedy alone where greedy_argmax holds
     // without biases (the chain's top-k of 40 then ran on the GPU before its argmax: a radix top-k of the 248k logits,
     // ~36 us a row on RDNA3); shared by the requests with the same biases unless owned
     struct llama_sampler * chain_backend = nullptr;
     bool chain_backend_owned = false;
 };
+
+// LLAMA_TP_VOCAB_TOPK_VERIFY=1: every sampling that used the summary is done again from the full row and compared
+static bool common_vtopk_verify() {
+    static const bool on = getenv("LLAMA_TP_VOCAB_TOPK_VERIFY") && atoi(getenv("LLAMA_TP_VOCAB_TOPK_VERIFY")) != 0;
+    return on;
+}
+
+static void common_vtopk_verify_report(bool same, const char * what, llama_token a, llama_token b) {
+    static std::atomic<uint64_t> n_checks{0};
+    static std::atomic<uint64_t> n_diff{0};
+    const uint64_t c = ++n_checks;
+    const uint64_t d = same ? n_diff.load() : ++n_diff;
+    if (!same && d <= 32) {
+        LOG_WRN("vocab top-k verify: %s MISMATCH (summary %d, full row %d), %llu of %llu\n", what, a, b,
+                (unsigned long long) d, (unsigned long long) c);
+    }
+    if ((c & (c - 1)) == 0 || c % 4096 == 0) {
+        LOG_INF("vocab top-k verify: %llu checks, %llu mismatches\n", (unsigned long long) c, (unsigned long long) d);
+    }
+}
+
+static float common_vtopk_apply_penalty(float e, int count, const common_params_sampling & params) {
+    if (count <= 0) {
+        return e;
+    }
+    if (e <= 0.0f) {
+        e *= params.penalty_repeat;
+    } else {
+        e /= params.penalty_repeat;
+    }
+    e -= float(count) * params.penalty_freq + params.penalty_present;
+    return e;
+}
+
+bool common_sampler::set_logits_topk(struct llama_context * ctx, int idx) {
+    const llama_token * ids  = nullptr;
+    const float       * vals = nullptr;
+    int32_t n      = 0;
+    float   thresh = INFINITY;
+    float   maxv   = -INFINITY;
+    float   lse    = -INFINITY;
+    if (!llama_get_logits_topk_ith(ctx, idx, &ids, &vals, &n, &thresh, nullptr, &maxv, &lse)) {
+        return false;
+    }
+    if (n <= 0 || std::isnan(thresh) || thresh == INFINITY) {
+        return false;
+    }
+    // Every unseen token has logit <= thresh, bias <= bias_out_max, and (under monotone non-increasing penalties)
+    // post-penalty logit <= thresh + bias_out_max. When thresh == -INFINITY (e.g. sparse head-screen output),
+    // the entire finite support is already in ids[0..n-1].
+    const float bmax  = bias_out_max(chain_bias, ids, n);
+    const float bound = (thresh == -INFINITY && bmax < INFINITY) ? -INFINITY : (thresh + bmax);
+    if (std::isnan(bound) || bound == INFINITY) {
+        return false;
+    }
+
+    // Gather sparse token counts from prev ring if penalties are active before the gate.
+    std::vector<std::pair<llama_token, int>> pen_counts;
+    if (vtopk_penalties && params.penalty_last_n > 0 && prev.size() > 0) {
+        const size_t n_last = std::min<size_t>(prev.size(), (size_t) params.penalty_last_n);
+        pen_counts.reserve(n_last);
+        for (size_t j = 0; j < n_last; ++j) {
+            const llama_token t = prev.rat(j);
+            bool found = false;
+            for (auto & kv : pen_counts) {
+                if (kv.first == t) {
+                    kv.second++;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                pen_counts.push_back({ t, 1 });
+            }
+        }
+    }
+    auto pen_count_of = [&](llama_token t) -> int {
+        for (const auto & kv : pen_counts) {
+            if (kv.first == t) {
+                return kv.second;
+            }
+        }
+        return 0;
+    };
+
+    std::vector<float> eff(n);
+    int32_t above = 0;
+    float eff_max = -INFINITY;
+    for (int32_t k = 0; k < n; ++k) {
+        float e = vals[k] + bias_of(chain_bias, ids[k]);
+        if (vtopk_penalties) {
+            e = common_vtopk_apply_penalty(e, pen_count_of(ids[k]), params);
+        }
+        eff[k] = e;
+        if (e > bound) {
+            ++above;
+        }
+        if (e > eff_max) {
+            eff_max = e;
+        }
+    }
+
+    const int32_t min_keep = std::max<int32_t>(1, vtopk_min_keep);
+    bool pass = false;
+    if (bound == -INFINITY) {
+        // Every unseen token has logit -INFINITY: the entire finite support is already in ids[0..n-1].
+        pass = above >= 1;
+    } else if (vtopk_gate == VTOPK_GATE_TOP_K) {
+        pass = above >= topk_chain_k;
+    } else if (vtopk_gate == VTOPK_GATE_MIN_P) {
+        const float cutoff = eff_max + vtopk_temp * logf(vtopk_p);
+        pass = above >= min_keep && eff_max > bound && bound < cutoff - 1e-5f;
+    } else if (vtopk_gate == VTOPK_GATE_TOP_P) {
+        if (above >= min_keep && eff_max > bound && std::isfinite(eff_max)) {
+            std::vector<float> s_eff = eff;
+            std::sort(s_eff.begin(), s_eff.end(), std::greater<float>());
+            const double T = (double) vtopk_temp;
+            double z_seen = 0.0;
+            for (int32_t k = 0; k < n; ++k) {
+                if (std::isfinite(s_eff[k])) {
+                    z_seen += std::exp(((double) s_eff[k] - (double) eff_max) / T);
+                }
+            }
+            double z_unseen_hi = (double) std::max<int32_t>(0, vtopk_n_vocab - n) *
+                                 std::exp(((double) bound - (double) eff_max) / T);
+            if (T == 1.0 && chain_bias.empty() && std::isfinite(lse)) {
+                // Exact full-vocab Z before monotone penalties: unseen tail mass cannot exceed (Z_orig_full - Z_orig_seen).
+                const double z_orig_full = std::exp((double) lse - (double) eff_max);
+                double z_orig_seen = 0.0;
+                for (int32_t k = 0; k < n; ++k) {
+                    z_orig_seen += std::exp((double) vals[k] - (double) eff_max);
+                }
+                const double z_lse_tail = std::max(0.0, z_orig_full - z_orig_seen) + 1e-5 * z_orig_full;
+                z_unseen_hi = std::min(z_unseen_hi, z_lse_tail);
+            }
+            if (z_seen > 0.0 && std::isfinite(z_seen) && std::isfinite(z_unseen_hi)) {
+                const double thr_lo = ((double) vtopk_p - 1e-5) * z_seen;
+                const double thr_hi = ((double) vtopk_p + 1e-5) * (z_seen + z_unseen_hi);
+                int32_t m_lo = n + 1;
+                int32_t m_hi = n + 1;
+                double cum = 0.0;
+                for (int32_t k = 0; k < above; ++k) {
+                    cum += std::exp(((double) s_eff[k] - (double) eff_max) / T);
+                    if (k + 1 >= min_keep) {
+                        if (m_lo > n && cum >= thr_lo) {
+                            m_lo = k + 1;
+                        }
+                        if (m_hi > n && cum >= thr_hi) {
+                            m_hi = k + 1;
+                            break;
+                        }
+                    }
+                }
+                // Exactness: surviving top-p set [0..m-1] is provably identical to full-vocab top-p iff m_lo == m_hi <= above.
+                pass = m_hi <= above && m_lo == m_hi;
+            }
+        }
+    }
+
+    if (!pass) {
+        return false;
+    }
+    cur.resize(n);
+    for (int32_t k = 0; k < n; ++k) {
+        cur[k] = llama_token_data{ ids[k], vals[k], 0.0f };
+    }
+    cur_p = { cur.data(), cur.size(), -1, false };
+    if (common_vtopk_verify()) {
+        verify_topk(ctx, idx);
+    }
+    return true;
+}
+
+// Verify the gate's exact surviving candidates from the summary against the full 248K row
+void common_sampler::verify_topk(struct llama_context * ctx, int idx) {
+    std::vector<std::pair<llama_token, int>> pen_counts;
+    if (vtopk_penalties && params.penalty_last_n > 0 && prev.size() > 0) {
+        const size_t n_last = std::min<size_t>(prev.size(), (size_t) params.penalty_last_n);
+        for (size_t j = 0; j < n_last; ++j) {
+            const llama_token t = prev.rat(j);
+            bool found = false;
+            for (auto & kv : pen_counts) {
+                if (kv.first == t) { kv.second++; found = true; break; }
+            }
+            if (!found) pen_counts.push_back({ t, 1 });
+        }
+    }
+    auto pen_count_of = [&](llama_token t) -> int {
+        for (const auto & kv : pen_counts) {
+            if (kv.first == t) return kv.second;
+        }
+        return 0;
+    };
+
+    std::vector<std::pair<float, llama_token>> a;
+    a.reserve(cur.size());
+    for (const auto & c : cur) {
+        float e = c.logit + bias_of(chain_bias, c.id);
+        if (vtopk_penalties) e = common_vtopk_apply_penalty(e, pen_count_of(c.id), params);
+        a.push_back({ e, c.id });
+    }
+    const float * lg = llama_get_logits_ith(ctx, idx);   // copies the full rows
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    std::vector<std::pair<float, llama_token>> b(n_vocab);
+    for (int32_t t = 0; t < n_vocab; ++t) {
+        b[t] = { lg[t], t };
+    }
+    for (const auto & x : chain_bias) {
+        b[x.token].first += x.bias;
+    }
+    if (vtopk_penalties) {
+        for (const auto & kv : pen_counts) {
+            if (kv.first >= 0 && kv.first < n_vocab) {
+                b[kv.first].first = common_vtopk_apply_penalty(b[kv.first].first, kv.second, params);
+            }
+        }
+    }
+    const auto desc = [](const std::pair<float, llama_token> & x, const std::pair<float, llama_token> & y) {
+        return x.first > y.first || (x.first == y.first && x.second < y.second);
+    };
+
+    bool same = true;
+    llama_token da = LLAMA_TOKEN_NULL, db = LLAMA_TOKEN_NULL;
+    const char * what = "chain top-k";
+    if (vtopk_gate == VTOPK_GATE_TOP_K) {
+        const int32_t k = topk_chain_k;
+        std::partial_sort(a.begin(), a.begin() + k, a.end(), desc);
+        std::partial_sort(b.begin(), b.begin() + k, b.end(), desc);
+        for (int32_t i = 0; i < k && same; ++i) {
+            same = a[i].second == b[i].second && a[i].first == b[i].first;
+            da = a[i].second; db = b[i].second;
+        }
+    } else if (vtopk_gate == VTOPK_GATE_MIN_P) {
+        what = "chain min-p";
+        std::sort(a.begin(), a.end(), desc);
+        std::sort(b.begin(), b.end(), desc);
+        const float cut_a = a[0].first + vtopk_temp * logf(vtopk_p);
+        const float cut_b = b[0].first + vtopk_temp * logf(vtopk_p);
+        const int32_t mk = std::max<int32_t>(1, vtopk_min_keep);
+        size_t na = 1, nb = 1;
+        while (na < a.size() && (a[na].first >= cut_a || (int32_t) na < mk)) ++na;
+        while (nb < b.size() && (b[nb].first >= cut_b || (int32_t) nb < mk)) ++nb;
+        same = (na == nb);
+        for (size_t i = 0; i < std::min(na, nb) && same; ++i) {
+            same = a[i].second == b[i].second && a[i].first == b[i].first;
+            da = a[i].second; db = b[i].second;
+        }
+    } else if (vtopk_gate == VTOPK_GATE_TOP_P) {
+        what = "chain top-p";
+        std::sort(a.begin(), a.end(), desc);
+        std::sort(b.begin(), b.end(), desc);
+        auto cutoff_p = [&](const std::vector<std::pair<float, llama_token>> & v) -> size_t {
+            const float mx = v[0].first;
+            double z = 0.0;
+            for (const auto & kv : v) if (std::isfinite(kv.first)) z += std::exp((double)(kv.first - mx) / (double) vtopk_temp);
+            double cum = 0.0;
+            const size_t mk = (size_t) std::max<int32_t>(1, vtopk_min_keep);
+            for (size_t i = 0; i < v.size(); ++i) {
+                cum += std::exp((double)(v[i].first - mx) / (double) vtopk_temp);
+                if (cum / z >= (double) vtopk_p && i + 1 >= mk) return i + 1;
+            }
+            return v.size();
+        };
+        const size_t na = cutoff_p(a), nb = cutoff_p(b);
+        same = (na == nb);
+        for (size_t i = 0; i < std::min(na, nb) && same; ++i) {
+            same = a[i].second == b[i].second && a[i].first == b[i].first;
+            da = a[i].second; db = b[i].second;
+        }
+    }
+    common_vtopk_verify_report(same, what, da, db);
+}
 
 std::string common_params_sampling::print() const {
     char result[1024];
@@ -509,6 +835,123 @@ struct common_sampler * common_sampler_init(
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
+    // vocab top-k (F3.1): enable exact summary fast-path when the chain hits a truncating gate
+    // (top_k <= 128, min_p in (0, 1), or top_p in (0, 1)) preceded only by sparse logit_bias,
+    // optional monotone non-increasing penalties, optional temperature > 0, and no-op samplers.
+    if (params.mirostat == 0) {
+        bool ok = true;
+        common_sampler::vtopk_gate_kind gate = common_sampler::VTOPK_GATE_NONE;
+        int32_t k = 0;
+        float   gate_p = 0.0f;
+        float   gate_temp = 1.0f;
+        bool    has_penalties = false;
+        for (const auto cnstr : params.samplers) {
+            if (gate != common_sampler::VTOPK_GATE_NONE) {
+                // after the truncating gate every sampler sees only its candidates; these two are not plain candidate filters
+                if (cnstr == COMMON_SAMPLER_TYPE_ADAPTIVE_P || cnstr == COMMON_SAMPLER_TYPE_INFILL) {
+                    ok = false;
+                }
+                continue;
+            }
+            switch (cnstr) {
+                case COMMON_SAMPLER_TYPE_TOP_K:
+                    if (params.top_k > 0 && params.top_k <= 128) {
+                        gate = common_sampler::VTOPK_GATE_TOP_K;
+                        k = params.top_k;
+                    } else if (params.top_k <= 0) {
+                        // top_k disabled (OpenAI API default): continue looking for min_p / top_p gate
+                    } else {
+                        ok = false;
+                    }
+                    break;
+                case COMMON_SAMPLER_TYPE_PENALTIES:
+                    if (params.penalty_last_n == 0 ||
+                        (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f)) {
+                        // no-op
+                    } else if (gate_temp == 1.0f && params.penalty_last_n > 0 &&
+                               params.penalty_last_n <= (int32_t) result->prev.capacity &&
+                               params.penalty_repeat >= 1.0f && params.penalty_freq >= 0.0f && params.penalty_present >= 0.0f) {
+                        has_penalties = true;
+                    } else {
+                        ok = false;
+                    }
+                    break;
+                case COMMON_SAMPLER_TYPE_DRY:
+                    ok = ok && (params.dry_multiplier == 0.0f || params.dry_penalty_last_n == 0);
+                    break;
+                case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                    ok = ok && params.top_n_sigma < 0.0f;
+                    break;
+                case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                    ok = ok && params.typ_p >= 1.0f;
+                    break;
+                case COMMON_SAMPLER_TYPE_XTC:
+                    ok = ok && params.xtc_probability <= 0.0f;
+                    break;
+                case COMMON_SAMPLER_TYPE_TOP_P:
+                    if (params.top_p >= 1.0f) {
+                        // no-op
+                    } else if (params.top_p > 0.0f) {
+                        gate = common_sampler::VTOPK_GATE_TOP_P;
+                        gate_p = params.top_p;
+                    } else {
+                        ok = false;
+                    }
+                    break;
+                case COMMON_SAMPLER_TYPE_MIN_P:
+                    if (params.min_p <= 0.0f) {
+                        // no-op
+                    } else if (params.min_p < 1.0f) {
+                        gate = common_sampler::VTOPK_GATE_MIN_P;
+                        gate_p = params.min_p;
+                    } else {
+                        ok = false;
+                    }
+                    break;
+                case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                    if (params.temp > 0.0f && params.dynatemp_range == 0.0f) {
+                        gate_temp *= params.temp;
+                    } else {
+                        ok = false;
+                    }
+                    break;
+                default:
+                    ok = false;
+                    break;
+            }
+            if (!ok) {
+                break;
+            }
+        }
+        // the chain's bias sampler applies each entry; one entry a token keeps the check's sum the same
+        std::vector<llama_logit_bias> cb;
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        for (const auto & b : merged) {
+            if (b.token < 0 || b.token >= n_vocab) {
+                continue;   // the bias sampler ignores it too
+            }
+            cb.push_back(b);
+        }
+        std::sort(cb.begin(), cb.end(), [](const llama_logit_bias & a, const llama_logit_bias & b) {
+            return a.token < b.token;
+        });
+        for (size_t i = 1; i < cb.size(); ++i) {
+            if (cb[i].token == cb[i - 1].token) {
+                ok = false;
+            }
+        }
+        if (ok && gate != common_sampler::VTOPK_GATE_NONE) {
+            result->topk_chain_k    = k;
+            result->vtopk_gate      = gate;
+            result->vtopk_p         = gate_p;
+            result->vtopk_temp      = gate_temp;
+            result->vtopk_min_keep  = (int32_t) std::max<size_t>(1, params.min_keep);
+            result->vtopk_penalties = has_penalties;
+            result->vtopk_n_vocab   = n_vocab;
+            result->chain_bias      = std::move(cb);
+        }
+    }
+
     // the other samplers of the chain leave the argmax in place at these settings; a temperature <= 0 keeps it alone
     if (grmr == nullptr && params.mirostat == 0 && params.n_probs == 0 &&
         params.temp <= 0.0f && params.dynatemp_range == 0.0f &&
@@ -692,6 +1135,14 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .t_total_us    = */ 0,
         /* .greedy_argmax = */ gsmpl->greedy_argmax,
         /* .greedy_bias   = */ gsmpl->greedy_bias,
+        /* .topk_chain_k    = */ gsmpl->topk_chain_k,
+        /* .vtopk_gate      = */ gsmpl->vtopk_gate,
+        /* .vtopk_p         = */ gsmpl->vtopk_p,
+        /* .vtopk_temp      = */ gsmpl->vtopk_temp,
+        /* .vtopk_min_keep  = */ gsmpl->vtopk_min_keep,
+        /* .vtopk_penalties = */ gsmpl->vtopk_penalties,
+        /* .vtopk_n_vocab   = */ gsmpl->vtopk_n_vocab,
+        /* .chain_bias      = */ gsmpl->chain_bias,
         /* .chain_backend = */ gsmpl->chain_backend_owned ? llama_sampler_clone(gsmpl->chain_backend) : gsmpl->chain_backend,
         /* .chain_backend_owned = */ gsmpl->chain_backend_owned,
     };
@@ -797,6 +1248,47 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     // run through the chain
     if (gsmpl->greedy_argmax && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
         llama_get_sampled_logits_ith(ctx, idx) == nullptr && llama_get_sampled_probs_ith(ctx, idx) == nullptr) {
+        // vocab top-k (tensor-parallel vocab split): the argmax the devices found, or the best biased candidate when it
+        // is above anything not listed; else the scan of the full row below
+        llama_token id_tk   = LLAMA_TOKEN_NULL;
+        float       best_tk = -INFINITY;
+        {
+            const llama_token * ids  = nullptr;
+            const float       * vals = nullptr;
+            int32_t     n      = 0;
+            float       thresh = INFINITY;
+            llama_token am     = LLAMA_TOKEN_NULL;
+            float       mx     = -INFINITY;
+            if (llama_get_logits_topk_ith(ctx, idx, &ids, &vals, &n, &thresh, &am, &mx, nullptr) && am != LLAMA_TOKEN_NULL) {
+                const auto & bias = gsmpl->greedy_bias;
+                if (bias.empty()) {
+                    id_tk   = am;
+                    best_tk = mx;
+                } else {
+                    llama_token id = LLAMA_TOKEN_NULL;
+                    float best = -INFINITY;
+                    for (int32_t k = 0; k < n; ++k) {
+                        const float v = vals[k] + common_sampler::bias_of(bias, ids[k]);
+                        // the first index of the largest, as the scan
+                        if (v > best || (v == best && id != LLAMA_TOKEN_NULL && ids[k] < id)) {
+                            best = v;
+                            id   = ids[k];
+                        }
+                    }
+                    if (id != LLAMA_TOKEN_NULL && best > thresh + common_sampler::bias_out_max(bias, ids, n)) {
+                        id_tk   = id;
+                        best_tk = best;
+                    }
+                }
+            }
+        }
+        if (id_tk != LLAMA_TOKEN_NULL && !common_vtopk_verify()) {
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{id_tk, best_tk, 1.0f};
+            gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
+            return id_tk;
+        }
+
         const float * logits = llama_get_logits_ith(ctx, idx);
         GGML_ASSERT(logits != nullptr);
         const llama_token n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
@@ -834,6 +1326,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         }
         scan(n_vocab);
 
+        if (id_tk != LLAMA_TOKEN_NULL) {
+            common_vtopk_verify_report(id_tk == id && (best_tk == best || (std::isnan(best_tk) && std::isnan(best))),
+                    "greedy argmax", id_tk, id);
+        }
+
         if (id != LLAMA_TOKEN_NULL) {   // every candidate at -inf: left to the chain
             gsmpl->cur.resize(1);
             gsmpl->cur[0] = llama_token_data{id, best, 1.0f};
@@ -849,7 +1346,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    // the summary of the row is enough unless a grammar masks the candidates before the chain (the resampling below,
+    // after a token the grammar rejects, takes the full row)
+    gsmpl->set_logits(ctx, idx, !(grammar_first && grammar_should_apply(gsmpl)));
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.

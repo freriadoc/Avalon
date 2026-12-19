@@ -2810,6 +2810,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_OVERLAP"));
     add_opt(common_arg(
+        {"--moe-tail-skip"}, "R",
+        "hosted MoE (CUDA/HIP): a missed (non-resident) expert that every token of a decode pass routes only at top-k "
+        "position R or later (0-based, by weight; R = 7 of a top-10: positions 7-9) is neither copied to the GPU nor "
+        "computed, its rows are zero, and the layer stays on the GPU fast path "
+        "(0 = off, 1..9; default 7; lower is faster and changes the output more; sets GGML_CUDA_MOE_TAIL_SKIP)",
+        [](common_params &, int value) {
+            if (value < 0 || value > 9) {
+                throw std::invalid_argument("expected a top-k rank from 0 (off) to 9");
+            }
+            common_set_env("GGML_CUDA_MOE_TAIL_SKIP", std::to_string(value));
+        }
+    ).set_env("LLAMA_ARG_MOE_TAIL_SKIP"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

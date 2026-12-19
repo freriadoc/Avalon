@@ -263,7 +263,10 @@ bool llama_memory_hybrid_context::next() {
 }
 
 bool llama_memory_hybrid_context::apply() {
-    assert(!llama_memory_status_is_fail(status));
+    // a failed prepare builds this with no cache contexts (release builds omit the assert)
+    if (llama_memory_status_is_fail(status) || !ctx_attn || !ctx_recr) {
+        return false;
+    }
 
     bool res = true;
 

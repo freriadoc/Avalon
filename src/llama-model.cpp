@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-tp.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -1345,6 +1346,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    llama_tp_erase_output_source(output);
     for (auto * lora : loras) {
         delete lora;
     }
@@ -2059,6 +2061,125 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // Optional in-place BF16 -> Q8_0 conversion for Qwen4 Hyper-Connection weights (LLAMA_HC_Q8=1):
+    // halves HBM bandwidth on BF16 hc_ffn_down/up, enables dp4a + K2/K3 repack, and unlocks TP_ADD_PEER+K1+K2 fusion.
+    if (!ml.no_alloc && arch == LLM_ARCH_QWEN4EXP && getenv("LLAMA_HC_Q8") && atoi(getenv("LLAMA_HC_Q8")) != 0) {
+        int n_conv = 0;
+        size_t bytes_before = 0, bytes_after = 0;
+        std::vector<uint16_t> bf16_buf;
+        std::vector<float>    f32_buf;
+        std::vector<uint8_t>  q8_buf;
+        for (auto & [name, t] : tensors_by_name) {
+            if (!t || t->type != GGML_TYPE_BF16 || !t->data || !t->buffer || ggml_backend_buffer_is_host(t->buffer)) {
+                continue;
+            }
+            if (name.find("hc_") == std::string::npos || t->ne[2] != 1 || t->ne[3] != 1 || (t->ne[0] % 32) != 0) {
+                continue;
+            }
+            const int64_t ne0 = t->ne[0];
+            const int64_t ne1 = t->ne[1];
+            const size_t  n_el = (size_t) ne0 * (size_t) ne1;
+            const size_t  old_nb = ggml_nbytes(t);
+            const size_t  new_nb = (size_t) ne1 * ggml_row_size(GGML_TYPE_Q8_0, ne0);
+            if (new_nb > old_nb) {
+                continue;
+            }
+            bf16_buf.resize(n_el);
+            f32_buf.resize(n_el);
+            q8_buf.resize(new_nb);
+            ggml_backend_tensor_get(t, bf16_buf.data(), 0, old_nb);
+            for (size_t i = 0; i < n_el; ++i) {
+                uint32_t u = (uint32_t) bf16_buf[i] << 16;
+                float v;
+                memcpy(&v, &u, sizeof(float));
+                f32_buf[i] = v;
+            }
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, f32_buf.data(), q8_buf.data(), 0, ne1, ne0, nullptr);
+            t->type  = GGML_TYPE_Q8_0;
+            t->nb[0] = ggml_type_size(GGML_TYPE_Q8_0);
+            t->nb[1] = ggml_row_size(GGML_TYPE_Q8_0, ne0);
+            t->nb[2] = t->nb[1] * ne1;
+            t->nb[3] = t->nb[2] * t->ne[2];
+            ggml_backend_tensor_set(t, q8_buf.data(), 0, new_nb);
+            n_conv++;
+            bytes_before += old_nb;
+            bytes_after  += new_nb;
+        }
+        if (n_conv > 0) {
+            LLAMA_LOG_INFO("%s: LLAMA_HC_Q8=1 converted %d BF16 hc_* tensors to Q8_0 in-place (%.1f -> %.1f MiB)\n",
+                    __func__, n_conv, bytes_before / 1048576.0, bytes_after / 1048576.0);
+        }
+    }
+
+    // tensor-parallel: slice the loaded tensors down to this rank, then localize the hparams
+    int tp_rank_p   = params.tp_rank;
+    int tp_nranks_p = params.tp_nranks;
+    if (tp_rank_p < 0 && !params.load_mtp && getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0) {
+        // the primary model is rank 0: the flag reaches it through the environment,
+        // since model_params are assembled by the common path without TP plumbing
+        tp_rank_p   = 0;
+        tp_nranks_p = 2;
+    }
+    if (tp_rank_p >= 0 && arch == LLM_ARCH_QWEN4EXP) {
+        std::string tp_err;
+        if (!llama_tp_post_load(*this, ml, tp_rank_p, tp_nranks_p, tp_err)) {
+            throw std::runtime_error(format("tensor-parallel load failed: %s", tp_err.c_str()));
+        }
+        LLAMA_LOG_INFO("%s: tensor-parallel: rank %d of %d - heads %u/%u, gdn %u/%u, shexp %u\n",
+                __func__, tp_rank_p, tp_nranks_p, hparams.n_head(0), hparams.n_head_kv(0),
+                hparams.ssm_n_group, hparams.ssm_dt_rank, hparams.n_ff_shexp);
+
+        // Compact GPU model buffer(s) after in-place TP slicing so the freed ~1.3 GiB/card
+        // goes straight into each GPU's MoE expert cache pool.
+        if (!ml.no_alloc && (!getenv("LLAMA_TP_COMPACT_VRAM") || atoi(getenv("LLAMA_TP_COMPACT_VRAM")) != 0)) {
+            for (auto & [ctx_ptr, bufs] : pimpl->ctxs_bufs) {
+                if (bufs.size() != 1) continue;
+                ggml_backend_buffer_t old_buf = bufs[0].get();
+                if (!old_buf || ggml_backend_buffer_is_host(old_buf)) continue;
+                const size_t old_size = ggml_backend_buffer_get_size(old_buf);
+                const size_t align    = std::max<size_t>(ggml_backend_buffer_get_alignment(old_buf), 64);
+                std::vector<ggml_tensor *> tensors;
+                bool has_views = false;
+                size_t compact_size = 0;
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(old_buf);
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
+                    if (t->buffer != old_buf) continue;
+                    if (t->view_src != nullptr || t->extra != nullptr) { has_views = true; break; }
+                    compact_size = (compact_size + align - 1) & ~(align - 1);
+                    compact_size += ggml_backend_buft_get_alloc_size(buft, t);
+                    tensors.push_back(t);
+                }
+                compact_size = (compact_size + align - 1) & ~(align - 1);
+                if (!has_views && !tensors.empty() && compact_size + (64u << 20) < old_size) {
+                    ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(buft, compact_size);
+                    if (new_buf) {
+                        ggml_backend_buffer_set_usage(new_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                        uint8_t * new_base = (uint8_t *) ggml_backend_buffer_get_base(new_buf);
+                        std::vector<uint8_t> tmp;
+                        size_t off = 0;
+                        for (ggml_tensor * t : tensors) {
+                            off = (off + align - 1) & ~(align - 1);
+                            const size_t nb = ggml_nbytes(t);
+                            const size_t as = ggml_backend_buft_get_alloc_size(buft, t);
+                            if (tmp.size() < nb) tmp.resize(nb);
+                            ggml_backend_tensor_get(t, tmp.data(), 0, nb);
+                            t->buffer = new_buf;
+                            t->data   = new_base + off;
+                            ggml_backend_buffer_init_tensor(new_buf, t);
+                            ggml_backend_tensor_set(t, tmp.data(), 0, nb);
+                            off += as;
+                        }
+                        LLAMA_LOG_INFO("%s: tensor-parallel: compacted %s model buffer %.2f MiB -> %.2f MiB (saved %.2f MiB, %zu tensors)\n",
+                                __func__, ggml_backend_buffer_name(new_buf),
+                                old_size / 1048576.0, compact_size / 1048576.0,
+                                (old_size - compact_size) / 1048576.0, tensors.size());
+                        bufs[0].reset(new_buf);
+                    }
+                }
+            }
+        }
+    }
+
     // The PLE table in RAM: read once now, in order, with O_DIRECT into anonymous memory at its mapped address
     // (llama_mmap::make_resident), so that a prefill's rows no longer wait on the page cache or the disk (rows read at
     // random through MADV_WILLNEED: GPU idle 2.3 - 3.6 s per ubatch where the page cache held ~10 of its 35.8 GiB).
@@ -2067,7 +2188,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // arena's margin (GGML_CUDA_MOE_ARENA_MARGIN_MB, 4096: one for what comes between this and the arena's decision, the
     // draft and the context, one for after it). Never in part: its rows are hashed, so a part in RAM serves as many
     // reads as the same bytes of page cache would. Else the rows stay mapped and prefetched as before
-    if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd) && per_layer_tok_embd->data) {
+    if (per_layer_tok_embd && per_layer_tok_embd->data && tp_rank_p > 0) {
+        const size_t ple = ggml_nbytes(per_layer_tok_embd);
+        if (void * shared_ple = llama_tp_share_ple_get(ple)) {
+            per_layer_tok_embd->data = shared_ple;
+            can_prefetch.erase(per_layer_tok_embd);
+            LLAMA_LOG_INFO("%s: PLE table in RAM: shared from TP rank 0 (%.0f MiB, 0 extra RAM)\n",
+                    __func__, ple / (1024.0 * 1024.0));
+        }
+    } else if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd) && per_layer_tok_embd->data) {
         const size_t ple = ggml_nbytes(per_layer_tok_embd);
         // the other weights' bytes in host memory, their ranges merged: a packed layer's gate, up and down are views
         // of one region, each spanning nearly all of it (summed, 146 272 MiB for 49 743 MiB of experts)
@@ -2105,6 +2234,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             // the two pages at its ends stay mapped (shared with the neighbours): their rows need no prefetch to speak of
             if (got + 2 * 65536 >= ple) {
                 can_prefetch.erase(per_layer_tok_embd);
+            }
+            if (tp_rank_p == 0 && got > 0) {
+                llama_tp_share_ple_set(per_layer_tok_embd->data, ple);
             }
             // DIAGNOSTIC (LLAMA_PLE_RAM_VERIFY=1): the table compared with the file, read again through the page cache
             if (getenv("LLAMA_PLE_RAM_VERIFY") && atoi(getenv("LLAMA_PLE_RAM_VERIFY")) != 0) {
@@ -3137,6 +3269,8 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.tp_rank                     =*/ -1,
+        /*.tp_nranks                   =*/ 2,
     };
 
     return result;
@@ -3163,7 +3297,13 @@ bool llama_model_share_mtp_io(llama_model * draft, const llama_model * target) {
             return true;
         }
         if (src == nullptr || src->ne[0] != n_embd || src->ne[1] != n_vocab) {
-            LLAMA_LOG_ERROR("llama_model_share_mtp_io: the draft has no %s and the target's cannot be shared\n", name);
+            if (src == target->output && src != nullptr && src->ne[1] < n_vocab && llama_tp_vocab_split_on()) {
+                LLAMA_LOG_ERROR("llama_model_share_mtp_io: the draft has no %s and the target's is vocab-split under LLAMA_TP "
+                        "(%lld < %lld rows); pass --spec-draft-vocab, a pre-cut draft model, or LLAMA_TP_VOCAB_SPLIT=0\n",
+                        name, (long long) src->ne[1], (long long) n_vocab);
+            } else {
+                LLAMA_LOG_ERROR("llama_model_share_mtp_io: the draft has no %s and the target's cannot be shared\n", name);
+            }
             return false;
         }
         dst = src;
@@ -3184,8 +3324,28 @@ bool llama_model::cut_mtp_head(const llama_model & target, const std::vector<int
         return t != nullptr && t->buffer != nullptr && t->ne[0] == n_embd && t->ne[1] == n_vocab && ggml_is_contiguous(t);
     };
     const ggml_tensor * src = d2t == nullptr && whole(output) ? output : target.output;
-    if (n_cut == 0 || !whole(src)) {
-        LLAMA_LOG_ERROR("%s: no whole LM head to cut the MTP draft head from\n", __func__);
+    std::string full_path;
+    size_t      full_offs = 0;
+    int64_t     full_rows = 0;
+    int         full_type = 0;
+    size_t      full_rb   = 0;
+    bool        from_file = false;
+    if (n_cut > 0 && !whole(src) && src == target.output && src != nullptr && src->buffer != nullptr &&
+            src->ne[0] == n_embd && ggml_is_contiguous(src) &&
+            llama_tp_get_output_source(src, full_path, full_offs, full_rows, full_type, full_rb) &&
+            !full_path.empty() && full_rows == n_vocab && full_type == (int) src->type && full_rb == src->nb[1]) {
+        from_file = true;
+    }
+    if (n_cut == 0 || (!whole(src) && !from_file)) {
+        // Under LLAMA_TP_VOCAB_SPLIT without a recorded GGUF source (e.g. FILE*-loaded model), rank 0's target.output
+        // holds only half the vocabulary and rank 1 is not loaded yet, so a whole LM head is unavailable to cut.
+        if (n_cut > 0 && llama_tp_vocab_split_on() && target.output != nullptr && target.output->ne[1] < n_vocab) {
+            LLAMA_LOG_ERROR("%s: target LM head is vocab-split under LLAMA_TP (%lld < %lld rows) and its GGUF source is unavailable; "
+                    "set LLAMA_TP_VOCAB_SPLIT=0 or use a pre-cut MTP draft model\n",
+                    __func__, (long long) target.output->ne[1], (long long) n_vocab);
+        } else {
+            LLAMA_LOG_ERROR("%s: no whole LM head to cut the MTP draft head from\n", __func__);
+        }
         return false;
     }
     if (d2t != nullptr) {
@@ -3212,7 +3372,19 @@ bool llama_model::cut_mtp_head(const llama_model & target, const std::vector<int
     }
     ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-    // stream the whole head through a window of host memory, keep the listed rows, write them out in order
+    // stream the whole head through a window of host memory, keep the listed rows, write them out in order.
+    // When target.output was vocab-split under LLAMA_TP, read the full head from the target GGUF shard on disk
+    // (rank 0 VRAM only holds the first half and rank 1 is not loaded until context creation).
+    std::unique_ptr<llama_file> src_file;
+    if (from_file) {
+        try {
+            src_file.reset(new llama_file(full_path.c_str(), "rb"));
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: failed to open target shard '%s' for vocab-split MTP head cut: %s\n",
+                    __func__, full_path.c_str(), err.what());
+            return false;
+        }
+    }
     const size_t row  = src->nb[1];
     const int64_t win = std::max<int64_t>(1, (int64_t) ((32u << 20) / row));
     std::vector<uint8_t> in_rows((size_t) win * row), out_rows((size_t) win * row);
@@ -3222,7 +3394,12 @@ bool llama_model::cut_mtp_head(const llama_model & target, const std::vector<int
         if (ids[k] >= r1) {
             continue;
         }
-        ggml_backend_tensor_get(src, in_rows.data(), (size_t) r0 * row, (size_t) (r1 - r0) * row);
+        if (from_file) {
+            src_file->seek(full_offs + (size_t) r0 * row, SEEK_SET);
+            src_file->read_raw(in_rows.data(), (size_t) (r1 - r0) * row);
+        } else {
+            ggml_backend_tensor_get(src, in_rows.data(), (size_t) r0 * row, (size_t) (r1 - r0) * row);
+        }
         for (; k < n_cut && ids[k] < r1; ++k) {
             memcpy(out_rows.data() + (size_t) n_out * row, in_rows.data() + (size_t) (ids[k] - r0) * row, row);
             if (++n_out == win) {
@@ -3239,8 +3416,9 @@ bool llama_model::cut_mtp_head(const llama_model & target, const std::vector<int
 
     output = out;
     d2t    = map;
-    LLAMA_LOG_INFO("%s: MTP draft head over %lld of %lld tokens (d2t), cut from the %s's LM head: %.2f MiB on %s\n",
+    LLAMA_LOG_INFO("%s: MTP draft head over %lld of %lld tokens (d2t), cut from the %s's LM head%s: %.2f MiB on %s\n",
             __func__, (long long) n_cut, (long long) n_vocab, src == target.output ? "target" : "draft",
+            from_file ? " (via target GGUF for LLAMA_TP_VOCAB_SPLIT)" : "",
             ggml_backend_buffer_get_size(buf.get()) / 1024.0 / 1024.0, ggml_backend_buffer_name(buf.get()));
     pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::vector<ggml_backend_buffer_ptr>{});
     pimpl->ctxs_bufs.back().second.emplace_back(std::move(buf));

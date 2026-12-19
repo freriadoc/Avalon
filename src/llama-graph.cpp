@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
+#include "llama-tp.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
 
 #include "llama-kv-cache.h"
@@ -224,7 +225,11 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
             s.ne[1] = d.ne[1] = n_tokens - d0;
             s.nb[2] = s.nb[3] = d.nb[2] = d.nb[3] = s.ne[1]*row;
             s.view_src = d.view_src = nullptr;
-            ggml_backend_tensor_copy_async(h_src->backend_dst, h_src->backend_dst, &s, &d);
+            if (h_src->backend_src && ggml_backend_get_device(h_src->backend_src) != ggml_backend_get_device(h_src->backend_dst)) {
+                ggml_backend_tensor_copy(&s, &d);
+            } else {
+                ggml_backend_tensor_copy_async(h_src->backend_dst, h_src->backend_dst, &s, &d);
+            }
         }
     }
 
@@ -1546,6 +1551,10 @@ void llm_graph_result::reset() {
 }
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+    struct h2d_batch_guard {
+        h2d_batch_guard()  { llama_h2d_batch_begin(); }
+        ~h2d_batch_guard() { llama_h2d_batch_end(); }
+    } h2d_guard;
     // DIAGNOSTIC (LLAMA_UBATCH_TIMING=1): the host time of each input of a ubatch of more than 1024 tokens
     static const bool timing = getenv("LLAMA_UBATCH_TIMING") && atoi(getenv("LLAMA_UBATCH_TIMING")) != 0;
     const bool t_on = timing && ubatch->n_tokens > 1024;
