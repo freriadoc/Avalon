@@ -550,6 +550,11 @@ struct ggml_gallocr {
     // output while it reads the first's inputs (the QSA gather and its cast to f16 over the selected indices)
     int * plan_defer;
     int plan_defer_n, plan_defer_cap;
+    // the walk's own placement, kept when it fits (ggml_gallocr_plan): each block's address, the number of blocks when
+    // each deferred block was freed, and whether a block placed before a deferred one ended shares its bytes
+    struct buffer_address * plan_addr;
+    int * plan_defer_mark;
+    bool plan_walk_clash;
     // the last plans, reused when a reservation records the same blocks (the graph shapes alternate: the plan of a
     // prefill graph took 15 ms, redone at every change of phase)
     struct ggml_alloc_plan_memo {
@@ -615,6 +620,8 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc->plan_buffer);
     free(galloc->plan_tensor);
     free(galloc->plan_defer);
+    free(galloc->plan_addr);
+    free(galloc->plan_defer_mark);
     for (int m = 0; m < 8; m++) {
         free(galloc->plan_memo[m].blocks);
         free(galloc->plan_memo[m].order);
@@ -812,7 +819,8 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                 galloc->plan_blocks = (struct ggml_alloc_plan_block *) realloc(galloc->plan_blocks, galloc->plan_cap*sizeof(struct ggml_alloc_plan_block));
                 galloc->plan_buffer = (int *) realloc(galloc->plan_buffer, galloc->plan_cap*sizeof(int));
                 galloc->plan_tensor = (const struct ggml_tensor **) realloc(galloc->plan_tensor, galloc->plan_cap*sizeof(struct ggml_tensor *));
-                GGML_ASSERT(galloc->plan_blocks && galloc->plan_buffer && galloc->plan_tensor);
+                galloc->plan_addr = (struct buffer_address *) realloc(galloc->plan_addr, galloc->plan_cap*sizeof(struct buffer_address));
+                GGML_ASSERT(galloc->plan_blocks && galloc->plan_buffer && galloc->plan_tensor && galloc->plan_addr);
             }
             // the extra space a reusing child frees early (ggml_gallocr_free_extra_space) stays in the block: a few
             // bytes of padding at most, the in-place reuse requires the same layout
@@ -820,6 +828,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
             galloc->plan_blocks[galloc->plan_n] = b;
             galloc->plan_buffer[galloc->plan_n] = buffer_id;
             galloc->plan_tensor[galloc->plan_n] = node;
+            galloc->plan_addr[galloc->plan_n] = hn->addr;
             hn->block = ++galloc->plan_n;
         }
         // DIAGNOSTIC (GGML_ALLOC_TRACE_BIG=MiB): every tensor at least that large, as it is placed
@@ -860,18 +869,33 @@ static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * n
         if (galloc->plan_defer_n == galloc->plan_defer_cap) {
             galloc->plan_defer_cap = galloc->plan_defer_cap ? 2*galloc->plan_defer_cap : 256;
             galloc->plan_defer = (int *) realloc(galloc->plan_defer, galloc->plan_defer_cap*sizeof(int));
-            GGML_ASSERT(galloc->plan_defer);
+            galloc->plan_defer_mark = (int *) realloc(galloc->plan_defer_mark, galloc->plan_defer_cap*sizeof(int));
+            GGML_ASSERT(galloc->plan_defer && galloc->plan_defer_mark);
         }
+        galloc->plan_defer_mark[galloc->plan_defer_n] = galloc->plan_n;
         galloc->plan_defer[galloc->plan_defer_n++] = hn->block - 1;
     }
     ggml_dyn_tallocr_free_bytes(alloc, hn->addr, size);
     hn->allocated = false;
 }
 
-// the blocks deferred by ggml_gallocr_free_node end now
+// the blocks deferred by ggml_gallocr_free_node end now. The walk freed them at once: a block it placed since, in their
+// bytes, breaks the rule the plan keeps (a fusion of the two nodes would be refused for it, its first node computed into
+// memory outside the compute buffer: ggml_cuda_elided_rescue, which a graph capture refuses), and the walk's placement
+// is not kept (19 Dec.)
 static void ggml_gallocr_plan_end_deferred(ggml_gallocr_t galloc) {
     for (int k = 0; k < galloc->plan_defer_n; k++) {
-        galloc->plan_blocks[galloc->plan_defer[k]].t1 = galloc->plan_tick++;
+        const int d = galloc->plan_defer[k];
+        galloc->plan_blocks[d].t1 = galloc->plan_tick++;
+        const struct buffer_address ad = galloc->plan_addr[d];
+        const size_t sd = galloc->plan_blocks[d].size;
+        for (int b = galloc->plan_defer_mark[k]; b < galloc->plan_n && !galloc->plan_walk_clash; b++) {
+            const struct buffer_address ab = galloc->plan_addr[b];
+            if (galloc->plan_buffer[b] == galloc->plan_buffer[d] && ab.chunk == ad.chunk &&
+                    ab.offset < ad.offset + sd && ad.offset < ab.offset + galloc->plan_blocks[b].size) {
+                galloc->plan_walk_clash = true;
+            }
+        }
     }
     galloc->plan_defer_n = 0;
 }
@@ -890,6 +914,7 @@ static bool ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     galloc->plan_n    = 0;
     galloc->plan_tick = 0;
     galloc->plan_defer_n = 0;
+    galloc->plan_walk_clash = false;
 
     // allocate leafs
     // these may be tensors that the application is not using in the graph, but may still want to allocate for other purposes
@@ -1135,7 +1160,7 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
                 plan_fit = !getenv("GGML_ALLOC_PLAN_FIT") || atoi(getenv("GGML_ALLOC_PLAN_FIT")) != 0;
             }
             struct vbuffer * vb = galloc->buffers[i];
-            if (plan_fit && !memo_hit && vb != NULL && !galloc->shrink_fit) {
+            if (plan_fit && !memo_hit && vb != NULL && !galloc->shrink_fit && !galloc->plan_walk_clash) {
                 bool fits = true;
                 for (int c = 0; c < alloc->n_chunks && fits; c++) {
                     fits = c < GGML_VBUFFER_MAX_CHUNKS && ggml_dyn_tallocr_max_size(alloc, c) <= ggml_vbuffer_chunk_size(vb, c);
@@ -1152,7 +1177,7 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
             if (slack_mb < 0) {
                 slack_mb = getenv("GGML_ALLOC_PLAN_SLACK_MB") ? atol(getenv("GGML_ALLOC_PLAN_SLACK_MB")) : 8;
             }
-            if (plan_fit && !memo_hit && !keep_walk && slack_mb > 0 && walk_total <= alloc->live_max + ((size_t) slack_mb << 20)) {
+            if (plan_fit && !memo_hit && !keep_walk && !galloc->plan_walk_clash && slack_mb > 0 && walk_total <= alloc->live_max + ((size_t) slack_mb << 20)) {
                 keep_walk = true;
             }
         }
