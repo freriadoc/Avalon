@@ -43,6 +43,9 @@ bool ggml_cuda_moe_hosted_wait(void * stream, void * event, int device) {
 void ggml_cuda_moe_split_capture_begin(int device, const void * owner) { (void) device; (void) owner; }
 void ggml_cuda_moe_split_capture_end(int device, const void * owner) { (void) device; (void) owner; }
 void ggml_cuda_moe_split_graph_launch(int device, const void * owner) { (void) device; (void) owner; }
+void ggml_cuda_moe_hosted_capture_begin(const void * owner) { (void) owner; }
+void ggml_cuda_moe_hosted_capture_end(const void * owner) { (void) owner; }
+void ggml_cuda_moe_hosted_graph_launch(const void * owner) { (void) owner; }
 
 void * ggml_cuda_host_rows_buffer(size_t bytes) {
     (void) bytes;
@@ -8212,6 +8215,36 @@ static std::mutex g_hosted_mu;
 // one state per (session, device logical index): with the layers split over several GPUs, each device hosts its own layers
 static std::map<std::pair<moe_cache_session *, int>, std::unique_ptr<moe_hosted_state>> g_hosted;
 
+// the hosted blocks recorded into the graph being captured by this thread, per state, and those of each captured graph
+// (owner: its ggml_cuda_graph, captured before its first launch), under g_hosted_mu. A replay's blocks wait for their mailbox like blocks launched outside a
+// capture: the server thread is woken for them at each launch (ggml_cuda_moe_hosted_graph_launch). Served only by the
+// thread that waits for the stream before, a replay hung as soon as that thread blocked in a driver call first (MTP: the
+// verification graph replayed, the next graph's launches queued behind its first hosted block: Quadro RTX 5000, 20 Dec.)
+typedef std::pair<moe_cache_session *, int> moe_hosted_key;
+static thread_local std::map<moe_hosted_key, uint32_t> g_hosted_capturing;
+static std::map<const void *, std::map<moe_hosted_key, uint32_t>> g_hosted_graphs;
+
+// a hosted block launched on the stream: served by the server thread now, or counted for the replays of the graph
+// being captured
+static void moe_hosted_launched(moe_hosted_state * st, cudaStream_t stream) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (capture == cudaStreamCaptureStatusActive) {
+        g_hosted_capturing[{st->session, st->device->logical}]++;
+        return;
+    }
+    if (capture == cudaStreamCaptureStatusNone) {
+        {
+            std::lock_guard<std::mutex> lock(st->server_mu);
+            st->server_pending++;
+        }
+        st->server_cv.notify_one();
+    }
+}
+
 // a hosted block queued but whose CPU rows are not copied in yet (graph evaluation thread)
 #define MOE_HOSTED_ENTER_BLOCKS 8
 
@@ -12144,6 +12177,41 @@ void ggml_cuda_moe_split_graph_launch(int device, const void * owner) {
     ggml_cuda_set_device(device);
 }
 
+void ggml_cuda_moe_hosted_capture_begin(const void * owner) {
+    GGML_UNUSED(owner);
+    g_hosted_capturing.clear();
+}
+
+void ggml_cuda_moe_hosted_capture_end(const void * owner) {
+    std::lock_guard<std::mutex> lock(g_hosted_mu);
+    if (g_hosted_capturing.empty()) {
+        g_hosted_graphs.erase(owner);
+    } else {
+        g_hosted_graphs[owner] = std::move(g_hosted_capturing);
+    }
+    g_hosted_capturing.clear();
+}
+
+void ggml_cuda_moe_hosted_graph_launch(const void * owner) {
+    std::lock_guard<std::mutex> lock(g_hosted_mu);
+    const auto it = g_hosted_graphs.find(owner);
+    if (it == g_hosted_graphs.end()) {
+        return;
+    }
+    for (const auto & blocks : it->second) {
+        const auto entry = g_hosted.find(blocks.first);
+        if (entry == g_hosted.end() || !entry->second) {
+            continue;
+        }
+        moe_hosted_state * st = entry->second.get();
+        {
+            std::lock_guard<std::mutex> lock_s(st->server_mu);
+            st->server_pending += blocks.second;
+        }
+        st->server_cv.notify_one();
+    }
+}
+
 // EXPERT SPLIT: the other cards of the session, each with a stream and buffers for the largest block (made once, by the
 // hosting card's first block)
 static void moe_split_cards_create(moe_cache_session & session, moe_hosted_state & st, moe_cache_device & host,
@@ -14387,18 +14455,8 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                                               layer->m_plan, layer->d_plan, 3 * rows, g_tl_m, rta,
                                               w_src, w_src ? layer->m_w : nullptr, side4 ? d_side : nullptr,
                                               d_act8, n_embd, padded_embd, moe_host_list());
-    // a block launched now (not recorded into a graph) waits for its mailbox: the server thread serves it
-    {
-        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
-            {
-                std::lock_guard<std::mutex> lock(st->server_mu);
-                st->server_pending++;
-            }
-            st->server_cv.notify_one();
-        }
-        (void) cudaGetLastError();
-    }
+    // a block launched now waits for its mailbox: the server thread serves it (one recorded into a graph: at each replay)
+    moe_hosted_launched(st, stream);
     if (tk) {
         tp.logits = nullptr;
     }
@@ -14679,15 +14737,7 @@ bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tenso
     ctx.split_wait_queued = true;
     ctx.split_wait_captured = true;
 #endif
-    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(ctx.stream(), &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
-        {
-            std::lock_guard<std::mutex> lock(st->server_mu);
-            st->server_pending++;
-        }
-        st->server_cv.notify_one();
-    }
-    (void) cudaGetLastError();
+    moe_hosted_launched(st, ctx.stream());
     return true;
 }
 
