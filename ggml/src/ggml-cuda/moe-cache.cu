@@ -8228,7 +8228,7 @@ static void moe_hosted_launched(moe_hosted_state * st, cudaStream_t stream) {
         (void) cudaGetLastError();
         return;
     }
-    if (capture == cudaStreamCaptureStatusActive) {
+    if (capture != cudaStreamCaptureStatusNone) {
         g_hosted_capturing[{st->session, st->device->logical}]++;
         return;
     }
