@@ -7075,8 +7075,12 @@ static int moe_cache_hosts(void * opaque, const void * gate, const void * up, co
         if (pool >= 0 && moe_cache_pool_of(device, up) == pool && moe_cache_pool_of(device, down) == pool) {
             return 1;
         }
-        refused = refused || moe_cache_layer_of(device, gate) || moe_cache_layer_of(device, up) ||
-                  moe_cache_layer_of(device, down);
+        // the pools are built and none holds the block: ggml-cuda cannot host it (ggml_cuda_moe_hosted_block needs the
+        // pool of its three tensors), whether the cache knows its layer or not. A tensor moe_cache_begin never took is
+        // unknown here: the MTP draft's unpacked experts (IQ3_K gate / up 688 KiB, IQ4_NL down 900 KiB an expert), under
+        // the 1 MiB floor of a pre-Ampere card (before: hosted by the draft's scheduler, then an abort in
+        // ggml_cuda_graph_evaluate_and_capture at the draft's first graph, ffn_moe_gate-48)
+        refused = true;
     }
     return refused ? 0 : 1;
 }
