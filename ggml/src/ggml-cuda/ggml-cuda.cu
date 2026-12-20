@@ -435,6 +435,23 @@ __attribute__((constructor)) static void ggml_hip_set_hw_queues() {
     // ~10 % fewer entries moved and evicted per loan. Not measured on Windows. An explicit value is kept, 0 turns it off.
     setenv("GGML_CUDA_MOE_RING_PREFILL", "900", /*overwrite =*/ 0);
 #endif
+    // Under fewer than 3 hardware queues (a user's GPU_MAX_HW_QUEUES), the MoE cache's fill stream must not share the queue
+    // of the compute stream: a kernel there that waits for the host (the hosted block's entry, k_moe_split_wait) holds the
+    // queue, and a barrier ROCclr puts on the fill stream every DEBUG_CLR_MAX_BATCH_SIZE commands waits behind it, while
+    // the host waits for that stream's copies: the GPU hangs (ROCm 10.2, an image batch then a text batch; Avalon#147,
+    // #117). The fill stream is created at the least priority, but ROCm 10.2 maps every priority onto the same queues
+    // unless DEBUG_HIP_IGNORE_STREAM_PRIORITY=0: then it gets a queue of its own (one more queue; under the default cap the
+    // count is unchanged: 8 compute queues after a long prompt either way). An explicit value is kept
+    {
+        const char * q = getenv("GPU_MAX_HW_QUEUES");
+        if (q && atoi(q) > 0 && atoi(q) < 3) {
+#ifdef _WIN32
+            set_default("DEBUG_HIP_IGNORE_STREAM_PRIORITY", "0");
+#else
+            setenv("DEBUG_HIP_IGNORE_STREAM_PRIORITY", "0", /*overwrite =*/ 0);
+#endif
+        }
+    }
 }
 #elif !defined(GGML_USE_MUSA) && !defined(_WIN32)
 // CUDA loads a module lazily, at the first launch of one of its kernels (the default since CUDA 12.2), and loading it
