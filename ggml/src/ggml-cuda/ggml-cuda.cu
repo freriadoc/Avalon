@@ -4205,8 +4205,10 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 }
 
 #if defined(GGML_USE_HIP)
-// GGML_CUDA_MM_AO=1: the float products of an activation (qwen4exp's alpha / beta, BF16) launched without the
-// barrier behind the quantized products of the same activation (qkv / z, 63 us): they read nothing of each other.
+// The float products of an activation (qwen4exp's alpha / beta, BF16) launched without the barrier behind the
+// quantized products of the same activation (qkv / z, 63 us): they read nothing of each other. On by default
+// (GGML_CUDA_MM_AO=0 turns it off): RX 7900 XT, ROCm 10.2, Qwen4 IQ4K + MTP, short decode step 11.98 / 12.00 ->
+// 11.87 / 11.88 ms; RX 6800 XT -0.85 / -1.05 % (#145).
 // Sound because the quantized launch keeps its barrier: it starts once all before it has ended, and the float launch
 // is behind it in the queue (tests/gapbench4). Only inside a graph capture, whose last node says that nothing was
 // put on the stream between the two launches.
@@ -4224,7 +4226,7 @@ struct ggml_cuda_mm_ao_mark {
 static thread_local ggml_cuda_mm_ao_mark g_ggml_cuda_mm_ao;
 
 static bool ggml_cuda_mm_ao_on() {
-    static const bool on = getenv("GGML_CUDA_MM_AO") != nullptr && atoi(getenv("GGML_CUDA_MM_AO")) != 0;
+    static const bool on = getenv("GGML_CUDA_MM_AO") == nullptr || atoi(getenv("GGML_CUDA_MM_AO")) != 0;
     return on;
 }
 
