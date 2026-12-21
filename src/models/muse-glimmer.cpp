@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "models.h"
 
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
@@ -101,6 +102,16 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
             // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
             ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
             cb(gate, "attn_gate_proj", il);
+            // Q/K/V and the gate products in a row in the graph, so that the CUDA backend runs the four products of
+            // attn_inp as one launch (ggml_cuda_mul_mat_vec_q_multi, up to 8 tokens); left alone it is placed
+            // after the attention, where sigmoid * attn_out first takes it. LLAMA_GLIMMER_GATE_LATE=1: as before
+            static const bool gate_late = getenv("LLAMA_GLIMMER_GATE_LATE") && atoi(getenv("LLAMA_GLIMMER_GATE_LATE")) != 0;
+            if (!gate_late) {
+                ggml_build_forward_expand(gf, Qcur);
+                ggml_build_forward_expand(gf, Kcur);
+                ggml_build_forward_expand(gf, Vcur);
+                ggml_build_forward_expand(gf, gate);
+            }
 
             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
