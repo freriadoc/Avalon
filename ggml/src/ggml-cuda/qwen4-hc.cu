@@ -774,21 +774,29 @@ template <int T, int NB = 0, ggml_type WT = GGML_TYPE_Q8_0>
 static __device__ __forceinline__ void qwen4_hc_up_pre_body(const qwen4_hc_k3_args & a, const int bx, float * smem) {
     const int n_lo = a.n_lo, n_embd = a.n_embd, hc = a.hc;
     const int nb = n_lo / QK8_0;
+    const int e = bx * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int c = lane >> 3;
+    const int k = lane & 7;
+    // xn read before lo's copy: its latency under the copy and the dot rather than one per token after it (21 Dec.: RTX
+    // 3090, up_pre alone, L2 flushed, with the loop at one token: 8.29 / 8.93 / 11.17 -> 7.01 / 8.29 / 10.50 us at 1 / 3 / 5)
+    // (up to 7 tokens: at 8 the 64 registers of the bound no longer hold them, 8 bytes of stack on sm_86; read late there)
+    constexpr bool xn_early = T <= 7;
+    float xv[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        xv[t] = (xn_early && e < n_embd && c < hc && k == 0) ? a.xn[((size_t) t*hc + c) * n_embd + e] : 0.0f;
+    }
     qwen4_hc_load_shared<T*QWEN4_HC_K3_MAX_LO>(a.lo, T*n_lo, smem);
     __syncthreads();
 
-    const int e = bx * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
-    const int lane = threadIdx.x % WARP_SIZE;
     if (e < n_embd) {
-        const int c = lane >> 3;
-        const int k = lane & 7;
-
         float acc[T];
         qwen4_hc_row_q8_0_f32<T, NB, WT>((const char *) a.w + ((size_t) (e + min(c, hc - 1)*n_embd)) * qwen4_hc_row_bytes<WT>(n_lo),
                 nb, smem, k, acc);
 #pragma unroll
         for (int t = 0; t < T; ++t) {
-            float m = (c < hc && k == 0) ? a.xn[((size_t) t*hc + c) * n_embd + e] / (1.0f + expf(-acc[t])) : 0.0f;
+            float m = (c < hc && k == 0) ? (xn_early ? xv[t] : a.xn[((size_t) t*hc + c) * n_embd + e]) / (1.0f + expf(-acc[t])) : 0.0f;
             m += __shfl_xor_sync(0xffffffff, m, 8, WARP_SIZE);
             m += __shfl_xor_sync(0xffffffff, m, 16, WARP_SIZE);
             if (lane == 0) {
@@ -967,7 +975,13 @@ template <ggml_type WT>
 static void qwen4_hc_up_pre_launch_t(int grid, int block, size_t smem, cudaStream_t stream,
         const void * w, const float * lo, const float * xn, float * mixed,
         int n_lo, int n_embd, int hc, int T, float scale, block_q8_1 * mixed_q8_1) {
-    if (T == 1) {
+    // one token: the loop unrolled whole (NB) on AMD; on NVIDIA the loop by 2 as above (RTX 3090: 8.29 -> 7.01 us with xn early)
+#if defined(GGML_USE_HIP)
+    constexpr bool nb_known = true;
+#else
+    constexpr bool nb_known = false;
+#endif // defined(GGML_USE_HIP)
+    if (T == 1 && nb_known) {
         qwen4_hc_up_pre_launch_1<QWEN4_HC_K3_MAX_LO / QK8_0, WT>(grid, block, smem, stream, w, lo, xn, mixed, n_lo, n_embd, hc,
                 scale, mixed_q8_1);
     } else {
