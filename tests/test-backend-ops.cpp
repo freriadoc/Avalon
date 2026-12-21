@@ -6982,6 +6982,46 @@ static bool graph_mul_mat_hi_prec_act(ggml_cgraph * gf, ggml_op op) {
 }
 
 // GGML_OP_MUL_MAT
+// GGML_OP_MUL_MAT over weights read cold (perf): n_mat distinct matrices (more than the GPU's last-level cache, e.g. the
+// 96 MB Infinity Cache of a 7900 XTX) times one activation, summed; one graph a run, so us/run is the n_mat products
+// (and n_mat - 1 small adds). test_mul_mat repeats one matrix, whose weights then stay in that cache
+struct test_mul_mat_cold : public test_case {
+    const ggml_type type_a;
+    const int64_t m, n, k;
+    const int n_mat;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_COLD";
+    }
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, n, k, n_mat);
+    }
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 1000ull * 1000 * 1000 * 1000 * 1000;   // one run a graph (perf_eval: target / op_flops + 1)
+    }
+    test_mul_mat_cold(ggml_type type_a = GGML_TYPE_Q4_K, int64_t m = 19968, int64_t n = 1, int64_t k = 6656, int n_mat = 8)
+        : type_a(type_a), m(m), n(n), k(k), n_mat(n_mat) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+        ggml_tensor * out = nullptr;
+        for (int i = 0; i < n_mat; ++i) {
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+            ggml_set_param(a);
+            ggml_tensor * mm = ggml_mul_mat(ctx, a, b);
+            out = out ? ggml_add(ctx, out, mm) : mm;
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_mul_mat : public test_case {
     const ggml_type type_a;
     const ggml_type type_b;
@@ -14714,6 +14754,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t cols : { 1, 4, 8, 16, 32 }) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 19968, cols, 6656, { 1, 1 }, { 1, 1 }));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6656, cols, 19968, { 1, 1 }, { 1, 1 }));
+    }
+    // Glimmer's Q4_K products with the weights read cold (at least ~400 MB of distinct matrices a graph): gate/up, down,
+    // Q, O, K/V and the output head (m x k), at 1 - 16 columns
+    for (auto [m, k] : { std::pair<int64_t, int64_t>{19968, 6656}, {6656, 19968}, {4096, 6656}, {6656, 4096}, {256, 6656}, {202048, 6656} }) {
+        const double mb = (double) m * k * 144 / 256 / 1e6;
+        const int n_mat = std::min(40, std::max(2, (int) (400.0 / mb + 0.999)));   // K/V: 40 x 0.96 MB (128 tensors a test), in cache
+        for (int64_t cols : { 1, 2, 3, 4, 5, 6, 7, 8, 12, 16 }) {
+            test_cases.emplace_back(new test_mul_mat_cold(GGML_TYPE_Q4_K, m, cols, k, n_mat));
+        }
     }
     // QSA decode at a verification of width 5, 65k cells (Qwen4: 16 heads, 2 KV heads; Qwen3.8: 24)
     test_cases.emplace_back(new test_qsa_decode(65536, 16000, 512, 5, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 0, 16));
