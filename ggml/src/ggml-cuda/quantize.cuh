@@ -105,3 +105,9 @@ void quantize_mmq_q8_1_rows_cuda(
         const float * x, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t s01, const int64_t ne0, const int row0, const int nrows, const int nrows_total,
         cudaStream_t stream);
+
+// the same of the SwiGLU of gate and up's rows (row strides s_gate, s_up in floats), the SwiGLU output never written
+void quantize_mmq_q8_1_rows_glu_cuda(
+        const float * gate, const float * up, const int32_t * ids, void * vy, const ggml_type type_src0,
+        const int64_t ne00, const int64_t s_gate, const int64_t s_up, const int64_t ne0, const int row0, const int nrows,
+        const int nrows_total, cudaStream_t stream);

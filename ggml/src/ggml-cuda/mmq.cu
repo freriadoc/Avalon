@@ -364,6 +364,30 @@ size_t ggml_cuda_dense_f16_min_bytes(const ggml_tensor * src0);
 void ggml_cuda_dense_f16(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, char * w16, size_t w16_bytes,
         cudaStream_t stream, const void * x16 = nullptr, const ggml_cuda_dense_f16_res * res = nullptr);
 
+// ggml_cuda_mmq_set_glu: the SwiGLU of gate and up that the next MUL_MAT_ID quantizes in place of its src1 (glu, never
+// written); consumed by that quantization only
+static struct {
+    const void  * glu = nullptr;
+    const float * gate = nullptr, * up = nullptr;
+    int64_t s_gate = 0, s_up = 0;
+    bool consumed = false;
+} g_mmq_glu;
+
+void ggml_cuda_mmq_set_glu(const void * glu, const float * gate, const float * up, int64_t s_gate, int64_t s_up) {
+    g_mmq_glu.glu = glu; g_mmq_glu.gate = gate; g_mmq_glu.up = up; g_mmq_glu.s_gate = s_gate; g_mmq_glu.s_up = s_up;
+    g_mmq_glu.consumed = false;
+}
+
+bool ggml_cuda_mmq_glu_consumed() {
+    const bool c = g_mmq_glu.consumed;
+    g_mmq_glu = {};
+    return c;
+}
+
+// ggml_cuda_mul_mat_q_summed: the routing weights and n_used of the MUL_MAT_ID it runs (nullptr: none)
+static const float * g_mmq_sum_w = nullptr;
+static int           g_mmq_sum_n_used = 0;
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
@@ -622,6 +646,11 @@ void ggml_cuda_mul_mat_q(
         } else if (dedup_bcast) {
             quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1, src1_q8_1, src0->type, ne10,
                                     /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
+        } else if (g_mmq_glu.glu && g_mmq_glu.glu == src1->data && s12 == s11*ne11) {
+            // ggml_cuda_mmq_set_glu: the rows' SwiGLU computed here from gate and up (row i01 at i01*s_gate, i01*s_up)
+            quantize_mmq_q8_1_rows_glu_cuda(g_mmq_glu.gate, g_mmq_glu.up, ids_src1, src1_q8_1, src0->type, ne10,
+                g_mmq_glu.s_gate, g_mmq_glu.s_up, ne10_padded, 0, (int) ne11_flat, (int) ne11_flat, stream);
+            g_mmq_glu.consumed = true;
         } else {
             quantize_mmq_q8_1_cuda(src1_d, ids_src1, src1_q8_1, src0->type, ne10, s11, s12, s13,
                                    ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
@@ -674,8 +703,37 @@ void ggml_cuda_mul_mat_q(
         ggml_cuda_mmq_tile_prefix(expert_bounds, (int) ne02, J_best, tile_prefix.get(), stream);
         args_c.tile_prefix = tile_prefix.get();
     }
+    if (g_mmq_sum_w) {   // ggml_cuda_mul_mat_q_summed: each row's product, weighted, added into its token's row of dst
+        GGML_ASSERT(compact && !use_native_fp4 && g_mmq_sum_n_used == n_expert_used);
+        args_c.sum_w      = g_mmq_sum_w;
+        args_c.sum_n_used = g_mmq_sum_n_used;
+    }
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args_c, stream, prec_src1);
+}
+
+bool ggml_cuda_mul_mat_q_summed_ok(const ggml_tensor * src0, const ggml_tensor * dst, int cc) {
+    static const int expert_group = getenv("GGML_CUDA_MMQ_EXPERT_GROUP") ? atoi(getenv("GGML_CUDA_MMQ_EXPERT_GROUP")) : 0;
+    static const bool compact = !getenv("GGML_CUDA_MMQ_COMPACT") || atoi(getenv("GGML_CUDA_MMQ_COMPACT")) != 0;
+    bool type_ok = false;
+    switch (src0->type) {
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ4_K: case GGML_TYPE_IQ5_K: case GGML_TYPE_IQ6_K:
+            type_ok = ggml_cuda_mmq_summed_type(src0->type);
+            break;
+        default:
+            break;
+    }
+    return type_ok && compact && expert_group == 0 && ggml_cuda_mmq_get_prec_src1(src0, dst, cc) != GGML_PREC_Q4;
+}
+
+void ggml_cuda_mul_mat_q_summed(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst, const float * w, int n_used) {
+    g_mmq_sum_w = w;
+    g_mmq_sum_n_used = n_used;
+    ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
+    g_mmq_sum_w = nullptr;
+    g_mmq_sum_n_used = 0;
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
@@ -895,10 +953,16 @@ static int mmq_pick_J(ggml_type type, int64_t ncols_opt, bool fallback, int cc, 
     return J_best;
 }
 
-// the block's group size: GGML_CUDA_MOE_GROUPED=G, else 32 when the prompt's experts come through the ring path
+// the block's group size: GGML_CUDA_MOE_GROUPED=G, else, when the prompt's experts come through the ring path, 256 on
+// NVIDIA (12 Dec., RTX 5090, Qwen4 prefill with MOE_GLU_Q8: +1.5 %) and 32 on HIP
 static int moe_grouped_size() {
+#if defined(GGML_USE_HIP)
+    constexpr int G_ring = 32;
+#else
+    constexpr int G_ring = 256;
+#endif // defined(GGML_USE_HIP)
     static const int G = getenv("GGML_CUDA_MOE_GROUPED") ? atoi(getenv("GGML_CUDA_MOE_GROUPED")) :
-                         getenv("GGML_CUDA_MOE_RING_PREFILL") && atoi(getenv("GGML_CUDA_MOE_RING_PREFILL")) > 0 ? 32 : 0;
+                         getenv("GGML_CUDA_MOE_RING_PREFILL") && atoi(getenv("GGML_CUDA_MOE_RING_PREFILL")) > 0 ? G_ring : 0;
     return G;
 }
 
@@ -1619,13 +1683,27 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
         if (!pair_ok) {
             launch(wu, up,   q8_gu.get(), ne10p_gu, 1, J_gu, fb_gu, g0, r0, r1, 1, sg);
         }
-        {
+        // GGML_CUDA_MOE_GLU_Q8 (NVIDIA, on by default; 0: off): the SwiGLU computed by down's quantization from gate and up, its
+        // output never written nor read (the same bits); q8_1 activations, no per-expert scales only
+#if !defined(GGML_USE_HIP)
+        static const bool glu_q8_env = !getenv("GGML_CUDA_MOE_GLU_Q8") || atoi(getenv("GGML_CUDA_MOE_GLU_Q8")) != 0;
+        const bool glu_q8 = glu_q8_env && gate->nb[1] % 16 == 0 && up->nb[1] % 16 == 0 &&
+            (uintptr_t) gate->data % 16 == 0 && (uintptr_t) up->data % 16 == 0;
+#else
+        const bool glu_q8 = false;
+#endif // !defined(GGML_USE_HIP)
+        if (!glu_q8) {
             const dim3 grid((unsigned) (r1 - r0), (unsigned) std::min<int64_t>((n_ff + 255)/256, 8));
             k_moe_grouped_swiglu<<<grid, 256, 0, sg>>>((const float *) gate->data, (const float *) up->data, (float *) glu->data,
                 ids_dst.get(), r0, n_ff, gate->nb[1]/sizeof(float), up->nb[1]/sizeof(float), glu->nb[1]/sizeof(float));
         }
-        quantize_mmq_q8_1_rows_cuda((const float *) glu->data, ids_dst.get(), q8_d.get(), wd->type, n_ff,
-            glu->nb[1]/sizeof(float), ne10p_d, r0, r1 - r0, (int) rows, sg);
+        if (glu_q8) {
+            quantize_mmq_q8_1_rows_glu_cuda((const float *) gate->data, (const float *) up->data, ids_dst.get(), q8_d.get(), wd->type,
+                n_ff, gate->nb[1]/sizeof(float), up->nb[1]/sizeof(float), ne10p_d, r0, r1 - r0, (int) rows, sg);
+        } else {
+            quantize_mmq_q8_1_rows_cuda((const float *) glu->data, ids_dst.get(), q8_d.get(), wd->type, n_ff,
+                glu->nb[1]/sizeof(float), ne10p_d, r0, r1 - r0, (int) rows, sg);
+        }
         launch(wd, down, q8_d.get(), ne10p_d, n_used, J_d, fb_d, g0, r0, r1, 2, sg, dsum);
         if (hooks && hooks->after) {
             (*hooks->after)(g0 / G);

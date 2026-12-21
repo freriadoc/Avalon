@@ -17,6 +17,10 @@ struct top_k_qsa_tail {
     int32_t kpool;
     half * mask; const int32_t * cell_pos; const int32_t * tok_pos; int64_t s_mask;
     bool all_live = false;   // the top-k short-circuited with no more live columns than k (ggml_cuda_top_k_live)
+#if !defined(GGML_USE_HIP)
+    int one_max = 0;         // CUDA: with at most this many live columns, a row by one block (top_k_radix_one); 0: never
+    bool light_bar = false;  // CUDA: the grid barriers by top_k_grid_barrier_light (GGML_CUDA_TOPK_BAR=1, trial)
+#endif // !defined(GGML_USE_HIP)
 };
 
 // the top-k dst and its selection computed by one kernel; false if it cannot (dst untouched)

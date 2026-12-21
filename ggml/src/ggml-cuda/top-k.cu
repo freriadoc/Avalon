@@ -306,24 +306,308 @@ static __global__ void top_k_radix_gather(
 // pass 3 on.
 static __device__ __align__(256) unsigned g_top_k_bar[128];   // count [0], generation [64]: two lines
 
+#if !defined(GGML_USE_HIP)
+// TRIAL (GGML_CUDA_TOPK_BAR=1): ggml_cuda_grid_barrier as cooperative groups' grid sync does it, the block's thread 0 alone
+// ordering the block's writes (after the block barrier) by an acquire-release add, and the generation stored with release
+// and polled with acquire: no fence by every thread before and after
+static __device__ __forceinline__ void top_k_grid_barrier_light(unsigned * count, unsigned * gen_var, unsigned & gen) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned target = gen + 1;
+        unsigned old;
+        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;" : "=r"(old) : "l"(count) : "memory");
+        if (old == gridDim.x - 1) {
+            asm volatile("st.relaxed.gpu.global.u32 [%0], 0;" :: "l"(count) : "memory");
+            asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(gen_var), "r"(target) : "memory");
+        } else {
+            unsigned g;
+            do {
+                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(g) : "l"(gen_var) : "memory");
+            } while (g != target);
+        }
+    }
+    gen++;
+    __syncthreads();
+}
+#endif // !defined(GGML_USE_HIP)
+
+static __device__ __forceinline__ void top_k_grid_barrier(const top_k_qsa_tail & qt, unsigned & gen) {
+#if !defined(GGML_USE_HIP)
+    if (qt.light_bar) {
+        top_k_grid_barrier_light(&g_top_k_bar[0], &g_top_k_bar[64], gen);
+        return;
+    }
+#else
+    GGML_UNUSED(qt);
+#endif // !defined(GGML_USE_HIP)
+    ggml_cuda_grid_barrier(&g_top_k_bar[0], &g_top_k_bar[64], gen);
+}
+
 #define TOP_K_QSA_TAIL_PER_THREAD 8   // selection slots a thread of the fused kernel holds
+
+#if !defined(GGML_USE_HIP)
+// CUDA: a row of at most TOP_K_ONE_RUNS * 32 live columns by one block of the fused kernel, the others of its row leaving
+// at once. The decode step's indexer scores are sized for the largest context (65536 pools) and the grid with them, while a
+// 19k prompt has ~4.8k live pools: the fused kernel's 5 grid barriers over 32 blocks per row (3 of which had columns to
+// gather) were most of its 17 us on an RTX 5090, ~2 us a barrier.
+// One block is bound by the latency of its reads of the row (~0.23 us per TOP_K_ONE_LOADS columns a thread, from the L2),
+// so the row is read 3 times instead of 6: the passes of bits 31..24 and 23..16, then a third read that keeps, for each
+// run of 32 columns (column 32 r + lane: a warp's ballot at a step), the mask of the keys above the 16-bit prefix and
+// compacts the keys at it (candidates) into shared memory with the histogram of their bits 15..8; the pass of bits 7..0
+// and the masks of the candidates above / at the k-th key then use the candidates only. The gather writes the same ids at
+// the same places as the step kernels from the masks: positions by one scan over the runs (above the k-th key's in the
+// high 16 bits, equal to it in the low 16). More candidates than TOP_K_ONE_CAND (ties): passes 3 and 4 and the masks
+// read the row. The keys are not kept in registers: 32 of them a thread took the kernel from 48 to 112 registers, and
+// its occupancy sets the grid's bound.
+#define TOP_K_ONE_RUNS  512    // runs of 32 columns: 16384 columns
+#define TOP_K_ONE_LOADS 16     // loads in flight a thread
+#define TOP_K_ONE_CAND  1024   // candidates in shared memory
+
+// the bin of the rank-th largest key from a block's histogram (top_k_radix_select's suffix sum: within the warp by
+// shuffles, then the warps above): sel = {bin, keys above it, keys in it}
+template<int BLOCK_SIZE>
+static __device__ __forceinline__ void top_k_one_select(const int * hist, int * warp_tot, int * sel, const int rank) {
+    constexpr int n_warps = BLOCK_SIZE / WARP_SIZE;
+    const int tid = threadIdx.x, lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
+    const int c = hist[tid];
+    int suffix = c;
+#pragma unroll
+    for (int off = 1; off < WARP_SIZE; off <<= 1) {
+        const int t = __shfl_down_sync(0xffffffffu, suffix, off);
+        suffix += lane + off < WARP_SIZE ? t : 0;
+    }
+    if (lane == 0) {
+        warp_tot[warp] = suffix;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int w = 0; w < n_warps; ++w) {
+        suffix += w > warp ? warp_tot[w] : 0;
+    }
+    const int above = suffix - c;
+    if ((suffix >= rank || tid == 0) && above < rank) {
+        sel[0] = tid;
+        sel[1] = above;
+        sel[2] = c;
+    }
+    __syncthreads();
+}
+
+template<int BLOCK_SIZE, int RADIX_BITS>
+static __device__ __forceinline__ void top_k_radix_one(const float * row_src, int * row_dst, const int live, const int k) {
+    constexpr int NBINS = 1 << RADIX_BITS;
+    static_assert(NBINS == BLOCK_SIZE && RADIX_BITS == 8, "one bin per thread, 4 passes");
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int n_warps = BLOCK_SIZE / warp_size;
+    static_assert(BLOCK_SIZE == 8 * warp_size, "a step of a warp is a run of 32 columns");
+    constexpr int PER = TOP_K_ONE_RUNS / BLOCK_SIZE;
+    static_assert(TOP_K_ONE_RUNS % BLOCK_SIZE == 0 && TOP_K_ONE_RUNS * 32 < 65536, "the scan's entries, 16-bit counts");
+    constexpr int L = TOP_K_ONE_LOADS;
+    __shared__ int hist[NBINS];
+    __shared__ int warp_tot[n_warps];
+    __shared__ uint32_t gm[TOP_K_ONE_RUNS];   // a run's columns above the k-th key
+    __shared__ uint32_t em[TOP_K_ONE_RUNS];   // at it
+    __shared__ int offs[TOP_K_ONE_RUNS];
+    __shared__ uint32_t c_key[TOP_K_ONE_CAND];
+    __shared__ int c_col[TOP_K_ONE_CAND];
+    __shared__ int sel[3];
+    __shared__ int s_n;
+    const int tid = threadIdx.x, lane = tid % warp_size, warp = tid / warp_size;
+    const uint32_t below = (1u << lane) - 1;
+    const int n_j = (live + BLOCK_SIZE - 1) / BLOCK_SIZE;   // steps of the block: n_j * n_warps runs
+
+    uint32_t prefix = 0, mask = 0;
+    int rank = k;
+    // a pass over the row: the histogram of the keys' bits [shift, shift + 8) under the prefix
+    const auto row_hist = [&](const int shift) {
+        hist[tid] = 0;
+        __syncthreads();
+        for (int base = tid; base < live; base += L * BLOCK_SIZE) {
+            uint32_t kk[L];
+#pragma unroll
+            for (int u = 0; u < L; ++u) {
+                kk[u] = base + u * BLOCK_SIZE < live ? top_k_float_to_ordered(__ldg(row_src + base + u * BLOCK_SIZE)) : 0;
+            }
+#pragma unroll
+            for (int u = 0; u < L; ++u) {
+                if (base + u * BLOCK_SIZE < live && (kk[u] & mask) == prefix) {
+                    atomicAdd(&hist[(kk[u] >> shift) & (NBINS - 1)], 1);
+                }
+            }
+        }
+        __syncthreads();
+    };
+    const auto take = [&](const int shift) {
+        top_k_one_select<BLOCK_SIZE>(hist, warp_tot, sel, rank);
+        rank -= sel[1];
+        prefix |= (uint32_t) sel[0] << shift;
+        mask |= (uint32_t) (NBINS - 1) << shift;
+    };
+    row_hist(24);
+    take(24);
+    row_hist(16);
+    take(16);
+
+    if (sel[2] <= TOP_K_ONE_CAND) {   // the same for the whole block
+        // the third read: masks above the 16-bit prefix, the candidates at it and their bits 15..8
+        hist[tid] = 0;
+        if (tid == 0) {
+            s_n = 0;
+        }
+        __syncthreads();
+        for (int j0 = 0; j0 < n_j; j0 += L) {
+            uint32_t kk[L];
+#pragma unroll
+            for (int u = 0; u < L; ++u) {
+                const int col = (j0 + u) * BLOCK_SIZE + tid;
+                kk[u] = col < live ? top_k_float_to_ordered(__ldg(row_src + col)) : 0;
+            }
+#pragma unroll
+            for (int u = 0; u < L; ++u) {
+                const int col = (j0 + u) * BLOCK_SIZE + tid;
+                const uint32_t bg = __ballot_sync(0xffffffffu, col < live && (kk[u] & mask) > prefix);
+                const uint32_t bc = __ballot_sync(0xffffffffu, col < live && (kk[u] & mask) == prefix);
+                if (lane == 0 && j0 + u < n_j) {
+                    gm[(j0 + u) * n_warps + warp] = bg;
+                    em[(j0 + u) * n_warps + warp] = 0;
+                }
+                if (bc) {
+                    int pos = 0;
+                    if (lane == 0) {
+                        pos = atomicAdd(&s_n, __popc(bc));
+                    }
+                    pos = __shfl_sync(0xffffffffu, pos, 0) + __popc(bc & below);
+                    if ((bc >> lane) & 1) {
+                        c_key[pos] = kk[u];
+                        c_col[pos] = col;
+                        atomicAdd(&hist[(kk[u] >> 8) & (NBINS - 1)], 1);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        take(8);
+        const int n_c = s_n;
+        hist[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < n_c; i += BLOCK_SIZE) {
+            if ((c_key[i] & mask) == prefix) {
+                atomicAdd(&hist[c_key[i] & (NBINS - 1)], 1);
+            }
+        }
+        __syncthreads();
+        take(0);
+        for (int i = tid; i < n_c; i += BLOCK_SIZE) {
+            const uint32_t key = c_key[i];
+            const int col = c_col[i];
+            if (key > prefix) {
+                atomicOr(&gm[col / 32], 1u << (col % 32));
+            } else if (key == prefix) {
+                atomicOr(&em[col / 32], 1u << (col % 32));
+            }
+        }
+    } else {
+        row_hist(8);
+        take(8);
+        row_hist(0);
+        take(0);
+        for (int j0 = 0; j0 < n_j; j0 += L) {
+            uint32_t kk[L];
+#pragma unroll
+            for (int u = 0; u < L; ++u) {
+                const int col = (j0 + u) * BLOCK_SIZE + tid;
+                kk[u] = col < live ? top_k_float_to_ordered(__ldg(row_src + col)) : 0;
+            }
+#pragma unroll
+            for (int u = 0; u < L; ++u) {
+                const int col = (j0 + u) * BLOCK_SIZE + tid;
+                const uint32_t bg = __ballot_sync(0xffffffffu, col < live && kk[u] > prefix);
+                const uint32_t be = __ballot_sync(0xffffffffu, col < live && kk[u] == prefix);
+                if (lane == 0 && j0 + u < n_j) {
+                    gm[(j0 + u) * n_warps + warp] = bg;
+                    em[(j0 + u) * n_warps + warp] = be;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // the runs' exclusive prefix sums in column order (the runs past the live ones count 0)
+    const int n_runs = n_j * n_warps;
+    int r[PER];
+    int sum = 0;
+#pragma unroll
+    for (int p = 0; p < PER; ++p) {
+        const int i = tid * PER + p;
+        r[p] = i < n_runs ? (__popc(gm[i]) << 16) | __popc(em[i]) : 0;
+        sum += r[p];
+    }
+    int incl = sum;
+#pragma unroll
+    for (int off = 1; off < warp_size; off <<= 1) {
+        const int t = __shfl_up_sync(0xffffffffu, incl, off);
+        incl += lane >= off ? t : 0;
+    }
+    if (lane == warp_size - 1) {
+        warp_tot[warp] = incl;
+    }
+    __syncthreads();
+    int ex = incl - sum;
+#pragma unroll
+    for (int w = 0; w < n_warps; ++w) {
+        ex += w < warp ? warp_tot[w] : 0;
+    }
+#pragma unroll
+    for (int p = 0; p < PER; ++p) {
+        offs[tid * PER + p] = ex;
+        ex += r[p];
+    }
+    __syncthreads();
+
+    // the ids from the masks: a warp a run, a lane a column
+    for (int run = warp; run < n_runs; run += n_warps) {
+        const int col = run * 32 + lane;
+        const uint32_t g = gm[run], e = em[run];
+        const int off = offs[run];
+        if ((g >> lane) & 1) {
+            row_dst[(off >> 16) + __popc(g & below)] = col;
+        }
+        if ((e >> lane) & 1) {
+            const int pos = (off & 0xffff) + __popc(e & below);
+            if (pos < rank) {
+                row_dst[k - rank + pos] = col;
+            }
+        }
+    }
+}
+#endif // !defined(GGML_USE_HIP)
+
+// __restrict__ on HIP only: GGML_CUDA_RESTRICT differs between nvcc's host and device passes under PDL, which a template
+// kernel's stub does not take (its declaration no longer matches); no __restrict__ under PDL anyway
+#if defined(GGML_USE_HIP)
+#define TOPK_FUSED_RESTRICT __restrict__
+#else
+#define TOPK_FUSED_RESTRICT
+#endif // defined(GGML_USE_HIP)
 
 // with tail, the QSA selection of the rows after one more barrier (top_k_qsa_tail)
 template<int BLOCK_SIZE, int RADIX_BITS, bool tail>
 __launch_bounds__(BLOCK_SIZE, 1)
 static __global__ void top_k_radix_fused(
-        const float * __restrict__ src,
-        int * __restrict__ dst,
-        int * __restrict__ histograms,
+        const float * TOPK_FUSED_RESTRICT src,
+        int * TOPK_FUSED_RESTRICT dst,
+        int * TOPK_FUSED_RESTRICT histograms,
         size_t hist_stride,
         int ncols,
         int k,
         int chunk,
         int blocks_per_row,
-        const int * __restrict__ n_live,
+        const int * TOPK_FUSED_RESTRICT n_live,
         const top_k_qsa_tail qt) {
     constexpr int NBINS = 1 << RADIX_BITS;
     static_assert(NBINS == BLOCK_SIZE, "one bin per thread");
+    ggml_cuda_pdl_sync();   // no-op without PDL (no __restrict__ with PDL)
+    ggml_cuda_pdl_lc();
     unsigned gen = ggml_cuda_grid_barrier_start(&g_top_k_bar[64]);
 
     const int row = blockIdx.x / blocks_per_row;
@@ -334,6 +618,24 @@ static __global__ void top_k_radix_fused(
     // top_k_qsa_tail::all_live (ggml_cuda_top_k_live): with no more live columns than k, the top-k is every column below
     // k (the live ones first, then columns scoring -inf): written as such, no pass
     const bool all_live = qt.all_live && n_live && *n_live <= k;
+#if defined(GGML_CUDA_TOPK_TRACE) && !defined(GGML_USE_HIP)   // conformity runs: the path each launch takes
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        printf("TOPK_PATH %s live=%d ncols=%d nrows=%d k=%d\n", all_live ? "all_live" : !tail && ncols_live <= qt.one_max ? "one" : "multi",
+               ncols_live, ncols, (int) gridDim.x / blocks_per_row, k);
+    }
+#endif
+#if !defined(GGML_USE_HIP)
+    if constexpr (!tail) {
+        // every block takes the same branch (one live count for the grid) and none meets a grid barrier: the barrier's
+        // count and generation stay as they were for the next launch
+        if (!all_live && ncols_live <= qt.one_max) {
+            if (row_block == 0) {
+                top_k_radix_one<BLOCK_SIZE, RADIX_BITS>(row_src, dst + (size_t) row * k, ncols_live, k);
+            }
+            return;
+        }
+    }
+#endif // !defined(GGML_USE_HIP)
     __shared__ int histogram[NBINS];
     __shared__ int s_bin, s_above;
 
@@ -358,7 +660,7 @@ static __global__ void top_k_radix_fused(
         }
         __syncthreads();
         hist[((size_t) row * blocks_per_row + row_block) * NBINS + tid] = histogram[tid];
-        ggml_cuda_grid_barrier(&g_top_k_bar[0], &g_top_k_bar[64], gen);
+        top_k_grid_barrier(qt, gen);
 
         // top_k_radix_select
         int count = 0;
@@ -421,7 +723,7 @@ static __global__ void top_k_radix_fused(
         }
     }
     if (!all_live) {
-        ggml_cuda_grid_barrier(&g_top_k_bar[0], &g_top_k_bar[64], gen);
+        top_k_grid_barrier(qt, gen);
     }
 
     // top_k_radix_gather
@@ -479,7 +781,7 @@ static __global__ void top_k_radix_fused(
     if constexpr (tail) {
         // everything read, a barrier, then everything written: ggml-alloc may place the selection's results over the
         // top-k or the scores (their last reader in the graph is the scores' GET_ROWS)
-        ggml_cuda_grid_barrier(&g_top_k_bar[0], &g_top_k_bar[64], gen);
+        top_k_grid_barrier(qt, gen);
         const int nrows = gridDim.x / blocks_per_row;
         const int64_t n_pooled = (int64_t) k * qt.kpool;
         const int64_t n_sel = n_pooled + qt.n_tail;
@@ -508,7 +810,7 @@ static __global__ void top_k_radix_fused(
                 }
             }
         }
-        ggml_cuda_grid_barrier(&g_top_k_bar[0], &g_top_k_bar[64], gen);
+        top_k_grid_barrier(qt, gen);
 #pragma unroll
         for (int u = 0; u < TOP_K_QSA_TAIL_PER_THREAD; u++) {
             const int64_t i = i0 + u*stride;
@@ -565,10 +867,12 @@ template<int BLOCK_SIZE, int RADIX_BITS>
 static bool top_k_radix_fused_cuda(int * histograms, size_t hist_count, const float * src, int * dst, int ncols, int nrows,
         int k, cudaStream_t stream, const int * n_live, const top_k_qsa_tail * qt) {
 #if !defined(GGML_USE_HIP)
-    // the grid barrier's residency bound is measured on an RX 7900 XT only: CUDA keeps the kernels without it
-    GGML_UNUSED(histograms); GGML_UNUSED(hist_count); GGML_UNUSED(src); GGML_UNUSED(dst); GGML_UNUSED(ncols);
-    GGML_UNUSED(k); GGML_UNUSED(stream); GGML_UNUSED(n_live); GGML_UNUSED(qt);
-    return false;
+    // the fused kernel in place of the decode step's selection (11 launches of 1 - 3 us on an RTX 5060 Ti), its blocks
+    // bounded by the occupancy below; GGML_CUDA_TOPK_FUSED=0 keeps the step kernels
+    static const bool fused_on = [] { const char * e = getenv("GGML_CUDA_TOPK_FUSED"); return !e || atoi(e) != 0; }();
+    if (!fused_on) {
+        return false;
+    }
 #endif // !defined(GGML_USE_HIP)
     if (nrows > top_k_radix_fused_max_rows) {
         return false;
@@ -606,6 +910,16 @@ static bool top_k_radix_fused_cuda(int * histograms, size_t hist_count, const fl
     } else {
         top_k_qsa_tail none{};
         none.all_live = g_top_k_all_live;
+#if !defined(GGML_USE_HIP)
+        // GGML_CUDA_TOPK_ONE=N: a row by one block up to N live columns (at most TOP_K_ONE_RUNS * 32), 0: never
+        static const int one_max = [] {
+            const char * e = getenv("GGML_CUDA_TOPK_ONE");
+            return std::min(e ? atoi(e) : TOP_K_ONE_RUNS * 32, TOP_K_ONE_RUNS * 32);
+        }();
+        none.one_max = one_max;
+        static const bool light_bar = [] { const char * e = getenv("GGML_CUDA_TOPK_BAR"); return e && atoi(e) != 0; }();
+        none.light_bar = light_bar;
+#endif // !defined(GGML_USE_HIP)
         top_k_radix_fused<BLOCK_SIZE, RADIX_BITS, false><<<blocks_per_row * nrows, BLOCK_SIZE, 0, stream>>>(
             src, dst, histograms, hist_count, ncols, k, chunk, blocks_per_row, n_live, none);
     }

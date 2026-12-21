@@ -248,6 +248,208 @@ static __global__ void lightning_indexer_kernel_wmma(
 #endif // defined(TURING_MMA_AVAILABLE)
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+// NVIDIA from Ampere on (GGML_CUDA_INDEXER_F16=1, off by default): lightning_indexer_kernel_f16 on the FP16 tensor cores
+// (mma m16n8k16, FP32 accumulators): the same block (32 tokens against up to 1024 keys, 128 keys a pass on 8 warps, a
+// warp 16 keys), the same staging of the queries as FP16 in shared memory, the keys read as FP16 fragments from memory,
+// the same epilogue (ReLU, the heads' weights summed in head order, the mask added as the scores are written by rows).
+// The tile kernel scores on the FP32 cores (5090, a slice of ~3 800 tokens: 0.76 ms)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#define LIGHTNING_INDEXER_NV_TOK  32
+#define LIGHTNING_INDEXER_NV_KEYS 1024
+
+template <bool K16, bool POS>
+static __global__ void __launch_bounds__(256) lightning_indexer_kernel_f16_nv(
+        const float * Q, const char * K, const float * W, const half * M, float * dst,
+        const int64_t n_batch, const int64_t n_kv,
+        const size_t nb1, const size_t nb3,
+        const size_t nbq1, const size_t nbq2, const size_t nbq3,
+        const size_t nbk2, const size_t nbk3,
+        const size_t nbw1, const size_t nbw3,
+        const size_t nbm1, const size_t nbm3,
+        const int64_t nem3, const int32_t * __restrict__ k_idx,
+        const int32_t * __restrict__ cpos, const int32_t * __restrict__ tpos) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NH = 4, QLD = 136, TOK = 32, KT = 128, KP = 8;
+    // dynamic shared memory (51 712 bytes, past the static 48 KiB): the queries, then the pass's scores
+    extern __shared__ __align__(16) unsigned char li_dyn[];
+    half * qs = (half *) li_dyn;
+    float (*sc)[KT + 4] = (float (*)[KT + 4]) (li_dyn + NH*TOK*QLD*sizeof(half));
+    __shared__ float ws[NH][TOK];
+    __shared__ int vis;
+    const int lane = threadIdx.x, warp = threadIdx.y, tid = warp*32 + lane;
+    const int g = lane >> 2, tig = lane & 3;
+    const int64_t start_kv = (int64_t) blockIdx.x*(KP*KT), start_batch = (int64_t) blockIdx.y*TOK;
+    const int i_stream = blockIdx.z;
+
+    // the queries: row h*TOK + token, 32 values a thread, 64 rows a pass
+#pragma unroll
+    for (int p = 0; p < NH*TOK/64; p++) {
+        const int row = (tid >> 2) + 64*p, qd = (tid & 3)*32, h = row / TOK, r = row % TOK;
+        uint32_t hw[16];
+#pragma unroll
+        for (int q = 0; q < 8; q++) {
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (start_batch + r < n_batch) {
+                v = *(const float4 *) ((const char *) Q + h*nbq1 + (start_batch + r)*nbq2 + i_stream*nbq3 + (qd + 4*q)*sizeof(float));
+            }
+            const half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+            hw[2*q] = *(const uint32_t *) &a; hw[2*q + 1] = *(const uint32_t *) &b;
+        }
+        uint4 * d = (uint4 *) (qs + row*QLD + qd);
+#pragma unroll
+        for (int q = 0; q < 4; q++) {
+            d[q] = make_uint4(hw[4*q], hw[4*q + 1], hw[4*q + 2], hw[4*q + 3]);
+        }
+    }
+    if (tid < NH*TOK) {
+        const int wh = tid / TOK, wr = tid % TOK;
+        ws[wh][wr] = start_batch + wr < n_batch ?
+            ((const float *) ((const char *) W + (start_batch + wr)*nbw1 + i_stream*nbw3))[wh] : 0.0f;
+    }
+    if (tid == 0) {
+        vis = 0;
+    }
+    __syncthreads();
+
+    const int o_r = tid >> 3, o_c = (tid & 7)*16;
+    const int64_t o_batch = start_batch + o_r;
+    const half * m_row = POS ? nullptr : (const half *) ((const char *) M + o_batch*nbm1 + (i_stream % nem3)*nbm3);
+    const int32_t o_pos = POS && o_batch < n_batch ? tpos[o_batch] : -1;
+    float * d_row = (float *) ((char *) dst + o_batch*nb1 + i_stream*nb3);
+#pragma unroll 1
+    for (int kp = 0; kp < KP; kp++) {
+        const int64_t base = start_kv + kp*KT;
+        if (base >= n_kv) {
+            break;
+        }
+        const bool whole = o_batch < n_batch && base + o_c + 16 <= n_kv;
+        float mk[16];
+        if constexpr (POS) {
+#pragma unroll
+            for (int j = 0; j < 16; j++) {
+                const int32_t p = base + o_c + j < n_kv ? cpos[base + o_c + j] : -1;
+                mk[j] = p >= 0 && p <= o_pos ? 0.0f : -INFINITY;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 16; j++) {
+                mk[j] = o_batch < n_batch && base + o_c + j < n_kv ? __half2float(m_row[base + o_c + j]) : -INFINITY;
+            }
+        }
+        {
+            bool any = false;
+#pragma unroll
+            for (int j = 0; j < 16; j++) {
+                any = any || mk[j] > -INFINITY;
+            }
+            if (any) {
+                vis = kp + 1;
+            }
+        }
+        __syncthreads();
+        const bool scored = vis == kp + 1;
+        if (scored) {
+            // B: the warp's 16 keys as two tiles of 8 (key 16 warp + 8 n + g), K = 128 in 8 steps of 16
+            uint32_t kf[2][8][2];
+#pragma unroll
+            for (int n = 0; n < 2; n++) {
+                const int64_t i_kv = base + 16*warp + 8*n + g;
+                const bool live = i_kv < n_kv;
+                const char * k_row = K + (live ? (k_idx ? (int64_t) k_idx[i_kv] : i_kv) : 0)*nbk2 + i_stream*nbk3;
+#pragma unroll
+                for (int ks = 0; ks < 8; ks++) {
+#pragma unroll
+                    for (int hf = 0; hf < 2; hf++) {
+                        const int kk = 16*ks + 8*hf + 2*tig;
+                        uint32_t u = 0;
+                        if (live) {
+                            if constexpr (K16) {
+                                u = *(const uint32_t *) ((const half *) k_row + kk);
+                            } else {
+                                const float2 v = *(const float2 *) ((const float *) k_row + kk);
+                                const half2 hh = __floats2half2_rn(v.x, v.y);
+                                u = *(const uint32_t *) &hh;
+                            }
+                        }
+                        kf[n][ks][hf] = u;
+                    }
+                }
+            }
+#pragma unroll
+            for (int gg = 0; gg < TOK/16; gg++) {
+                float acc[NH][2][4];
+#pragma unroll
+                for (int h = 0; h < NH; h++)
+#pragma unroll
+                    for (int n = 0; n < 2; n++)
+#pragma unroll
+                        for (int q = 0; q < 4; q++) acc[h][n][q] = 0.0f;
+#pragma unroll
+                for (int ks = 0; ks < 8; ks++) {
+#pragma unroll
+                    for (int h = 0; h < NH; h++) {
+                        const uint32_t * ar0 = (const uint32_t *) (qs + (h*TOK + 16*gg + g)*QLD + 16*ks) + tig;
+                        const uint32_t * ar1 = (const uint32_t *) (qs + (h*TOK + 16*gg + g + 8)*QLD + 16*ks) + tig;
+                        const uint32_t A0 = ar0[0], A1 = ar1[0], A2 = ar0[4], A3 = ar1[4];
+#pragma unroll
+                        for (int n = 0; n < 2; n++) {
+                            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                : "+f"(acc[h][n][0]), "+f"(acc[h][n][1]), "+f"(acc[h][n][2]), "+f"(acc[h][n][3])
+                                : "r"(A0), "r"(A1), "r"(A2), "r"(A3), "r"(kf[n][ks][0]), "r"(kf[n][ks][1]));
+                        }
+                    }
+                }
+                // element q of acc[h][n]: token 16 gg + g + 8 (q >> 1), key 16 warp + 8 n + 2 tig + (q & 1)
+#pragma unroll
+                for (int n = 0; n < 2; n++)
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        const int tk = 16*gg + g + 8*(q >> 1);
+                        float score = 0.0f;
+#pragma unroll
+                        for (int h = 0; h < NH; h++) {
+                            score += fmaxf(acc[h][n][q], 0.0f)*ws[h][tk];
+                        }
+                        sc[tk][16*warp + 8*n + 2*tig + (q & 1)] = score;
+                    }
+            }
+        }
+        __syncthreads();
+        if (whole) {
+            float4 * dp = (float4 *) (d_row + base + o_c);
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                float4 v = make_float4(mk[4*q], mk[4*q + 1], mk[4*q + 2], mk[4*q + 3]);
+                if (scored) {
+                    const float4 s = *(const float4 *) &sc[o_r][o_c + 4*q];
+                    v.x += s.x; v.y += s.y; v.z += s.z; v.w += s.w;
+                }
+                dp[q] = v;
+            }
+        } else if (o_batch < n_batch) {
+#pragma unroll
+            for (int j = 0; j < 16; j++) {
+                if (base + o_c + j < n_kv) {
+                    d_row[base + o_c + j] = (scored ? sc[o_r][o_c + j] : 0.0f) + mk[j];
+                }
+            }
+        }
+        __syncthreads();
+    }
+#else
+    GGML_UNUSED_VARS(Q, K, W, M, dst, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3, k_idx, cpos, tpos);
+    NO_DEVICE_CODE;
+#endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+}
+
+static constexpr size_t LIGHTNING_INDEXER_NV_SMEM = 4*32*136*sizeof(half) + 32*(128 + 4)*sizeof(float);
+
+static bool lightning_indexer_f16_nv_on(const int cc) {
+    static const bool on = getenv("GGML_CUDA_INDEXER_F16") && atoi(getenv("GGML_CUDA_INDEXER_F16")) != 0;
+    return on && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 // tokens scored per block by the tile kernel
 #define LIGHTNING_INDEXER_TILE_TOKENS 8
 
@@ -1166,6 +1368,338 @@ static bool lightning_indexer_topk_device(const int cc) {
 }
 #endif // defined(GGML_USE_HIP)
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// NVIDIA (GGML_CUDA_INDEXER_TOPK_NV, on by default; 0: the scores then ggml_top_k): the indexer with the top-k fused, lightning_indexer_topk_f16 on the
+// FP16 tensor cores: the same passes, candidates, cuts and output (the selection of ggml_top_k), the scores as
+// lightning_indexer_kernel_f16_nv computes them. No [n_kv, n_batch] scores written then read by the top-k
+#define LI_TOPK_CAP_NV 1024
+
+static __device__ __forceinline__ uint32_t li_float_to_ord_nv(const float v) {
+    const uint32_t bits = __float_as_uint(v);
+    return bits ^ ((uint32_t) (-(int32_t) (bits >> 31)) | 0x80000000u);
+}
+
+static __device__ __forceinline__ float li_ord_to_float_nv(const uint32_t o) {
+    return __uint_as_float(o & 0x80000000u ? o ^ 0x80000000u : ~o);
+}
+
+// one warp: li_topk_compact (32-bit ballots)
+static __device__ __forceinline__ void li_topk_compact_nv(uint2 * __restrict__ c, const int n, const int k, const int lane,
+        int * cnt, int64_t * thr) {
+    constexpr int PER = LI_TOPK_CAP_NV/32;
+    const uint32_t below = (1u << lane) - 1;
+    uint32_t h[PER];
+#pragma unroll
+    for (int i = 0; i < PER; i++) {
+        const int j = 32*i + lane;
+        h[i] = j < n ? c[j].x : 0u;
+    }
+    uint32_t T = 0;
+#pragma unroll 1
+    for (int b = 31; b >= 0; b--) {
+        const uint32_t t = T | (1u << b);
+        int m = 0;
+#pragma unroll
+        for (int i = 0; i < PER; i++) {
+            m += h[i] >= t;
+        }
+        if (warp_reduce_sum(m) >= k) {
+            T = t;
+        }
+    }
+    int above = 0;
+#pragma unroll
+    for (int i = 0; i < PER; i++) {
+        above += h[i] > T;
+    }
+    const int r = k - warp_reduce_sum(above);
+    int kept = 0, eq = 0;
+#pragma unroll
+    for (int i = 0; i < PER; i++) {
+        if (32*i >= n) {
+            break;
+        }
+        const int j = 32*i + lane;
+        const bool is_eq = j < n && h[i] == T;
+        const uint32_t me = __ballot_sync(0xffffffffu, is_eq);
+        const bool keep = j < n && (h[i] > T || (is_eq && eq + __popc(me & below) < r));
+        const uint32_t mk = __ballot_sync(0xffffffffu, keep);
+        uint2 v = make_uint2(0, 0);
+        if (keep) {
+            v = c[j];
+        }
+        __syncwarp();
+        if (keep) {
+            c[kept + __popc(mk & below)] = v;
+        }
+        __syncwarp();
+        kept += __popc(mk);
+        eq   += __popc(me);
+    }
+    if (lane == 0) {
+        *cnt = k;
+        *thr = (int64_t) T;
+    }
+}
+
+static __global__ void __launch_bounds__(1024) lightning_indexer_pass_smin_nv(const int32_t * __restrict__ cpos, const int64_t n_kv,
+        const int n_pass, int32_t * __restrict__ smin) {
+    __shared__ int32_t s[1024];
+    int32_t carry = INT_MAX;
+    for (int c0 = ((n_pass - 1)/1024)*1024; c0 >= 0; c0 -= 1024) {
+        const int p = c0 + (int) threadIdx.x;
+        int32_t m = INT_MAX;
+        if (p < n_pass) {
+            const int64_t e = min((int64_t) (p + 1)*128, n_kv);
+            for (int64_t i = (int64_t) p*128; i < e; i++) {
+                const int32_t v = cpos[i];
+                m = v >= 0 && v < m ? v : m;
+            }
+        }
+        s[threadIdx.x] = m;
+        __syncthreads();
+        for (int d = 1; d < 1024; d <<= 1) {
+            const int32_t o = threadIdx.x + d < 1024 ? s[threadIdx.x + d] : INT_MAX;
+            __syncthreads();
+            s[threadIdx.x] = min(s[threadIdx.x], o);
+            __syncthreads();
+        }
+        if (p < n_pass) {
+            smin[p] = min(s[threadIdx.x], carry);
+        }
+        carry = min(carry, s[0]);
+        __syncthreads();
+    }
+}
+
+template <bool K16>
+static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16_nv(
+        const float * Q, const char * K, const float * W, int32_t * dst, uint2 * __restrict__ cand,
+        const int64_t n_batch, const int64_t n_kv, const int k_top,
+        const size_t nbq1, const size_t nbq2, const size_t nbk2, const size_t nbw1,
+        const int32_t * __restrict__ k_idx, const int32_t * __restrict__ cpos, const int32_t * __restrict__ tpos,
+        const int32_t * __restrict__ smin) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NH = 4, QLD = 136, TOK = 32, KT = 128;
+    extern __shared__ __align__(16) unsigned char li_dyn[];
+    half * qs = (half *) li_dyn;
+    float (*sc)[KT + 4] = (float (*)[KT + 4]) (li_dyn + NH*TOK*QLD*sizeof(half));
+    __shared__ float ws[NH][TOK];
+    __shared__ int vis;
+    __shared__ int32_t s_last;
+    __shared__ int s_cnt[TOK];
+    __shared__ int64_t s_thr[TOK];
+    const int lane = threadIdx.x, warp = threadIdx.y, tid = warp*32 + lane;
+    const int g = lane >> 2, tig = lane & 3;
+    const int64_t start_batch = (int64_t) blockIdx.y*TOK;
+
+#pragma unroll
+    for (int p = 0; p < NH*TOK/64; p++) {
+        const int row = (tid >> 2) + 64*p, qd = (tid & 3)*32, h = row / TOK, r = row % TOK;
+        uint32_t hw[16];
+#pragma unroll
+        for (int q = 0; q < 8; q++) {
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (start_batch + r < n_batch) {
+                v = *(const float4 *) ((const char *) Q + h*nbq1 + (start_batch + r)*nbq2 + (qd + 4*q)*sizeof(float));
+            }
+            const half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+            hw[2*q] = *(const uint32_t *) &a; hw[2*q + 1] = *(const uint32_t *) &b;
+        }
+        uint4 * d = (uint4 *) (qs + row*QLD + qd);
+#pragma unroll
+        for (int q = 0; q < 4; q++) {
+            d[q] = make_uint4(hw[4*q], hw[4*q + 1], hw[4*q + 2], hw[4*q + 3]);
+        }
+    }
+    if (tid < NH*TOK) {
+        const int wh = tid / TOK, wr = tid % TOK;
+        ws[wh][wr] = start_batch + wr < n_batch ? ((const float *) ((const char *) W + (start_batch + wr)*nbw1))[wh] : 0.0f;
+    }
+    if (tid < TOK) {
+        s_cnt[tid] = 0;
+        s_thr[tid] = -1;
+    }
+    if (tid == 0) {
+        vis = 0;
+        s_last = -1;
+    }
+    __syncthreads();
+    if (tid < TOK && start_batch + tid < n_batch) {
+        atomicMax(&s_last, tpos[start_batch + tid]);
+    }
+    __syncthreads();
+
+    const int o_r = tid >> 3, o_c = (tid & 7)*16;
+    const int64_t o_batch = start_batch + o_r;
+    const int32_t o_pos = o_batch < n_batch ? tpos[o_batch] : -1;
+    uint2 * c_row = cand + (o_batch < n_batch ? o_batch : 0)*LI_TOPK_CAP_NV;
+    const int n_pass = (int) ((n_kv + KT - 1)/KT);
+#pragma unroll 1
+    for (int kp = 0; kp < n_pass; kp++) {
+        if (smin && smin[kp] > s_last) {
+            break;
+        }
+        const int64_t base = (int64_t) kp*KT;
+        float mk[16];
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+            const int32_t p = o_batch < n_batch && base + o_c + j < n_kv ? cpos[base + o_c + j] : -1;
+            mk[j] = p >= 0 && p <= o_pos ? 0.0f : -INFINITY;
+        }
+        {
+            bool any = false;
+#pragma unroll
+            for (int j = 0; j < 16; j++) {
+                any = any || mk[j] > -INFINITY;
+            }
+            if (any) {
+                vis = kp + 1;
+            }
+        }
+        __syncthreads();
+        const bool scored = vis == kp + 1;
+        if (scored) {
+            uint32_t kf[2][8][2];
+#pragma unroll
+            for (int n = 0; n < 2; n++) {
+                const int64_t i_kv = base + 16*warp + 8*n + g;
+                const bool live = i_kv < n_kv;
+                const char * k_row = K + (live ? (k_idx ? (int64_t) k_idx[i_kv] : i_kv) : 0)*nbk2;
+#pragma unroll
+                for (int ks = 0; ks < 8; ks++) {
+#pragma unroll
+                    for (int hf = 0; hf < 2; hf++) {
+                        const int kk = 16*ks + 8*hf + 2*tig;
+                        uint32_t u = 0;
+                        if (live) {
+                            if constexpr (K16) {
+                                u = *(const uint32_t *) ((const half *) k_row + kk);
+                            } else {
+                                const float2 v = *(const float2 *) ((const float *) k_row + kk);
+                                const half2 hh = __floats2half2_rn(v.x, v.y);
+                                u = *(const uint32_t *) &hh;
+                            }
+                        }
+                        kf[n][ks][hf] = u;
+                    }
+                }
+            }
+#pragma unroll
+            for (int gg = 0; gg < TOK/16; gg++) {
+                float acc[NH][2][4];
+#pragma unroll
+                for (int h = 0; h < NH; h++)
+#pragma unroll
+                    for (int n = 0; n < 2; n++)
+#pragma unroll
+                        for (int q = 0; q < 4; q++) acc[h][n][q] = 0.0f;
+#pragma unroll
+                for (int ks = 0; ks < 8; ks++) {
+#pragma unroll
+                    for (int h = 0; h < NH; h++) {
+                        const uint32_t * ar0 = (const uint32_t *) (qs + (h*TOK + 16*gg + g)*QLD + 16*ks) + tig;
+                        const uint32_t * ar1 = (const uint32_t *) (qs + (h*TOK + 16*gg + g + 8)*QLD + 16*ks) + tig;
+                        const uint32_t A0 = ar0[0], A1 = ar1[0], A2 = ar0[4], A3 = ar1[4];
+#pragma unroll
+                        for (int n = 0; n < 2; n++) {
+                            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                : "+f"(acc[h][n][0]), "+f"(acc[h][n][1]), "+f"(acc[h][n][2]), "+f"(acc[h][n][3])
+                                : "r"(A0), "r"(A1), "r"(A2), "r"(A3), "r"(kf[n][ks][0]), "r"(kf[n][ks][1]));
+                        }
+                    }
+                }
+#pragma unroll
+                for (int n = 0; n < 2; n++)
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        const int tk = 16*gg + g + 8*(q >> 1);
+                        float score = 0.0f;
+#pragma unroll
+                        for (int h = 0; h < NH; h++) {
+                            score += fmaxf(acc[h][n][q], 0.0f)*ws[h][tk];
+                        }
+                        sc[tk][16*warp + 8*n + 2*tig + (q & 1)] = score;
+                    }
+            }
+        }
+        __syncthreads();
+        {
+            const int64_t thr = s_thr[o_r];
+            const int     n0  = s_cnt[o_r];
+            uint32_t ok[16];
+            uint32_t sel = 0;
+#pragma unroll
+            for (int j = 0; j < 16; j++) {
+                const float v = (scored ? sc[o_r][o_c + j] : 0.0f) + mk[j];
+                ok[j] = li_float_to_ord_nv(v);
+                if (o_batch < n_batch && base + o_c + j < n_kv && (int64_t) ok[j] > thr) {
+                    sel |= 1u << j;
+                }
+            }
+            const int cnt = __popc(sel);
+            int incl = cnt;
+#pragma unroll
+            for (int d = 1; d < 8; d <<= 1) {
+                const int x = __shfl_up_sync(0xffffffffu, incl, d, 8);
+                if ((lane & 7) >= d) {
+                    incl += x;
+                }
+            }
+            int pos = n0 + incl - cnt;
+#pragma unroll
+            for (int j = 0; j < 16; j++) {
+                if ((sel >> j) & 1) {
+                    c_row[pos++] = make_uint2(ok[j], (uint32_t) (base + o_c + j));
+                }
+            }
+            if ((lane & 7) == 7 && o_batch < n_batch) {
+                s_cnt[o_r] = n0 + incl;
+            }
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int r = warp; r < TOK; r += 8) {
+            const int n = s_cnt[r];
+            if (start_batch + r < n_batch && n > LI_TOPK_CAP_NV - KT) {
+                li_topk_compact_nv(cand + (start_batch + r)*LI_TOPK_CAP_NV, n, k_top, lane, &s_cnt[r], &s_thr[r]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll 1
+    for (int r = warp; r < TOK; r += 8) {
+        if (start_batch + r >= n_batch) {
+            continue;
+        }
+        uint2 * c = cand + (start_batch + r)*LI_TOPK_CAP_NV;
+        const int n = s_cnt[r];
+        if (n > k_top) {
+            li_topk_compact_nv(c, n, k_top, lane, &s_cnt[r], &s_thr[r]);
+        }
+        __syncwarp();
+        int32_t * d_idx = dst + (start_batch + r)*k_top;
+        float   * d_sc  = (float *) (dst + n_batch*k_top) + (start_batch + r)*k_top;
+        const bool uncut = s_thr[r] < 0;
+        const int nn = s_cnt[r];
+        for (int j = lane; j < k_top; j += 32) {
+            const uint2 v = j < nn ? c[j] : make_uint2(li_float_to_ord_nv(-INFINITY), uncut ? (uint32_t) j : 0u);
+            d_idx[j] = (int32_t) v.y;
+            d_sc[j]  = li_ord_to_float_nv(v.x);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(Q, K, W, dst, cand, n_batch, n_kv, k_top, nbq1, nbq2, nbk2, nbw1, k_idx, cpos, tpos, smin);
+    NO_DEVICE_CODE;
+#endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+}
+
+static bool lightning_indexer_topk_nv_device(const int cc) {
+    static const bool on = !getenv("GGML_CUDA_INDEXER_TOPK_NV") || atoi(getenv("GGML_CUDA_INDEXER_TOPK_NV")) != 0;
+    return on && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 // the scratch of the fused top-k (the candidates), 0 where the node is not one or its kernel does not run
 size_t ggml_cuda_lightning_indexer_scratch_size(const ggml_tensor * dst) {
 #if defined(GGML_USE_HIP)
@@ -1173,6 +1707,12 @@ size_t ggml_cuda_lightning_indexer_scratch_size(const ggml_tensor * dst) {
         return 0;
     }
     return (size_t) dst->src[0]->ne[2]*LI_TOPK_CAP*sizeof(uint2);
+#elif !defined(GGML_USE_MUSA)
+    if (dst->op != GGML_OP_LIGHTNING_INDEXER || ggml_get_op_params_i32(dst, GGML_LIGHTNING_INDEXER_TOPK_PARAM) <= 0 ||
+        !lightning_indexer_topk_nv_device(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        return 0;
+    }
+    return (size_t) dst->src[0]->ne[2]*LI_TOPK_CAP_NV*sizeof(uint2);
 #else
     GGML_UNUSED(dst);
     return 0;
@@ -1190,6 +1730,14 @@ bool ggml_cuda_lightning_indexer_topk_available() {
         }
     }
     return on && info.device_count > 0;
+#elif !defined(GGML_USE_MUSA)
+    const ggml_cuda_device_info & info = ggml_cuda_info();
+    for (int i = 0; i < info.device_count; i++) {
+        if (!lightning_indexer_topk_nv_device(info.devices[i].cc)) {
+            return false;
+        }
+    }
+    return info.device_count > 0;
 #else
     return false;
 #endif // defined(GGML_USE_HIP)
@@ -1251,6 +1799,66 @@ static void ggml_cuda_lightning_indexer_topk(ggml_backend_cuda_context & ctx, gg
         LI_TOPK(false);
     }
 #undef LI_TOPK
+#elif !defined(GGML_USE_MUSA)
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const int32_t * k_idx = nullptr;
+    ggml_tensor k_rows;
+    if (const ggml_tensor * gr = ggml_cuda_gathered_rows_of(ctx, k)) {
+        k_idx  = (const int32_t *) gr->src[1]->data;
+        k_rows = *k;
+        k_rows.type  = gr->src[0]->type;
+        k_rows.data  = gr->src[0]->data;
+        k_rows.nb[0] = ggml_type_size(k_rows.type);
+        k_rows.nb[1] = ggml_row_size(k_rows.type, k->ne[0]);
+        k_rows.nb[2] = gr->src[0]->nb[1];
+        k_rows.nb[3] = k_rows.nb[2]*k->ne[2];
+        k = &k_rows;
+    }
+    const ggml_tensor * w = dst->src[2];
+    const int32_t * cpos = (const int32_t *) dst->src[3]->data;
+    const int32_t * tpos = (const int32_t *) dst->src[GGML_LIGHTNING_INDEXER_TOK_POS_SRC]->data;
+    const int k_top = ggml_get_op_params_i32(dst, GGML_LIGHTNING_INDEXER_TOPK_PARAM);
+    const int64_t n_batch = q->ne[2], n_kv = k->ne[2];
+    GGML_ASSERT(q->ne[0] == 128 && q->ne[1] == 4 && q->ne[3] == 1 && (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32));
+    GGML_ASSERT(k_top > 0 && k_top <= LI_TOPK_CAP_NV - 128 && n_kv >= k_top && n_kv <= INT32_MAX);
+    GGML_ASSERT(q->nb[0] == sizeof(float) && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && (uintptr_t) q->data % 16 == 0);
+    GGML_ASSERT(k->nb[2] % 16 == 0 && (uintptr_t) k->data % 16 == 0 && (uintptr_t) cpos % 16 == 0);
+
+    const ggml_tensor * scratch_t = dst->src[GGML_SCHED_SCRATCH_SRC];
+    const size_t need = (size_t) n_batch*LI_TOPK_CAP_NV*sizeof(uint2);
+    ggml_cuda_pool_alloc<uint2> cand_alloc(ctx.pool());
+    uint2 * cand = nullptr;
+    if (scratch_t && scratch_t->data && ggml_nbytes(scratch_t) >= need) {
+        cand = (uint2 *) scratch_t->data;
+    } else {
+        cand = cand_alloc.alloc((size_t) n_batch*LI_TOPK_CAP_NV);
+    }
+    static const bool stop_on = !getenv("GGML_CUDA_INDEXER_STOP") || atoi(getenv("GGML_CUDA_INDEXER_STOP")) != 0;
+    const int n_pass = (int) ((n_kv + 127)/128);
+    ggml_cuda_pool_alloc<int32_t> smin_alloc(ctx.pool());
+    int32_t * smin = nullptr;
+    if (stop_on) {
+        smin = smin_alloc.alloc(n_pass);
+        lightning_indexer_pass_smin_nv<<<1, 1024, 0, ctx.stream()>>>(cpos, n_kv, n_pass, smin);
+    }
+    static bool attr_done[GGML_CUDA_MAX_DEVICES] = {};
+    if (!attr_done[ctx.device]) {
+        CUDA_CHECK(cudaFuncSetAttribute(lightning_indexer_topk_f16_nv<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) LIGHTNING_INDEXER_NV_SMEM));
+        CUDA_CHECK(cudaFuncSetAttribute(lightning_indexer_topk_f16_nv<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) LIGHTNING_INDEXER_NV_SMEM));
+        attr_done[ctx.device] = true;
+    }
+    const dim3 block(32, 8);
+    const dim3 grid(1, (unsigned) ((n_batch + 31)/32), 1);
+#define LI_TOPK_NV(K16) lightning_indexer_topk_f16_nv<K16><<<grid, block, LIGHTNING_INDEXER_NV_SMEM, ctx.stream()>>>((const float *) q->data, \
+        (const char *) k->data, (const float *) w->data, (int32_t *) dst->data, cand, n_batch, n_kv, k_top, q->nb[1], q->nb[2], k->nb[2], \
+        w->nb[1], k_idx, cpos, tpos, smin)
+    if (k->type == GGML_TYPE_F16) {
+        LI_TOPK_NV(true);
+    } else {
+        LI_TOPK_NV(false);
+    }
+#undef LI_TOPK_NV
 #else
     GGML_UNUSED_VARS(ctx, dst);
     GGML_ABORT("fused indexer top-k: HIP only");
@@ -1449,6 +2057,32 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
 #undef LI_F16
 #endif // defined(GGML_USE_HIP)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    } else if (n_embd == 128 && n_head == 4 && n_batch >= 64 && (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16) &&
+            lightning_indexer_f16_nv_on(cc) && nbq2 % 16 == 0 && nbq1 % 16 == 0 &&
+            (uintptr_t) q_d % 16 == 0 && nbk2 % 16 == 0 && nbk3 % 16 == 0 && (uintptr_t) k_d % 16 == 0 &&
+            nb1 % 16 == 0 && (uintptr_t) dst_d % 16 == 0) {
+        // NVIDIA: the tensor cores (lightning_indexer_kernel_f16_nv)
+        const dim3 block(32, 8);
+        const dim3 grid((unsigned) ((n_kv + LIGHTNING_INDEXER_NV_KEYS - 1) / LIGHTNING_INDEXER_NV_KEYS),
+                        (unsigned) ((n_batch + LIGHTNING_INDEXER_NV_TOK - 1) / LIGHTNING_INDEXER_NV_TOK), (unsigned) n_stream);
+        static bool configured[GGML_CUDA_MAX_DEVICES] = {};
+        if (!configured[device]) {
+            CUDA_CHECK(cudaFuncSetAttribute(lightning_indexer_kernel_f16_nv<true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) LIGHTNING_INDEXER_NV_SMEM));
+            CUDA_CHECK(cudaFuncSetAttribute(lightning_indexer_kernel_f16_nv<true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) LIGHTNING_INDEXER_NV_SMEM));
+            CUDA_CHECK(cudaFuncSetAttribute(lightning_indexer_kernel_f16_nv<false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) LIGHTNING_INDEXER_NV_SMEM));
+            CUDA_CHECK(cudaFuncSetAttribute(lightning_indexer_kernel_f16_nv<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) LIGHTNING_INDEXER_NV_SMEM));
+            configured[device] = true;
+        }
+#define LI_F16_NV(K16, POS) lightning_indexer_kernel_f16_nv<K16, POS><<<grid, block, LIGHTNING_INDEXER_NV_SMEM, ctx.stream()>>>(q_d, k_d, w_d, m_d, dst_d, \
+            n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3, k_idx, cpos_d, tpos_d)
+        if (k->type == GGML_TYPE_F16) {
+            if (cpos_d) { LI_F16_NV(true, true); } else { LI_F16_NV(true, false); }
+        } else {
+            if (cpos_d) { LI_F16_NV(false, true); } else { LI_F16_NV(false, false); }
+        }
+#undef LI_F16_NV
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     } else if (n_embd == 128 && n_head == 4 && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
         // too few heads for a wmma tile, the tile kernel shares the keys across the tokens
         constexpr int WARPS_PER_BLOCK = 8;
@@ -1521,6 +2155,11 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
         return lightning_indexer_topk_device(ggml_cuda_info().devices[device].cc) && neq1 == 4 && neq3 == 1 &&
             (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32) && m->type == GGML_TYPE_I32 &&
             k_top <= LI_TOPK_CAP - 128 && nek2 >= k_top && nbq0 == sizeof(float) && nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbk2 % 16 == 0;
+#elif !defined(GGML_USE_MUSA)
+        const int k_top = ggml_get_op_params_i32(dst, GGML_LIGHTNING_INDEXER_TOPK_PARAM);
+        return lightning_indexer_topk_nv_device(ggml_cuda_info().devices[device].cc) && neq1 == 4 && neq3 == 1 &&
+            (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32) && m->type == GGML_TYPE_I32 &&
+            k_top <= LI_TOPK_CAP_NV - 128 && nek2 >= k_top && nbq0 == sizeof(float) && nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbk2 % 16 == 0;
 #else
         return false;
 #endif // defined(GGML_USE_HIP)

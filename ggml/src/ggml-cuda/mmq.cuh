@@ -1857,6 +1857,17 @@ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
 
+// the MUL_MAT_ID of ggml_mul_mat_id_sum's down by MMQ's summed variant (no grouped block): dst [ne0, n_used, n_tokens]
+// strided as the token rows of the summed output (nb[1] = nb[2] = a row), zeroed by the caller; each row's product,
+// weighted by w[token*n_used + slot], added into its token's row (atomic adds). _ok: whether MMQ takes it so
+// the SwiGLU of gate and up's rows (strides in floats) computed by the next MUL_MAT_ID's quantization when its src1 is
+// glu (not written); _consumed: whether it was, the request then cleared
+void ggml_cuda_mmq_set_glu(const void * glu, const float * gate, const float * up, int64_t s_gate, int64_t s_up);
+bool ggml_cuda_mmq_glu_consumed();
+bool ggml_cuda_mul_mat_q_summed_ok(const ggml_tensor * src0, const ggml_tensor * dst, int cc);
+void ggml_cuda_mul_mat_q_summed(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst, const float * w, int n_used);
+
 // bytes of scratch ggml_cuda_mul_mat_q takes for dst (MUL_MAT or MUL_MAT_ID) instead of pool memory, 0 if it
 // would not use one; key: what the scratch then holds, the same for nodes that can share its content
 size_t ggml_cuda_mmq_scratch_size(const ggml_tensor * dst, int cc, int64_t key[GGML_CUDA_MMQ_SCRATCH_KEY]);

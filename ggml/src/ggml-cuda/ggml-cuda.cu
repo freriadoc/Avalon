@@ -3343,6 +3343,28 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 static void ggml_cuda_mul_mat_id_sum(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * ids = dst->src[2], * w = dst->src[3];
     const int64_t ne0 = dst->ne[0], nu = ids->ne[0], nt = ids->ne[1];
+#if !defined(GGML_USE_HIP)
+    // GGML_CUDA_MOE_SUM_MMQ=1 (NVIDIA, off by default): MMQ's summed variant, as the grouped block's down (mmq.cu): each
+    // row's product weighted and added into its token's row of the zeroed output (atomic adds: the order of the adds,
+    // so the last bits, vary from run to run), no [ne0, n_used, n_tokens] products in pool memory nor reduction
+    {
+        static const bool sum_mmq = getenv("GGML_CUDA_MOE_SUM_MMQ") && atoi(getenv("GGML_CUDA_MOE_SUM_MMQ")) != 0;
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        const ggml_tensor * src0 = dst->src[0], * src1 = dst->src[1];
+        if (sum_mmq && nt > MMVQ_MAX_BATCH_SIZE && w->type == GGML_TYPE_F32 && w->ne[0] == nu && w->nb[0] == sizeof(float) &&
+                w->nb[1] == nu*sizeof(float) && ggml_nelements(w) == nu*nt && ggml_is_contiguous(dst) && dst->ne[1] == 1 &&
+                ggml_is_quantized(src0->type) && ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], src0->ne[2]) &&
+                ggml_cuda_mul_mat_q_summed_ok(src0, dst, cc)) {
+            ggml_tensor p = *dst;
+            p.ne[1] = nu; p.nb[1] = ne0*sizeof(float); p.nb[2] = p.nb[1]; p.nb[3] = p.nb[2]*nt;
+            p.src[3] = nullptr;
+            p.op_params[GGML_MUL_MAT_ID_SUM_PARAM] = 0;
+            CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), ctx.stream()));
+            ggml_cuda_mul_mat_q_summed(ctx, src0, src1, ids, &p, (const float *) w->data, (int) nu);
+            return;
+        }
+    }
+#endif // !defined(GGML_USE_HIP)
     ggml_cuda_pool_alloc<float> prod(ctx.pool(), ne0*nu*nt);
     ggml_tensor p = *dst;
     p.ne[1] = nu; p.nb[1] = ne0*sizeof(float); p.nb[2] = p.nb[1]*nu; p.nb[3] = p.nb[2]*nt;
@@ -6100,7 +6122,15 @@ static bool ggml_cuda_hc_xn_lazy_ok(const ggml_backend_cuda_context * cuda_ctx, 
     };
     // no q8_1 image: a BF16 down reads the FP16 image instead
     const ggml_tensor * down_bf16 = on && !img.p ? ggml_cuda_hc_bf16_down(cuda_ctx, cgraph, first, mul, k_inject) : nullptr;
-    if (!on || (!down_bf16 && (!img.p || img.kind != GGML_CUDA_IMG_Q8_1_D4 || !img_mm))) {
+    // the q8_1 image of MMQ; on NVIDIA also the BF16 / F16
+    // image of cuBLAS (Qwen4-35B-A3B's BF16 hc_ffn_down): the product reads its image the same way (the producer's key)
+#if !defined(GGML_USE_HIP)
+    const bool img_kind_ok = img.kind == GGML_CUDA_IMG_Q8_1_D4 || img.kind == GGML_CUDA_IMG_BF16 ||
+                             img.kind == GGML_CUDA_IMG_F16;
+#else
+    const bool img_kind_ok = img.kind == GGML_CUDA_IMG_Q8_1_D4;
+#endif
+    if (!on || (!down_bf16 && (!img.p || !img_kind_ok || !img_mm))) {
         return no("no q8_1 image", nullptr);
     }
     const auto reads = [&](const ggml_tensor * n) {
@@ -6123,7 +6153,44 @@ static bool ggml_cuda_hc_xn_lazy_ok(const ggml_backend_cuda_context * cuda_ctx, 
                 ggml_get_op_params_i32(n, 3) == GGML_PREC_DEFAULT && n->ne[1] > 8) {
             continue;
         }
+#if !defined(GGML_USE_HIP)
+        // GGML_CUDA_HC_XN_LAZY2 (NVIDIA, on by default; 0: off): a second cuBLAS product of the image's group (the same weight
+        // type, src1 and scratch, after the image's product with no product in between): it finds the image the first one
+        // read in the scratch (src1_reuse, the same key), never the streams
+        if (k_pre < 0 && img_mm && n->op == GGML_OP_MUL_MAT && (img.kind == GGML_CUDA_IMG_BF16 || img.kind == GGML_CUDA_IMG_F16)) {
+            static const bool lazy2 = !getenv("GGML_CUDA_HC_XN_LAZY2") || atoi(getenv("GGML_CUDA_HC_XN_LAZY2")) != 0;
+            int k_img = -1;
+            for (int q = first; q < k && lazy2; q++) {
+                k_img = cgraph->nodes[q] == img_mm ? q : k_img;
+            }
+            bool between = false;
+            for (int q = k_img + 1; k_img >= 0 && q < k; q++) {
+                const ggml_tensor * t = cgraph->nodes[q];
+                between = between || t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_OUT_PROD;
+            }
+            if (lazy2 && k_img >= 0 && !between && img_mm->src[1] && n->src[1] && n->src[0]->type == img_mm->src[0]->type &&
+                    n->src[1]->data == img_mm->src[1]->data && ggml_are_same_shape(n->src[1], img_mm->src[1]) &&
+                    ggml_are_same_stride(n->src[1], img_mm->src[1]) &&
+                    n->src[GGML_SCHED_SCRATCH_SRC] && n->src[GGML_SCHED_SCRATCH_SRC] == img_mm->src[GGML_SCHED_SCRATCH_SRC] &&
+                    ggml_get_op_params_i32(n, 3) == GGML_PREC_DEFAULT && ggml_get_op_params_i32(img_mm, 3) == GGML_PREC_DEFAULT &&
+                    n->ne[1] > 8) {
+                if (why && mul->ne[2] >= 256 && said < 12) {
+                    said++;
+                    GGML_LOG_INFO("hc lazy: %s takes the image of %s from the scratch\n", n->name, img_mm->name);
+                }
+                continue;
+            }
+        }
+#endif // !defined(GGML_USE_HIP)
         if (n->op != GGML_OP_DSV4_HC_PRE || k_pre >= 0) {
+            if (why && mul->ne[2] >= 256 && said < 12 && n->op == GGML_OP_MUL_MAT) {
+                GGML_LOG_INFO("hc lazy: the other reader %s: %s [%lld %lld] src1 %s offs %zu [%lld %lld %lld]; image product %s: %s src1 %s [%lld %lld %lld], kind %d, bf16 down %s\n",
+                    n->name, ggml_type_name(n->src[0]->type), (long long) n->src[0]->ne[0], (long long) n->src[0]->ne[1], n->src[1]->name,
+                    n->src[1]->view_offs, (long long) n->src[1]->ne[0], (long long) n->src[1]->ne[1], (long long) n->src[1]->ne[2],
+                    img_mm ? img_mm->name : "-", img_mm ? ggml_type_name(img_mm->src[0]->type) : "-", img_mm && img_mm->src[1] ? img_mm->src[1]->name : "-",
+                    img_mm && img_mm->src[1] ? (long long) img_mm->src[1]->ne[0] : 0LL, img_mm && img_mm->src[1] ? (long long) img_mm->src[1]->ne[1] : 0LL,
+                    img_mm && img_mm->src[1] ? (long long) img_mm->src[1]->ne[2] : 0LL, img.kind, down_bf16 ? down_bf16->name : "-");
+            }
             return no("another reader", n);
         }
         k_pre = k;
@@ -6479,6 +6546,42 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     ggml_tensor * node = cgraph->nodes[i];
 
+#if !defined(GGML_USE_HIP)
+    // GGML_CUDA_MOE_GLU_Q8 (NVIDIA, on by default; 0: off): a prompt's MoE SwiGLU read by the down MUL_MAT_ID alone: not
+    // computed, the down's quantization (mmq.cu, ggml_cuda_mmq_set_glu) computes it from gate and up (the same bits)
+    if (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU) {
+        static const bool glu_q8 = !getenv("GGML_CUDA_MOE_GLU_Q8") || atoi(getenv("GGML_CUDA_MOE_GLU_Q8")) != 0;
+        const ggml_tensor * gate = node->src[0], * up = node->src[1];
+        int j = i + 1;
+        while (glu_q8 && j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            j++;
+        }
+        ggml_tensor * down = glu_q8 && j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+        const auto rows_ok = [&](const ggml_tensor * t) {
+            return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->nb[1] % 16 == 0 && (uintptr_t) t->data % 16 == 0 &&
+                t->nb[2] == t->nb[1]*t->ne[1] && t->ne[3] == 1 && ggml_are_same_shape(t, node);
+        };
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        bool ok = down && gate && up && down->op == GGML_OP_MUL_MAT_ID && down->src[1] == node && node->src[2] == nullptr &&
+            ggml_get_op_params_i32(node, 1) == 0 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && rows_ok(node) && rows_ok(gate) &&
+            rows_ok(up) && node->ne[1] > 1 && node->ne[2] > MMVQ_MAX_BATCH_SIZE && ggml_is_quantized(down->src[0]->type) &&
+            ggml_cuda_should_use_mmq(down->src[0]->type, cc, node->ne[2], down->src[0]->ne[2]);
+        for (int k = j + 1; ok && k < cgraph->n_nodes; k++) {   // the down its only reader
+            const ggml_tensor * t = cgraph->nodes[k];
+            for (int s = 0; s < GGML_MAX_SRC && ok; s++) {
+                ok = !t->src[s] || (t->src[s] != node && t->src[s]->view_src != node);
+            }
+        }
+        if (ok) {
+            ggml_cuda_mmq_set_glu(node->data, (const float *) gate->data, (const float *) up->data,
+                (int64_t) (gate->nb[1]/sizeof(float)), (int64_t) (up->nb[1]/sizeof(float)));
+            ggml_cuda_compute_forward(*cuda_ctx, down);
+            GGML_ASSERT(ggml_cuda_mmq_glu_consumed() && "the down's quantization did not take the SwiGLU");
+            return j - i;
+        }
+    }
+#endif // !defined(GGML_USE_HIP)
+
     // the gated delta net's gate products of a prompt batch, beta then alpha of the same activation (views in between):
     // one kernel that reads the activation once (gdn-ab.cu), in place of two hipBLASLt products and its BF16 conversion
     if (node->op == GGML_OP_MUL_MAT && ggml_cuda_gdn_ab_applies(ggml_cuda_info().devices[cuda_ctx->device].cc, node)) {
@@ -6661,6 +6764,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const ggml_tensor * gated = cgraph->nodes[i + 1];
         const ggml_tensor * sh    = gated->op == GGML_OP_MUL ? (gated->src[0] == sig ? gated->src[1] : gated->src[0]) : nullptr;
         ggml_cuda_moe_weighted_reduction_match match;
+        // GGML_CUDA_SHEXP_LOG=1 (diagnostic): why a prompt batch's gated shared expert is not fused with the reduction
+        static const bool shexp_log = getenv("GGML_CUDA_SHEXP_LOG") != nullptr;
+        if (shexp_log && logit->ne[1] > 256) {
+            static int said = 0;
+            if (said++ < 6) {
+                ggml_cuda_moe_weighted_reduction_match m2;
+                const bool mr = ggml_cuda_match_moe_weighted_reduction(cgraph, i + 2, m2);
+                const ggml_tensor * nx = i + 2 < cgraph->n_nodes ? cgraph->nodes[i + 2] : nullptr;
+                const ggml_tensor * ad = mr && i + 2 + m2.node_count < cgraph->n_nodes ? cgraph->nodes[i + 2 + m2.node_count] : nullptr;
+                GGML_LOG_INFO("SHEXP %s: logit %s [%lld %lld] gated %s (%s) sh %s, next %s (%s), reduction match %d (%d nodes), then %s (%s) srcs %s %s\n",
+                    sig->name, logit->name, (long long) logit->ne[0], (long long) logit->ne[1], gated->name, ggml_op_name(gated->op), sh ? sh->name : "-",
+                    nx ? nx->name : "-", nx ? ggml_op_name(nx->op) : "-", (int) mr, m2.node_count, ad ? ad->name : "-", ad ? ggml_op_name(ad->op) : "-",
+                    ad && ad->src[0] ? ad->src[0]->name : "-", ad && ad->src[1] ? ad->src[1]->name : "-");
+            }
+        }
         if (logit->type == GGML_TYPE_F32 && ggml_is_contiguous(logit) && logit->ne[0] == 1 && logit->ne[2] == 1 && logit->ne[3] == 1 &&
                 sh && (gated->src[0] == sig || gated->src[1] == sig) && sh->type == GGML_TYPE_F32 && ggml_is_contiguous(sh) &&
                 ggml_is_contiguous(gated) && sh->ne[1] == logit->ne[1] &&
@@ -6678,6 +6796,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 summed = summed->view_src;
             }
             const int count = add_idx - i + 1;
+            if (shexp_log && logit->ne[1] > 256) {
+                static int said2 = 0;
+                if (said2++ < 6) {
+                    GGML_LOG_INFO("SHEXP2 %s: add %s (%s) routed %s summed %s (%s) is_sum %d contig %d %d type %d nel %d shape %d ne2 %d count %d\n",
+                        sig->name, add ? add->name : "-", add ? ggml_op_name(add->op) : "-", routed ? routed->name : "-",
+                        summed ? summed->name : "-", summed ? ggml_op_name(summed->op) : "-", summed ? (int) ggml_mul_mat_id_is_sum(summed) : -1,
+                        routed ? (int) ggml_is_contiguous(routed) : -1, add ? (int) ggml_is_contiguous(add) : -1, add ? (int) add->type : -1,
+                        summed && add ? (int) (ggml_nelements(add) == ggml_nelements(summed)) : -1, add ? (int) ggml_are_same_shape(sh, add) : -1,
+                        summed ? (int) (summed->ne[2] == logit->ne[1]) : -1, count);
+                }
+            }
             if (summed && ggml_mul_mat_id_is_sum(summed) && ggml_is_contiguous(routed) && ggml_is_contiguous(add) &&
                     add->type == GGML_TYPE_F32 && ggml_nelements(add) == ggml_nelements(summed) && ggml_are_same_shape(sh, add) &&
                     summed->ne[2] == logit->ne[1] && count < 32) {
@@ -7970,6 +8099,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 // the residual as the previous producer wrote it; the combined streams FP16 when their readers are known
                 const bool x16   = g_hc_res16.erase(residual->data) > 0;
                 const bool dst16 = lazy && ggml_cuda_hc_res16_ok(cgraph, post, k);
+                // DIAGNOSTIC GGML_CUDA_HC_RES16_LOG=1: a prompt batch's producers, lazy streams and FP16 residuals (first 48)
+                static const bool res16_log = getenv("GGML_CUDA_HC_RES16_LOG") != nullptr;
+                static int res16_said = 0;
+                if (res16_log && post->ne[2] > 256 && res16_said < 48) {
+                    res16_said++;
+                    fprintf(stderr, "RES16 producer %s: lazy %d down16 %d dst16 %d x16 %d\n", post->name, (int) lazy, (int) down16,
+                            (int) dst16, (int) x16);
+                }
                 if (getenv("GGML_CUDA_HC_HALF_TRACE") && (((post->flags & GGML_TENSOR_FLAG_HALF) && !dst16) || ((mul->flags & GGML_TENSOR_FLAG_HALF) && !lazy))) {
                     fprintf(stderr, "HALF_TRACE producer %s: lazy %d down16 %d dst16 %d img %p kind %d post half %d mul half %d\n", post->name, lazy, down16, dst16,
                             (void *) img.p, img.kind, (post->flags & GGML_TENSOR_FLAG_HALF) != 0, (mul->flags & GGML_TENSOR_FLAG_HALF) != 0);

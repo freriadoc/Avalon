@@ -322,7 +322,7 @@ __global__ void __launch_bounds__(NT) k_hc_upmix2(const mix_args a) {
 } // namespace
 #endif // defined(GGML_USE_HIP)
 
-// NVIDIA from Ampere on (GGML_CUDA_HC_UPMIX=1, off by default: not measured yet): the same kernel on the FP16 tensor
+// NVIDIA from Ampere on (GGML_CUDA_HC_UPMIX, on by default since 12 Dec.: RTX 5090, Qwen4 prefill +6.2 % with INDEXER_TOPK_NV; 0: off): the same kernel on the FP16 tensor
 // cores, in the place of cuBLAS's product (W_up converted to FP16 before it) and of the mix. It is k_hc_upmix2's block
 // (256 tokens x 16 values d x the 4 streams on 512 threads, the 64 rows of W_up decoded into shared memory once for all
 // K, lo read as FP16 rows from global memory); the product in one kernel with the mix, the gate rows never in memory,
@@ -354,7 +354,6 @@ static __global__ void k_hc_lo_f16_nv(const float * __restrict__ lo, const int64
     }
 }
 
-constexpr int NV_ULD = 328;   // halves per shared row of W_up: K = 320 + 8
 constexpr int NV_NT  = 512;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -367,15 +366,33 @@ static __device__ __forceinline__ void hc_mma(float (& c)[4], const uint32_t (& 
 #endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
 // MODE: 0 the normalized streams read, 1 lazy from F32 streams, 2 lazy from FP16 streams
-template <int MODE>
+// K: lo's width, 320 (Qwen3.8) or 256 (Qwen4-35B-A3B); BF16: W_up BF16 (Qwen4-35B-A3B's hc_ffn_up), its values made FP16
+// as they are staged (saturated), else Q8_0
+template <int MODE, int K, bool BF16>
 __global__ void __launch_bounds__(NV_NT) k_hc_upmix_nv(const mix_args_nv a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int K = 320;
+    constexpr int ULD = K + 8;   // halves per shared row of W_up
     const int NE = a.n_embd;
-    __shared__ __align__(16) half sW[64][NV_ULD];   // row c*16 + dd: stream c, value d0 + dd
+    __shared__ __align__(16) half sW[64][ULD];   // row c*16 + dd: stream c, value d0 + dd
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
     // the column tiles fastest: the blocks in flight share their tokens, whose streams the epilogue reads
     const int t0 = blockIdx.y*(NV_NT/2) + 16*warp, d0 = blockIdx.x*16;
+    if constexpr (BF16) {
+        for (int i = tid; i < 64*(K/8); i += NV_NT) {
+            const int rr = i/(K/8), q = i%(K/8), c = rr/16, dd = rr%16;
+            const uint4 v = *(const uint4 *) (a.W + (int64_t) (c*NE + d0 + dd)*a.row_bytes + q*16);
+            const uint32_t u[4] = { v.x, v.y, v.z, v.w };
+            uint32_t h[4];
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const float x = fminf(fmaxf(__uint_as_float(u[k] << 16),          -65504.0f), 65504.0f);
+                const float y = fminf(fmaxf(__uint_as_float(u[k] & 0xffff0000u), -65504.0f), 65504.0f);
+                const half2 hh = __floats2half2_rn(x, y);
+                h[k] = *(const uint32_t *) &hh;
+            }
+            *(uint4 *) &sW[rr][8*q] = make_uint4(h[0], h[1], h[2], h[3]);
+        }
+    } else
     for (int i = tid; i < 64*(K/32); i += NV_NT) {
         const int rr = i/(K/32), q = i%(K/32), c = rr/16, dd = rr%16;
         const uint8_t * bp = a.W + (int64_t) (c*NE + d0 + dd)*a.row_bytes + q*34;
@@ -469,15 +486,16 @@ bool ggml_cuda_hc_upmix_supported(const int cc, const ggml_tensor * mm, const gg
         xn->nb[0] == sizeof(float) && xn->nb[1] == (size_t) n_embd*sizeof(float) && xn->nb[2] % 16 == 0 && (uintptr_t) xn->data % 16 == 0 &&
         pre->nb[0] == sizeof(float) && pre->nb[1] % 16 == 0 && (uintptr_t) pre->data % 16 == 0;
 #elif defined(HC_MIX_NV)
-    static const bool on = getenv("GGML_CUDA_HC_UPMIX") && atoi(getenv("GGML_CUDA_HC_UPMIX")) != 0;
+    static const bool on = !getenv("GGML_CUDA_HC_UPMIX") || atoi(getenv("GGML_CUDA_HC_UPMIX")) != 0;
     const ggml_tensor * w = mm->src[0], * lo = mm->src[1], * xn = pre->src[0];
     const int64_t K = w->ne[0], T = lo->ne[1], n_embd = xn->ne[0];
     return on && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE &&
-        w->type == GGML_TYPE_Q8_0 && lo->type == GGML_TYPE_F32 && xn->type == GGML_TYPE_F32 &&
+        lo->type == GGML_TYPE_F32 && xn->type == GGML_TYPE_F32 &&
         pre->type == GGML_TYPE_F32 && ggml_get_op_params_i32(pre, 1) != 0 && ggml_get_op_params_i32(mm, 3) == GGML_PREC_DEFAULT &&
-        K == 320 && n_embd % 16 == 0 && xn->ne[1] == 4 && w->ne[1] == 4*n_embd && w->ne[2] == 1 && w->ne[3] == 1 &&
+        (K == 320 || K == 256) && n_embd % 16 == 0 && xn->ne[1] == 4 && w->ne[1] == 4*n_embd && w->ne[2] == 1 && w->ne[3] == 1 &&
         lo->ne[0] == K && lo->ne[2] == 1 && T >= 256 && xn->ne[2] == T && xn->ne[3] == 1 && pre->ne[0] == n_embd && pre->ne[1] == T &&
-        w->nb[1] == (size_t) (K/32*34) && (uintptr_t) w->data % 2 == 0 && lo->nb[0] == sizeof(float) && lo->nb[1] % 8 == 0 && (uintptr_t) lo->data % 8 == 0 &&
+        (w->type == GGML_TYPE_Q8_0 ? w->nb[1] == (size_t) (K/32*34) && (uintptr_t) w->data % 2 == 0 :
+         w->type == GGML_TYPE_BF16 && w->nb[0] == 2 && w->nb[1] == (size_t) K*2 && (uintptr_t) w->data % 16 == 0) && lo->nb[0] == sizeof(float) && lo->nb[1] % 8 == 0 && (uintptr_t) lo->data % 8 == 0 &&
         xn->nb[0] == sizeof(float) && xn->nb[1] == (size_t) n_embd*sizeof(float) && pre->nb[0] == sizeof(float);
 #else
     GGML_UNUSED_VARS(cc, mm, pre);
@@ -588,13 +606,17 @@ void ggml_cuda_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
     a.lo16 = lo16;
     k_hc_lo_f16_nv<<<(unsigned) T, 160, 0, stream>>>((const float *) lo->data, (int64_t) (lo->nb[1]/sizeof(float)), lo16, (int) K);
     const dim3 grid((unsigned) (n_embd/16), (unsigned) ((T + 255)/256));
-    if (!res) {
-        k_hc_upmix_nv<0><<<grid, NV_NT, 0, stream>>>(a);
-    } else if (!res16) {
-        k_hc_upmix_nv<1><<<grid, NV_NT, 0, stream>>>(a);
+    const bool bf16 = w->type == GGML_TYPE_BF16;
+#define HC_UPMIX_NV(KK, BF) \
+    do { if (!res) { k_hc_upmix_nv<0, KK, BF><<<grid, NV_NT, 0, stream>>>(a); } \
+         else if (!res16) { k_hc_upmix_nv<1, KK, BF><<<grid, NV_NT, 0, stream>>>(a); } \
+         else { k_hc_upmix_nv<2, KK, BF><<<grid, NV_NT, 0, stream>>>(a); } } while (0)
+    if (K == 256) {
+        if (bf16) { HC_UPMIX_NV(256, true); } else { HC_UPMIX_NV(256, false); }
     } else {
-        k_hc_upmix_nv<2><<<grid, NV_NT, 0, stream>>>(a);
+        if (bf16) { HC_UPMIX_NV(320, true); } else { HC_UPMIX_NV(320, false); }
     }
+#undef HC_UPMIX_NV
     CUDA_CHECK(cudaGetLastError());
 #else
     GGML_UNUSED_VARS(ctx, mm, pre, res, w_norm, res16);

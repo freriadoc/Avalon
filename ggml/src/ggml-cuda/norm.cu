@@ -866,6 +866,175 @@ static __global__ void __launch_bounds__(block_size) rms_norm_mul_inject_f32(
     }
 }
 
+// GGML_CUDA_HC_INJECT_MT=T (NVIDIA, prompt batches): rms_norm_mul_inject_f32 with T tokens a block. Each token's values
+// come out in the same order as the kernel above (the same bits): per stream c the token's sum of squares, its norm, its
+// products; only the reductions of the T tokens share their barriers (one pair per stream for the T tokens, one for all
+// the inject outputs), and each weight read serves the T tokens (the one-token kernel reads the inject's 8192 x n_out
+// weights once per token from L1 / L2: as many bytes as the streams themselves)
+template <int block_size, int n_out, bool post, bool wbf16, int T>
+static __global__ void __launch_bounds__(block_size) rms_norm_mul_inject_mt_f32(
+        const float * x, const float * w, float * dst, const ggml_cuda_img img, const void * wqv, const int64_t wq_s1,
+        float * inj, const int ncols, const int nrows, const int64_t sx1, const int64_t sx2, const float eps,
+        const int64_t n_tokens, const rms_norm_inject_post pp) {
+    constexpr int nw = block_size / WARP_SIZE;
+    const int64_t t0  = (int64_t) blockIdx.x * T;
+    const int     tid = threadIdx.x;
+    const int     lane = tid % WARP_SIZE;
+    const int     wid  = tid / WARP_SIZE;
+    const int     ncols4 = ncols / 4;
+    extern __shared__ float s_red[];   // [T][nw] for the norms, then [T * n_out][nw] for the inject
+
+    float acc[T][n_out];
+#pragma unroll
+    for (int j = 0; j < T; j++) {
+#pragma unroll
+        for (int o = 0; o < n_out; o++) {
+            acc[j][o] = 0.0f;
+        }
+    }
+    for (int c = 0; c < nrows; c++) {
+        float4 xs[T];
+        float  tmp[T];
+#pragma unroll
+        for (int j = 0; j < T; j++) {
+            const int64_t t = t0 + j;
+            xs[j]  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            tmp[j] = 0.0f;
+            if (tid < ncols4 && t < n_tokens) {
+                if (pp.x16) {
+                    const half2 * xh = (const half2 *) ((const half *) x + t*sx2 + c*sx1);
+                    const half2 a = xh[2*tid], b = xh[2*tid + 1];
+                    xs[j] = make_float4(__low2float(a), __high2float(a), __low2float(b), __high2float(b));
+                } else {
+                    xs[j] = ((const float4 *) (x + t*sx2 + c*sx1))[tid];
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < T; j++) {
+            const int64_t t = t0 + j;
+            if (tid < ncols4 && t < n_tokens) {
+                float4 v = xs[j];
+                if constexpr (post) {
+                    float p = pp.raw[c*pp.sp0 + t*pp.sp1];
+                    p = pp.gout * (1.0f / (1.0f + expf(-(pp.gin * p))));
+                    const float4 b = ((const float4 *) (pp.bo + t*pp.sbo1))[tid];
+                    float sum;
+                    sum = b.x * p; sum += v.x; v.x = sum;
+                    sum = b.y * p; sum += v.y; v.y = sum;
+                    sum = b.z * p; sum += v.z; v.z = sum;
+                    sum = b.w * p; sum += v.w; v.w = sum;
+                    if (pp.dst16) {
+                        const half2 a = make_half2(ggml_cuda_cast<half>(fminf(fmaxf(v.x, -65504.0f), 65504.0f)), ggml_cuda_cast<half>(fminf(fmaxf(v.y, -65504.0f), 65504.0f)));
+                        const half2 b2 = make_half2(ggml_cuda_cast<half>(fminf(fmaxf(v.z, -65504.0f), 65504.0f)), ggml_cuda_cast<half>(fminf(fmaxf(v.w, -65504.0f), 65504.0f)));
+                        half2 * dh = (half2 *) ((half *) pp.dst + (t*nrows + c)*ncols);
+                        dh[2*tid]     = a;
+                        dh[2*tid + 1] = b2;
+                        v = make_float4(__low2float(a), __high2float(a), __low2float(b2), __high2float(b2));
+                    } else {
+                        ((float4 *) (pp.dst + (t*nrows + c)*ncols))[tid] = v;
+                    }
+                }
+                xs[j]  = v;
+                tmp[j] = v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+            }
+        }
+        // block_reduce<SUM, block_size> of the T sums, their barriers shared: the same order, the same bits
+#pragma unroll
+        for (int j = 0; j < T; j++) {
+            tmp[j] = warp_reduce_sum(tmp[j]);
+            if (lane == 0) {
+                s_red[j*nw + wid] = tmp[j];
+            }
+        }
+        __syncthreads();
+        float scale[T];
+#pragma unroll
+        for (int j = 0; j < T; j++) {
+            float v = lane < nw ? s_red[j*nw + lane] : 0.0f;
+            v = warp_reduce_sum(v);
+            scale[j] = rsqrtf(v / ncols + eps);
+        }
+        if (tid < ncols4) {
+            const float4 m = ((const float4 *) (w + (int64_t) c*ncols))[tid];
+            float4 r[T];
+#pragma unroll
+            for (int j = 0; j < T; j++) {
+                const int64_t t = t0 + j;
+                r[j] = make_float4(scale[j]*xs[j].x, scale[j]*xs[j].y, scale[j]*xs[j].z, scale[j]*xs[j].w);
+                r[j].x *= m.x;
+                r[j].y *= m.y;
+                r[j].z *= m.z;
+                r[j].w *= m.w;
+                if (t < n_tokens) {
+                    const int64_t off = (t*nrows + c)*ncols + 4*tid;
+                    if (!pp.lazy) {
+                        *((float4 *) (dst + off)) = r[j];
+                    } else if (tid == 0) {
+                        dst[t*nrows + c] = scale[j];
+                    }
+                    if (img.p) {
+                        img.store4(off, r[j]);
+                    }
+                }
+            }
+            const int k = c*ncols + 4*tid;
+            if constexpr (wbf16) {
+#pragma unroll
+                for (int o = 0; o < n_out; o++) {
+                    const uint2 q = *(const uint2 *) ((const uint16_t *) wqv + o*wq_s1 + k);
+                    const float q0 = __uint_as_float(q.x << 16), q1 = __uint_as_float(q.x & 0xffff0000u);
+                    const float q2 = __uint_as_float(q.y << 16), q3 = __uint_as_float(q.y & 0xffff0000u);
+#pragma unroll
+                    for (int j = 0; j < T; j++) {
+                        acc[j][o] += r[j].x*q0 + r[j].y*q1 + r[j].z*q2 + r[j].w*q3;
+                    }
+                }
+            } else {
+                const block_q8_0 * wq = (const block_q8_0 *) wqv;
+                const int kb = k / QK8_0;
+                const int kq = k % QK8_0;
+#pragma unroll
+                for (int o = 0; o < n_out; o++) {
+                    const block_q8_0 * b = wq + o*wq_s1 + kb;
+                    const float d = __half2float(b->d);
+                    const int8_t * q = b->qs + kq;
+                    const int q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3];
+#pragma unroll
+                    for (int j = 0; j < T; j++) {
+                        acc[j][o] += d * (r[j].x*q0 + r[j].y*q1 + r[j].z*q2 + r[j].w*q3);
+                    }
+                }
+            }
+        }
+        __syncthreads();   // s_red is written again by the next stream's reductions
+    }
+    // the inject outputs: block_reduce<SUM, block_size> of each, all their barriers shared
+#pragma unroll
+    for (int j = 0; j < T; j++) {
+#pragma unroll
+        for (int o = 0; o < n_out; o++) {
+            const float v = warp_reduce_sum(acc[j][o]);
+            if (lane == 0) {
+                s_red[(j*n_out + o)*nw + wid] = v;
+            }
+        }
+    }
+    __syncthreads();
+    if (wid < T) {
+        const int j = wid;
+        const int64_t t = t0 + j;
+#pragma unroll
+        for (int o = 0; o < n_out; o++) {
+            float v = lane < nw ? s_red[(j*n_out + o)*nw + lane] : 0.0f;
+            v = warp_reduce_sum(v);
+            if (lane == 0 && t < n_tokens) {
+                inj[t*n_out + o] = v;
+            }
+        }
+    }
+}
+
 bool ggml_cuda_rms_norm_mul_inject_supported(const ggml_tensor * rms_norm, const ggml_tensor * mul, const ggml_tensor * mm) {
     const ggml_tensor * x  = rms_norm->src[0];
     const ggml_tensor * w  = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
@@ -924,8 +1093,22 @@ void ggml_cuda_op_rms_norm_mul_inject(ggml_backend_cuda_context & ctx, const ggm
             (const float *) x->data, (const float *) w->data, (float *) mul->data, img, wq->data, wq_s1, \
             (float *) mm->data, (int) x->ne[0], (int) x->ne[1], (int64_t) (x->nb[1] / sizeof(float)), \
             (int64_t) (x->nb[2] / sizeof(float)), eps, pp)
+#if !defined(GGML_USE_HIP)
+    // GGML_CUDA_HC_INJECT_MT=2 / 4 (NVIDIA, off by default): T tokens a block on prompt batches (rms_norm_mul_inject_mt_f32)
+    static const int mt = getenv("GGML_CUDA_HC_INJECT_MT") ? atoi(getenv("GGML_CUDA_HC_INJECT_MT")) : 0;
+#else
+    constexpr int mt = 0;
+#endif
+    const int64_t n_tok = x->ne[2];
+    const bool use_mt = (mt == 2 || mt == 4) && small && n_tok >= 1024 && x->ne[1] <= 8;
+#define RMS_NORM_INJECT_MT(N_OUT, POST, BF16, T) \
+        rms_norm_mul_inject_mt_f32<512, N_OUT, POST, BF16, T><<<(unsigned) ((n_tok + T - 1) / T), 512, T * N_OUT * (512 / WARP_SIZE) * sizeof(float), ctx.stream()>>>( \
+            (const float *) x->data, (const float *) w->data, (float *) mul->data, img, wq->data, wq_s1, \
+            (float *) mm->data, (int) x->ne[0], (int) x->ne[1], (int64_t) (x->nb[1] / sizeof(float)), \
+            (int64_t) (x->nb[2] / sizeof(float)), eps, n_tok, pp)
 #define RMS_NORM_INJECT(N_OUT, POST, BF16) \
-        do { if (small) { RMS_NORM_INJECT_BS(512, N_OUT, POST, BF16); } else { RMS_NORM_INJECT_BS(1024, N_OUT, POST, BF16); } } while (0)
+        do { if (use_mt) { if (mt == 4) { RMS_NORM_INJECT_MT(N_OUT, POST, BF16, 4); } else { RMS_NORM_INJECT_MT(N_OUT, POST, BF16, 2); } } \
+             else if (small) { RMS_NORM_INJECT_BS(512, N_OUT, POST, BF16); } else { RMS_NORM_INJECT_BS(1024, N_OUT, POST, BF16); } } while (0)
     if (post) {
         GGML_ASSERT(wq->ne[1] == 4);
         if (wbf16) { RMS_NORM_INJECT(4, true, true); } else { RMS_NORM_INJECT(4, true, false); }
@@ -935,6 +1118,7 @@ void ggml_cuda_op_rms_norm_mul_inject(ggml_backend_cuda_context & ctx, const ggm
         if (wbf16) { RMS_NORM_INJECT(8, false, true); } else { RMS_NORM_INJECT(8, false, false); }
     }
 #undef RMS_NORM_INJECT
+#undef RMS_NORM_INJECT_MT
 #undef RMS_NORM_INJECT_BS
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1120,6 +1304,45 @@ static __global__ void __launch_bounds__(256) rms_norm_mul_sigmoid_gate_h16(cons
     }
 }
 
+#if !defined(GGML_USE_HIP)
+// GGML_CUDA_NORM_GATE_W4=1 (NVIDIA, off by default): the prompt's gated norm of 128 columns with its image, a warp 4
+// rows (4 values a lane, float4 loads) instead of a block of 128 threads a row and its shared-memory reduction; every
+// load of a warp's rows issued before its first write (dst may alias x or gate exactly, as above). The image by store4
+// (the same quantization as store1, 8 lanes a block of 32)
+static __global__ void __launch_bounds__(256) rms_norm_mul_sigmoid_gate_w4(const rms_norm_gate_args a, const ggml_cuda_img img) {
+    constexpr int RW = 4;
+    const int r0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * RW, lane = threadIdx.x & 31, nr = a.nrows * a.nchannels;
+    const float4 wv = reinterpret_cast<const float4 *>(a.w)[lane];
+    float4 xv[RW], gv[RW];
+#pragma unroll
+    for (int k = 0; k < RW; k++) {
+        const int r = min(r0 + k, nr - 1), row = r % a.nrows, channel = r / a.nrows;
+        xv[k] = reinterpret_cast<const float4 *>(a.x + channel*a.sx2 + row*a.sx1)[lane];
+        gv[k] = reinterpret_cast<const float4 *>(a.gate + channel*a.sg2 + row*a.sg1)[lane];
+    }
+#pragma unroll
+    for (int k = 0; k < RW; k++) {
+        if (r0 + k >= nr) {
+            break;
+        }
+        const float4 x = xv[k], g = gv[k];
+        float sq = x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
+        sq = warp_reduce_sum<32>(sq);
+        const float scale = rsqrtf(sq / 128 + a.eps);
+        float4 v;
+        v.x = scale * x.x * wv.x * (1.0f / (1.0f + expf(-g.x)));
+        v.y = scale * x.y * wv.y * (1.0f / (1.0f + expf(-g.y)));
+        v.z = scale * x.z * wv.z * (1.0f / (1.0f + expf(-g.z)));
+        v.w = scale * x.w * wv.w * (1.0f / (1.0f + expf(-g.w)));
+        const int64_t off = (int64_t) (r0 + k) * 128 + 4*lane;
+        if (!a.dst_unused) {
+            *reinterpret_cast<float4 *>(a.dst + off) = v;
+        }
+        img.store4(off, v);
+    }
+}
+#endif // !defined(GGML_USE_HIP)
+
 void ggml_cuda_op_rms_norm_mul_sigmoid_gate_h16(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm,
         const ggml_tensor * w, const ggml_tensor * gate, ggml_tensor * dst) {
     const ggml_tensor * x = rms_norm->src[0];
@@ -1157,6 +1380,16 @@ void ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, con
     a.dst_unused = img.p && dst_unused;
     if (img.p) {
         ggml_cuda_mk_direct(ctx.mk, ctx.stream());   // the image's variant is not recorded: the pending tasks first
+#if !defined(GGML_USE_HIP)
+        static const bool w4 = getenv("GGML_CUDA_NORM_GATE_W4") && atoi(getenv("GGML_CUDA_NORM_GATE_W4")) != 0;
+        if (w4 && ncols == 128 && x->ne[3] == 1 && !a.dst_q8_1 && sx1 % 4 == 0 && sx2 % 4 == 0 && sg1 % 4 == 0 && sg2 % 4 == 0 &&
+                (uintptr_t) x->data % 16 == 0 && (uintptr_t) gate->data % 16 == 0 && (uintptr_t) w->data % 16 == 0 &&
+                (uintptr_t) dst->data % 16 == 0 && w->ne[0] == 128 && ggml_nelements(w) == 128) {
+            const int64_t nr = x->ne[1] * x->ne[2];
+            rms_norm_mul_sigmoid_gate_w4<<<(unsigned) ((nr + 31) / 32), 256, 0, ctx.stream()>>>(a, img);
+            return;
+        }
+#endif // !defined(GGML_USE_HIP)
         rms_norm_mul_sigmoid_gate_f32<block_size, true><<<blocks_num, block_size, 32 * sizeof(float), ctx.stream()>>>(a, img);
         return;
     }
