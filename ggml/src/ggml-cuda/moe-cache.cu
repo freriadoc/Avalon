@@ -12310,7 +12310,7 @@ struct moe_ring_state {
     uint64_t calls = 0;              // the copies submitted (a run of experts is one)
     double ahead_wait_us = 0.0;
 
-    // the CPU's share of a ring block (GGML_CUDA_MOE_RING_CPU, on by default on HIP; 0 turns it off): the copies wait for
+    // the CPU's share of a ring block (GGML_CUDA_MOE_RING_CPU, on by default; 0 turns it off): the copies wait for
     // the routing (the bounds read back), the absent experts copied by batches before it (the hottest of the profile
     // first); the experts of no row are not copied, the lightest absent ones the arena holds are computed on the CPU (as
     // many as end the block's copies, the GPU's experts and the CPU's work together), the others copied. 4 Dec. 2026
@@ -13148,14 +13148,11 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         return false;
     };
     // the CPU's share (moe_ring_state::cpu_worker): the copies planned once the routing is known (hb: the rows' bounds by
-    // expert), without the experts of no row nor those the CPU computes (cpu). Measured on HIP only: off elsewhere unless
-    // GGML_CUDA_MOE_RING_CPU=1. In the blocks of up to GGML_CUDA_MOE_RING_CPU_TOKENS tokens (10 240: the prompts' break-even
-    // here, 4 Dec.); the others as without it (their copies planned at once, no early batches, no hook)
-#if defined(GGML_USE_HIP)
+    // expert), without the experts of no row nor those the CPU computes (cpu). On by default (NVIDIA since 21 Dec., Fred: it
+    // costs nothing there, RTX 3090 prompts of 2k and 8k equal), GGML_CUDA_MOE_RING_CPU=0 turns it off. In the blocks of up to
+    // GGML_CUDA_MOE_RING_CPU_TOKENS tokens (10 240: the prompts' break-even here, 4 Dec.); the others as without it (their
+    // copies planned at once, no early batches, no hook)
     static const bool ring_cpu_on = !getenv("GGML_CUDA_MOE_RING_CPU") || atoi(getenv("GGML_CUDA_MOE_RING_CPU")) > 0;
-#else
-    static const bool ring_cpu_on = getenv("GGML_CUDA_MOE_RING_CPU") && atoi(getenv("GGML_CUDA_MOE_RING_CPU")) > 0;
-#endif
     static const int64_t ring_cpu_tok = getenv("GGML_CUDA_MOE_RING_CPU_TOKENS") ? atoll(getenv("GGML_CUDA_MOE_RING_CPU_TOKENS")) : 10240;
     const bool ring_cpu = ring_cpu_on && gate->src[2]->ne[1] <= ring_cpu_tok;
     bool planned = false;

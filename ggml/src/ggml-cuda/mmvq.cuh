@@ -33,7 +33,7 @@ void ggml_cuda_op_mul_mat_vec_q(
 // modulo act_rows without act_ids). act_q8 uses the padded q8_1 layout of quantize_row_q8_1_cuda. groups (optional, from
 // 2 tokens: max_group, the most rows an entry can have): the routed rows of each entry in chunks of at most
 // MOE_GROUP_COLS (moe_group_list), each chunk computed by one warp that decodes the weights once for its rows.
-// GGML_CUDA_MOE4 (on by default on HIP): qwen4exp's MoE block of 1 to 8 tokens in 4 kernels (Citron's), experts on the device
+// GGML_CUDA_MOE4 (on by default; 0 turns it off): qwen4exp's MoE block of 1 to 8 tokens in 4 kernels (Citron's), experts on the device
 struct ggml_cuda_moe4_args {
     const float * x; const void * router; bool router_bf16; const float * shared_router;
     const void * gate; const void * up; ggml_type gu_type; uint64_t gate_nb2, up_nb2;

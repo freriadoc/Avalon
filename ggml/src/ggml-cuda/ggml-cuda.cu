@@ -8690,15 +8690,12 @@ static void ggml_cuda_mmid_down_scan(const ggml_cgraph * cgraph) {
 
 // GGML_CUDA_MOE4: qwen4exp's MoE block, nodes ffn_moe_logits-<il> to ffn_out-<il>, of 1 to 8 tokens, in the 4 kernels of
 // ggml_cuda_moe4 (mmvq.cu), experts on the device or served by the expert cache; the index of ffn_out-<il>, or -1. On by
-// default on HIP (19 Dec., Fred: the 19 Dec. curves ran with it), off on NVIDIA where it is not measured; 0 / 1 force
+// default (HIP since 19 Dec., Fred: the 19 Dec. curves ran with it; NVIDIA since 21 Dec.: RTX 3090, Qwen4 IQ4K + MTP, step
+// 13.0 -> 11.3 ms, tg 163 -> 185 t/s); 0 turns it off
 static int ggml_cuda_moe4_match(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, ggml_cuda_moe4_args & a) {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_MOE4");
-#if defined(GGML_USE_HIP)
         return !e || atoi(e) != 0;
-#else
-        return e && atoi(e) != 0;
-#endif // defined(GGML_USE_HIP)
     }();
     const ggml_tensor * lg = cgraph->nodes[i];
     if (!on || lg->op != GGML_OP_MUL_MAT || strncmp(lg->name, "ffn_moe_logits-", 15) != 0) {

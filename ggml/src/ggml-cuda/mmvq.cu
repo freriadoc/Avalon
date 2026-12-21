@@ -4094,7 +4094,7 @@ bool ggml_cuda_moe_cache_mmv_gu_down(
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// GGML_CUDA_MOE4 (on by default on HIP): a MoE block of qwen4exp of 1 to 8 tokens (experts on the device, 2048 -> 512 x 256
+// GGML_CUDA_MOE4 (on by default; 0 turns it off): a MoE block of qwen4exp of 1 to 8 tokens (experts on the device, 2048 -> 512 x 256
 // experts, 8 used, a shared expert with its sigmoid gate) in 4 kernels, transposed from Citron (kazuho/citron, MIT:
 // qwen4_ffn_verify_input, qwen4_ffn_plan, qwen4_ffn_reuse_gate, qwen4_ffn_verify_down) on GGUF blocks and q8_1 activations:
 // 1. the router's logits (256 + the shared gate's) and the q8_1 of the input; 2. the top-8 of each token, its weights and the
