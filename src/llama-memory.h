@@ -27,6 +27,10 @@ struct llama_memory_params {
     llama_context_type ctx_type;
 
     llama_memory_t mem_other;
+
+    // kv cache of the SWA layers (llama_kv_cache_iswa), GGML_TYPE_COUNT = type_k / type_v
+    ggml_type type_k_swa = GGML_TYPE_COUNT;
+    ggml_type type_v_swa = GGML_TYPE_COUNT;
 };
 
 enum llama_memory_status {
