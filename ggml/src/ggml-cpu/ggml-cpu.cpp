@@ -469,6 +469,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ4_K   &&
                 op->type != GGML_TYPE_IQ5_K   &&
                 op->type != GGML_TYPE_IQ6_K   &&
+                op->type != GGML_TYPE_Q4_G    &&
                 op->type != GGML_TYPE_IQ2_XXS &&
                 op->type != GGML_TYPE_IQ2_XS  &&
                 op->type != GGML_TYPE_IQ2_S   &&

@@ -1006,6 +1006,37 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
     return vec_dot_q3_K_q8_1_impl_mmvq(vl, vh, u, bq3_K->scales, scale_offset, d, d8);
 }
 
+#define VDR_Q4_G_Q8_1_MMVQ 2
+
+// q4_g: q4_K's lane mapping (iqs 0, 2 .. 30: 8 codes of 2 q8_1 blocks), one scale and min; the min term from the q8_1
+// block's sum (ds.y), a quarter of it per lane (4 lanes share a q8_1 block)
+static __device__ __forceinline__ float vec_dot_q4_g_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_q4_g * bq = (const block_q4_g *) vbq + kbx;
+
+    const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
+    const int * q4 = (const int *)(bq->qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
+    const int v0 = q4[0];
+    const int v1 = q4[4];
+
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < QR4_K; ++i) {
+        const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
+        const int * q8 = (const int *)bq8i->qs + ((iqs/2)%4);
+        const int v0i = (v0 >> (4*i)) & 0x0F0F0F0F;
+        const int v1i = (v1 >> (4*i)) & 0x0F0F0F0F;
+        const int dot = ggml_cuda_dp4a(v1i, q8[4], ggml_cuda_dp4a(v0i, q8[0], 0));
+        const float2 ds = __half22float2(bq8i->ds);
+        sumf_d += ds.x * dot;
+        sumf_m += ds.y;
+    }
+
+    return bq->d * sumf_d - 0.25f * bq->m * sumf_m;
+}
+
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 

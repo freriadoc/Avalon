@@ -1548,6 +1548,82 @@ void dequantize_row_q4_K(const block_q4_K * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
+// q4_g: an affine 4-bit code per 256 weights, the codes in q4_K's layout
+void quantize_row_q4_g_ref(const float * GGML_RESTRICT x, block_q4_g * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+
+    for (int64_t i = 0; i < nb; i++) {
+        const float * xb = x + i*QK_K;
+        float mn = xb[0], mx = xb[0];
+        for (int l = 1; l < QK_K; ++l) {
+            mn = MIN(mn, xb[l]);
+            mx = MAX(mx, xb[l]);
+        }
+        const float d  = (mx - mn) / 15.0f;
+        const float id = d > 0.0f ? 1.0f/d : 0.0f;
+        y[i].d = d;
+        y[i].m = -mn;
+        for (int c = 0; c < QK_K/64; ++c) {
+            for (int l = 0; l < 32; ++l) {
+                const int q0 = MIN(15, MAX(0, (int) nearest_int((xb[64*c + l]      - mn)*id)));
+                const int q1 = MIN(15, MAX(0, (int) nearest_int((xb[64*c + 32 + l] - mn)*id)));
+                y[i].qs[32*c + l] = (uint8_t) (q0 | (q1 << 4));
+            }
+        }
+    }
+}
+
+void dequantize_row_q4_g(const block_q4_g * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+
+    for (int64_t i = 0; i < nb; i++) {
+        const uint8_t * q = x[i].qs;
+        const float d = x[i].d;
+        const float m = x[i].m;
+        for (int j = 0; j < QK_K; j += 64) {
+            for (int l = 0; l < 32; ++l) *y++ = d * (q[l] & 0xF) - m;
+            for (int l = 0; l < 32; ++l) *y++ = d * (q[l]  >> 4) - m;
+            q += 32;
+        }
+    }
+}
+
+size_t quantize_q4_g(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    const size_t row_size = ggml_row_size(GGML_TYPE_Q4_G, n_per_row);
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_q4_g_ref(src, (block_q4_g *) qrow, n_per_row);
+        src  += n_per_row;
+        qrow += row_size;
+    }
+    return nrow * row_size;
+}
+
+bool ggml_repack_q4_K_q4_g(const block_q4_K * GGML_RESTRICT x, block_q4_g * GGML_RESTRICT y, int64_t nblocks) {
+    for (int64_t i = 0; i < nblocks; i++) {
+        uint8_t sc0, m0;
+        get_scale_min_k4(0, x[i].scales, &sc0, &m0);
+        if (sc0 != 1) {
+            return false;
+        }
+        for (int j = 1; j < QK_K/32; ++j) {
+            uint8_t sc, m;
+            get_scale_min_k4(j, x[i].scales, &sc, &m);
+            if (sc != sc0 || m != m0) {
+                return false;
+            }
+        }
+        // dequantize_row_q4_K: d1 = d * sc (sc = 1), m1 = dmin * m: both exact in fp32 (11 + 6 bits)
+        y[i].d = GGML_FP16_TO_FP32(x[i].d);
+        y[i].m = GGML_FP16_TO_FP32(x[i].dmin) * m0;
+        memcpy(y[i].qs, x[i].qs, QK_K/2);
+    }
+    return true;
+}
+
 static void quantize_row_q4_K_impl(const float * GGML_RESTRICT x, block_q4_K * GGML_RESTRICT y, int64_t n_per_row, const float * quant_weights) {
     assert(n_per_row % QK_K == 0);
     const int64_t nb = n_per_row / QK_K;
@@ -6543,6 +6619,16 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_Q4_K:
             {
                 VALIDATE_ROW_DATA_DM_F16_IMPL(block_q4_K, data, nb, d, dmin);
+            } break;
+        case GGML_TYPE_Q4_G:
+            {
+                const block_q4_g * q = (const block_q4_g *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!isfinite(q[i].d) || !isfinite(q[i].m)) {
+                        fprintf(stderr, "%s: invalid q4_g scale or min in block %zu\n", __func__, i);
+                        return false;
+                    }
+                }
             } break;
         case GGML_TYPE_Q5_K:
             {

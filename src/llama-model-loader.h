@@ -149,6 +149,8 @@ struct llama_model_loader {
 
     // TENSOR_BF16_IF_EXACT: tensors stored as F32 and loaded as BF16 (exactly the same values)
     std::set<std::string> bf16_from_f32;
+    // LLAMA_Q4K_AS_Q4G=1: q4_K tensors loaded as q4_g (llama-q4g-repack.h; every block one scale and one min)
+    std::set<std::string> q4g_from_q4k;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
     // the file ranges copied out of the mapping (file, offset, size): their pages are dropped once the load is done
     std::vector<std::array<size_t, 3>> mmaps_copied;

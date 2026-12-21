@@ -335,6 +335,17 @@ typedef struct {
     uint8_t scales[K_SCALE_SIZE]; // scales and mins, quantized with 6 bits
     uint8_t qs[QK_K/2];           // 4--bit quants
 } block_q4_K;
+
+// q4_g: 4-bit quantization, a scale and a min per super-block of 256 weights, x = d * q - m. The codes are laid out as
+// q4_K's (qs: 4 chunks of 64 weights, the low nibbles the first 32, the high the next 32). A q4_K block whose 8
+// sub-block scales are all 1 and whose 8 mins are equal is the q4_g block d = d, m = dmin * m (exact in fp32), and
+// both dequantize to the same floats (ggml_repack_q4_K_q4_g). 4.25 bits per weight.
+typedef struct {
+    float   d;           // scale
+    float   m;           // min (subtracted)
+    uint8_t qs[QK_K/2];  // 4-bit codes
+} block_q4_g;
+static_assert(sizeof(block_q4_g) == 2*sizeof(float) + QK_K/2, "wrong q4_g block size/padding");
 static_assert(sizeof(block_q4_K) == 2*sizeof(ggml_half) + K_SCALE_SIZE + QK_K/2, "wrong q4_K block size/padding");
 
 // 5-bit quantization

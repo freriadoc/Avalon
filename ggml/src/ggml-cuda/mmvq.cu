@@ -61,6 +61,7 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
         case GGML_TYPE_Q2_K:    return vec_dot_q2_K_q8_1;
         case GGML_TYPE_Q3_K:    return vec_dot_q3_K_q8_1;
         case GGML_TYPE_Q4_K:    return vec_dot_q4_K_q8_1;
+        case GGML_TYPE_Q4_G:    return vec_dot_q4_g_q8_1;
         case GGML_TYPE_Q5_K:    return vec_dot_q5_K_q8_1;
         case GGML_TYPE_Q6_K:    return vec_dot_q6_K_q8_1;
         case GGML_TYPE_IQ2_XXS: return vec_dot_iq2_xxs_q8_1;
@@ -95,6 +96,7 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
         case GGML_TYPE_Q2_K:    return VDR_Q2_K_Q8_1_MMVQ;
         case GGML_TYPE_Q3_K:    return VDR_Q3_K_Q8_1_MMVQ;
         case GGML_TYPE_Q4_K:    return VDR_Q4_K_Q8_1_MMVQ;
+        case GGML_TYPE_Q4_G:    return VDR_Q4_G_Q8_1_MMVQ;
         case GGML_TYPE_Q5_K:    return VDR_Q5_K_Q8_1_MMVQ;
         case GGML_TYPE_Q6_K:    return VDR_Q6_K_Q8_1_MMVQ;
         case GGML_TYPE_IQ2_XXS: return VDR_IQ2_XXS_Q8_1_MMVQ;
@@ -631,7 +633,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int 
 // instead of a dp4a of the activations per row. Same lane mapping as vec_dot_*_q8_1 (kbx, iqs).
 static constexpr __host__ __device__ bool mmvq_kdec_type(ggml_type type) {
     // IQ4_XS left out: the compiler already hoists its decoding (16 Dec., test-backend-ops perf: equal, 12288 x 8 +3.5 %)
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_G || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }
 
 struct mmvq_kdec {
@@ -657,7 +659,19 @@ static __device__ __forceinline__ void mmvq_k45_scales(const uint8_t * scales_b,
 
 template <ggml_type type>
 static __device__ __forceinline__ void mmvq_kdec_load(const void * __restrict__ vbq, const int kbx, const int iqs, mmvq_kdec & o) {
-    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+    if constexpr (type == GGML_TYPE_Q4_G) {
+        const block_q4_g * bq = (const block_q4_g *) vbq + kbx;
+        const int bq8_offset = 2 * ((iqs/2) / (QI8_1/2));
+        const int * ql = (const int *)(bq->qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
+        const int vl0 = ql[0], vl1 = ql[4];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            o.v[2*i+0] = (vl0 >> (4*i)) & 0x0F0F0F0F;
+            o.v[2*i+1] = (vl1 >> (4*i)) & 0x0F0F0F0F;
+            o.a[i] = bq->d;
+            o.b[i] = bq->m * 0.25f;   // a quarter of the block's sum per lane (4 lanes a q8_1 block)
+        }
+    } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         using block_t = std::conditional_t<type == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>;
         const block_t * bq = (const block_t *) vbq + kbx;
         const int bq8_offset = 2 * ((iqs/2) / (QI8_1/2));
@@ -706,7 +720,7 @@ static __device__ __forceinline__ void mmvq_kdec_load(const void * __restrict__ 
 
 template <ggml_type type>
 static __device__ __forceinline__ float mmvq_kdec_dot(const mmvq_kdec & o, const block_q8_1 * __restrict__ bq8_1, const int iqs) {
-    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_G || type == GGML_TYPE_Q5_K) {
         const int bq8_offset = 2 * ((iqs/2) / (QI8_1/2));
         float s = 0.0f;
 #pragma unroll
@@ -738,7 +752,17 @@ static __device__ __forceinline__ float mmvq_kdec_dot(const mmvq_kdec & o, const
 template <ggml_type type>
 static __device__ __forceinline__ void mmvq_k32_load(const void * __restrict__ vrow, const int sb, int v[8], float & a0, float & a1) {
     const int kb = sb / 8, s = sb % 8;
-    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+    if constexpr (type == GGML_TYPE_Q4_G) {
+        const block_q4_g * b = (const block_q4_g *) vrow + kb;
+        const int * ql = (const int *) (b->qs + 32*(s/2));
+        const int sh = 4*(s & 1);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            v[k] = (ql[k] >> sh) & 0x0F0F0F0F;
+        }
+        a0 = b->d;
+        a1 = b->m;
+    } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         using block_t = std::conditional_t<type == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>;
         const block_t * b = (const block_t *) vrow + kb;
         const int * ql = (const int *) (b->qs + 32*(s/2));
@@ -3240,6 +3264,12 @@ static void mul_mat_vec_q_switch_type(
             break;
         case GGML_TYPE_Q4_K:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_K>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_Q4_G:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_G>
                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
