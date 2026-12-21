@@ -6651,6 +6651,35 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
             .run();
 
+        // No thinking (enable_thinking false / reasoning_effort "none"): the turn starts on the final answer
+        // (generation prompt "<|start|>assistant to=user<|message|>"), so the output is the answer alone
+        tst.test("Hello, world!\nWhat's up?<|eot|>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .run();
+
+        tst.test("Hello, world!\nWhat's up?<|eot|>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect(message_assist)
+            .run();
+
+        tst.test(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+
+        // ... but not with tools offered: the model still picks the recipient
+        tst.test(" to=special_function<|message|>" + call_markup)
+            .enable_thinking(false)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_call)
+            .run();
+
         // Tool markup inside the analysis channel is reasoning, not a call
         tst.test(" to=self<|message|>I could use " + call_markup + " here<|eom|>"
                  "<|start|>assistant to=user<|message|>Hello!<|eot|>")
