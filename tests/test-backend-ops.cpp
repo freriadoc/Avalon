@@ -14709,6 +14709,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // Muse Glimmer 1.5 30B FFN at decode and DFlash verify widths (n_embd 6656, n_ff 19968, Q4_K):
+    // gate/up (m = 19968, k = 6656) and down (m = 6656, k = 19968)
+    for (int64_t cols : { 1, 4, 8, 16, 32 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 19968, cols, 6656, { 1, 1 }, { 1, 1 }));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6656, cols, 19968, { 1, 1 }, { 1, 1 }));
+    }
     // QSA decode at a verification of width 5, 65k cells (Qwen4: 16 heads, 2 KV heads; Qwen3.8: 24)
     test_cases.emplace_back(new test_qsa_decode(65536, 16000, 512, 5, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 0, 16));
     test_cases.emplace_back(new test_qsa_decode(65536, 16000, 512, 5, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 0, 24));
