@@ -4115,9 +4115,20 @@ static __device__ __forceinline__ float moe4_dot(const void * vx, const int row,
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr vec_dot_q_cuda_t f = get_vec_dot_q_cuda(type);
     constexpr int lpb = qi/vdr;       // lanes per block
-    static_assert(lpb <= W, "a block needs more lanes than the group has");
-    constexpr int bpi = W/lpb;        // blocks per iteration
     float s = 0.0f;
+    if constexpr (lpb > W) {
+        // a block needs more lanes than the group has (Q6_K in the down's 16-lane rows: 32 parts of vdr 1): each lane
+        // takes lpb / W parts of every block (21 Dec.)
+        static_assert(lpb % W == 0, "a block's parts must split evenly over the group");
+        for (int kbx = 0; kbx < blocks_per_row; kbx++) {
+#pragma unroll
+            for (int k = 0; k < lpb/W; k++) {
+                s += f(vx, &y[kbx*(qk/QK8_1)], row*blocks_per_row + kbx, vdr*(lane + k*W));
+            }
+        }
+        return s;
+    } else {
+    constexpr int bpi = W/lpb;        // blocks per iteration
     if constexpr (BPR > 0 && BPR % bpi == 0) {
 #pragma unroll
         for (int i = 0; i < BPR/bpi; i++) {
@@ -4130,6 +4141,7 @@ static __device__ __forceinline__ float moe4_dot(const void * vx, const int row,
         s += f(vx, &y[kbx*(qk/QK8_1)], row*blocks_per_row + kbx, vdr*(lane % lpb));
     }
     return s;
+    }
 }
 
 static __device__ __forceinline__ void moe4_q8(const float v, block_q8_1 * dst, const int lane) {
@@ -4622,7 +4634,42 @@ template <ggml_type type, bool preload = false>
 static __device__ __forceinline__ void moe4_project(const char * gate, const char * up, const int row, const int local_row,
         const int lane, const uint32_t mask, const block_q8_1 * __restrict__ xq, float * act) {
     constexpr int bpr = MOE4_EMB / ggml_cuda_type_traits<type>::qk;
-    if constexpr (moe4_has_dec<type>::value && (type != GGML_TYPE_IQ1_M || preload)) {
+    if constexpr (preload && mmvq_kdec_type(type)) {
+        // K-quants (21 Dec.): each weight block of the lane decoded once (mmvq_kdec_load, vec_dot's lane mapping, as k32's
+        // kdec form), then a dot per token of the mask; GGML_CUDA_MOE4_PRELOAD=0: the generic dot product per token
+        constexpr int qk = ggml_cuda_type_traits<type>::qk, qi = ggml_cuda_type_traits<type>::qi, vdr = get_vdr_mmvq(type);
+        constexpr int lpb = qi/vdr, bpi = 32/lpb;
+        float g[8], u[8];
+#pragma unroll
+        for (int t = 0; t < 8; t++) {
+            g[t] = 0.0f; u[t] = 0.0f;
+        }
+        for (int kbx = lane/lpb; kbx < bpr; kbx += bpi) {
+            const int iqs = vdr*(lane % lpb), kby = kbx*(qk/QK8_1);
+            mmvq_kdec dg, du;
+            mmvq_kdec_load<type>(gate, row*bpr + kbx, iqs, dg);
+            mmvq_kdec_load<type>(up,   row*bpr + kbx, iqs, du);
+#pragma unroll
+            for (int t = 0; t < 8; t++) {
+                if ((mask >> (4*t)) & 15) {
+                    const block_q8_1 * y = xq + t*(MOE4_EMB/32) + kby;
+                    g[t] += mmvq_kdec_dot<type>(dg, y, iqs);
+                    u[t] += mmvq_kdec_dot<type>(du, y, iqs);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 8; t++) {
+            if ((mask >> (4*t)) & 15) {
+                const float gs = warp_reduce_sum<32>(g[t]);
+                const float us = warp_reduce_sum<32>(u[t]);
+                if (lane == 0) {
+                    act[32*t + local_row] = gs / (1.0f + expf(-gs)) * us;
+                }
+            }
+        }
+        return;
+    } else if constexpr (moe4_has_dec<type>::value && (type != GGML_TYPE_IQ1_M || preload)) {
         // each weight block decoded once for every token of the mask (Citron's reuse)
         constexpr int qk = ggml_cuda_type_traits<type>::qk, qi = ggml_cuda_type_traits<type>::qi, vdr = get_vdr_mmvq(type);
         constexpr int lpb = qi/vdr, bpi = 32/lpb;
@@ -5024,7 +5071,7 @@ static __global__ void __launch_bounds__(128) k_moe4_down_rows(const block_q8_1 
 static bool moe4_type_ok(const ggml_type t) {
     switch (t) {
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ4_K: case GGML_TYPE_IQ5_K: case GGML_TYPE_IQ6_K:
             return true;
         default:
@@ -5220,7 +5267,7 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
                     (const char *) a.sgate, (const char *) a.sup, mid, a.tl, a.d_expect, pass == 0 ? 11 : 13);
                 break;
             MOE4_G(GGML_TYPE_IQ2_XXS) MOE4_G(GGML_TYPE_IQ2_XS) MOE4_G(GGML_TYPE_IQ2_S) MOE4_G(GGML_TYPE_IQ3_XXS)
-            MOE4_G(GGML_TYPE_IQ3_S) MOE4_G(GGML_TYPE_Q8_0) MOE4_G(GGML_TYPE_Q4_K) MOE4_G(GGML_TYPE_Q5_K)
+            MOE4_G(GGML_TYPE_IQ3_S) MOE4_G(GGML_TYPE_Q8_0) MOE4_G(GGML_TYPE_Q4_K) MOE4_G(GGML_TYPE_Q5_K) MOE4_G(GGML_TYPE_Q6_K)
             MOE4_G(GGML_TYPE_IQ4_XS) MOE4_G(GGML_TYPE_IQ4_K) MOE4_G(GGML_TYPE_IQ5_K) MOE4_G(GGML_TYPE_IQ6_K)
 #undef MOE4_G
             default: GGML_ABORT("moe4: gate type");
@@ -5240,7 +5287,7 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
             switch (a.down_type) {
 #define MOE4_O(tt) case tt: (void) cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_moe4_down<tt>, 128, 0); break;
                 MOE4_O(GGML_TYPE_IQ2_XXS) MOE4_O(GGML_TYPE_IQ2_XS) MOE4_O(GGML_TYPE_IQ2_S) MOE4_O(GGML_TYPE_IQ3_XXS)
-                MOE4_O(GGML_TYPE_IQ3_S) MOE4_O(GGML_TYPE_Q8_0) MOE4_O(GGML_TYPE_Q4_K) MOE4_O(GGML_TYPE_Q5_K)
+                MOE4_O(GGML_TYPE_IQ3_S) MOE4_O(GGML_TYPE_Q8_0) MOE4_O(GGML_TYPE_Q4_K) MOE4_O(GGML_TYPE_Q5_K) MOE4_O(GGML_TYPE_Q6_K)
                 MOE4_O(GGML_TYPE_IQ4_XS) MOE4_O(GGML_TYPE_IQ4_K) MOE4_O(GGML_TYPE_IQ5_K) MOE4_O(GGML_TYPE_IQ6_K)
 #undef MOE4_O
                 default: break;
@@ -5256,7 +5303,7 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
 #define MOE4_R(tt) case tt: k_moe4_down_rows<tt><<<MOE4_EMB/8, 128, 0, stream>>>(mid, addr, routing, logits, \
             (const char *) a.sdown, a.out, a.h_res, a.h_flag, a.d_expect, T, ids, a.fp, a.fp_bad, a.slot, a.tl); break;
             MOE4_R(GGML_TYPE_IQ2_XXS) MOE4_R(GGML_TYPE_IQ2_XS) MOE4_R(GGML_TYPE_IQ2_S) MOE4_R(GGML_TYPE_IQ3_XXS)
-            MOE4_R(GGML_TYPE_IQ3_S) MOE4_R(GGML_TYPE_Q8_0) MOE4_R(GGML_TYPE_Q4_K) MOE4_R(GGML_TYPE_Q5_K)
+            MOE4_R(GGML_TYPE_IQ3_S) MOE4_R(GGML_TYPE_Q8_0) MOE4_R(GGML_TYPE_Q4_K) MOE4_R(GGML_TYPE_Q5_K) MOE4_R(GGML_TYPE_Q6_K)
             MOE4_R(GGML_TYPE_IQ4_XS) MOE4_R(GGML_TYPE_IQ4_K) MOE4_R(GGML_TYPE_IQ5_K) MOE4_R(GGML_TYPE_IQ6_K)
 #undef MOE4_R
             default: GGML_ABORT("moe4: down type");
@@ -5273,7 +5320,7 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
             (const char *) a.sdown, a.out); else k_moe4_down_plain<tt, true, false><<<g4, 128, 0, stream>>>(mid, addr, routing, logits, \
             (const char *) a.sdown, a.out); break;
             MOE4_P(GGML_TYPE_IQ2_XXS) MOE4_P(GGML_TYPE_IQ2_XS) MOE4_P(GGML_TYPE_IQ2_S) MOE4_P(GGML_TYPE_IQ3_XXS)
-            MOE4_P(GGML_TYPE_IQ3_S) MOE4_P(GGML_TYPE_Q8_0) MOE4_P(GGML_TYPE_Q4_K) MOE4_P(GGML_TYPE_Q5_K)
+            MOE4_P(GGML_TYPE_IQ3_S) MOE4_P(GGML_TYPE_Q8_0) MOE4_P(GGML_TYPE_Q4_K) MOE4_P(GGML_TYPE_Q5_K) MOE4_P(GGML_TYPE_Q6_K)
             MOE4_P(GGML_TYPE_IQ4_XS) MOE4_P(GGML_TYPE_IQ4_K) MOE4_P(GGML_TYPE_IQ5_K) MOE4_P(GGML_TYPE_IQ6_K)
 #undef MOE4_P
             default: GGML_ABORT("moe4: down type");
@@ -5289,7 +5336,7 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
             else k_moe4_down<tt><<<g4, 128, 0, stream>>>(mid, addr, routing, logits, \
             (const char *) a.sdown, a.out, a.h_res, a.h_flag, a.d_expect, ids, a.fp, a.fp_bad, a.slot, a.tl, merge); break;
         MOE4_D(GGML_TYPE_IQ2_XXS) MOE4_D(GGML_TYPE_IQ2_XS) MOE4_D(GGML_TYPE_IQ2_S) MOE4_D(GGML_TYPE_IQ3_XXS)
-        MOE4_D(GGML_TYPE_IQ3_S) MOE4_D(GGML_TYPE_Q8_0) MOE4_D(GGML_TYPE_Q4_K) MOE4_D(GGML_TYPE_Q5_K)
+        MOE4_D(GGML_TYPE_IQ3_S) MOE4_D(GGML_TYPE_Q8_0) MOE4_D(GGML_TYPE_Q4_K) MOE4_D(GGML_TYPE_Q5_K) MOE4_D(GGML_TYPE_Q6_K)
         MOE4_D(GGML_TYPE_IQ4_XS) MOE4_D(GGML_TYPE_IQ4_K) MOE4_D(GGML_TYPE_IQ5_K) MOE4_D(GGML_TYPE_IQ6_K)
 #undef MOE4_D
         default: GGML_ABORT("moe4: down type");
