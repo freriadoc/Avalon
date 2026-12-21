@@ -15,6 +15,9 @@ from utils import *
 
 N_VOCAB = int(os.environ.get("LLAMA_TEST_N_VOCAB", "128"))
 
+pytestmark = pytest.mark.skipif(not os.environ.get("LLAMA_TEST_MODEL"),
+                                reason="set LLAMA_TEST_MODEL to a local GGUF to run the prompt cache disk tests")
+
 
 # The failure paths of the disk tier: the folder set removed or made unwritable while the server runs, a second server
 # started on a folder whose first owner's directory was deleted, and a server killed mid-save. A failed write must drop

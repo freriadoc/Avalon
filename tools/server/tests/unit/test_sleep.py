@@ -91,8 +91,11 @@ def test_server_sleep_read_only_endpoints():
 
     wait_for_sleep(server)
 
-    # during sleep, metrics are served from the snapshot taken right before sleeping
-    assert fetch_metrics(server) == metrics_awake
+    # during sleep, metrics are served from the snapshot taken right before sleeping; the host's available RAM and the
+    # devices' free memory are read when the snapshot is taken, so they may differ from the scrape above
+    def stable(text):
+        return [l for l in text.splitlines() if "host_memory_available_bytes" not in l and 'state="free"' not in l]
+    assert stable(fetch_metrics(server)) == stable(metrics_awake)
 
     # scraping /metrics must not wake the server up
     assert is_sleeping(server)

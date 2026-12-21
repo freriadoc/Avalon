@@ -9,10 +9,13 @@
 # A pad (the MoE cache's moe_cache_role_pad: what MMQ reads past a row when ne0 is not a multiple of 512) holds the
 # next expert's first bytes of that tensor (its own first bytes for the last expert), as the cache copies them today.
 # Every other tensor and key is copied as is; a layer's packed tensor goes into the split of its first expert tensor.
-import sys, os, re, glob
+import sys
+import os
+import re
+import glob
 import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'gguf-py'))
-from gguf import GGUFReader, GGUFWriter, GGUFValueType, GGML_QUANT_SIZES, GGMLQuantizationType
+from gguf import GGUFReader, GGUFWriter, GGUFValueType, GGML_QUANT_SIZES, GGMLQuantizationType  # noqa: E402
 
 ALIGN = 256
 ROLES = ('up', 'gate', 'down')   # the MoE cache's MOE_ROLE_UP, _GATE, _DOWN
@@ -39,11 +42,11 @@ def main(src, dst):
     for layer, roles in exps.items():
         assert set(roles) == set(ROLES), f'layer {layer}: {sorted(roles)}'
         meta, off = [], 0
-        n_expert = None
+        n_expert = 0
         for role in ROLES:
             t = roles[role][1]
             ne0, ne1, ne2 = (int(x) for x in t.shape[:3])
-            assert n_expert in (None, ne2)
+            assert n_expert in (0, ne2)
             n_expert = ne2
             nbytes = t.n_bytes // ne2
             pad = role_pad(int(t.tensor_type), ne0)

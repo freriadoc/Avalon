@@ -734,8 +734,11 @@ def test_completion_checkpoint_after_unrelated_prompt():
 
 
 # a restored context checkpoint must be kept for the next request that shares the same prefix
-def test_completion_checkpoint_kept_after_restore():
+def test_completion_checkpoint_kept_after_restore(monkeypatch):
     global server
+    # Avalon puts the checkpoint before the end of the prompt on the last boundary of an equal cut of the prompt in
+    # ubatches (LLAMA_SERVER_CKPT_EQUAL); the counts below are those of upstream's 4 + n_ubatch rule
+    monkeypatch.setenv("LLAMA_SERVER_CKPT_EQUAL", "0")
     server = ServerPreset.tinygemma3()
     server.n_slots = 1
     server.n_batch = 16

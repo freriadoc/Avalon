@@ -5,7 +5,9 @@
 #   request.py chat PORT prompts/codegen-16384.txt            OpenAI-style /v1/chat/completions (the .txt file is the
 #                                                             user message; thinking off through the request)
 # Prints the engine's own prompt and generation rates (its "timings" block).
-import json, sys, urllib.request
+import json
+import sys
+import urllib.request
 
 mode, port, path = sys.argv[1], sys.argv[2], sys.argv[3]
 text = open(path, encoding='utf-8').read()

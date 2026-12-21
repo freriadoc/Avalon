@@ -358,7 +358,7 @@ def test_restart_refuses_a_folder_from_another_cache_shape(tmp_path):
     b.stop()
 
     if "swa_full is not supported by this model" in log:
-        pytest.skip("this model has no sliding window, so --swa-full is cleared before the fingerprint is built")
+        pytest.skip(reason="this model has no sliding window, so --swa-full is cleared before the fingerprint is built")
     assert "not adopted (settings differ: swa_full)" in log, log[-2000:]
     assert "disk state load" not in log, "a folder of the wrong cache shape was loaded"
 
