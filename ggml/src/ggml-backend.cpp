@@ -1059,6 +1059,23 @@ struct ggml_backend_sched_split {
     struct ggml_cgraph graph;
 };
 
+static char * ggml_sched_context_buffer_alloc(size_t size) {
+    return (char *) malloc(size);
+}
+
+static void ggml_sched_context_buffer_free(char * p) {
+    free(p);
+}
+
+// the context buffer holds tensor metadata for one graph (input copies, scratch, dep views); size it
+// from the graph's real node/leaf count, not the scheduler capacity graph_size (a 528-node graph
+// was given a 1.9 GiB arena and every kept plan held one)
+static size_t ggml_sched_context_buffer_size_for(size_t n_nodes, size_t n_leafs) {
+    const size_t n = n_nodes + n_leafs;
+    return n * (1 + 2*GGML_SCHED_MAX_SPLIT_INPUTS) * sizeof(struct ggml_tensor) +
+           ggml_graph_overhead_custom(n, false);
+}
+
 // a graph's split and allocation kept for later runs (ggml_backend_sched_plan_*): the scheduler's per-graph state,
 // swapped with it
 struct ggml_backend_sched_plan {
@@ -1087,6 +1104,7 @@ struct ggml_backend_sched_plan {
     int graph_inputs_capacity = 0;
     struct ggml_context * ctx = nullptr;
     char * context_buffer     = nullptr;
+    size_t context_buffer_size = 0;
     std::unordered_set<const struct ggml_tensor *> * moe_hosted = nullptr;
     int64_t moe_hosted_ring_rows = INT64_MAX;
     bool moe_prompt_graph = false;
@@ -1728,6 +1746,14 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->is_reset = false;
 
     ggml_backend_sched_find_hosted_moe(sched, graph);
+
+    const size_t context_buffer_need = ggml_sched_context_buffer_size_for(graph->n_nodes, graph->n_leafs);
+    if (sched->context_buffer_size < context_buffer_need) {
+        ggml_sched_context_buffer_free(sched->context_buffer);
+        sched->context_buffer = ggml_sched_context_buffer_alloc(context_buffer_need);
+        sched->context_buffer_size = context_buffer_need;
+        GGML_ASSERT(sched->context_buffer != NULL);
+    }
 
     struct ggml_init_params params = {
         /* .mem_size =   */ sched->context_buffer_size,
@@ -3625,8 +3651,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->debug_graph_size = 0;
     sched->debug_prev_graph_size = 0;
 
-    sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
-    sched->context_buffer = (char *) malloc(sched->context_buffer_size);
+    sched->context_buffer_size = 0;
+    sched->context_buffer = nullptr;
 
     const int initial_splits_capacity = 16;
     sched->splits = (ggml_backend_sched_split *) calloc(initial_splits_capacity, sizeof(sched->splits[0]));
@@ -3923,7 +3949,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->leaf_backend_ids);
     free(sched->prev_node_backend_ids);
     free(sched->prev_leaf_backend_ids);
-    free(sched->context_buffer);
+    ggml_sched_context_buffer_free(sched->context_buffer);
     free(sched->graph.nodes);
     free(sched->graph.leafs);
     delete sched->moe_hosted;
@@ -3950,6 +3976,7 @@ static void ggml_backend_sched_plan_swap(ggml_backend_sched_t sched, ggml_backen
     std::swap(sched->graph_inputs_capacity, p->graph_inputs_capacity);
     std::swap(sched->ctx,                   p->ctx);
     std::swap(sched->context_buffer,        p->context_buffer);
+    std::swap(sched->context_buffer_size,   p->context_buffer_size);
     std::swap(sched->moe_hosted,            p->moe_hosted);
     std::swap(sched->moe_hosted_ring_rows,  p->moe_hosted_ring_rows);
     std::swap(sched->moe_prompt_graph,      p->moe_prompt_graph);
@@ -3978,7 +4005,9 @@ static void ggml_backend_sched_plan_arrays(ggml_backend_sched_t sched, ggml_back
     p->graph_inputs = (struct ggml_tensor **) calloc(p->graph_inputs_capacity, sizeof(struct ggml_tensor *));
     p->n_graph_inputs = 0;
     p->ctx = nullptr;
-    p->context_buffer = (char *) malloc(sched->context_buffer_size);
+    const struct ggml_cgraph * g = sched->plan_key;
+    p->context_buffer_size = g ? ggml_sched_context_buffer_size_for(g->n_nodes, g->n_leafs) : 0;
+    p->context_buffer = p->context_buffer_size ? ggml_sched_context_buffer_alloc(p->context_buffer_size) : nullptr;
     p->moe_hosted = nullptr;
     p->is_alloc = false;
     p->is_reset = false;   // the hash arrays are filled by the next reset
@@ -4000,7 +4029,7 @@ static void ggml_backend_sched_plan_free(ggml_backend_sched_plan * p) {
         free(p->leaf_backend_ids);
         free(p->prev_node_backend_ids);
         free(p->prev_leaf_backend_ids);
-        free(p->context_buffer);
+        ggml_sched_context_buffer_free(p->context_buffer);
         free(p->graph.nodes);
         free(p->graph.leafs);
         delete p->moe_hosted;
