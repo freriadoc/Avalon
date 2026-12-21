@@ -44,12 +44,30 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
     auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    auto tools_on            = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+
+    // No thinking (enable_thinking false, reasoning_effort "none"): the template has no switch for it, and the model
+    // always opens with a to=self message, so the turn is started on the final answer instead (" to=user<|message|>").
+    // Not with tools offered (a tool call is a message to the tool, which the model has to choose).
+    const bool no_thinking = !inputs.enable_thinking && !inputs.has_continuation() && !tools_on;
+    if (no_thinking) {
+        data.generation_prompt = "<|start|>assistant to=user<|message|>";
+        data.prompt.append(" to=user<|message|>");
+    }
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
     // Constrained grammar whenever tools are offered or a response format is requested.
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto start = p.rule("start", p.literal("<|start|>assistant"));
+
+        auto recipient  = p.optional(p.literal(" to=user"));
+        auto final_msg  = p.rule("final", recipient + p.literal("<|message|>") +
+                                              p.content(p.until_one_of({ "<|eot|>", "<|eom|>" })));
+
+        if (no_thinking && !has_response_format) {
+            return start + final_msg;
+        }
 
         if (!extract_reasoning && !include_grammar) {
             return start + p.content(p.rest());
@@ -62,16 +80,15 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         }
         auto analysis = p.ref("analysis");
 
-        auto recipient  = p.optional(p.literal(" to=user"));
-        auto final_msg  = p.rule("final", recipient + p.literal("<|message|>") +
-                                              p.content(p.until_one_of({ "<|eot|>", "<|eom|>" })));
-
         if (has_response_format) {
             auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
             auto response_format = p.rule("response-format",
                 recipient + p.literal("<|message|>") +
                 ((p.literal("```json") + p.space() + response_json + p.space() + p.literal("```")) | response_json));
 
+            if (no_thinking) {
+                return start + response_format;
+            }
             return p.zero_or_more(start + analysis) + start + response_format;
         }
 
