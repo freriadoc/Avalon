@@ -4,6 +4,24 @@
 
 #include "moe-cache.cuh"
 
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(GGML_USE_HIP)
+// MSVC host compiler has no GCC __atomic builtins; on x86 a volatile access plus a compiler barrier is acquire/release
+#include <intrin.h>
+#define __ATOMIC_RELAXED 0
+#define __ATOMIC_ACQUIRE 2
+#define __ATOMIC_RELEASE 3
+#define __ATOMIC_ACQ_REL 4
+template <typename T> static inline T __atomic_load_n(const T * p, int) {
+    const T v = *(const volatile T *) p; _ReadWriteBarrier(); return v;
+}
+template <typename T, typename V> static inline void __atomic_store_n(T * p, V v, int) {
+    _ReadWriteBarrier(); *(volatile T *) p = (T) v; _ReadWriteBarrier();
+}
+static inline int __atomic_add_fetch(int * p, int v, int) {
+    return _InterlockedExchangeAdd((volatile long *) p, v) + v;
+}
+#endif
+
 #if defined(GGML_USE_MUSA)
 
 extern "C" size_t ggml_moe_cache_trim(int device) {
@@ -430,7 +448,14 @@ struct moe_cache_config {
     // GGML_CUDA_MOE_CACHE_LFU_WINDOW_DEPTH="d0,w1,d1", "0" for the fixed window. MEASURED: see the commit
     double depth_window[3] = {32768, 2, 250000};
     // deferred admissions (GGML_CUDA_MOE_CACHE_DEFER=0 disables): see moe_hosted_admit_deferred
+#if defined(_WIN32)
+    // off on Windows (WDDM): outside MOE4, the first plan of a pass waits on idle_cv for the fill worker's copies,
+    // which never complete while the hosted block waits for that plan (RTX 3060 Ti, CUDA 12.8: hung with
+    // GGML_CUDA_MOE4=0 during multi-round tool prompts). GGML_CUDA_MOE_CACHE_DEFER=1 turns it back on
+    bool defer = false;
+#else
     bool defer = true;
+#endif
     // a pass's deferred admissions can come in bursts (up to ~180 after a long prefill)
     int queue_max = 1024;
     size_t queue_mb = 4096;
