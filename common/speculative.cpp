@@ -1917,7 +1917,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
-                for (uint32_t k = 0; !dev && k < target_layer_ids_n; ++k) {
+                // DIAGNOSTIC LLAMA_DFLASH_NO_TAPS=1: nothing extracted, the features are zeros (the drafts worthless)
+                if (!dev && df2_no_taps()) {
+                    std::fill(features_buf.begin(), features_buf.end(), 0.0f);
+                }
+                for (uint32_t k = 0; !dev && !df2_no_taps() && k < target_layer_ids_n; ++k) {
                     const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
                     if (!layer) {
                         GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
