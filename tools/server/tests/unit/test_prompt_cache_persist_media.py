@@ -98,6 +98,11 @@ def read_log(s):
         return f.read()
 
 
+# the tests that need the shutdown flush stop the server with terminate(): SIGTERM on POSIX, TerminateProcess on
+# Windows, which kills the process before any flush (the server catches only Ctrl+C there)
+needs_shutdown_flush = pytest.mark.skipif(os.name == "nt", reason="terminate() gives the server no shutdown flush on Windows")
+
+
 def stop_graceful(s, timeout=120):
     # SIGTERM and wait for the process to exit by itself (the shutdown flush runs before that)
     proc = s.process
@@ -223,6 +228,7 @@ def test_two_images_at_same_index_are_not_mixed_after_restart(tmp_path):
     assert body_a["timings"]["cache_n"] >= live_a["timings"]["cache_n"] - 16, (body_a["timings"], live_a["timings"])
 
 
+@needs_shutdown_flush
 def test_shutdown_flush_saves_the_last_exchange(tmp_path):
     disk_folder = str(tmp_path / "disk_folder")
     turn1 = [{"role": "user", "content": text(1, 400)}]
@@ -252,6 +258,7 @@ def test_shutdown_flush_saves_the_last_exchange(tmp_path):
     assert cache_ok(body, slack=120), (body["timings"], body["usage"])
 
 
+@needs_shutdown_flush
 def test_shutdown_while_sleeping_flushes_and_exits_clean(tmp_path):
     # sleeping mode destroys the context but leaves the slots their prompts. the shutdown flush must skip the
     # slot saves then (prompt_save needs a live context), still hand the RAM entries to the spill path, and
@@ -341,6 +348,7 @@ def test_a_folder_that_is_not_ours_is_never_deleted(tmp_path):
     assert not os.path.exists(mine), "our own folder with a stale side-car was kept"
 
 
+@needs_shutdown_flush
 def test_restart_refuses_a_folder_from_another_cache_shape(tmp_path):
     # swa_full forces the sliding window to 0 to simulate a non-SWA model, so it changes the shape of the KV cache
     # the state rows were written for. A folder saved without it must not be adopted by a run started with it.
@@ -363,6 +371,7 @@ def test_restart_refuses_a_folder_from_another_cache_shape(tmp_path):
     assert "disk state load" not in log, "a folder of the wrong cache shape was loaded"
 
 
+@needs_shutdown_flush
 def test_restart_refuses_a_folder_with_another_meta_version(tmp_path):
     # meta.json carries a format version of its own: a folder written by another version of the side-car format
     # must not be adopted even when every setting in its fingerprint matches
