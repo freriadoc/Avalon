@@ -2766,11 +2766,15 @@ static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_get_path(const ggml_tensor * src
     // the dense Q8_0 products of at least 512 columns (the prefill's) by cuBLAS on NVIDIA, the weights converted to F16
     // (A4000, 19k prefill: 794 -> 908 t/s with F16 accumulation, perplexity within its error); MMQ under HIP, as fast as
     // the best of rocBLAS on the 7900 XT. GGML_CUDA_DENSE_CUBLAS=N: from N columns, 0: never
-    static const int64_t dense_cublas = getenv("GGML_CUDA_DENSE_CUBLAS") ? atoll(getenv("GGML_CUDA_DENSE_CUBLAS")) :
+    // MMQ on Ampere too (sm_80 - sm_87; 21 Dec., Fred): RTX 3090, Qwen4-35B-A3B IQ4K, 19k prefill 5 710 -> 6 379 t/s
+    // (+11.7 %; cuBLAS takes FP16 with an FP32 accumulation, half rate on GeForce Ampere), KLD against cuBLAS in F32 on
+    // code, 4 x 8192: 0.02624 -> 0.02724 (FP16 accumulation: 0.06571)
+    static const int64_t dense_cublas_env = getenv("GGML_CUDA_DENSE_CUBLAS") ? atoll(getenv("GGML_CUDA_DENSE_CUBLAS")) : -1;
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-        0;
+    const int64_t dense_cublas = dense_cublas_env >= 0 ? dense_cublas_env : 0;
 #else
-        512;
+    const int64_t dense_cublas = dense_cublas_env >= 0 ? dense_cublas_env :
+        (cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_ADA_LOVELACE ? 0 : 512);
 #endif
     if (dense_cublas > 0 && src0->type == GGML_TYPE_Q8_0 && ne11 >= dense_cublas) {
         return GGML_CUDA_MM_CUBLAS;
