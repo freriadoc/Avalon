@@ -14030,6 +14030,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // one query and a verification's few over a quantized cache with a wide GQA (Glimmer: D 128, 2 KV heads, GQA 16):
+    // RDNA3 takes the tile kernel for one query from 1024 cells (GGML_CUDA_FA_QGQA_TILE_MIN)
+    for (int kv : { 1024, 4096, }) {
+        for (int nb : { 1, 2, 4, }) {
+            for (bool kv_view : { true, false }) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                                                                GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, kv_view));
+            }
+        }
+    }
+
     // prefill-shaped cases with long KV (nb >= 32, kv >= 1024): covers the
     // XMX/GEMM-accelerated SYCL FA path which only activates for these shapes.
     for (int kv : { 1024, 2048, }) {
@@ -14762,6 +14773,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         const int n_mat = std::min(40, std::max(2, (int) (400.0 / mb + 0.999)));   // K/V: 40 x 0.96 MB (128 tensors a test), in cache
         for (int64_t cols : { 1, 2, 3, 4, 5, 6, 7, 8, 12, 16 }) {
             test_cases.emplace_back(new test_mul_mat_cold(GGML_TYPE_Q4_K, m, cols, k, n_mat));
+        }
+    }
+    // Glimmer's DFlash drafter block (16 rows): the target's vocabulary head and the selector's top-16
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 202048, 16, 6656, { 1, 1 }, { 1, 1 }));
+    }
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 202048, 16, 1, 1 }, 16));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 256, 16, 6656, { 1, 1 }, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1664, 16, 6656, { 1, 1 }, { 1, 1 }));
+    // Glimmer's full-attention layers at decode / verify widths (D 128, 2 KV heads, GQA 16), the launcher's K q8_0 /
+    // V q4_0 cache against f16 and q8_0 / q8_0
+    for (int64_t kv : { 2304, 8192, 32768, 100352 }) {
+        for (int64_t nb : { 1, 4, 16 }) {
+            for (auto [tk, tv] : { std::pair{GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}, std::pair{GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, std::pair{GGML_TYPE_F16, GGML_TYPE_F16} }) {
+                for (bool kv_view : { true, false }) {   // a view of the cache, the whole cache (contiguous: the server's)
+                    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, tk, tv, {0, 1, 2, 3}, kv_view));
+                }
+            }
         }
     }
     // QSA decode at a verification of width 5, 65k cells (Qwen4: 16 heads, 2 KV heads; Qwen3.8: 24)

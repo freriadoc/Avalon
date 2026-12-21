@@ -827,6 +827,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
+    // RDNA3, one query over a quantized cache with a wide GQA (Glimmer: 2 KV heads, GQA 16): the vector kernel reads the
+    // cache once per query head; the tile kernel reads an f16 copy once for the group. K q8_0 / V q4_0, D 128 (21 Dec.):
+    // 2304 cells 19 -> 12 us, 32k 246 -> 81 us, 100k 738 -> 263 us; from GGML_CUDA_FA_QGQA_TILE_MIN cells (0: off)
+    {
+        static const int64_t qgqa_tile_min = getenv("GGML_CUDA_FA_QGQA_TILE_MIN") ? atoll(getenv("GGML_CUDA_FA_QGQA_TILE_MIN")) : 1024;
+        if (qgqa_tile_min > 0 && amd_wmma_available(cc) && gqa_opt_applies && gqa_ratio >= 8 && Q->ne[1] == 1 &&
+                (ggml_is_quantized(K->type) || ggml_is_quantized(V->type)) && K->ne[1] >= qgqa_tile_min && Q->ne[0] <= 256) {
+            return BEST_FATTN_KERNEL_TILE;
+        }
+    }
+
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
