@@ -852,6 +852,10 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
             return ggml_cuda_mmq_util_funcs(
                 -1,
                 ggml_cuda_mmq_load_tiles_q4_K<type, J, fallback>,
+#if defined(AMD_WMMA_AVAILABLE)
+                // 12 - 64 columns (DFlash verify): 8 - 13 % faster; 1024 - 2048 (prefill): 4 % slower, so not there
+                type == GGML_TYPE_Q4_G && J <= 64 ? ggml_cuda_mmq_vec_dot_q4_g_q8_1_mma<type, J, fallback> :
+#endif
                 ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1>);
         case GGML_TYPE_Q5_K:

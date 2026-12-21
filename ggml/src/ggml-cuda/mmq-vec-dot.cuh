@@ -324,6 +324,93 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+#if defined(AMD_WMMA_AVAILABLE)
+// q4_g by WMMA (RDNA3 / RDNA4): one weight scale and min per 256, so a call (128 weights of one block) loads each row's
+// d and min once instead of for every product (q8_1_q8_1_mma: an LDS load, a conversion and both terms per product),
+// adds d*dsB.x*C per product and the min's term once per call from the sum of the activation's dsB.y.
+// Same loop order as q8_1_q8_1_mma.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_g_q8_1_mma(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
+    GGML_UNUSED(j_max);   // GGML_CUDA_MMQ_TRIM is NVIDIA only
+    constexpr data_layout input_layout = get_input_data_layout();
+    typedef tile<16,  8, int, input_layout>        tile_A;
+    typedef tile<16,  8, int, input_layout>        tile_B;
+    typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR> tile_C;
+
+    constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_Q8);
+    constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
+    constexpr int nj            = (J + ntx*tile_C::J - 1)/(ntx*tile_C::J);
+
+    y += (threadIdx.y % ntx) * (tile_C::J*MMQ_TILE_Y_K);
+
+    const int   * x_qs = (const int   *) x;
+    const half2 * x_dm = (const half2 *) x_qs + 2*MMQ_TILE_NE_K;
+    const int   * y_qs = (const int   *) y + 4;
+    const half2 * y_dm = (const half2 *) y;
+
+    const int i0 = (threadIdx.y / ntx) * rows_per_warp;
+
+    float dA[ntx][tile_C::ne];
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+            dA[n][l] = __low2float(x_dm[(i0 + n*tile_A::I + tile_C::get_i(l))*sram_stride + k00/QI8_1]);
+        }
+    }
+    float sB[nj];
+#pragma unroll
+    for (int jj = 0; jj < nj; ++jj) {
+        sB[jj] = 0.0f;
+    }
+
+#pragma unroll (J <= 16 ? MMQ_TILE_NE_K/QI8_1 : 1)
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
+        const int k0 = k00 + k01;
+
+        tile_A A[ntx];
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+            load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+        }
+
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+            tile_B B;
+            load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
+
+            const int j = j0 + tile_C::get_j(0);
+            const float2 dsB = __half22float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
+            sB[j0/(ntx*tile_C::J)] += dsB.y;
+
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                tile_C C;
+                mma(C, A[n], B);
+
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += (dA[n][l]*dsB.x)*C.x[l];
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+            const float mA = __high2float(x_dm[(i0 + n*tile_A::I + tile_C::get_i(l))*sram_stride + k00/QI8_1]);
+#pragma unroll
+            for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+                sum[(j0/tile_C::J + n)*tile_C::ne + l] += mA*sB[j0/(ntx*tile_C::J)];
+            }
+        }
+    }
+}
+#endif // defined(AMD_WMMA_AVAILABLE)
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
