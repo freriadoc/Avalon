@@ -152,6 +152,9 @@ struct llama_model_loader {
     std::vector<std::pair<size_t, size_t>> mmaps_used;
     // the file ranges copied out of the mapping (file, offset, size): their pages are dropped once the load is done
     std::vector<std::array<size_t, 3>> mmaps_copied;
+    // the file ranges read in place (file, offset, size): a copied range that overlaps one keeps its pages (a duplicated
+    // tensor: tied output and token_embd share one range)
+    std::vector<std::array<size_t, 3>> mmaps_inplace;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
