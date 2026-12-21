@@ -403,6 +403,9 @@ extern "C" {
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
 
+        enum ggml_type type_k_swa; // data type for K cache of the SWA layers, GGML_TYPE_COUNT = same as type_k [EXPERIMENTAL]
+        enum ggml_type type_v_swa; // data type for V cache of the SWA layers, GGML_TYPE_COUNT = same as type_v [EXPERIMENTAL]
+
         enum llama_moe_cache_mode moe_cache_mode; // runtime MoE expert cache mode
         size_t moe_cache_budget_mib;               // 0 uses the provider's available-memory budget
         size_t moe_cache_reserve_mib;              // device memory kept out of the cache, 0 uses the provider's

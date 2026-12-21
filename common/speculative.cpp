@@ -4037,6 +4037,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     result.cache_type_k  = params_spec.cache_type_k;
     result.cache_type_v  = params_spec.cache_type_v;
+    result.cache_type_k_swa = GGML_TYPE_COUNT;
+    result.cache_type_v_swa = GGML_TYPE_COUNT;
     result.defer_reserve = false;
     // one MoE cache per device: a draft session would size itself on the free memory first
     // (the target reserve is deferred) and leave the target's cache nothing
