@@ -3465,8 +3465,11 @@ bool server_prompt_cache::adopt_one(const std::string & dir, const json & finger
     };
 
     try {
-        std::ifstream in(dir + "/meta.json", std::ios::binary);
-        const json meta = json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+        // read and closed at once: Windows does not delete a folder that holds an open file (discard below)
+        const json meta = [&] {
+            std::ifstream in(dir + "/meta.json", std::ios::binary);
+            return json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+        }();
 
         const int v = meta.contains("v") ? meta.at("v").get<int>() : 0;
         if (v != disk_meta_version) {
