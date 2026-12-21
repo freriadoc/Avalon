@@ -1100,6 +1100,7 @@ struct ggml_backend_sched_plan {
     bool     is_alloc    = false;
     bool     is_reset    = false;
     bool     arrays      = false;               // the arrays below exist
+    size_t   nodes_cap   = 0;                   // capacity of the four *_backend_ids arrays
 
     struct ggml_hash_set  hash_set = {};
     int                 * hv_tensor_backend_ids = nullptr;
@@ -1268,6 +1269,7 @@ struct ggml_backend_sched {
     // the graph size the per-graph arrays were made for, and the kept plans (ggml_backend_sched_plan_*); the current
     // state's key: the graph it was allocated for when plan_set marked it
     size_t graph_size_max;
+    size_t nodes_cap;
     std::vector<ggml_backend_sched_plan *> * plans;
     // expert weights of a scheduler that will share this one's MoE cache session (the MTP draft), shown to the cache
     // with this scheduler's own when it primes it: the pools' shares count them (ggml_backend_sched_set_moe_guest_weights)
@@ -1753,7 +1755,32 @@ static bool ggml_backend_sched_copy_is_shared(ggml_backend_sched_t sched, size_t
     return sched->n_copies > 1 && tensor_id_copy(id, backend_id, 0) == tensor_id_copy(id, backend_id, 1);
 }
 
+// the four *_backend_ids arrays are sized for the graph that last split on them; a kept plan holds its own.
+// Grow them for the graph about to be split (calloc: stale prev ids from another shape are zero).
+static void ggml_sched_ensure_arrays(ggml_backend_sched_t sched, size_t n_nodes, size_t n_leafs) {
+    const size_t n_total = n_nodes + n_leafs;
+    const size_t need_nodes = n_total * (1 + 2*GGML_SCHED_MAX_SPLIT_INPUTS);
+    if (sched->nodes_cap >= need_nodes) {
+        return;
+    }
+    free(sched->node_backend_ids);
+    free(sched->leaf_backend_ids);
+    free(sched->prev_node_backend_ids);
+    free(sched->prev_leaf_backend_ids);
+
+    const size_t max_nodes = sched->graph_size_max * (1 + 2*GGML_SCHED_MAX_SPLIT_INPUTS);
+    const size_t cap = std::min<size_t>(max_nodes, need_nodes + need_nodes / 4);
+    sched->node_backend_ids = (int *) calloc(cap, sizeof(sched->node_backend_ids[0]));
+    sched->leaf_backend_ids = (int *) calloc(cap, sizeof(sched->leaf_backend_ids[0]));
+    sched->prev_node_backend_ids = (int *) calloc(cap, sizeof(sched->prev_node_backend_ids[0]));
+    sched->prev_leaf_backend_ids = (int *) calloc(cap, sizeof(sched->prev_leaf_backend_ids[0]));
+    sched->nodes_cap = cap;
+    GGML_ASSERT(sched->node_backend_ids != NULL && sched->leaf_backend_ids != NULL &&
+                sched->prev_node_backend_ids != NULL && sched->prev_leaf_backend_ids != NULL);
+}
+
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    ggml_sched_ensure_arrays(sched, graph->n_nodes, graph->n_leafs);
     // reset splits
     sched->n_splits = 0;
     sched->n_graph_inputs = 0;
@@ -3655,12 +3682,12 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->hv_tensor_backend_ids = (int *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
     sched->hv_tensor_copies      = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
 
-    const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
-    const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
-    sched->node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->node_backend_ids[0]));
-    sched->leaf_backend_ids = (int *) calloc(nodes_size, sizeof(sched->leaf_backend_ids[0]));
-    sched->prev_node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->prev_node_backend_ids[0]));
-    sched->prev_leaf_backend_ids = (int *) calloc(nodes_size, sizeof(sched->prev_leaf_backend_ids[0]));
+    // the four *_backend_ids arrays are sized by ggml_sched_ensure_arrays on the first split_graph
+    sched->node_backend_ids      = nullptr;
+    sched->leaf_backend_ids      = nullptr;
+    sched->prev_node_backend_ids = nullptr;
+    sched->prev_leaf_backend_ids = nullptr;
+    sched->nodes_cap             = 0;
 
     sched->debug_graph_size = 0;
     sched->debug_prev_graph_size = 0;
@@ -3991,6 +4018,7 @@ static void ggml_backend_sched_plan_swap(ggml_backend_sched_t sched, ggml_backen
     std::swap(sched->ctx,                   p->ctx);
     std::swap(sched->context_buffer,        p->context_buffer);
     std::swap(sched->context_buffer_size,   p->context_buffer_size);
+    std::swap(sched->nodes_cap,             p->nodes_cap);
     std::swap(sched->moe_hosted,            p->moe_hosted);
     std::swap(sched->moe_hosted_ring_rows,  p->moe_hosted_ring_rows);
     std::swap(sched->moe_prompt_graph,      p->moe_prompt_graph);
@@ -4006,11 +4034,14 @@ static void ggml_backend_sched_plan_arrays(ggml_backend_sched_t sched, ggml_back
     p->hash_set              = ggml_hash_set_new(graph_size);
     p->hv_tensor_backend_ids = (int *) malloc(p->hash_set.size * sizeof(p->hv_tensor_backend_ids[0]));
     p->hv_tensor_copies      = (ggml_tensor **) malloc(p->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
-    const size_t nodes_size = graph_size + graph_size*GGML_SCHED_MAX_SPLIT_INPUTS*2;
-    p->node_backend_ids      = (int *) calloc(nodes_size, sizeof(int));
-    p->leaf_backend_ids      = (int *) calloc(nodes_size, sizeof(int));
-    p->prev_node_backend_ids = (int *) calloc(nodes_size, sizeof(int));
-    p->prev_leaf_backend_ids = (int *) calloc(nodes_size, sizeof(int));
+    const struct ggml_cgraph * pg = sched->plan_key;
+    const size_t arrays_n = pg ? (size_t) (pg->n_nodes + pg->n_leafs) : 0;
+    const size_t nodes_size  = arrays_n * (1 + GGML_SCHED_MAX_SPLIT_INPUTS*2);
+    p->node_backend_ids      = nodes_size ? (int *) calloc(nodes_size, sizeof(int)) : nullptr;
+    p->leaf_backend_ids      = nodes_size ? (int *) calloc(nodes_size, sizeof(int)) : nullptr;
+    p->prev_node_backend_ids = nodes_size ? (int *) calloc(nodes_size, sizeof(int)) : nullptr;
+    p->prev_leaf_backend_ids = nodes_size ? (int *) calloc(nodes_size, sizeof(int)) : nullptr;
+    p->nodes_cap             = nodes_size;
     p->graph = {};
     p->splits_capacity = 16;
     p->splits = (ggml_backend_sched_split *) calloc(p->splits_capacity, sizeof(p->splits[0]));
