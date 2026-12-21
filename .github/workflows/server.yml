@@ -175,6 +175,12 @@ jobs:
           evict-old-files: 1d
           save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
 
+      # the runner's MSVC STL (14.52) requires Clang 22, the image ships 20.1.8 (upstream #32548)
+      - name: Install LLVM
+        run: |
+          choco install llvm --version=22.1.8 -y
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
       - name: Build
         id: cmake_build
         shell: cmd
