@@ -5089,11 +5089,28 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
 // SPLIT with the host's plan: the experts the host moved to the card (h_plan2: up, gate, down entry addresses of their
 // rows, rows each; 0 elsewhere) are copied once flag reaches this layer's publication; their rows take those addresses,
 // and masks2 lists them alone for a second gate pass (the resident rows' gate ran meanwhile)
+// skip (GGML_CUDA_MOE4_SPLIT_SKIP, default 1): every row of the layer resident (no row without an address, so no CPU row,
+// and the host moves only experts of the CPU rows): no wait for the host's decision, no moved expert, masks2 empty
 static __global__ void __launch_bounds__(256) k_moe4_split(const int32_t * __restrict__ ids, const int T, uint64_t * addr,
         uint32_t * __restrict__ masks2, const volatile uint64_t * plan2, const volatile uint32_t * flag,
-        const uint32_t * __restrict__ d_expect, volatile unsigned long long * tl) {
+        const uint32_t * __restrict__ d_expect, volatile unsigned long long * tl, const int skip) {
     __shared__ uint32_t slots[MOE4_NEXP];
+    __shared__ int absent;
     slots[threadIdx.x] = 0;
+    if (threadIdx.x == 0) {
+        absent = 0;
+    }
+    __syncthreads();
+    if (skip && threadIdx.x < T*MOE4_USED && addr[3*threadIdx.x + 0] == 0) {
+        absent = 1;
+    }
+    __syncthreads();
+    if (skip && !absent) {
+        if (threadIdx.x < T*(MOE4_USED + 1)) {
+            masks2[threadIdx.x] = 0;
+        }
+        return;
+    }
     if (threadIdx.x == 0) {
         const uint32_t value = *d_expect;
         const unsigned long long t0 = tl ? moe4_clock() : 0;
@@ -5243,7 +5260,8 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
     for (int pass = 0; pass < (a.split_flag ? 2 : 1); pass++) {
         const uint32_t * m = masks;
         if (pass == 1) {
-            k_moe4_split<<<1, 256, 0, stream>>>(ids, T, addr, masks2, a.hplan2, a.split_flag, a.d_expect, a.tl);
+            static const int split_skip = !getenv("GGML_CUDA_MOE4_SPLIT_SKIP") || atoi(getenv("GGML_CUDA_MOE4_SPLIT_SKIP")) != 0;
+            k_moe4_split<<<1, 256, 0, stream>>>(ids, T, addr, masks2, a.hplan2, a.split_flag, a.d_expect, a.tl, split_skip);
             m = masks2;
         }
         static const bool moe4_iq1m_dec = !getenv("GGML_CUDA_MOE4_IQ1M_DEC") || atoi(getenv("GGML_CUDA_MOE4_IQ1M_DEC")) != 0;
