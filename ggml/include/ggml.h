@@ -436,7 +436,8 @@ extern "C" {
         GGML_TYPE_IQ4_K   = 45, // ik_llama.cpp's IQ4_K (139 there), same block and grids (144 B / 256)
         GGML_TYPE_IQ5_K   = 46, // ik_llama.cpp's IQ5_K (140 there) (176 B / 256)
         GGML_TYPE_IQ6_K   = 47, // ik_llama.cpp's IQ6_K (141 there) (212 B / 256)
-        GGML_TYPE_COUNT   = 48,
+        GGML_TYPE_Q4_G    = 48, // 4-bit, one fp32 scale and one fp32 min per 256 (Q4_K with all sub-scales 1 and equal mins, 136 B / 256)
+        GGML_TYPE_COUNT   = 49,
     };
 
     // [TAG_GGML_PREC]

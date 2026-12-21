@@ -11808,6 +11808,7 @@ static const ggml_type all_types[] = {
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_K, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_XS,
     GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K, GGML_TYPE_IQ6_K,
+    GGML_TYPE_Q4_G,
 };
 
 static const ggml_type base_types[] = {
@@ -11818,6 +11819,7 @@ static const ggml_type base_types[] = {
     GGML_TYPE_Q4_0,
     GGML_TYPE_Q4_1, // for I8MM tests
     GGML_TYPE_Q4_K,
+    GGML_TYPE_Q4_G,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, // TODO: or "other"
     GGML_TYPE_IQ2_XXS
 };
@@ -14601,6 +14603,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_Q8_0, 256, 1, {64, 48, 8, 0}));
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_Q8_0, 2560, 3, {1024, 48, 48, 512}));
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_Q4_K, 512, 2, {64, 40, 0, 0}));
+    // q4_g: Muse Glimmer's Q / K / V / gate products (rows scaled down) at 1 - 8 columns
+    for (int n : {1, 2, 3, 5, 8}) {
+        test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_Q4_G, 1536, n, {512, 64, 64, 512}));
+    }
+    // q4_g at Glimmer's shapes (K 6656 / 19968): mmvq 1 - 8 columns (k32 / kdec at 2 - 8), mmq above
+    for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_G, GGML_TYPE_F32, 256, n, 6656, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_G, GGML_TYPE_F32, 128, n, 19968, {1, 1}, {1, 1}));
+    }
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_IQ4_NL, 256, 1, {24, 16, 7, 0}));
     // mmvf: float matrices (qwen4exp's indexer key and query projections: 128 and 512 rows of 2560)
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_F32, 2560, 3, {128, 512, 0, 0}));
@@ -14771,8 +14782,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (auto [m, k] : { std::pair<int64_t, int64_t>{19968, 6656}, {6656, 19968}, {4096, 6656}, {6656, 4096}, {256, 6656}, {202048, 6656} }) {
         const double mb = (double) m * k * 144 / 256 / 1e6;
         const int n_mat = std::min(40, std::max(2, (int) (400.0 / mb + 0.999)));   // K/V: 40 x 0.96 MB (128 tensors a test), in cache
-        for (int64_t cols : { 1, 2, 3, 4, 5, 6, 7, 8, 12, 16 }) {
-            test_cases.emplace_back(new test_mul_mat_cold(GGML_TYPE_Q4_K, m, cols, k, n_mat));
+        for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q4_G }) {
+            for (int64_t cols : { 1, 2, 3, 4, 5, 6, 7, 8, 12, 16 }) {
+                test_cases.emplace_back(new test_mul_mat_cold(t, m, cols, k, n_mat));
+            }
         }
     }
     // Glimmer's DFlash drafter block (16 rows): the target's vocabulary head and the selector's top-16

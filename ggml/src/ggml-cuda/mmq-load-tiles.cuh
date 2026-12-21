@@ -757,8 +757,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + i*stride;
-        const int qs0 = get_int_b4(bxi->qs, txi);
+        // q4_g (one scale and min per 256): q4_K's codes, its tiles with scale 1 and min 1 for every sub-block
+        const uint8_t * bqs = type == GGML_TYPE_Q4_G ? ((const block_q4_g *) x + kbx0 + i*stride)->qs
+                                                     : ((const block_q4_K *) x + kbx0 + i*stride)->qs;
+        const int qs0 = get_int_b4(bqs, txi);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         x_qs[i*sram_stride + 16*(txi/8) + txi % 8 + 0] = (qs0 >> 0) & 0x0F0F0F0F;
@@ -786,10 +788,19 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 i = min(i, i_max);
             }
 
+            const int ksc = threadIdx.x % 2;
+
+            if constexpr (type == GGML_TYPE_Q4_G) {
+                const block_q4_g * bxi = (const block_q4_g *) x + kbx0 + i*stride;
+                const half2 dm = make_half2(bxi->d, -bxi->m);
+    #pragma unroll
+                for (int l = 0; l < int(sizeof(int)); ++l) {
+                    x_dm[i*sram_stride + sizeof(int)*ksc + l] = dm;
+                }
+            } else {
             const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + i*stride;
 
             const int * scales = (const int *) bxi->scales;
-            const int ksc = threadIdx.x % 2;
 
             const int sc32 = unpack_scales_q45_K(scales, ksc + 0);
             const int  m32 = unpack_scales_q45_K(scales, ksc + 2);
@@ -803,6 +814,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             for (int l = 0; l < int(sizeof(int)); ++l) {
                 x_dm[i*sram_stride + sizeof(int)*ksc + l] = dm*make_half2(sc8[l], m8[l]);
             }
+            }
         }
     }
 #else
@@ -814,9 +826,13 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + i*stride;
-
-        x_dm[i] = bxi->dm;
+        if constexpr (type == GGML_TYPE_Q4_G) {
+            const block_q4_g * bxi = (const block_q4_g *) x + kbx0 + i*stride;
+            x_dm[i] = make_half2(bxi->d, bxi->m);
+        } else {
+            const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + i*stride;
+            x_dm[i] = bxi->dm;
+        }
     }
     constexpr int rows_per_warp = warp_size / 4;
 #pragma unroll
@@ -827,12 +843,13 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + i*stride + (threadIdx.x % (MMQ_TILE_NE_K/8)) / (QI4_K/8);
-
-        const int * scales = (const int *) bxi->scales;
-
         const int ksc = threadIdx.x % (MMQ_TILE_NE_K/8);
-        const int scales8 = unpack_scales_q45_K(scales, ksc);
+        int scales8 = 0x01010101; // q4_g: every sub-block scale and min 1
+        if constexpr (type != GGML_TYPE_Q4_G) {
+            const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + i*stride + (threadIdx.x % (MMQ_TILE_NE_K/8)) / (QI4_K/8);
+            const int * scales = (const int *) bxi->scales;
+            scales8 = unpack_scales_q45_K(scales, ksc);
+        }
 
         x_sc[i*(MMQ_TILE_NE_K/8) + i/8 + ksc] = scales8;
     }

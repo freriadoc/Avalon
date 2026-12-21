@@ -6068,6 +6068,7 @@ class GGMLQuantizationType(IntEnum):
     IQ4_K   = 45  # Avalon; ik_llama.cpp numbers it 139
     IQ5_K   = 46  # Avalon; ik_llama.cpp numbers it 140
     IQ6_K   = 47  # Avalon; ik_llama.cpp numbers it 141
+    Q4_G    = 48  # Avalon: Q4_K with one scale and min per 256 (fp32 each, 136 B / 256)
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -6285,6 +6286,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.IQ4_K:   (256, 2 + 2 + QK_K // 2 + 3 * QK_K // 64),
     GGMLQuantizationType.IQ5_K:   (256, 2 + 2 + QK_K // 2 + QK_K // 8 + 3 * QK_K // 64),
     GGMLQuantizationType.IQ6_K:   (256, 2 + 2 + QK_K // 2 + QK_K // 4 + QK_K // 16),
+    GGMLQuantizationType.Q4_G:    (256, 4 + 4 + QK_K // 2),
 }
 
 

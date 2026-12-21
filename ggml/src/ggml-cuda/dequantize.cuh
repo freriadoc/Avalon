@@ -185,6 +185,28 @@ static inline __device__ void get_scale_min_k4(int j, const uint8_t * q, uint8_t
     }
 }
 
+// q4_g: 32 threads, as dequantize_q4_K (the same code layout)
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_q4_g(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
+    const block_q4_g * x = (const block_q4_g *) vx;
+
+    const int64_t il  = tid/8;
+    const int64_t ir  = tid%8;
+    const int64_t n   = 4;
+
+    dst_t * y = yy + 64*il + n*ir;
+
+    const float d = x[ib].d;
+    const float m = x[ib].m;
+
+    const uint8_t * q = x[ib].qs + 32*il + n*ir;
+
+    for (int l = 0; l < n; ++l) {
+        y[l + 0] = ggml_cuda_cast<dst_t>(d * (q[l] & 0xF) - m);
+        y[l +32] = ggml_cuda_cast<dst_t>(d * (q[l] >>  4) - m);
+    }
+}
+
 template<typename dst_t>
 static __device__ __forceinline__ void dequantize_q4_K(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
     const block_q4_K * x = (const block_q4_K *) vx;
