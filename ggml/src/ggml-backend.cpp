@@ -1059,6 +1059,20 @@ struct ggml_backend_sched_split {
     struct ggml_cgraph graph;
 };
 
+// the scheduler's context buffer is ~1.9 GiB at a 256k context (graph_size * 20160 B). On Windows a plain
+// malloc comes from the CRT heap, which keeps the committed segment after free(): every rebuild / kept
+// plan left another ~1.9 GiB of dead commit. VirtualAlloc/VirtualFree returns it to the OS.
+#ifdef _WIN32
+static char * ggml_sched_context_buffer_alloc(size_t size) {
+    return (char *) VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+static void ggml_sched_context_buffer_free(char * p) {
+    if (p) {
+        VirtualFree(p, 0, MEM_RELEASE);
+    }
+}
+#else
 static char * ggml_sched_context_buffer_alloc(size_t size) {
     return (char *) malloc(size);
 }
@@ -1066,6 +1080,7 @@ static char * ggml_sched_context_buffer_alloc(size_t size) {
 static void ggml_sched_context_buffer_free(char * p) {
     free(p);
 }
+#endif
 
 // the context buffer holds tensor metadata for one graph (input copies, scratch, dep views); size it
 // from the graph's real node/leaf count, not the scheduler capacity graph_size (a 528-node graph
