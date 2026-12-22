@@ -123,7 +123,15 @@ static void ggml_cuda_op_gated_delta_net_impl(
             k_d = (const float *) qk_in->data + src_k->view_offs / sizeof(float);
         }
     }
-    GGML_ASSERT((qk_in != nullptr || src_q->view_src == nullptr || !(src_q->view_src->flags & GGML_TENSOR_FLAG_ELIDED) ||
+    // q and k computed by the chunked kernels' prep from the conv's input (CUDA, GGML_CUDA_GDN_QK_FUSE)
+    const ggml_backend_cuda_context::gdn_qk_fuse * qk_fuse = nullptr;
+    if (src_q->view_src != nullptr && src_q->view_src == src_k->view_src) {
+        const auto it = ctx.gdn_qk_fused.find(src_q->view_src);
+        if (it != ctx.gdn_qk_fused.end()) {
+            qk_fuse = &it->second;
+        }
+    }
+    GGML_ASSERT((qk_in != nullptr || qk_fuse != nullptr || src_q->view_src == nullptr || !(src_q->view_src->flags & GGML_TENSOR_FLAG_ELIDED) ||
                  ggml_cuda_elided_rescued(&ctx, src_q->view_src)) && "q and k not written: the convolution did not leave them in its output");
     const float * v_d = (const float *) src_v->data;
     const float * g_d = (const float *) src_g->data;
@@ -238,6 +246,18 @@ static void ggml_cuda_op_gated_delta_net_impl(
         // scheduler's scratch (GGML_SCHED_SCRATCH_SRC) when it gave one, else pool memory
         ggml_cuda_gdn_wmma_args wa = { q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, nullptr, n_tokens,
                                        sq1, sq2, sv1, sv2, sb1, sb2, state_ids, state_row_stride };
+        if (qk_fuse != nullptr) {
+            GGML_ASSERT(src_q->view_offs % 16 == 0 && src_k->view_offs % 16 == 0 && src_v->ne[1] == 32 && wmma);
+            wa.qk_x     = qk_fuse->x;
+            wa.qk_xs    = qk_fuse->xs;
+            wa.qk_w     = qk_fuse->w;
+            wa.qk_ws    = qk_fuse->ws;
+            wa.qk_side  = qk_fuse->side;
+            wa.qk_q0    = (int64_t) (src_q->view_offs / sizeof(float));
+            wa.qk_k0    = (int64_t) (src_k->view_offs / sizeof(float));
+            wa.qk_eps   = qk_fuse->eps;
+            wa.qk_scale = qk_fuse->scale;
+        }
         // q, k and v written in FP16 by the conv (its output, their one source)
         wa.f16 = qk_in != nullptr && ctx.conv_out_f16.count(qk_in) > 0;
         // its output in FP16 for the gated norm after it (planned at its node: ggml_cuda_gdn_out16_plan)

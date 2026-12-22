@@ -2692,6 +2692,7 @@ bool llama_embd_raw_rows(const ggml_tensor * table) {
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_IQ4_NL:   // UD-Q3_K_XL's token_embd (3090, 22 Dec. 2026: 156 MB of F32 rows copied before a 19k prompt)
             return true;
         default:
             return false;

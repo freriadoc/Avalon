@@ -602,13 +602,24 @@ void ggml_cuda_mul_mat_q(
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
     const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
 
+    // a prompt's rows sorted by expert in one pass over the ids (ggml_cuda_mm_ids_sorted, as the grouped block) in place of
+    // mm_ids_helper's scan of every token per expert (3090, UD-Q3_K_XL 19k tokens: 410 us, twice a layer); the same tables
+    // (GGML_CUDA_MM_IDS_SORTED=N: from N tokens on; 0: never)
+    static const int64_t ids_sorted_min = getenv("GGML_CUDA_MM_IDS_SORTED") ? atoll(getenv("GGML_CUDA_MM_IDS_SORTED")) : 4096;
+    ggml_cuda_pool_alloc<int32_t> ids_sorted_scratch(ctx.pool());
     if (!scratch_reuse) {
         GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
-        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1, ids_dst, expert_bounds,
-            ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+        if (ids_sorted_min > 0 && ne12 >= ids_sorted_min && ne02 <= 4096) {
+            ids_sorted_scratch.alloc(ggml_cuda_mm_ids_sorted_scratch((int) ne02, (int) ne12));
+            ggml_cuda_mm_ids_sorted((const int32_t *) ids->data, ids_src1, ids_dst, expert_bounds, ids_sorted_scratch.get(),
+                (int) ne02, (int) ne12, (int) n_expert_used, si1, stream, (int) ne11, sis1, dedup_bcast);
+        } else {
+            ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1, ids_dst, expert_bounds,
+                ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+        }
         CUDA_CHECK(cudaGetLastError());
         if (int * counts = ggml_cuda_moe_prefill_counts(src0->name, (int) ne02)) {
             ggml_cuda_moe_count_rows(expert_bounds, counts, (int) ne02, stream);

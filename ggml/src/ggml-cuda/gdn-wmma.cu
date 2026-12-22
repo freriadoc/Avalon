@@ -1566,12 +1566,65 @@ __global__ void __launch_bounds__(256) gdn_tc2_prep(const ggml_cuda_gdn_wmma_arg
     {
         constexpr int NR = G2_CH * GW_S / 4 / 256;   // float4 a thread, each of k and q
         float4 kv[NR], qv[NR];
+        if (a.qk_x != nullptr) {
+            // a warp holds a token's head (4 values a lane, the same 4 channels for every m): its conv, SiLU and l2 norm
+            static_assert(GW_S == 128, "a warp per token's head");
+            const int r = lane * 4;
+            const int64_t cq = a.qk_q0 + (int64_t) qh * a.sq1 + r, ck = a.qk_k0 + (int64_t) qh * a.sq1 + r;
+            float4 wq[4], wk[4];
 #pragma unroll
-        for (int m = 0; m < NR; ++m) {
-            const int p = tid + 256 * m, t = p / (GW_S / 4), r = (p % (GW_S / 4)) * 4;
-            const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            kv[m] = t < n ? *reinterpret_cast<const float4 *>(a.k + (tb + t) * a.sq2 + qh * a.sq1 + r) : z4;
-            qv[m] = t < n ? *reinterpret_cast<const float4 *>(a.q + (tb + t) * a.sq2 + qh * a.sq1 + r) : z4;
+            for (int e = 0; e < 4; ++e) {
+                wq[e] = *reinterpret_cast<const float4 *>(a.qk_w + (cq + e) * a.qk_ws);
+                wk[e] = *reinterpret_cast<const float4 *>(a.qk_w + (ck + e) * a.qk_ws);
+            }
+            const auto in4 = [&](int64_t c, int64_t tok) {   // channels c..c+3 of input token tok (< 0: the state)
+                if (tok >= 0) {
+                    return *reinterpret_cast<const float4 *>(a.qk_x + tok * a.qk_xs + c);
+                }
+                const float * sd = a.qk_side + c * 3 + 3 + tok;
+                return make_float4(sd[0], sd[3], sd[6], sd[9]);
+            };
+            const auto conv = [&](int64_t c, const float4 (&w)[4], int64_t tok) {
+                float4 x4[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    x4[k] = in4(c, tok - 3 + k);
+                }
+                float y[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float * we = reinterpret_cast<const float *>(&w[e]);
+                    float sumf = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        sumf += reinterpret_cast<const float *>(&x4[k])[e] * we[k];
+                    }
+                    sumf += 0.0f;
+                    y[e] = sumf / (1.0f + expf(-sumf));
+                }
+                float sq = y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + y[3] * y[3];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    sq += __shfl_xor_sync(0xffffffffu, sq, o);
+                }
+                const float sc = rsqrtf(sq / GW_S + a.qk_eps);
+                return make_float4(a.qk_scale * (sc * y[0]), a.qk_scale * (sc * y[1]), a.qk_scale * (sc * y[2]), a.qk_scale * (sc * y[3]));
+            };
+#pragma unroll
+            for (int m = 0; m < NR; ++m) {
+                const int t = warp + (256 / (GW_S / 4)) * m;   // = (tid + 256 m) / (GW_S / 4)
+                const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                kv[m] = t < n ? conv(ck, wk, tb + t) : z4;
+                qv[m] = t < n ? conv(cq, wq, tb + t) : z4;
+            }
+        } else {
+#pragma unroll
+            for (int m = 0; m < NR; ++m) {
+                const int p = tid + 256 * m, t = p / (GW_S / 4), r = (p % (GW_S / 4)) * 4;
+                const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                kv[m] = t < n ? *reinterpret_cast<const float4 *>(a.k + (tb + t) * a.sq2 + qh * a.sq1 + r) : z4;
+                qv[m] = t < n ? *reinterpret_cast<const float4 *>(a.q + (tb + t) * a.sq2 + qh * a.sq1 + r) : z4;
+            }
         }
         uint16_t * img = sp.kq + ((size_t) ch * GW_HK + qh) * NIMG * G2_CH * GW_S;
 #pragma unroll

@@ -1541,6 +1541,16 @@ static bool ggml_backend_sched_is_hosted_moe(ggml_backend_sched_t sched, const s
     return sched->moe_hosted && !sched->moe_hosted->empty() && sched->moe_hosted->count(node) > 0;
 }
 
+// the node a split of MoE weights is for: its first, or the second when the split starts with the SwiGLU that feeds it
+// (GGML_SCHED_GLU_WITH_DOWN: the SwiGLU of a block whose down starts a split joins that split, ggml-cuda then leaves it
+// to the down's quantization, GLU_Q8)
+static ggml_tensor * ggml_backend_sched_split_head(const struct ggml_backend_sched_split * split) {
+    if (split->graph.n_nodes > 1 && split->graph.nodes[0]->op == GGML_OP_GLU && split->graph.nodes[1]->src[1] == split->graph.nodes[0]) {
+        return split->graph.nodes[1];
+    }
+    return split->graph.n_nodes > 0 ? split->graph.nodes[0] : nullptr;
+}
+
 static int ggml_backend_sched_ring_backend(ggml_backend_sched_t sched, int split_id) {
     if (sched->moe_cache_guest || !sched->prefetch_experts) {
         return -1;
@@ -1996,6 +2006,26 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             break;
                         }
                     }
+                }
+            }
+
+            // GGML_SCHED_GLU_WITH_DOWN (default 1): a SwiGLU whose reader, the next node, is a MUL_MAT_ID that will start a
+            // split (its weights in host memory, the prompt's blocks outside the hosted path) starts that split itself: the
+            // SwiGLU and the down then sit in one graph, where ggml-cuda quantizes the down's activation from gate and up
+            // (GLU_Q8) instead of writing and reading back the SwiGLU (3090, UD-Q3_K_XL, 19k: 39 x 1.1 ms)
+            static const bool glu_with_down = !getenv("GGML_SCHED_GLU_WITH_DOWN") || atoi(getenv("GGML_SCHED_GLU_WITH_DOWN")) != 0;
+            if (glu_with_down && !need_new_split && node->op == GGML_OP_GLU && node_backend_id == cur_backend_id && split->n_inputs > 0) {
+                int k = i + 1;
+                while (k < graph->n_nodes && ggml_is_view_op(graph->nodes[k]->op)) {
+                    k++;
+                }
+                struct ggml_tensor * down = k < graph->n_nodes ? graph->nodes[k] : nullptr;
+                struct ggml_tensor * w = down ? down->src[0] : nullptr;
+                if (down && down->op == GGML_OP_MUL_MAT_ID && down->src[1] == node && tensor_backend_id(down) == cur_backend_id &&
+                        w && w->buffer != NULL && w->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                        !ggml_backend_sched_is_hosted_moe(sched, down) && tensor_backend_id(w) != cur_backend_id &&
+                        !ggml_backend_sched_buffer_supported(sched, w, cur_backend_id)) {
+                    need_new_split = true;
                 }
             }
 
@@ -2484,7 +2514,7 @@ static bool ggml_backend_sched_graph_prefetches(ggml_backend_sched_t sched) {
         if (split->graph.n_nodes == 0) {
             continue;
         }
-        const ggml_tensor * node = split->graph.nodes[0];
+        const ggml_tensor * node = ggml_backend_sched_split_head(split);
         if (node->op != GGML_OP_MUL_MAT_ID) {
             continue;
         }
@@ -2542,7 +2572,7 @@ static size_t ggml_backend_sched_prefetch_max_size(ggml_backend_sched_t sched, g
     size_t max_size = 0;
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &sched->splits[split_id];
-        if (split->graph.n_nodes == 0 || split->graph.nodes[0]->op != GGML_OP_MUL_MAT_ID) {
+        if (split->graph.n_nodes == 0 || ggml_backend_sched_split_head(split)->op != GGML_OP_MUL_MAT_ID) {
             continue;
         }
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -2951,7 +2981,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 // for the routing ids, upload the full tensor through the prefetch backend
                 // and let the copy overlap compute of the previous split
                 if (sched->prefetch_experts && !sched->callback_eval && split_prefetch_slot == -1 && split->graph.n_nodes > 0) {
-                    ggml_tensor * node = split->graph.nodes[0];
+                    ggml_tensor * node = ggml_backend_sched_split_head(split);
                     if (ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                         ggml_backend_buffer_is_host(input->buffer) &&
                         node->op == GGML_OP_MUL_MAT_ID && node->src[0] == input_cpy) {
@@ -3225,7 +3255,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 // when offloading MoE weights, we can reduce the amount of data copied by copying only the experts that are used
-                ggml_tensor * node = split->graph.nodes[0];
+                ggml_tensor * node = ggml_backend_sched_split_head(split);
                 if (split->graph.n_nodes > 0 &&
                     ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                     ggml_backend_buffer_is_host(input->buffer) && (

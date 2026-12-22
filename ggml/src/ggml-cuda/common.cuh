@@ -1719,6 +1719,12 @@ struct ggml_backend_cuda_context {
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> conv_qk_inplace;
     // those conv outputs written in FP16 (GGML_CUDA_GDN_F16): q, k and v for the chunked gated delta rule of 64 tokens
     std::unordered_set<const ggml_tensor *> conv_out_f16;
+    // the l2 norm of q and k (its SCALE node, GGML_TENSOR_FLAG_ELIDED, CUDA) computed by the chunked delta rule's prep
+    // from the conv's input (GGML_CUDA_GDN_QK_FUSE): where it reads it, and the conv state before the batch
+    struct gdn_qk_fuse { const float * x; int64_t xs; const float * w; int64_t ws; const float * side; float eps, scale; };
+    std::unordered_map<const ggml_tensor *, gdn_qk_fuse> gdn_qk_fused;
+    void * gdn_qk_side = nullptr;   // device memory for the state copy, gdn_qk_side_size bytes (freed with the context)
+    size_t gdn_qk_side_size = 0;
     // GGML_TENSOR_FLAG_ELIDED nodes that had to be computed after all (their fusion refused at run time): device memory
     // of their own until the end of the graph, the data pointers (theirs and their views') to put back
     struct elided_rescue { void * mem; std::vector<std::pair<ggml_tensor *, void *>> saved; bool pooled = false; };
@@ -1770,14 +1776,23 @@ struct ggml_backend_cuda_context {
 
         auto it = cuda_graphs.find(first_node_ptr);
         if (it == cuda_graphs.end()) {
+            // a graph never captured (a shape seen once, as the drafter's and the prompt's) leaves before a captured one: with
+            // DFlash2 a prompt of 19k tokens brought enough of them to push out the verification graphs of every draft
+            // length (3090, 22 Dec. 2026: 13 of them run kernel by kernel and captured again at the start of the answer,
+            // tg 270 - 286 t/s against 302 with room for all)
             while (cuda_graphs.size() >= n_max) {
-                auto oldest = cuda_graphs.begin();
+                auto oldest = cuda_graphs.end();
+                auto oldest_any = cuda_graphs.begin();
                 for (auto jt = cuda_graphs.begin(); jt != cuda_graphs.end(); ++jt) {
-                    if (jt->second->last_used_time < oldest->second->last_used_time) {
+                    if (jt->second->last_used_time < oldest_any->second->last_used_time) {
+                        oldest_any = jt;
+                    }
+                    if (jt->second->instance == nullptr &&
+                        (oldest == cuda_graphs.end() || jt->second->last_used_time < oldest->second->last_used_time)) {
                         oldest = jt;
                     }
                 }
-                cuda_graphs.erase(oldest);
+                cuda_graphs.erase(oldest != cuda_graphs.end() ? oldest : oldest_any);
             }
             it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
         }

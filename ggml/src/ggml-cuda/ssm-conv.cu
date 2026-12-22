@@ -451,6 +451,26 @@ static __global__ void ssm_conv_cached_long_f32(const ssm_conv_cached_args a) {
     const auto input = [&](int64_t g) {   // g: column of concat(state, x), 0 <= g < d_conv - 1 + n_t
         return g < d_conv - 1 ? st[g] : *(const float *) (x + (g - (d_conv - 1)) * x_nb0 + c * x_nb1);
     };
+    if (qk && a.qk_side != nullptr && blockIdx.z == 0) {   // the state before the batch for the prep (GGML_CUDA_GDN_QK_FUSE)
+        for (int j = 0; j < d_conv - 1; j++) {
+            a.qk_side[c * (d_conv - 1) + j] = st[j];
+        }
+    }
+    if (qk && a.qk_skip) {   // the prep of the delta rule computes these channels (GGML_CUDA_GDN_QK_FUSE)
+        if (blockIdx.z == 0) {
+            for (int k = 0; k < a.slots.n; k++) {
+                float tail[d_conv - 1];
+                for (int j = 0; j < d_conv - 1; j++) {
+                    tail[j] = input(a.slots.tail_col[k] + j);
+                }
+                float * row = (float *) a.slots.dst[k] + c * (d_conv - 1);
+                for (int j = 0; j < d_conv - 1; j++) {
+                    row[j] = tail[j];
+                }
+            }
+        }
+        return;
+    }
     const int64_t n = min((int64_t) max_t, n_t - t0);
     float win[d_conv - 1 + max_t];
 #pragma unroll
@@ -545,7 +565,7 @@ int ggml_cuda_ssm_conv_long_t() {
 void ggml_cuda_op_ssm_conv_cached(ggml_backend_cuda_context & ctx, const float * state, const int32_t * ids, int64_t state_row,
         const ggml_tensor * x, const ggml_tensor * w, float * dst, int64_t n_ch, int64_t n_t, int64_t n_s, bool apply_silu,
         const ggml_cuda_ssm_conv_slots & slots, float * qk_out, int64_t n_qk, float qk_eps, float qk_scale,
-        bool qk_dst_unused, float * row_tail, bool qk_inplace, bool out_f16) {
+        bool qk_dst_unused, float * row_tail, bool qk_inplace, bool out_f16, float * qk_side, bool qk_skip) {
     GGML_ASSERT(w->ne[0] == 4 && (n_t <= GGML_CUDA_SSM_CONV_CACHED_MAX_T || n_s == 1));
     GGML_ASSERT(!out_f16 || (qk_inplace && n_ch % 128 == 0));
     const int threads = 128;
@@ -560,6 +580,10 @@ void ggml_cuda_op_ssm_conv_cached(ggml_backend_cuda_context & ctx, const float *
     a.row_tail = row_tail;
     a.qk_inplace = qk_inplace;
     a.out_f16    = out_f16;
+    a.qk_skip    = qk_side != nullptr && qk_skip;
+    a.qk_side    = qk_side;
+    GGML_ASSERT(qk_side == nullptr || (n_t > GGML_CUDA_SSM_CONV_CACHED_MAX_T && n_s == 1 && qk_out != nullptr && !qk_inplace &&
+                                       row_tail == nullptr && !out_f16 && n_qk % threads == 0));
     GGML_ASSERT(!qk_inplace || (row_tail != nullptr && qk_out == nullptr && qk_dst_unused && n_qk % threads == 0 && n_qk <= n_ch));
     GGML_ASSERT(row_tail == nullptr || n_t > GGML_CUDA_SSM_CONV_CACHED_MAX_T);
     if (n_t > GGML_CUDA_SSM_CONV_CACHED_MAX_T) {

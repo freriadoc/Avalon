@@ -35,7 +35,8 @@ void ggml_cuda_op_ssm_conv_cached(ggml_backend_cuda_context & ctx, const float *
         const ggml_tensor * x, const ggml_tensor * w, float * dst, int64_t n_ch, int64_t n_t, int64_t n_s, bool apply_silu,
         const ggml_cuda_ssm_conv_slots & slots,
         float * qk_out = nullptr, int64_t n_qk = 0, float qk_eps = 0.0f, float qk_scale = 1.0f,
-        bool qk_dst_unused = false, float * row_tail = nullptr, bool qk_inplace = false, bool out_f16 = false);
+        bool qk_dst_unused = false, float * row_tail = nullptr, bool qk_inplace = false, bool out_f16 = false,
+        float * qk_side = nullptr, bool qk_skip = true);
 
 // FP16 conv output (GGML_CUDA_GDN_F16): a head's 128 FP16 values take the first half of its 512-byte FP32 place for an
 // even token, the second half for an odd one (halves). Always the first half left every second 256-byte block unread:

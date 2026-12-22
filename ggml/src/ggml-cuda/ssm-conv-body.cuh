@@ -23,6 +23,11 @@ struct ssm_conv_cached_args {
     // long kernel, qk_inplace (GGML_CUDA_GDN_F16): the output in FP16, a head's 128 values in the first 256 bytes of its
     // 512 (FP32) in the row, for the chunked gated delta rule, the one reader of q, k and v
     bool out_f16;
+    // long kernel (GGML_CUDA_GDN_QK_FUSE, CUDA): the chunked gated delta rule's prep computes the conv, SiLU and l2 norm of
+    // q and k from x itself; the blocks of those channels only copy the state before the batch to qk_side (3 floats a
+    // channel, read by the prep after the slots below have overwritten the cache row) and write the slots
+    bool    qk_skip = false;
+    float * qk_side = nullptr;
 };
 
 // block (bx, s) of 128 threads, tid < 128

@@ -1093,6 +1093,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (q8_1_reuse.buf != nullptr) {
         CUDA_CHECK(cudaFree(q8_1_reuse.buf));
     }
+    if (gdn_qk_side != nullptr) {
+        CUDA_CHECK(cudaFree(gdn_qk_side));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -6542,6 +6545,17 @@ static bool ggml_cuda_gdn_out16_plan(const ggml_backend_cuda_context * ctx, cons
            ggml_nbytes(scratch_t) >= ggml_cuda_dense_f16_min_bytes(mm->src[0]);
 }
 
+#ifndef GGML_USE_HIP
+static ggml_tensor * ggml_cuda_gdn_qk_fuse_gdn(const ggml_cgraph * cgraph, int sc_idx, const ggml_cuda_conv_cached_match & m,
+        const ggml_tensor * rms, const ggml_tensor * sc);
+// GGML_CUDA_GDN_QK_FUSE: 1 (default) the prep computes q and k, the norm not allocated; 2 (diagnostic) the prep computes
+// them, the norm still written by the conv; 0 off. RTX 3090, UD-Q3_K_XL, TTFT 19k: -27, -14, -17 ms in three A B B A; KL
+// against cuBLAS F32 equal (0.005337 -> 0.005340)
+static int ggml_cuda_gdn_qk_fuse_mode() {
+    static const int v = getenv("GGML_CUDA_GDN_QK_FUSE") ? atoi(getenv("GGML_CUDA_GDN_QK_FUSE")) : 1;
+    return v == 1 || v == 2 ? v : 0;
+}
+#endif
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
@@ -6901,6 +6915,35 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             cuda_ctx->conv_out_f16.erase(m.out);
             // a prompt batch whose q/k norm was not allocated (GGML_TENSOR_FLAG_ELIDED, graph_optimize): the norm goes
             // to the q and k channels of the conv's own output, which nothing else reads; else it takes memory after all
+            if (sc_idx > 0) {
+                cuda_ctx->gdn_qk_fused.erase(cgraph->nodes[sc_idx]);
+            }
+#ifndef GGML_USE_HIP
+            if (sc_idx > 0 && (cgraph->nodes[sc_idx]->flags & GGML_TENSOR_FLAG_ELIDED) && cuda_ctx->gdn_qk_side != nullptr) {
+                ggml_tensor * sc = cgraph->nodes[sc_idx];
+                const ggml_tensor * rms = cgraph->nodes[sc_idx - 1];
+                const int64_t n_qk = rms->src[0]->ne[0] * rms->src[0]->ne[1];
+                if (ggml_cuda_gdn_qk_fuse_gdn(cgraph, sc_idx, m, rms, sc) != nullptr && state->ne[2] == 1 &&
+                        cuda_ctx->gdn_qk_side_size >= (size_t) n_qk * 3 * sizeof(float) && (uintptr_t) m.x->data % 16 == 0 &&
+                        (uintptr_t) m.w->data % 16 == 0) {
+                    float eps;
+                    memcpy(&eps, rms->op_params, sizeof(float));
+                    float * side = (float *) cuda_ctx->gdn_qk_side;
+                    ggml_cuda_op_ssm_conv_cached(*cuda_ctx, st, ids, row, m.x, m.w, (float *) m.out->data,
+                                                 state->ne[1], m.x->ne[0], state->ne[2], m.silu, m.slots,
+                                                 side, n_qk, eps, ggml_get_op_params_f32(sc, 0), true, nullptr, false, false, side);
+                    cuda_ctx->gdn_qk_fused[sc] = { (const float *) m.x->data, (int64_t) (m.x->nb[0] / sizeof(float)),
+                                                   (const float *) m.w->data, (int64_t) (m.w->nb[1] / sizeof(float)), side,
+                                                   eps, ggml_get_op_params_f32(sc, 0) };
+                    static bool said = false;
+                    if (!said) {
+                        said = true;
+                        GGML_LOG_INFO("%s: q and k of a prompt batch computed by the delta rule's prep from the conv's input\n", __func__);
+                    }
+                    return sc_idx - i;
+                }
+            }
+#endif
             if (sc_idx > 0 && (cgraph->nodes[sc_idx]->flags & GGML_TENSOR_FLAG_ELIDED)) {
                 ggml_tensor * sc = cgraph->nodes[sc_idx];
                 const ggml_tensor * rms = cgraph->nodes[sc_idx - 1];
@@ -6942,6 +6985,23 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     const char * a = (const char *) sc->data;
                     ok = !(a < m.slots.dst[k] + m.slots.nb1[k] * state->ne[2] && m.slots.dst[k] < a + ggml_nbytes(sc));
                 }
+#ifndef GGML_USE_HIP
+                if (ok && ggml_cuda_gdn_qk_fuse_mode() == 2 && cuda_ctx->gdn_qk_side != nullptr && state->ne[2] == 1 &&
+                        ggml_cuda_gdn_qk_fuse_gdn(cgraph, sc_idx, m, rms, sc) != nullptr) {
+                    float eps;
+                    memcpy(&eps, rms->op_params, sizeof(float));
+                    const int64_t n_qk = rms->src[0]->ne[0] * rms->src[0]->ne[1];
+                    float * side = (float *) cuda_ctx->gdn_qk_side;
+                    ggml_cuda_op_ssm_conv_cached(*cuda_ctx, st, ids, row, m.x, m.w, (float *) m.out->data,
+                                                 state->ne[1], m.x->ne[0], state->ne[2], m.silu, m.slots,
+                                                 (float *) sc->data, n_qk, eps, ggml_get_op_params_f32(sc, 0), true, nullptr,
+                                                 false, false, side, false);
+                    cuda_ctx->gdn_qk_fused[sc] = { (const float *) m.x->data, (int64_t) (m.x->nb[0] / sizeof(float)),
+                                                   (const float *) m.w->data, (int64_t) (m.w->nb[1] / sizeof(float)), side,
+                                                   eps, ggml_get_op_params_f32(sc, 0) };
+                    return sc_idx - i;
+                }
+#endif
                 if (ok) {
                     float eps;
                     memcpy(&eps, rms->op_params, sizeof(float));
@@ -10221,6 +10281,56 @@ static void ggml_cuda_add_mmq_scratch(ggml_backend_cuda_context * cuda_ctx, ggml
     }
 }
 
+#ifndef GGML_USE_HIP
+// GGML_CUDA_GDN_QK_FUSE=1 (CUDA): a prompt batch's l2 norm of q and k (RMS_NORM, SCALE) after the cached conv, read only
+// by the gated delta net that takes the chunked kernels (TC2, 32 value heads): the delta rule's prep computes q and k
+// from the conv's input itself (conv, SiLU, norm), the conv leaves their channels (only copying the state before the
+// batch), and the norm is never written (16 KiB a token). The delta rule, or null
+static ggml_tensor * ggml_cuda_gdn_qk_fuse_gdn(const ggml_cgraph * cgraph, int sc_idx, const ggml_cuda_conv_cached_match & m,
+        const ggml_tensor * rms, const ggml_tensor * sc) {
+    const bool on = ggml_cuda_gdn_qk_fuse_mode() != 0;
+    const ggml_tensor * x = m.x;
+    if (!on || ggml_cuda_fusion_disabled() || m.has_row_tail || ((rms->flags | sc->flags) & GGML_TENSOR_FLAG_OUTPUT) ||
+            x->view_src == nullptr || x->view_src->view_src != nullptr || x->ne[0] <= GGML_CUDA_SSM_CONV_CACHED_MAX_T ||
+            x->ne[2] != 1 || x->nb[1] != sizeof(float) || x->nb[0] % 16 != 0 || x->view_offs % 16 != 0 ||
+            m.w->nb[0] != sizeof(float) || m.w->nb[1] != 4 * sizeof(float) || sc->ne[0] * sc->ne[1] != rms->src[0]->ne[0] * rms->src[0]->ne[1]) {
+        return nullptr;
+    }
+    const int64_t n_qk = rms->src[0]->ne[0] * rms->src[0]->ne[1];
+    if (!ggml_cuda_conv_low_channels_unread(cgraph, sc_idx, m.out, n_qk)) {
+        return nullptr;
+    }
+    ggml_tensor * gdn = nullptr;
+    for (int k = sc_idx + 1; k < cgraph->n_nodes; k++) {
+        ggml_tensor * n = cgraph->nodes[k];
+        if (n->op == GGML_OP_GATED_DELTA_NET && n->src[0] && n->src[1] && n->src[0]->view_src == sc && n->src[1]->view_src == sc) {
+            if (gdn != nullptr) {
+                return nullptr;
+            }
+            gdn = n;
+            continue;
+        }
+        if (ggml_cuda_is_view_or_noop(n)) {
+            if (n->view_src == rms) {
+                return nullptr;
+            }
+            continue;
+        }
+        for (int s = 0; s < GGML_SCHED_ALIAS_SRC; s++) {
+            const ggml_tensor * t = n->src[s];
+            if (t && (t == sc || t == rms || t->view_src == sc || t->view_src == rms)) {
+                return nullptr;
+            }
+        }
+    }
+    if (gdn == nullptr || gdn->src[2]->ne[1] != 32 || !ggml_cuda_gdn_wmma_usable(gdn) || gdn->src[0]->nb[2] != (size_t) n_qk * sizeof(float) ||
+            gdn->src[0]->nb[0] != sizeof(float) || gdn->src[0]->view_offs % 16 != 0 || gdn->src[1]->view_offs % 16 != 0) {
+        return nullptr;
+    }
+    return gdn;
+}
+#endif
+
 // The tensor whose memory a prompt batch's conv output takes (GGML_TENSOR_FLAG_ALIAS, GGML_CUDA_CONV_ALIAS=0: none), the
 // conv's node and its output (the SiLU over it): the new tokens x of the window cc (a transposed view of it), 40 KiB a
 // token for qwen4exp's gated delta net, when the window is its only reader. The cached conv then writes over the
@@ -10326,15 +10436,20 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         // raw gate while writing the new residual, the normalized streams and the inject: kept alive until its last node,
         // so that ggml-alloc does not give their memory to those outputs (it did at most boundaries of the second prompt
         // batch with LLAMA_MOE_DOWN_SUM, refusing the fusion)
-        // only tensors computed by this graph's nodes: an input (the first boundary's residual, the MTP draft's states
-        // from the main model) is the scheduler's to copy and keep
+        // only tensors computed by this graph's nodes or by an earlier split's, not yet placed: an input (the first
+        // boundary's residual, the MTP draft's states from the main model, a copy from another backend) is the
+        // scheduler's to copy and keep. The graph is optimized split by split: the residual of a split's first boundary
+        // is the previous split's last combine, placed by the same ggml-alloc, which gave its memory to the inject at the
+        // 8k prompt of Qwen4 UD-Q3_K_XL (RTX 3090, 22 Dec.: hc_combine-38 under hc_inject-39, the fusion refused, the
+        // normalized streams reserved at half computed whole outside the buffer, out of memory)
         std::unordered_set<const ggml_tensor *> computed;
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             computed.insert(cgraph->nodes[i]);
         }
         const auto keep = [&](ggml_tensor * t, ggml_tensor * until) {
             const ggml_tensor * base = t->view_src ? t->view_src : t;
-            if (computed.count(base)) {
+            if (computed.count(base) || (base->op != GGML_OP_NONE && base->buffer == nullptr && base->data == nullptr &&
+                                         !(base->flags & GGML_TENSOR_FLAG_INPUT))) {
                 params->add_alloc_dep(params->user_data, t, until);
             }
         };
@@ -10953,6 +11068,29 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                             gdn && gdn->src[1] && gdn->src[1]->view_src ? gdn->src[1]->view_src->name : "-", sc->name,
                             (int) ggml_cuda_conv_low_channels_unread(cgraph, sc_idx, m.out, rms->src[0]->ne[0] * rms->src[0]->ne[1]));
                     }
+#ifndef GGML_USE_HIP
+                    // CUDA: the prep of the chunked delta rule computes q and k from the conv's input
+                    // (ggml_cuda_gdn_qk_fuse_gdn): the norm is not allocated, the input lives until the delta rule
+                    if (root == nullptr) {
+                        ggml_tensor * fgdn = ggml_cuda_gdn_qk_fuse_gdn(cgraph, sc_idx, m, rms, sc);
+                        if (fgdn != nullptr) {
+                            only = ggml_cuda_gdn_qk_fuse_mode() == 1;   // 2 (diagnostic): the norm written as before
+                            const size_t side = (size_t) rms->src[0]->ne[0] * rms->src[0]->ne[1] * 3 * sizeof(float);
+                            if (cuda_ctx->gdn_qk_side_size < side) {
+                                ggml_cuda_set_device(cuda_ctx->device);
+                                if (cuda_ctx->gdn_qk_side != nullptr) {
+                                    CUDA_CHECK(cudaFree(cuda_ctx->gdn_qk_side));
+                                }
+                                CUDA_CHECK(cudaMalloc(&cuda_ctx->gdn_qk_side, side));
+                                cuda_ctx->gdn_qk_side_size = side;
+                            }
+                            params->add_alloc_dep(params->user_data, cc->src[1]->view_src, fgdn);
+                        }
+                        for (ggml_tensor * t : { rms, sc }) {
+                            t->flags = only ? t->flags | GGML_TENSOR_FLAG_ELIDED : t->flags & ~GGML_TENSOR_FLAG_ELIDED;
+                        }
+                    }
+#endif
                     if (root != nullptr || !(only)) {   // decided with the alias; a pass that keeps its scratch keeps the flags
                         for (ggml_tensor * t : { rms, sc }) {
                             t->flags = only ? t->flags | GGML_TENSOR_FLAG_ELIDED : t->flags & ~GGML_TENSOR_FLAG_ELIDED;
@@ -11778,6 +11916,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     return true;
                 }
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_IQ4_NL) {
+                    return true;
+                }
+                if (src0_type == GGML_TYPE_IQ4_NL && src1_type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
+                        ggml_is_contiguous(op->src[1]) && op->src[0]->ne[0] % QK4_NL == 0) {
                     return true;
                 }
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_I32) {

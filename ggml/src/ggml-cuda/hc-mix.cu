@@ -457,6 +457,119 @@ __global__ void __launch_bounds__(NV_NT) k_hc_upmix_nv(const mix_args_nv a) {
 #endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 }
 
+// GGML_CUDA_HC_UPMIX_I8 (default; 0: the FP16 product; W_up Q8_0; 3090 TTFT 19k -2.7 %, KL equal): the product on the int8 tensor cores, as Basalt's gr_up_mix_q (MIT, Jesus
+// Gulfo): lo quantized by blocks of 32 (q8_1's rounding: d = amax/127), W_up's Q8_0 codes as they are, m16n8k32 per
+// block of 32, its int32 sums scaled by the two blocks' scales into F32; the rest as k_hc_upmix_nv
+// lo [T][K] F32 -> int8 rows [T][K] then their scales [T][K/32]; a block a token, K threads
+static __global__ void k_hc_lo_q8_nv(const float * __restrict__ lo, const int64_t lo_tok, int8_t * __restrict__ lo8,
+        float * __restrict__ dlo, const int K) {
+    const int t = blockIdx.x, k = threadIdx.x;
+    const float v = lo[(int64_t) t*lo_tok + k];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
+    }
+    const float d = amax / 127.0f;
+    lo8[(int64_t) t*K + k] = (int8_t) (amax == 0.0f ? 0 : __float2int_rn(v / d));
+    if (k % 32 == 0) {
+        dlo[(int64_t) t*(K/32) + k/32] = d;
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+static __device__ __forceinline__ void hc_mma_i8(int (& c)[4], const uint32_t (& a)[4], const uint32_t b0, const uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+template <int MODE, int K>
+__global__ void __launch_bounds__(NV_NT) k_hc_upmix_i8_nv(const mix_args_nv a, const int8_t * __restrict__ lo8, const float * __restrict__ dlo) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int KB = K/32, ULD = K + 16;   // bytes per shared row of W_up (the B fragments' rows on distinct banks)
+    const int NE = a.n_embd;
+    __shared__ __align__(16) int8_t sW[64][ULD];
+    __shared__ float sD[64][KB];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
+    const int t0 = blockIdx.y*(NV_NT/2) + 16*warp, d0 = blockIdx.x*16;
+    for (int i = tid; i < 64*KB; i += NV_NT) {
+        const int rr = i/KB, q = i%KB, c = rr/16, dd = rr%16;
+        const uint8_t * bp = a.W + (int64_t) (c*NE + d0 + dd)*a.row_bytes + q*34;
+        sD[rr][q] = __half2float(*(const half *) bp);
+        const uint16_t * qs = (const uint16_t *) (bp + 2);
+        uint32_t u[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            u[j] = (uint32_t) qs[2*j] | ((uint32_t) qs[2*j + 1] << 16);
+        }
+        uint4 * dst = (uint4 *) &sW[rr][32*q];
+        dst[0] = make_uint4(u[0], u[1], u[2], u[3]);
+        dst[1] = make_uint4(u[4], u[5], u[6], u[7]);
+    }
+    __syncthreads();
+    if (t0 >= a.T) {
+        return;
+    }
+    const int r0 = min(t0 + g, a.T - 1), r1 = min(t0 + g + 8, a.T - 1);
+    const uint32_t * ar0 = (const uint32_t *) (lo8 + (int64_t) r0*K) + tig;
+    const uint32_t * ar1 = (const uint32_t *) (lo8 + (int64_t) r1*K) + tig;
+    float acc[4][2][4];
+#pragma unroll
+    for (int c = 0; c < 4; c++)
+#pragma unroll
+        for (int n = 0; n < 2; n++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) acc[c][n][q] = 0.0f;
+#pragma unroll
+    for (int kb = 0; kb < KB; kb++) {
+        const uint32_t A[4] = { ar0[kb*8], ar1[kb*8], ar0[kb*8 + 4], ar1[kb*8 + 4] };
+        const float da0 = dlo[(int64_t) r0*KB + kb], da1 = dlo[(int64_t) r1*KB + kb];
+#pragma unroll
+        for (int c = 0; c < 4; c++)
+#pragma unroll
+            for (int n = 0; n < 2; n++) {
+                const int rb = c*16 + 8*n;
+                const uint32_t * br = (const uint32_t *) &sW[rb + g][kb*32] + tig;
+                int ci[4] = { 0, 0, 0, 0 };
+                hc_mma_i8(ci, A, br[0], br[4]);
+                const float dw0 = sD[rb + 2*tig][kb], dw1 = sD[rb + 2*tig + 1][kb];
+                acc[c][n][0] += (float) ci[0] * (da0*dw0);
+                acc[c][n][1] += (float) ci[1] * (da0*dw1);
+                acc[c][n][2] += (float) ci[2] * (da1*dw0);
+                acc[c][n][3] += (float) ci[3] * (da1*dw1);
+            }
+    }
+#pragma unroll
+    for (int n = 0; n < 2; n++)
+#pragma unroll
+        for (int q = 0; q < 4; q++) {
+            const int t = t0 + g + 8*(q >> 1), d = d0 + 8*n + 2*tig + (q & 1);
+            if (t >= a.T) {
+                continue;
+            }
+            float s = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 4; c++) {
+                float x;
+                if constexpr (MODE == 2) {
+                    x = a.xn[(int64_t) t*4 + c]*__half2float(((const half *) a.res)[(int64_t) t*a.res_tok + c*a.res_s1 + d])*a.w[c*NE + d];
+                } else if constexpr (MODE == 1) {
+                    x = a.xn[(int64_t) t*4 + c]*((const float *) a.res)[(int64_t) t*a.res_tok + c*a.res_s1 + d]*a.w[c*NE + d];
+                } else {
+                    x = a.xn[(int64_t) t*a.xn_tok + c*NE + d];
+                }
+                s += x/(1.0f + __expf(-acc[c][n][q]));
+            }
+            a.out[(int64_t) t*a.out_tok + d] = a.scale*s;
+        }
+#else
+    GGML_UNUSED_VARS(a, lo8, dlo);
+    NO_DEVICE_CODE;
+#endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+}
+
 } // namespace
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -604,9 +717,21 @@ void ggml_cuda_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
         lo16 = lo16_own.alloc((size_t) T*K);
     }
     a.lo16 = lo16;
-    k_hc_lo_f16_nv<<<(unsigned) T, 160, 0, stream>>>((const float *) lo->data, (int64_t) (lo->nb[1]/sizeof(float)), lo16, (int) K);
     const dim3 grid((unsigned) (n_embd/16), (unsigned) ((T + 255)/256));
     const bool bf16 = w->type == GGML_TYPE_BF16;
+    static const bool i8_env = !getenv("GGML_CUDA_HC_UPMIX_I8") || atoi(getenv("GGML_CUDA_HC_UPMIX_I8")) != 0;
+    if (i8_env && !bf16 && K == 256) {
+        // lo's int8 rows then their scales, in lo16's memory (T*K*2 bytes: T*K + T*K/8 used)
+        int8_t * lo8 = (int8_t *) lo16;
+        float * dlo = (float *) (lo8 + (size_t) T*K);
+        k_hc_lo_q8_nv<<<(unsigned) T, (unsigned) K, 0, stream>>>((const float *) lo->data, (int64_t) (lo->nb[1]/sizeof(float)), lo8, dlo, (int) K);
+        if (!res) { k_hc_upmix_i8_nv<0, 256><<<grid, NV_NT, 0, stream>>>(a, lo8, dlo); }
+        else if (!res16) { k_hc_upmix_i8_nv<1, 256><<<grid, NV_NT, 0, stream>>>(a, lo8, dlo); }
+        else { k_hc_upmix_i8_nv<2, 256><<<grid, NV_NT, 0, stream>>>(a, lo8, dlo); }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    k_hc_lo_f16_nv<<<(unsigned) T, 160, 0, stream>>>((const float *) lo->data, (int64_t) (lo->nb[1]/sizeof(float)), lo16, (int) K);
 #define HC_UPMIX_NV(KK, BF) \
     do { if (!res) { k_hc_upmix_nv<0, KK, BF><<<grid, NV_NT, 0, stream>>>(a); } \
          else if (!res16) { k_hc_upmix_nv<1, KK, BF><<<grid, NV_NT, 0, stream>>>(a); } \

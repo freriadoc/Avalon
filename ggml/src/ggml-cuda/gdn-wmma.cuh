@@ -33,6 +33,17 @@ struct ggml_cuda_gdn_wmma_args {
     int             tail_sh  = 0;   // with f16: log2 of v_tail_ck (a power of 2)
     int             tail_l16 = 0;   // with f16: row - t of the batch's last 16 tokens, 3 * chunks + 16
     bool            o16 = false;    // with f16: dst's rows (a value head of a token) in FP16, compact (the first half of dst)
+    // CUDA TC2, GGML_CUDA_GDN_QK_FUSE: the prep computes q and k from the conv's input (the cached conv of 4 taps, SiLU,
+    // the l2 norm of a head and its scale), q and k unused (the conv leaves their channels: ggml_cuda_op_ssm_conv_cached)
+    const float *   qk_x    = nullptr;   // the conv's new tokens: token t's channel c at qk_x[t * qk_xs + c]
+    int64_t         qk_xs   = 0;
+    const float *   qk_w    = nullptr;   // channel c's 4 taps at qk_w + c * qk_ws
+    int64_t         qk_ws   = 0;
+    const float *   qk_side = nullptr;   // the conv state before the batch, 3 floats a channel (the q and k channels)
+    int64_t         qk_q0   = 0;         // channel of q's head 0, value 0 (its head h at qk_q0 + h * sq1)
+    int64_t         qk_k0   = 0;
+    float           qk_eps  = 0.0f;
+    float           qk_scale = 1.0f;
 };
 
 // the scratch the chunked kernels need for a prompt batch of T tokens (T and P of every chunk and value head, hv of them)

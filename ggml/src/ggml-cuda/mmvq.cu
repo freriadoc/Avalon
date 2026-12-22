@@ -842,6 +842,80 @@ static __global__ void mul_mat_vec_q_k32(const void * __restrict__ vx_arg, const
     }
 }
 
+// k32 for a large matrix (the LM head at verification, 248320 rows; 22 Dec.): the columns' q8_1 codes repacked once a
+// block into shared memory (int4 pairs, d and s as float2), 2 LDS.128 a column instead of 8 loads; at 2 - 4 columns
+// (stage) the warp first copies its row into shared memory by 16-byte loads. Same lanes, same sums, same order as
+// mul_mat_vec_q_k32: same bits. RTX 3090, Q6_K 248320 x 2048, weights cold: 2 / 3 / 4 / 5 / 6 / 8 columns 695 / 795 / 916 /
+// 1024 / 1117 / 1330 -> 515 / 618 / 707 / 759 / 853 / 985 us. A warp walks 16 rows, 64 rows a block.
+template <ggml_type type, int ncols_dst, bool stage>
+__launch_bounds__(128)
+static __global__ void mul_mat_vec_q_k32s(const void * __restrict__ vx, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
+        const int ncols_x, const int nrows_x, const int stride_row_x, const int stride_col_y, const int stride_col_dst) {
+    extern __shared__ __align__(16) char k32s_sm[];
+    const int nsb = ncols_x / 32;
+    int4   * sq = (int4 *) k32s_sm;                                  // [ncols_dst][nsb][2]
+    float2 * sd = (float2 *) (sq + 2*ncols_dst*nsb);                 // [ncols_dst][nsb]
+    char   * sr = (char *) (sd + ncols_dst*nsb);                     // [4][row bytes] (stage)
+    constexpr size_t bs = ggml_cuda_type_traits<type>::bs;
+    const size_t rbytes = (size_t) stride_row_x * bs;
+    ggml_cuda_pdl_sync();
+    for (int i = threadIdx.x; i < ncols_dst*nsb; i += 128) {
+        const int j = i / nsb, sb = i % nsb;
+        const block_q8_1 * b = y + (size_t) j*stride_col_y + sb;
+        sq[2*i + 0] = make_int4(get_int_b4(b->qs, 0), get_int_b4(b->qs, 1), get_int_b4(b->qs, 2), get_int_b4(b->qs, 3));
+        sq[2*i + 1] = make_int4(get_int_b4(b->qs, 4), get_int_b4(b->qs, 5), get_int_b4(b->qs, 6), get_int_b4(b->qs, 7));
+        sd[i] = __half22float2(b->ds);
+    }
+    __syncthreads();
+    const int lane = threadIdx.x % 32, w = threadIdx.x / 32;
+    for (int rr = 0; rr < 16; rr++) {
+        const int row = 64*blockIdx.x + 16*w + rr;
+        if (row >= nrows_x) {
+            break;
+        }
+        const char * vrow = (const char *) vx + (size_t) row * rbytes;
+        if constexpr (stage) {
+            char * mine = sr + (size_t) w * rbytes;
+            __syncwarp();
+            const uint4 * src = (const uint4 *) vrow;
+            uint4 * d = (uint4 *) mine;
+            for (int i = lane; i < (int) (rbytes/16); i += 32) {
+                d[i] = src[i];
+            }
+            __syncwarp();
+            vrow = mine;
+        }
+        float sum[ncols_dst] = {0.0f};
+        for (int sb = lane; sb < nsb; sb += 32) {
+            int v[8];
+            float a0, a1;
+            mmvq_k32_load<type>(vrow, sb, v, a0, a1);
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const int4 q0 = sq[2*(j*nsb + sb) + 0], q1 = sq[2*(j*nsb + sb) + 1];
+                int d0 = 0, d1 = 0;
+                d0 = ggml_cuda_dp4a(v[0], q0.x, d0); d1 = ggml_cuda_dp4a(v[4], q1.x, d1);
+                d0 = ggml_cuda_dp4a(v[1], q0.y, d0); d1 = ggml_cuda_dp4a(v[5], q1.y, d1);
+                d0 = ggml_cuda_dp4a(v[2], q0.z, d0); d1 = ggml_cuda_dp4a(v[6], q1.z, d1);
+                d0 = ggml_cuda_dp4a(v[3], q0.w, d0); d1 = ggml_cuda_dp4a(v[7], q1.w, d1);
+                const float2 ds = sd[j*nsb + sb];
+                if constexpr (type == GGML_TYPE_Q6_K) {
+                    sum[j] += ds.x * (a0*d0 + a1*d1);
+                } else {
+                    sum[j] += ds.x * (a0 * (d0 + d1)) - a1 * ds.y;
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const float t = warp_reduce_sum<32>(sum[j]);
+            if (lane == 0) {
+                dst[(size_t) j*stride_col_dst + row] = t;
+            }
+        }
+    }
+}
+
 // swiglu: the fused gate is a SwiGLU, known when compiled (the generic kernel holds every GLU op, chosen at run time)
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool nt_w = false,
           bool swiglu = false, bool kdec = false>
@@ -2974,6 +3048,23 @@ static void mul_mat_vec_q_switch_ncols_dst(
             static const int kdec_mode = [] { const char * e = getenv("GGML_CUDA_MMVQ_KDEC"); return e ? atoi(e) : 2; }();
             if (kdec_mode == 2 && warp_size == 32 && !has_ids && !mmvq_has_existing_fusion(fusion) &&
                     fusion.shared_up == nullptr && nchannels_dst == 1 && nsamples_dst == 1 && ncols_x % 32 == 0) {
+                // GGML_CUDA_MMVQ_K32S (default 1 on NVIDIA, 0 on HIP until measured there): the large-matrix form
+#if defined(GGML_USE_HIP)
+                static const bool k32s_on = getenv("GGML_CUDA_MMVQ_K32S") && atoi(getenv("GGML_CUDA_MMVQ_K32S")) != 0;
+#else
+                static const bool k32s_on = !getenv("GGML_CUDA_MMVQ_K32S") || atoi(getenv("GGML_CUDA_MMVQ_K32S")) != 0;
+#endif // defined(GGML_USE_HIP)
+                constexpr bool k32s_stage = c_ncols_dst <= 4;
+                const size_t k32s_rbytes = (size_t) stride_row_x * ggml_type_size(type);
+                const size_t k32s_smem = (size_t) c_ncols_dst*(ncols_x/32)*(2*sizeof(int4) + sizeof(float2)) + (k32s_stage ? 4*k32s_rbytes : 0);
+                if (k32s_on && fusion.multi_n == 0 && nrows_x >= 32768 && k32s_smem <= 48*1024 && k32s_rbytes % 16 == 0 &&
+                        (uintptr_t) vx % 16 == 0 && ggml_row_size(type, ncols_x) == k32s_rbytes) {
+                    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+                            dim3((nrows_x + 63) / 64, 1, 1), dim3(128, 1, 1), k32s_smem, stream);
+                    ggml_cuda_kernel_launch(mul_mat_vec_q_k32s<type, c_ncols_dst, k32s_stage>, launch_params, vx, (const block_q8_1 *) vy, dst,
+                            (int) ncols_x, (int) nrows_x, (int) stride_row_x, (int) stride_col_y, (int) stride_col_dst);
+                    return;
+                }
                 const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
                         dim3((nrows_x + 3) / 4, 1, 1), dim3(128, 1, 1), 0, stream);
                 ggml_cuda_kernel_launch(mul_mat_vec_q_k32<type, c_ncols_dst>, launch_params, vx, (const block_q8_1 *) vy, dst,
@@ -4169,7 +4260,9 @@ static __device__ __forceinline__ unsigned long long moe4_clock() {
 }
 
 // grid (257 + 16, ceil(T / 4)), 128 threads: a wave a token; rows 0 - 255 the router, 256 the shared gate, the others quantize
-template <bool bf16_router>
+// act8_fence (GGML_CUDA_MOE4_ACT8_FENCE): a system fence per warp after its q8_0 copy for the host (1), or none (0: the
+// trial without, or the copy left to the plan, whose input passes h_act8 null)
+template <bool bf16_router, int act8_fence = 1>
 static __device__ __forceinline__ void moe4_input_body(const float * __restrict__ x, const void * __restrict__ router,
         const float * __restrict__ shared_router, float * __restrict__ logits, block_q8_1 * __restrict__ xq, const int T,
         block_q8_0 * __restrict__ h_act8, volatile unsigned long long * tl, const uint32_t * d_expect) {
@@ -4222,7 +4315,7 @@ static __device__ __forceinline__ void moe4_input_body(const float * __restrict_
                 }
             }
         }
-        if (h_act8) {
+        if (h_act8 && act8_fence == 1) {
             __threadfence_system();
         }
     }
@@ -4241,6 +4334,9 @@ struct moe4_plan_args {
     // waits for hflag, then reads hplan (up, gate, down entry addresses, rows each; 0: a CPU row)
     const volatile uint64_t * hplan; const volatile uint32_t * hflag;
     volatile unsigned long long * tl;   // DIAGNOSTIC (GGML_CUDA_MOE_TIMELINE): the hosted layers' timeline (moe-cache.cu)
+    // GGML_CUDA_MOE4_ACT8_FENCE=3: the q8_0 activations for the host's CPU rows copied here from the input's q8_1 (same
+    // codes, same d) before the publication's fence, instead of by the input kernel behind a fence of its own
+    const block_q8_1 * xq8; block_q8_0 * h_act8;
 };
 
 // addr[3 r + {0, 1, 2}]: row r's (token t, its k-th expert) gate, up, down weights; 0: a row for the CPU (cache)
@@ -4343,8 +4439,17 @@ static __device__ __forceinline__ void moe4_plan_body(const float * __restrict__
             }
         }
     }
-    if (!plain && pa.mail) {
-        __threadfence_system();   // the ids reach the host before the publication
+    if (!plain && pa.h_act8) {
+        // 17 halfwords a block (d, then the 32 codes): a warp writes 64 contiguous bytes
+        const uint16_t * src = (const uint16_t *) pa.xq8;   // block_q8_1: ds (2 halves), then the codes
+        uint16_t * dst = (uint16_t *) pa.h_act8;
+        for (int j = threadIdx.x; j < T*(MOE4_EMB/32)*17; j += blockDim.x) {
+            const int b = j / 17, w = j % 17;
+            dst[j] = src[b*(int) (sizeof(block_q8_1)/2) + (w == 0 ? 0 : 1 + w)];
+        }
+    }
+    if (!plain && (pa.mail || pa.h_act8)) {
+        __threadfence_system();   // the ids (and the activations) reach the host before the publication
     }
     __syncthreads();
     if (!plain && pa.hplan) {
@@ -4411,18 +4516,63 @@ static __device__ __forceinline__ void moe4_plan_body(const float * __restrict__
     }
 }
 
-template <bool bf16_router>
+template <bool bf16_router, int act8_fence = 1>
 static __global__ void __launch_bounds__(128) k_moe4_input(const float * __restrict__ x, const void * __restrict__ router,
         const float * __restrict__ shared_router, float * __restrict__ logits, block_q8_1 * __restrict__ xq, const int T,
         block_q8_0 * __restrict__ h_act8, volatile unsigned long long * tl, const uint32_t * d_expect) {
-    moe4_input_body<bf16_router>(x, router, shared_router, logits, xq, T, h_act8, tl, d_expect);
+    moe4_input_body<bf16_router, act8_fence>(x, router, shared_router, logits, xq, T, h_act8, tl, d_expect);
 }
 
-template <bool plain>
+template <ggml_type type, bool preload = false>
+static __device__ __forceinline__ void moe4_project(const char * gate, const char * up, const int row, const int local_row,
+        const int lane, const uint32_t mask, const block_q8_1 * __restrict__ xq, float * act);
+
+// GGML_CUDA_MOE4_SHARED_PLAN (default 1; 0: in the gate's launch as before): the shared expert's gate and up (Q8_0, preloaded)
+// by 16 more blocks of the plan's launch, one 32-row chunk each, for every token, while its block 0 runs the top-k and, with
+// the cache, waits for the host's plan; the routed experts' gate then has 8 slots a token, not 9. As Basalt (MIT, Jesus Gulfo:
+// the shared expert on a side branch beside the routing), without a stream: no fork, no join, no queue more under HIP
+template <bool plain, bool shared = false>
 static __global__ void __launch_bounds__(256) k_moe4_plan(const float * __restrict__ logits, int32_t * __restrict__ ids,
         float * __restrict__ routing, uint32_t * __restrict__ masks, const int T, uint64_t * __restrict__ addr,
-        const moe4_plan_args pa) {
+        const moe4_plan_args pa, const block_q8_1 * __restrict__ xq, const char * __restrict__ sgate, const char * __restrict__ sup,
+        block_q8_1 * __restrict__ mid) {
+    if constexpr (shared) {
+        if (blockIdx.x > 0) {
+            const int chunk = blockIdx.x - 1;
+            const uint32_t mask = 0x99999999u >> (4*(8 - T));   // every token, the shared slot (as the plan's masks)
+            __shared__ float act[8*32];
+            const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+            for (int j = wave; j < 32; j += 8) {
+                moe4_project<GGML_TYPE_Q8_0, true>(sgate, sup, 32*chunk + j, j, lane, mask, xq, act);
+            }
+            __syncthreads();
+            const int t = threadIdx.x / 32;
+            if (t < T) {
+                moe4_q8(act[threadIdx.x], mid + ((MOE4_USED + 1)*t + MOE4_USED)*(MOE4_FF/32) + chunk, lane);
+            }
+            return;
+        }
+    }
     moe4_plan_body<plain>(logits, ids, routing, masks, T, addr, pa);
+}
+
+// GGML_CUDA_MOE4_SHARED_STREAM=1 (trial): the shared expert's gate and up (Q8_0, preloaded) on a stream of high priority
+// forked after the input (its xq) and joined before the down, as Basalt's shared_expert_multi (MIT, Jesus Gulfo): beside
+// the plan and the routed experts' gate. 16 blocks of 256 threads, a 32-row chunk each, every token
+static __global__ void __launch_bounds__(256) k_moe4_shared_gu(const int T, const block_q8_1 * __restrict__ xq,
+        const char * __restrict__ sgate, const char * __restrict__ sup, block_q8_1 * __restrict__ mid) {
+    const int chunk = blockIdx.x;
+    const uint32_t mask = 0x99999999u >> (4*(8 - T));
+    __shared__ float act[8*32];
+    const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    for (int j = wave; j < 32; j += 8) {
+        moe4_project<GGML_TYPE_Q8_0, true>(sgate, sup, 32*chunk + j, j, lane, mask, xq, act);
+    }
+    __syncthreads();
+    const int t = threadIdx.x / 32;
+    if (t < T) {
+        moe4_q8(act[threadIdx.x], mid + ((MOE4_USED + 1)*t + MOE4_USED)*(MOE4_FF/32) + chunk, lane);
+    }
 }
 
 // GGML_CUDA_MOE4_FUSE_PLAN: the input and the plan in one launch, grid (257 + 16, 1) of 256 threads (a wave a token, T <= 8);
@@ -4469,10 +4619,13 @@ template <> struct moe4_has_dec<GGML_TYPE_IQ2_XXS> { static constexpr bool value
 template <> struct moe4_has_dec<GGML_TYPE_IQ2_XS>  { static constexpr bool value = true; };
 template <> struct moe4_has_dec<GGML_TYPE_IQ2_S>   { static constexpr bool value = true; };
 template <> struct moe4_has_dec<GGML_TYPE_IQ3_XXS> { static constexpr bool value = true; };
-template <> struct moe4_has_dec<GGML_TYPE_IQ3_S>   { static constexpr bool value = true; };
 template <> struct moe4_has_dec<GGML_TYPE_IQ1_M>   { static constexpr bool value = true; };
 #endif
 template <> struct moe4_has_dec<GGML_TYPE_Q8_0>    { static constexpr bool value = true; };
+// all targets (22 Dec.: on CUDA the gate decoded IQ3_S and IQ4_XS again for every token, UD-Q3_K_XL's gate / up on the 3090;
+// the idea of decoding once for several tokens also in Basalt, github.com/jesusgulfo/basalt, MIT)
+template <> struct moe4_has_dec<GGML_TYPE_IQ3_S>   { static constexpr bool value = true; };
+template <> struct moe4_has_dec<GGML_TYPE_IQ4_XS>  { static constexpr bool value = true; };
 
 template <ggml_type type>
 static __device__ __forceinline__ void moe4_decode(const void * __restrict__ vbq, const int kbx, const int iqs, moe4_dec & o) {
@@ -4535,20 +4688,6 @@ static __device__ __forceinline__ void moe4_decode(const void * __restrict__ vbq
         }
         o.ls0 = aux32 >> 28;
         o.d = __half2float(b->d);
-    } else if constexpr (type == GGML_TYPE_IQ3_S) {
-        const block_iq3_s * b = (const block_iq3_s *) vbq + kbx;
-        const int qh = b->qh[iqs/2];
-        const uint32_t lo = get_int_b2(b->qs, iqs + 0);
-        const uint32_t hi = get_int_b2(b->qs, iqs + 1);
-        const uint32_t signs = get_int_b2(b->signs, iqs/2);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint32_t pair = ((j < 2 ? lo : hi) >> (16*(j % 2))) & 0xFFFF;
-            o.g[2*j + 0] = ggml_cuda_neg_bytes(iq3s_grid[(pair & 0xFF) | (((qh >> (2*j))     & 1) << 8)], (signs >> (8*j))     & 0xF);
-            o.g[2*j + 1] = ggml_cuda_neg_bytes(iq3s_grid[(pair >> 8)   | (((qh >> (2*j + 1)) & 1) << 8)], (signs >> (8*j + 4)) & 0xF);
-        }
-        o.ls0 = 1 + 2*((b->scales[iqs/4] >> ((iqs << 1) & 0x04)) & 0x0F);
-        o.d = __half2float(b->d);
     } else if constexpr (type == GGML_TYPE_IQ1_M) {
         // iqs: the group of 32 values (vdr 1); as MMQ's tiles (mmq-load-tiles.cuh): the int8 value 8 g +- 1 (exact), the
         // scale d (2s + 1) / 8 per 16 values: an integer sum per 16, no sum of the activation for the shift
@@ -4572,6 +4711,32 @@ static __device__ __forceinline__ void moe4_decode(const void * __restrict__ vbq
         o.d = __half2float(__ushort_as_half((unsigned short) d16)) * 0.125f;
     } else
 #endif
+    if constexpr (type == GGML_TYPE_IQ3_S) {
+        const block_iq3_s * b = (const block_iq3_s *) vbq + kbx;
+        const int qh = b->qh[iqs/2];
+        const uint32_t lo = get_int_b2(b->qs, iqs + 0);
+        const uint32_t hi = get_int_b2(b->qs, iqs + 1);
+        const uint32_t signs = get_int_b2(b->signs, iqs/2);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t pair = ((j < 2 ? lo : hi) >> (16*(j % 2))) & 0xFFFF;
+            o.g[2*j + 0] = ggml_cuda_neg_bytes(iq3s_grid[(pair & 0xFF) | (((qh >> (2*j))     & 1) << 8)], (signs >> (8*j))     & 0xF);
+            o.g[2*j + 1] = ggml_cuda_neg_bytes(iq3s_grid[(pair >> 8)   | (((qh >> (2*j + 1)) & 1) << 8)], (signs >> (8*j + 4)) & 0xF);
+        }
+        o.ls0 = 1 + 2*((b->scales[iqs/4] >> ((iqs << 1) & 0x04)) & 0x0F);
+        o.d = __half2float(b->d);
+    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+        // vec_dot_iq4_xs_q8_1's values: g[j] meets the activation's int j, g[4 + j] its int j + 4 (moe4_ddot)
+        const block_iq4_xs * b = (const block_iq4_xs *) vbq + kbx;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int2 v = get_int_from_table_16(get_int_b4(b->qs, iqs + j), kvalues_iq4nl);
+            o.g[j] = v.x;
+            o.g[4 + j] = v.y;
+        }
+        o.ls0 = (((b->scales_l[iqs/8] >> (iqs & 0x04)) & 0x0F) | (((b->scales_h >> (iqs/2)) & 0x03) << 4)) - 32;
+        o.d = __half2float(b->d);
+    }
     if constexpr (type == GGML_TYPE_Q8_0) {
         const block_q8_0 * b = (const block_q8_0 *) vbq + kbx;
         o.g[0] = get_int_b2(b->qs, iqs + 0);
@@ -4597,7 +4762,7 @@ static __device__ __forceinline__ float moe4_ddot(const moe4_dec & o, const bloc
         }
         return o.d * __low2float(yb->ds) * (s0*o.ls0 + s1*o.ls1);
     } else {
-        const block_q8_1 * yb = y + iqs/2;
+        const block_q8_1 * yb = y + (type == GGML_TYPE_IQ4_XS ? iqs/4 : iqs/2);
         int u[8];
 #pragma unroll
         for (int k = 0; k < 8; k++) {
@@ -4630,7 +4795,7 @@ static __device__ __forceinline__ float moe4_ddot(const moe4_dec & o, const bloc
     }
 }
 
-template <ggml_type type, bool preload = false>
+template <ggml_type type, bool preload>
 static __device__ __forceinline__ void moe4_project(const char * gate, const char * up, const int row, const int local_row,
         const int lane, const uint32_t mask, const block_q8_1 * __restrict__ xq, float * act) {
     constexpr int bpr = MOE4_EMB / ggml_cuda_type_traits<type>::qk;
@@ -4669,7 +4834,13 @@ static __device__ __forceinline__ void moe4_project(const char * gate, const cha
             }
         }
         return;
-    } else if constexpr (moe4_has_dec<type>::value && (type != GGML_TYPE_IQ1_M || preload)) {
+    } else if constexpr (moe4_has_dec<type>::value && (type != GGML_TYPE_IQ1_M || preload) &&
+#if defined(GGML_USE_HIP)
+            true) {
+#else
+            // CUDA's IQ3_S / IQ4_XS (22 Dec.): the generic dot product per token without the preload (MOE4_CHECK's reference)
+            (preload || (type != GGML_TYPE_IQ3_S && type != GGML_TYPE_IQ4_XS))) {
+#endif // defined(GGML_USE_HIP)
         // each weight block decoded once for every token of the mask (Citron's reuse)
         constexpr int qk = ggml_cuda_type_traits<type>::qk, qi = ggml_cuda_type_traits<type>::qi, vdr = get_vdr_mmvq(type);
         constexpr int lpb = qi/vdr, bpi = 32/lpb;
@@ -5084,7 +5255,7 @@ bool ggml_cuda_moe4_supported(const ggml_type gu_type, const ggml_type down_type
     return (moe4_type_ok(gu_type) || gu_type == GGML_TYPE_IQ1_M) && moe4_type_ok(down_type);
 }
 
-static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a, char * keep);
+static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a, char * keep, bool legacy = false);
 
 // SPLIT with the host's plan: the experts the host moved to the card (h_plan2: up, gate, down entry addresses of their
 // rows, rows each; 0 elsewhere) are copied once flag reaches this layer's publication; their rows take those addresses,
@@ -5168,8 +5339,9 @@ void ggml_cuda_moe4(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args &
     ggml_cuda_moe4_args b = a1;
     float * o2; CUDA_CHECK(cudaMalloc(&o2, (size_t) a.T*MOE4_EMB*sizeof(float)));
     b.out = o2;
+    static const bool legacy_ref = getenv("GGML_CUDA_MOE4_CHECK") && atoi(getenv("GGML_CUDA_MOE4_CHECK")) == 2;   // 2: against the old gate
     ggml_cuda_moe4_run(ctx, a1, k1);
-    ggml_cuda_moe4_run(ctx, b, k2);
+    ggml_cuda_moe4_run(ctx, b, k2, legacy_ref);
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
     std::vector<char> h1(n), h2(n);
     CUDA_CHECK(cudaMemcpy(h1.data(), k1, n, cudaMemcpyDeviceToHost)); CUDA_CHECK(cudaMemcpy(h2.data(), k2, n, cudaMemcpyDeviceToHost));
@@ -5199,7 +5371,9 @@ void ggml_cuda_moe4(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args &
     CUDA_CHECK(cudaFree(k1)); CUDA_CHECK(cudaFree(k2)); CUDA_CHECK(cudaFree(o2));
 }
 
-static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a, char * keep) {
+// legacy (MOE4_CHECK's second run): the gate as before 22 Dec. (generic dot product of the routed experts, the shared one in the
+// gate's launch)
+static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a, char * keep, const bool legacy) {
     cudaStream_t stream = ctx.stream();
     const int T = a.T;
     const size_t s_logits = GGML_PAD((size_t) T*(MOE4_NEXP + 1)*sizeof(float), 256);
@@ -5222,12 +5396,63 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
 
     const dim3 g1(MOE4_NEXP + 1 + MOE4_EMB/32/4, (T + 3)/4);
     static const bool fuse_plan = [] { const char * e = getenv("GGML_CUDA_MOE4_FUSE_PLAN"); return e != nullptr && atoi(e) != 0; }();
+    // GGML_CUDA_MOE4_ACT8_FENCE: the q8_0 activations for the host's CPU rows. 3 (default on NVIDIA) copied by the plan's block 0
+    // before the system fence it makes for the ids (each thread fences its own writes, then the publication); 1 by the
+    // input kernel, a system fence per warp (before); 0 no fence (trial, not ordered by the memory model). RTX 3090,
+    // UD-Q3_K_XL, DFlash2 tg 512 tokens: 1 330.5 t/s, 3 341.3, 0 338.2 (a fence per block measured as one per warp): the
+    // input kernel waited for its writes' round trip over PCIe, 6 -> 28 us a layer at T > 4. HIP keeps 1: RX 7900 XT,
+    // Qwen4 IQ4K, tg-bench MTP, the same binary, 5 pairs: 1 11.85 - 11.90 ms a short step, 3 11.95 - 12.02 (the plan's
+    // block writing the copy before its publication is on the critical path, the input's fence is cheap there)
+#if defined(GGML_USE_HIP)
+    constexpr int act8_fence_default = 1;
+#else
+    constexpr int act8_fence_default = 3;
+#endif // defined(GGML_USE_HIP)
+    static const int act8_fence = getenv("GGML_CUDA_MOE4_ACT8_FENCE") ? atoi(getenv("GGML_CUDA_MOE4_ACT8_FENCE")) : act8_fence_default;
+    const bool act8_in_plan  = act8_fence == 3 && !fuse_plan && a.h_act8 != nullptr;
+    const bool act8_in_input = !act8_in_plan;
+    static const bool moe4_preload = [] { const char * e = getenv("GGML_CUDA_MOE4_PRELOAD"); return e == nullptr || atoi(e) != 0; }();
+    static const bool moe4_spre = [] { const char * e = getenv("GGML_CUDA_MOE4_SPRE"); return e == nullptr || atoi(e) != 0; }();
+    static const bool shared_plan_env = [] { const char * e = getenv("GGML_CUDA_MOE4_SHARED_PLAN"); return e == nullptr || atoi(e) != 0; }();
+#if !defined(GGML_USE_HIP)
+    static const bool shared_stream_env = getenv("GGML_CUDA_MOE4_SHARED_STREAM") && atoi(getenv("GGML_CUDA_MOE4_SHARED_STREAM")) != 0;
+#else
+    static const bool shared_stream_env = false;   // a queue more under HIP
+#endif // !defined(GGML_USE_HIP)
+    const bool shared_stream = shared_stream_env && moe4_spre && moe4_preload && !legacy;
+    // the shared expert in the plan's launch (k_moe4_plan): its preloaded form only, the plan launched apart
+    const bool shared_plan = !shared_stream && shared_plan_env && !fuse_plan && moe4_spre && moe4_preload && !legacy;
+    static cudaStream_t s_side[GGML_CUDA_MAX_DEVICES] = {};
+    static cudaEvent_t s_fork[GGML_CUDA_MAX_DEVICES] = {}, s_join[GGML_CUDA_MAX_DEVICES] = {};
+    if (shared_stream) {
+        const int dev = ctx.device;
+        if (!s_side[dev]) {
+            int least = 0, greatest = 0;
+            CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+            CUDA_CHECK(cudaStreamCreateWithPriority(&s_side[dev], cudaStreamNonBlocking, greatest));
+            CUDA_CHECK(cudaEventCreateWithFlags(&s_fork[dev], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&s_join[dev], cudaEventDisableTiming));
+        }
+    }
     if (fuse_plan) {
         // launched below with the plan's arguments
+    } else if (act8_fence == 0 || act8_fence == 3) {
+        if (a.router_bf16) {
+            k_moe4_input<true, 0><<<g1, 128, 0, stream>>>(a.x, a.router, a.shared_router, logits, xq, T, act8_in_input ? (block_q8_0 *) a.h_act8 : nullptr, a.tl, a.d_seq);
+        } else {
+            k_moe4_input<false, 0><<<g1, 128, 0, stream>>>(a.x, a.router, a.shared_router, logits, xq, T, act8_in_input ? (block_q8_0 *) a.h_act8 : nullptr, a.tl, a.d_seq);
+        }
     } else if (a.router_bf16) {
-        k_moe4_input<true><<<g1, 128, 0, stream>>>(a.x, a.router, a.shared_router, logits, xq, T, (block_q8_0 *) a.h_act8, a.tl, a.d_seq);
+        k_moe4_input<true><<<g1, 128, 0, stream>>>(a.x, a.router, a.shared_router, logits, xq, T, act8_in_input ? (block_q8_0 *) a.h_act8 : nullptr, a.tl, a.d_seq);
     } else {
-        k_moe4_input<false><<<g1, 128, 0, stream>>>(a.x, a.router, a.shared_router, logits, xq, T, (block_q8_0 *) a.h_act8, a.tl, a.d_seq);
+        k_moe4_input<false><<<g1, 128, 0, stream>>>(a.x, a.router, a.shared_router, logits, xq, T, act8_in_input ? (block_q8_0 *) a.h_act8 : nullptr, a.tl, a.d_seq);
+    }
+    if (shared_stream && !fuse_plan) {
+        const int dev = ctx.device;
+        CUDA_CHECK(cudaEventRecord(s_fork[dev], stream));
+        CUDA_CHECK(cudaStreamWaitEvent(s_side[dev], s_fork[dev], 0));
+        k_moe4_shared_gu<<<MOE4_FF/32, 256, 0, s_side[dev]>>>(T, xq, (const char *) a.sgate, (const char *) a.sup, mid);
+        CUDA_CHECK(cudaEventRecord(s_join[dev], s_side[dev]));
     }
     moe4_plan_args pa = {};
     pa.gate = (const char *) a.gate; pa.up = (const char *) a.up; pa.down = (const char *) a.down;
@@ -5236,6 +5461,9 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
     pa.h_ids = a.h_ids; pa.d_seq = a.d_seq; pa.d_expect = a.d_expect; pa.mail = a.mail; pa.slot = a.slot;
     pa.fp = a.fp; pa.fp_bad = a.fp_bad; pa.defer_wait = a.defer_wait;
     pa.hplan = a.hplan; pa.hflag = a.hflag; pa.tl = a.tl;
+    if (act8_in_plan) {
+        pa.xq8 = xq; pa.h_act8 = (block_q8_0 *) a.h_act8;
+    }
     if (fuse_plan) {
         GGML_ASSERT(T <= 8);
         const dim3 gf(MOE4_NEXP + 1 + MOE4_EMB/32/4, 1);
@@ -5248,15 +5476,23 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
         }
     } else {
         static const bool plain_ok = [] { const char * e = getenv("GGML_CUDA_MOE4_PLAN_PLAIN"); return e == nullptr || atoi(e) != 0; }();
-        if (plain_ok && !pa.table && !pa.hplan && !pa.mail && !pa.h_ids && !pa.fp && !pa.defer_wait && !pa.tl) {
-            k_moe4_plan<true><<<1, 256, 0, stream>>>(logits, ids, routing, masks, T, addr, pa);
+        const bool plain = plain_ok && !pa.table && !pa.hplan && !pa.mail && !pa.h_ids && !pa.fp && !pa.defer_wait && !pa.tl && !pa.h_act8;
+        if (shared_plan) {
+            if (plain) {
+                k_moe4_plan<true, true><<<1 + MOE4_FF/32, 256, 0, stream>>>(logits, ids, routing, masks, T, addr, pa, xq,
+                    (const char *) a.sgate, (const char *) a.sup, mid);
+            } else {
+                k_moe4_plan<false, true><<<1 + MOE4_FF/32, 256, 0, stream>>>(logits, ids, routing, masks, T, addr, pa, xq,
+                    (const char *) a.sgate, (const char *) a.sup, mid);
+            }
+        } else if (plain) {
+            k_moe4_plan<true><<<1, 256, 0, stream>>>(logits, ids, routing, masks, T, addr, pa, nullptr, nullptr, nullptr, nullptr);
         } else {
-            k_moe4_plan<false><<<1, 256, 0, stream>>>(logits, ids, routing, masks, T, addr, pa);
+            k_moe4_plan<false><<<1, 256, 0, stream>>>(logits, ids, routing, masks, T, addr, pa, nullptr, nullptr, nullptr, nullptr);
         }
     }
-    const dim3 g3((MOE4_USED + 1)*(MOE4_FF/32), T);
-    static const bool moe4_preload = [] { const char * e = getenv("GGML_CUDA_MOE4_PRELOAD"); return e == nullptr || atoi(e) != 0; }();
-    static const bool moe4_spre = [] { const char * e = getenv("GGML_CUDA_MOE4_SPRE"); return e == nullptr || atoi(e) != 0; }();
+    const bool shared_apart = shared_plan || (shared_stream && !fuse_plan);
+    const dim3 g3((shared_apart ? MOE4_USED : MOE4_USED + 1)*(MOE4_FF/32), T);
     for (int pass = 0; pass < (a.split_flag ? 2 : 1); pass++) {
         const uint32_t * m = masks;
         if (pass == 1) {
@@ -5266,7 +5502,9 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
         }
         static const bool moe4_iq1m_dec = !getenv("GGML_CUDA_MOE4_IQ1M_DEC") || atoi(getenv("GGML_CUDA_MOE4_IQ1M_DEC")) != 0;
         switch (a.gu_type) {
-#define MOE4_G(tt) case tt: if (moe4_spre && moe4_preload) k_moe4_gate<tt, true, true><<<g3, 512, 0, stream>>>(xq, addr, m, \
+#define MOE4_G(tt) case tt: if (legacy) k_moe4_gate<tt, false, true><<<g3, 512, 0, stream>>>(xq, addr, m, \
+            (const char *) a.sgate, (const char *) a.sup, mid, a.tl, a.d_expect, pass == 0 ? 11 : 13); \
+            else if (moe4_spre && moe4_preload) k_moe4_gate<tt, true, true><<<g3, 512, 0, stream>>>(xq, addr, m, \
             (const char *) a.sgate, (const char *) a.sup, mid, a.tl, a.d_expect, pass == 0 ? 11 : 13); \
             else if (moe4_preload) k_moe4_gate<tt, true><<<g3, 512, 0, stream>>>(xq, addr, m, \
             (const char *) a.sgate, (const char *) a.sup, mid, a.tl, a.d_expect, pass == 0 ? 11 : 13); \
@@ -5290,6 +5528,9 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
 #undef MOE4_G
             default: GGML_ABORT("moe4: gate type");
         }
+    }
+    if (shared_stream && !fuse_plan) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, s_join[ctx.device], 0));
     }
     // 1 (default): k_moe4_merge; 0: every down block waits; 2: k_moe4_down_rows (trial)
     static const int merge_mode = getenv("GGML_CUDA_MOE4_MERGE") ? atoi(getenv("GGML_CUDA_MOE4_MERGE")) : 1;

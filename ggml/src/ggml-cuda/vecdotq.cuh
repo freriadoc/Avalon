@@ -123,7 +123,7 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     return s * 0x01010101;
 }
 
-#if defined(GGML_USE_HIP)
+// (all targets since 22 Dec.: MOE4's single decode of IQ3_S on CUDA; integer operations, the same bytes as __vcmpne4 / __vsub4)
 // bytewise negation of the grid word g where its 4 sign bits s4 (bit k for byte k) are set, as Citron (kazuho/citron, MIT,
 // tile_dot.glsl): the bits spread to the bytes' bit 0 by a 24-bit multiply (full rate on RDNA3, a 32-bit one is quarter
 // rate), the mask 0xff per byte as (x << 8) - x, then (g ^ m) + 1 per byte (no grid byte is 0: no carry crosses a byte).
@@ -136,7 +136,6 @@ static __device__ __forceinline__ int ggml_cuda_neg_bytes(const uint32_t g, cons
 static __device__ __forceinline__ uint32_t ggml_cuda_ksigns8(const uint8_t v) {
     return v ^ ((__popc(v) & 1) << 7);
 }
-#endif
 
 // VDR = vec dot ratio, how many contiguous integers each thread processes when the vec dot kernel is called
 // MMVQ = mul_mat_vec_q, MMQ = mul_mat_q

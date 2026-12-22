@@ -315,7 +315,7 @@ static __global__ void k_mm_ids_bounds(const int32_t * __restrict__ total, const
 
 static __global__ void k_mm_ids_scatter(const int32_t * __restrict__ ids, const int si1, const int n_used, const int n_tokens,
         const int n_expert, const int32_t * __restrict__ hist, const int32_t * __restrict__ bounds,
-        int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst) {
+        int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, const int nchannels_y, const int sis1, const bool write_inverse) {
     extern __shared__ int s_next[];
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
         s_next[e] = bounds[e] + hist[(int64_t) blockIdx.x*n_expert + e];
@@ -329,7 +329,11 @@ static __global__ void k_mm_ids_scatter(const int32_t * __restrict__ ids, const 
         for (int s = 0; s < n_used; s++) {
             const int col = s_next[ids[(int64_t) it*si1 + s]]++;
             ids_dst[col] = it*n_used + s;
-            ids_src1[it*n_used + s] = col;   // the inverse map
+            if (write_inverse) {
+                ids_src1[it*n_used + s] = col;   // the inverse map
+            } else {
+                ids_src1[col] = it*sis1 + s % nchannels_y;   // as mm_ids_helper
+            }
         }
     }
 }
@@ -340,13 +344,15 @@ size_t ggml_cuda_mm_ids_sorted_scratch(const int n_experts, const int n_tokens) 
 }
 
 void ggml_cuda_mm_ids_sorted(const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds, int32_t * scratch,
-        const int n_experts, const int n_tokens, const int n_expert_used, const int si1, cudaStream_t stream) {
+        const int n_experts, const int n_tokens, const int n_expert_used, const int si1, cudaStream_t stream,
+        const int nchannels_y, const int sis1, const bool write_inverse) {
     const int n_chunks = (n_tokens + MM_IDS_CHUNK - 1) / MM_IDS_CHUNK;
     int32_t * hist = scratch, * total = scratch + (size_t) n_chunks*n_experts;
     const size_t smem = (size_t) n_experts*sizeof(int);
     k_mm_ids_count<<<n_chunks, MM_IDS_CHUNK, smem, stream>>>(ids, si1, n_expert_used, n_tokens, n_experts, hist);
     k_mm_ids_prefix<<<(n_experts + 255)/256, 256, 0, stream>>>(hist, n_chunks, n_experts, total);
     k_mm_ids_bounds<<<1, 1, 0, stream>>>(total, n_experts, expert_bounds);
-    k_mm_ids_scatter<<<n_chunks, 64, smem, stream>>>(ids, si1, n_expert_used, n_tokens, n_experts, hist, expert_bounds, ids_src1, ids_dst);
+    k_mm_ids_scatter<<<n_chunks, 64, smem, stream>>>(ids, si1, n_expert_used, n_tokens, n_experts, hist, expert_bounds, ids_src1, ids_dst,
+        nchannels_y, sis1, write_inverse);
     CUDA_CHECK(cudaGetLastError());
 }
