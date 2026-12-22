@@ -355,12 +355,13 @@ fi
 # ---------------------------------------------------------------------------------------------------------------------
 # HRX (optional, AVALON_HRX=1): AMD's experimental HIP runtime (github.com/ROCm/hrx-system, Apache 2.0 with LLVM exceptions,
 # licenses/LICENSE-hrx; not an official ROCm component) in place of ROCm's libamdhip64.so.7, preloaded by the launcher. Our
-# build of the branch avalon-1219 of github.com/freriadoc/hrx-system (HRX upstream 681bc01380 and the prompt ring's copies on
-# the SDMA engine, on a queue of their own), made in manylinux_2_28 (glibc 2.27 or later). RX 7900 XT, 19 Dec.: Qwen3.8 MTP
+# build of the branch avalon-1222 of github.com/freriadoc/hrx-system (HRX upstream 681bc01380, the prompt ring's copies on
+# the SDMA engine, on a queue of their own, and the graph pull requests ROCm/hrx-system#3864 and #3865, not merged upstream),
+# made in manylinux_2_28 (glibc 2.27 or later). RX 7900 XT, 19 Dec.: Qwen3.8 MTP
 # generation step -9 %, Qwen4-35B-A3B (DFlash2 drafter) -17 to -19 %, prompt equal. Measured on a gfx1100 only. The DFlash2
 # GPU drafter (LLAMA_DFLASH_PACK) is off under it
-HRX_TAG=hrx-avalon-1219
-HRX_SHA256=268c755aacaceb3f04571413ad4e46c5cea8ee0501ca6a5e1ac21a4b825bc67e
+HRX_TAG=hrx-avalon-1222
+HRX_SHA256=05012bf99c5ee1eaaef54c622e2cc62289d7356d24778efb3ec27a0a8ccef903
 HRX_LIB=${XDG_DATA_HOME:-$HOME/.local/share}/avalon/hrx/$HRX_TAG/libamdhip64.so.7
 HRX_DEFAULT=0
 if [ "${AVALON_HRX:-0}" = 1 ]; then
