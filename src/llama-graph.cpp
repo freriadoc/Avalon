@@ -4296,6 +4296,30 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
+    // GGML_CUDA_HEAD_PRUNE: when every output row is sampled by a backend chain that reads only the head's k best rows
+    // (greedy, top-k), the head's product is told so (op_params[4] = the largest k): a backend may then compute exactly
+    // only the rows that can be among them and write -inf to the others (ggml-cuda, head-prune.cuh). The logits are not
+    // copied to the host then (needs_raw_logits), and the graph is rebuilt for other chains or rows (can_reuse)
+    if (res->t_logits->op == GGML_OP_MUL_MAT && res->t_logits->ne[1] > 0) {
+        int32_t k_max = 0;
+        bool    all   = true;
+        for (uint32_t i = 0; i < ubatch.n_tokens && all; ++i) {
+            if (!ubatch.output[i]) {
+                continue;
+            }
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                const auto it = samplers.find(ubatch.seq_id[i][j]);
+                const int32_t k = it != samplers.end() ? llama_sampler_backend_head_k(it->second) : 0;
+                if (k <= 0) {
+                    all = false;
+                    break;
+                }
+                k_max = std::max(k_max, k);
+            }
+        }
+        ((int32_t *) res->t_logits->op_params)[4] = all ? k_max : 0;   // ggml_set_op_params_i32 is ggml-internal
+    }
+
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
     // (only when the ubatch outputs no row: a copy of all the logits otherwise, 19.6 us for 5 rows of 248,320 on RDNA3)
     ggml_tensor * logits_t = res->t_logits->ne[1] > 0 ? res->t_logits : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);

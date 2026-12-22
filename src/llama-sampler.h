@@ -49,6 +49,8 @@ struct llama_sampler_chain {
 uint64_t llama_sampler_chain_uid(const llama_sampler * sampler);
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 uint64_t llama_sampler_backend_shape_key(const llama_sampler * sampler);
+// GGML_CUDA_HEAD_PRUNE: the head rows the backend chain reads (its k best), 0 if any
+int32_t  llama_sampler_backend_head_k(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
 
 struct llama_sampler * llama_sampler_init_dry_testing(

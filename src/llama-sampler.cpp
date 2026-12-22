@@ -4438,3 +4438,54 @@ void llama_perf_sampler_reset(struct llama_sampler * chain) {
     ctx->t_sample_us = 0;
     ctx->n_sample    = 0;
 }
+
+// GGML_CUDA_HEAD_PRUNE: how many of the head's best rows the backend chain reads, 0 if it may read any. The chain's
+// backend samplers are walked in order: a greedy reads the best row (1), a top-k its k best; before them, a sampler
+// that changes no row's rank is passed over (the empty ones of disabled samplers, disabled penalties, a temperature
+// > 0), and a logit bias whose biases are all <= 0 (ignore_eos, suppressed tokens) adds its count: n rows lowered
+// leave the k best of the others among the k + n best; anything else (a positive bias, a penalty, top-p over the whole
+// vocabulary...) may read any row: 0
+int32_t llama_sampler_backend_head_k(const llama_sampler * sampler) {
+    if (sampler == nullptr || sampler->iface != &llama_sampler_chain_i) {
+        return 0;
+    }
+    const auto * chain = (const llama_sampler_chain *) sampler->ctx;
+    int32_t extra = 0;
+    for (const auto & e : chain->samplers) {
+        if (!e.is_backend) {
+            return 0;
+        }
+        const llama_sampler * s = e.ptr;
+        if (s->iface == &llama_sampler_greedy_i) {
+            return 1 + extra;
+        }
+        if (s->iface == &llama_sampler_top_k_i) {
+            const int32_t k = ((const llama_sampler_top_k *) s->ctx)->k;
+            return k > 0 ? k + extra : 0;
+        }
+        if (s->iface == &llama_sampler_logit_bias_i) {
+            for (const auto & b : ((const llama_sampler_logit_bias *) s->ctx)->logit_bias) {
+                if (!(b.bias <= 0.0f)) {
+                    return 0;
+                }
+            }
+            extra += (int32_t) ((const llama_sampler_logit_bias *) s->ctx)->logit_bias.size();
+            continue;
+        }
+        if (s->iface == &llama_sampler_empty_i) {
+            continue;
+        }
+        if (s->iface == &llama_sampler_penalties_i && ((const llama_sampler_penalties *) s->ctx)->is_disabled()) {
+            continue;
+        }
+        if (s->iface == &llama_sampler_temp_i && ((const llama_sampler_temp *) s->ctx)->temp > 0.0f) {
+            continue;
+        }
+        if (s->iface == &llama_sampler_temp_ext_i && ((const llama_sampler_temp_ext *) s->ctx)->temp > 0.0f &&
+                ((const llama_sampler_temp_ext *) s->ctx)->delta == 0.0f) {
+            continue;
+        }
+        return 0;
+    }
+    return 0;
+}
