@@ -5694,7 +5694,15 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
     uint32_t   * masks2  = (uint32_t *)   p;
 
     const dim3 g1(MOE4_NEXP + 1 + MOE4_EMB/32/4, (T + 3)/4);
-    static const bool fuse_plan = [] { const char * e = getenv("GGML_CUDA_MOE4_FUSE_PLAN"); return e != nullptr && atoi(e) != 0; }();
+    // GGML_CUDA_MOE4_FUSE_PLAN: default under HIP (RX 7900 XT, Qwen4 IQ4K + MTP n-max 4 at a fixed draft length, the
+    // same binary, 3 pairs: a short step 15.16 - 15.23 -> 15.08 - 15.16 ms, a launch and its gap less a layer), off on
+    // NVIDIA (RTX 3090 equal; it would set aside ACT8_FENCE=3 and the shared expert in the plan's launch)
+#if defined(GGML_USE_HIP)
+    constexpr bool fuse_plan_default = true;
+#else
+    constexpr bool fuse_plan_default = false;
+#endif // defined(GGML_USE_HIP)
+    static const bool fuse_plan = [] { const char * e = getenv("GGML_CUDA_MOE4_FUSE_PLAN"); return e ? atoi(e) != 0 : fuse_plan_default; }();
     // GGML_CUDA_MOE4_ACT8_FENCE: the q8_0 activations for the host's CPU rows. 3 (default on NVIDIA) copied by the plan's block 0
     // before the system fence it makes for the ids (each thread fences its own writes, then the publication); 1 by the
     // input kernel, a system fence per warp (before); 0 no fence (trial, not ordered by the memory model). RTX 3090,
@@ -5765,6 +5773,11 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
     }
     if (fuse_plan) {
         GGML_ASSERT(T <= 8);
+        static bool said = false;
+        if (!said) {
+            said = true;
+            GGML_LOG_INFO("%s: the MoE block's input and plan in one launch (GGML_CUDA_MOE4_FUSE_PLAN)\n", __func__);
+        }
         const dim3 gf(MOE4_NEXP + 1 + MOE4_EMB/32/4, 1);
         if (a.router_bf16) {
             k_moe4_input_plan<true><<<gf, 256, 0, stream>>>(a.x, a.router, a.shared_router, logits, xq, T, (block_q8_0 *) a.h_act8, a.tl, a.d_seq,
