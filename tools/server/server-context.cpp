@@ -283,6 +283,8 @@ struct server_batch {
     }
 };
 
+// LLAMA_SAVE_TIMING=1 (diagnostic): the prompt cache save's phases, in ms
+static bool save_timing_on() { static const bool on = getenv("LLAMA_SAVE_TIMING") && atoi(getenv("LLAMA_SAVE_TIMING")) != 0; return on; }
 struct server_slot {
     int id;
 
@@ -356,7 +358,9 @@ struct server_slot {
     // the write-through disk entry the slot's state came from / was last saved to (--cache-disk-min-mib)
     server_disk_ref disk_ref;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) {
+    // tokens_next: the slot's next prompt (the checkpoints the slot loses move into the cache entry), nullptr: the slot
+    // keeps its state
+    bool prompt_save(server_prompt_cache & prompt_cache, const server_tokens * tokens_next = nullptr) {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -366,6 +370,7 @@ struct server_slot {
             return false;
         }
 
+        const int64_t st0 = ggml_time_us();
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
@@ -419,16 +424,54 @@ struct server_slot {
             return true;
         }
 
+        // read into the cache's staging, the entry copied by its thread (server_prompt_cache::save_begin); -1: by alloc
+        {
+            const int n_keep = tokens_next ? (int) prompt.tokens.get_common_prefix(*tokens_next) : (int) prompt.tokens.size();
+            const int64_t sb0 = ggml_time_us();
+            const int staged = server_prompt_cache::sync_mode() ? -1 :
+                prompt_cache.save_begin(prompt, n_keep, cur_size_tgt, cur_size_dft, throwaway);
+            if (staged == 0) {
+                return false;
+            }
+            if (staged > 0) {
+                const int64_t sb1 = ggml_time_us();
+                llama_state_seq_get_data_ext(ctx_tgt, prompt_cache.stage_main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                if (ctx_dft) {
+                    llama_state_seq_get_data_ext(ctx_dft, prompt_cache.stage_drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                }
+                const int64_t sb2 = ggml_time_us();
+
+                prompt_cache.save_end();
+                if (save_timing_on()) {
+                    SRV_INF("SAVET staged %d tok, n_keep %d, %.1f MiB | size %.2f begin %.2f get %.2f end %.2f ms\n",
+                        (int) prompt.tokens.size(), n_keep, (cur_size_tgt + cur_size_dft) / 1048576.0,
+                        (sb0 - st0) / 1e3, (sb1 - sb0) / 1e3, (sb2 - sb1) / 1e3, (ggml_time_us() - sb2) / 1e3);
+                }
+
+                return true;
+            }
+        }
+
+        const int64_t st1 = ggml_time_us();
         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
         if (cur == nullptr) {
             return false;
         }
 
         cur->throwaway = throwaway;
+        const int64_t st2 = ggml_time_us();
 
         llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const int64_t st3 = ggml_time_us();
         if (ctx_dft) {
             llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        }
+        const int64_t st4 = ggml_time_us();
+        if (save_timing_on()) {
+            size_t ck = 0; for (const auto & c : prompt.checkpoints) { ck += c.size(); }
+            SRV_INF("SAVET %d tok, tgt %.1f MiB, dft %.1f MiB, %zu ckpt %.1f MiB | size %.2f alloc %.2f get_tgt %.2f get_dft %.2f ms\n",
+                (int) prompt.tokens.size(), cur_size_tgt / 1048576.0, cur_size_dft / 1048576.0, prompt.checkpoints.size(), ck / 1048576.0,
+                (st1 - st0) / 1e3, (st2 - st1) / 1e3, (st3 - st2) / 1e3, (st4 - st3) / 1e3);
         }
 
         // keep the layout a folder save would write for this state, so that the RAM cache can spill the entry instead
@@ -1755,6 +1798,13 @@ private:
                 }
                 // the next checkpoint's buffer, once an answer is done: with one slot nothing is generated then
                 ckpt_spare.prepare();
+                // the prompt cache's staging for this slot's next save (server_prompt_cache::stage_reserve)
+                if (prompt_cache && slot.task && slot.task->type == SERVER_TASK_TYPE_COMPLETION && !slot.task->is_child() &&
+                        slot.prompt.n_tokens() > 0 && !server_prompt_cache::sync_mode()) {
+                    prompt_cache->stage_reserve(
+                        llama_state_seq_get_size_ext(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE),
+                        slot.ctx_dft ? llama_state_seq_get_size_ext(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0);
+                }
             };
 
             slot.reset();
@@ -2181,13 +2231,19 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
-                ret->prompt_save(*prompt_cache);
+                ret->prompt_save(*prompt_cache, &task.tokens);
+                const int64_t t_s = ggml_time_us();
 
                 if (!ret->prompt_load(*prompt_cache, task.tokens)) {
                     ret->prompt_clear();
                 }
+                const int64_t t_l = ggml_time_us();
 
                 prompt_cache->update();
+                if (save_timing_on()) {
+                    SRV_INF("SAVET get_available_slot: save %.2f load+clear %.2f update %.2f ms\n",
+                        (t_s - t_start) / 1e3, (t_l - t_s) / 1e3, (ggml_time_us() - t_l) / 1e3);
+                }
 
                 SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
             }

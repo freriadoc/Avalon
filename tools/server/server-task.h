@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <atomic>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -732,6 +733,12 @@ struct server_prompt_cache {
     // the worker finishes the spills it has queued (their folders are complete on disk, and are adopted or reclaimed
     // by the next start like any other) and exits
     ~server_prompt_cache() {
+        if (copy_thread.joinable()) {
+            copy_thread.join();
+        }
+        if (grow_thread.joinable()) {
+            grow_thread.join();
+        }
         {
             std::lock_guard<std::mutex> lk(spill_mu);
             spill_stop = true;
@@ -766,6 +773,52 @@ struct server_prompt_cache {
     size_t n_tokens() const;
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+
+    // A save off the slot's path (save_begin, save_end; after abb327587 of nv-defaults, 12 Dec.): the state read into
+    // staging buffers kept from one save to the next (their pages exist: a fresh zeroed vector of a 19k prompt's 278 MiB
+    // cost 153 ms of zeroing and page faults before the prompt on an RTX 3090 host), the checkpoints the slot loses moved
+    // into the entry (their copy: 47 ms for 73 MiB), and the entry's memory allocated and copied from the staging by a
+    // thread of its own while the slot computes. The thread touches the pending entry's data only; the server's thread
+    // waits for it (finish_pending) before the staging is written again, before a load that could take the pending
+    // entry, before alloc and before the cache is destroyed; no timer. Without a disk tier only (--cache-disk-dir: the
+    // former save). LLAMA_PROMPT_CACHE_SYNC=1: the former save (alloc, checkpoints copied), to compare
+    static bool sync_mode();
+
+    // the slot's state to be read into stage_main / stage_drft (sizes as given), then save_end: 1; nothing to save: 0;
+    // -1: to be saved by alloc (a disk tier, or the staging would not fit in the cache's limit next to the entry: the
+    // staging counts in the cache's size, and is freed). n_keep: the slot keeps its first n_keep tokens (the prefix
+    // shared with its next prompt): its checkpoints over more tokens move into the entry, the others are copied
+    int  save_begin(server_prompt & prompt, int n_keep, size_t size_main, size_t size_drft, bool throwaway);
+    void save_end();
+
+    // the pending entry copied and in the cache
+    void finish_pending();
+
+    // when a slot is released: the staging grown to its state's size (an eighth more) by a thread of its own, its pages
+    // touched while the server answers or idles, so that the next save does not zero them before its prompt (19k:
+    // 278 MiB, ~190 ms on an RTX 3090 host); taken by the next save_begin (finish_grow). Nothing when the staging is
+    // large enough, under the sync mode, with a disk tier, or when the entry and the staging would not fit the limit
+    void stage_reserve(size_t size_main, size_t size_drft);
+    void finish_grow();
+
+    std::vector<uint8_t> stage_main;
+    std::vector<uint8_t> stage_drft;
+
+    server_prompt_cache_state pending;
+    bool    pending_on    = false;
+    bool    pending_ok    = false;
+    size_t  pending_main  = 0;
+    size_t  pending_drft  = 0;
+    size_t  pending_bytes = 0;
+    int64_t pending_us    = 0;
+    int     pending_cpus  = 0;
+    std::thread copy_thread;
+    std::atomic<bool> copy_done{false};   // set by copy_thread at its end
+
+    std::vector<uint8_t> grow_main;   // written by grow_thread only until finish_grow
+    std::vector<uint8_t> grow_drft;
+    size_t      grow_bytes = 0;       // their planned size (counted in size())
+    std::thread grow_thread;
 
     // longest common prefix of tokens with any cached prompt (0 if none)
     size_t best_lcp(const server_tokens & tokens, int lcp_slot, size_t slot_size) const;

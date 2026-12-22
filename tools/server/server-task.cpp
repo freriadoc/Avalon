@@ -1,5 +1,9 @@
 #include "server-task.h"
 
+#ifdef __linux__
+#include <sched.h>
+#endif
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -1898,7 +1902,8 @@ json server_task_result_apply_lora::to_json() {
 // server_prompt_cache
 //
 size_t server_prompt_cache::size() const {
-    size_t res = 0;
+    // the staging and the pending entry count: the limit holds for all the memory the cache keeps
+    size_t res = (pending_on ? pending_bytes : 0) + stage_main.size() + stage_drft.size() + grow_bytes;
 
     for (const auto & state : states) {
         res += state.size();
@@ -1908,7 +1913,7 @@ size_t server_prompt_cache::size() const {
 }
 
 size_t server_prompt_cache::n_tokens() const {
-    size_t res = 0;
+    size_t res = pending_on ? pending.prompt.tokens.size() : 0;
 
     for (const auto & state : states) {
         res += state.prompt.n_tokens();
@@ -2137,6 +2142,7 @@ size_t server_prompt_cache::free_ram_one() {
 }
 
 void server_prompt_cache::spill_all() {
+    finish_pending();
     while (has_ram_entry() && free_ram_one()) {}
     drain_spills();
 }
@@ -2163,7 +2169,224 @@ void server_prompt_cache::evict_oldest() {
     drop(states.begin());
 }
 
+bool server_prompt_cache::sync_mode() {
+    static const bool sync = getenv("LLAMA_PROMPT_CACHE_SYNC") && atoi(getenv("LLAMA_PROMPT_CACHE_SYNC")) != 0;
+    return sync;
+}
+
+void server_prompt_cache::stage_reserve(size_t size_main, size_t size_drft) {
+    if (sync_mode() || !disk_dir.empty() || grow_thread.joinable() || (copy_thread.joinable() && !copy_done.load())) {
+        return;   // the last save's copy still runs (a short prompt after a long one): the next save grows the staging
+    }
+    // the last save's copy (done) joined first: the thread reads the staging
+    finish_pending();
+    const size_t want_main = stage_main.size() < size_main ? size_main + size_main/8 : 0;
+    const size_t want_drft = stage_drft.size() < size_drft ? size_drft + size_drft/8 : 0;
+    if (want_main == 0 && want_drft == 0) {
+        return;
+    }
+    const size_t stage_new = (want_main ? want_main : stage_main.size()) + (want_drft ? want_drft : stage_drft.size());
+    if (limit_size > 0 && size_main + size_drft + stage_new > limit_size) {
+        return;
+    }
+    grow_bytes = want_main + want_drft;
+    auto grow = [this, want_main, want_drft]() {
+        try {
+            if (want_main) {
+                grow_main.resize(want_main);
+            }
+            if (want_drft) {
+                grow_drft.resize(want_drft);
+            }
+        } catch (const std::bad_alloc &) {
+            grow_main = std::vector<uint8_t>();
+            grow_drft = std::vector<uint8_t>();
+        }
+    };
+    try {
+        grow_thread = std::thread(grow);
+    } catch (const std::system_error &) {
+        grow_bytes = 0;
+    }
+}
+
+void server_prompt_cache::finish_grow() {
+    if (!grow_thread.joinable()) {
+        return;
+    }
+    grow_thread.join();
+    if (!grow_main.empty()) {
+        stage_main.swap(grow_main);
+    }
+    if (!grow_drft.empty()) {
+        stage_drft.swap(grow_drft);
+    }
+    grow_main  = std::vector<uint8_t>();
+    grow_drft  = std::vector<uint8_t>();
+    grow_bytes = 0;
+}
+
+int server_prompt_cache::save_begin(server_prompt & prompt, int n_keep, size_t size_main, size_t size_drft, bool throwaway) {
+    finish_pending();
+    finish_grow();
+
+    if (!disk_dir.empty()) {
+        return -1;
+    }
+
+    // first check if the current state is contained fully in the cache
+    for (const auto & st : states) {
+        if (st.prompt.tokens.get_common_prefix(prompt.tokens) == (int) prompt.tokens.size()) {
+            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+            return 0;
+        }
+    }
+
+    size_t ckpt_bytes = 0;
+    for (const auto & ckpt : prompt.checkpoints) {
+        ckpt_bytes += ckpt.size();
+    }
+    const size_t state_size_new = size_main + size_drft + ckpt_bytes;
+
+    // the staging grows only (an eighth more, for a conversation that grows): its pages are touched once
+    const size_t stage_main_new = stage_main.size() < size_main ? size_main + size_main/8 : stage_main.size();
+    const size_t stage_drft_new = stage_drft.size() < size_drft ? size_drft + size_drft/8 : stage_drft.size();
+    if (limit_size > 0 && state_size_new + stage_main_new + stage_drft_new > limit_size) {
+        stage_main = std::vector<uint8_t>();
+        stage_drft = std::vector<uint8_t>();
+        return -1;
+    }
+
+    // remove any cached prompts that are fully contained in the current prompt
+    for (auto it = states.begin(); it != states.end();) {
+        if (it->prompt.tokens.get_common_prefix(prompt.tokens) == (int) it->prompt.tokens.size()) {
+            SRV_TRC(" - removing obsolete cached prompt with length %d\n", (int) it->prompt.tokens.size());
+            it = drop(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (limit_size > 0) {
+        // make room for the entry and the staging's growth before allocating
+        const size_t extra = stage_main_new + stage_drft_new - stage_main.size() - stage_drft.size();
+        while (!states.empty() && size() + state_size_new + extra > limit_size) {
+            if (!has_ram_entry()) {
+                break;
+            }
+            SRV_TRC("%s", " - making room for prompt cache entry\n");
+            evict_oldest();
+        }
+    }
+
+    try {
+        if (stage_main.size() < size_main) {
+            stage_main = std::vector<uint8_t>();
+            stage_main.resize(stage_main_new);
+        }
+        if (stage_drft.size() < size_drft) {
+            stage_drft = std::vector<uint8_t>();
+            stage_drft.resize(stage_drft_new);
+        }
+    } catch (const std::bad_alloc & e) {
+        SRV_ERR("failed to allocate memory for prompt cache staging: %s\n", e.what());
+        stage_main = std::vector<uint8_t>();
+        stage_drft = std::vector<uint8_t>();
+        return 0;
+    }
+
+    pending = server_prompt_cache_state();
+    pending.prompt.tokens = prompt.tokens.clone();
+    pending.throwaway     = throwaway;
+    // the checkpoints the slot loses (over more than n_keep tokens: never restored for its next prompt, erased at its
+    // launch) moved, the others copied; the order kept on both sides
+    for (auto it = prompt.checkpoints.begin(); it != prompt.checkpoints.end();) {
+        if (it->n_tokens > n_keep) {
+            auto next = std::next(it);
+            pending.prompt.checkpoints.splice(pending.prompt.checkpoints.end(), prompt.checkpoints, it);
+            it = next;
+        } else {
+            pending.prompt.checkpoints.push_back(*it);
+            ++it;
+        }
+    }
+
+    pending_main  = size_main;
+    pending_drft  = size_drft;
+    pending_bytes = state_size_new;
+    pending_ok    = false;
+    pending_us    = 0;
+    pending_on    = true;
+
+    return 1;
+}
+
+void server_prompt_cache::save_end() {
+    GGML_ASSERT(pending_on && !copy_thread.joinable());
+
+    // the entry's memory allocated and copied from the staging (no zeroing: the copy writes each page once); the thread
+    // writes the pending entry's data and pending_ok / pending_us only
+    auto copy = [this]() {
+        const int64_t t0 = ggml_time_us();
+#ifdef __linux__
+        if (getenv("LLAMA_SAVE_TIMING")) {
+            cpu_set_t m; CPU_ZERO(&m); sched_getaffinity(0, sizeof(m), &m);
+            pending_cpus = CPU_COUNT(&m);
+        }
+#endif
+        try {
+            pending.data.main.assign(stage_main.begin(), stage_main.begin() + pending_main);
+            pending.data.drft.assign(stage_drft.begin(), stage_drft.begin() + pending_drft);
+            pending_ok = true;
+        } catch (const std::bad_alloc &) {
+            pending.data.main = std::vector<uint8_t>();
+            pending.data.drft = std::vector<uint8_t>();
+            pending_ok = false;
+        }
+        pending_us = ggml_time_us() - t0;
+        copy_done.store(true);
+    };
+    copy_done.store(false);
+
+    try {
+        copy_thread = std::thread(copy);
+    } catch (const std::system_error &) {
+        copy();
+    }
+}
+
+void server_prompt_cache::finish_pending() {
+    if (!pending_on) {
+        return;
+    }
+    const int64_t tj0 = ggml_time_us();
+    if (copy_thread.joinable()) {
+        copy_thread.join();
+    }
+    pending_on = false;
+    if (getenv("LLAMA_SAVE_TIMING")) {
+        SRV_INF("SAVET finish_pending: copy %.2f ms (thread on %d cpus), join wait %.2f ms\n", pending_us / 1e3, pending_cpus, (ggml_time_us() - tj0) / 1e3);
+    }
+
+    if (pending_ok) {
+        SRV_TRC(" - prompt cache entry of %d tokens copied by its thread in %.2f ms\n",
+                pending.prompt.n_tokens(), pending_us / 1000.0);
+        states.push_back(std::move(pending));
+    } else {
+        SRV_ERR("failed to allocate memory for prompt cache state of %.3f MiB\n", pending_bytes / (1024.0 * 1024.0));
+
+        limit_size = std::max<size_t>(1, 0.4*size());
+
+        SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
+    }
+    pending = server_prompt_cache_state();
+    pending_bytes = 0;
+
+    update();
+}
+
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+    finish_pending();
     commit_spills();
 
     // first check if the current state is contained fully in the cache
@@ -2268,6 +2491,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     std::vector<uint8_t> state_data_tgt;
     std::vector<uint8_t> state_data_dft;
+    const int64_t at0 = ggml_time_us();
 
     // check if we can allocate enough memory for the new state
     try {
@@ -2289,6 +2513,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
+    const int64_t at1 = ggml_time_us();
     states.push_back({
         /*.prompt =*/ {
             /*.tokens      =*/ prompt.tokens.clone(),
@@ -2299,6 +2524,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.drft =*/ std::move(state_data_dft),
         },
     });
+    if (getenv("LLAMA_SAVE_TIMING")) {
+        SRV_INF("SAVET alloc: resize %.2f push (tokens + checkpoints copy) %.2f ms, %zu states\n", (at1 - at0) / 1e3, (ggml_time_us() - at1) / 1e3, states.size());
+    }
 
     if (!base_dir.empty()) {
         auto & nw = states.back();
@@ -2353,6 +2581,17 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     float f_sim_best  = float(lcp_best) / tokens_new.size();
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+
+    // the pending entry (save_begin) waited for only if it can be taken (the slot's own save, just made, cannot: same
+    // tokens as the base)
+    if (pending_on) {
+        const int   lcp_p    = pending.prompt.tokens.get_common_prefix(tokens_new);
+        const float f_keep_p = pending.prompt.tokens.size() > 0 ? float(lcp_p) / pending.prompt.tokens.size() : 0.0f;
+        const float f_sim_p  = float(lcp_p) / tokens_new.size();
+        if (f_keep_p >= 0.25f && f_keep_best < f_keep_p && f_sim_best < f_sim_p) {
+            finish_pending();
+        }
+    }
 
     auto it_best = states.end();
 
