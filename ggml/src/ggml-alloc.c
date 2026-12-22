@@ -566,6 +566,7 @@ struct ggml_gallocr {
         int * order;                           // the order that placed them (order[0] < 0: not known)
         int n_chunks;
         size_t chunk_sizes[GGML_VBUFFER_MAX_CHUNKS];
+        double ratio; // the full plan's total over its live maximum (a reordered plan: its source's)
     } plan_memo[8];
     int plan_memo_next;
 
@@ -1194,7 +1195,15 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
         // grow, the plan was made again for each batch, ~70 ms of 6.6 s at 22 260 tokens): the order of that plan places
         // this graph in one pass, kept when it is in one chunk within 1 % of the live maximum (the bound at which
         // ggml_alloc_plan stops trying orders). GGML_ALLOC_PLAN_REORDER=0: planned again
-        bool reordered = false;
+        // GGML_ALLOC_PLAN_REORDER_REL=1 (22 Dec., off by default): the pass also kept when its total over the live maximum
+        // is within 0.5 % of the full plan's own (a 19k prompt's best plan is 2.8 % over its live maximum: the 1 % bound
+        // sent every new prompt size to the full plan, ~95 ms of the host before the prompt on an RTX 3090 host)
+        bool   reordered   = false;
+        double plan_ratio  = 0.0;
+        static int reorder_rel = -1;
+        if (reorder_rel < 0) {
+            reorder_rel = getenv("GGML_ALLOC_PLAN_REORDER_REL") ? atoi(getenv("GGML_ALLOC_PLAN_REORDER_REL")) : 0;
+        }
         if (!memo_hit && order && !getenv("GGML_ALLOC_PLAN_BY_SIZE") && !(getenv("GGML_ALLOC_PLAN_REORDER") && atoi(getenv("GGML_ALLOC_PLAN_REORDER")) == 0)) {
             for (int q = 0; q < 8 && !reordered; q++) {
                 // the latest plans first
@@ -1212,9 +1221,12 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
                 }
                 memcpy(order, pm->order, n*sizeof(int));
                 const int nc = ggml_alloc_plan_place(blocks, n, alloc->max_chunk_size, chunk_sizes, GGML_VBUFFER_MAX_CHUNKS, 0, 0, order, 1, 0);
-                if (nc == 1 && chunk_sizes[0] <= alloc->live_max + alloc->live_max / 100) {
-                    n_chunks  = nc;
-                    reordered = true;
+                const bool rel_ok = reorder_rel && pm->ratio > 0.0 && alloc->live_max > 0 &&
+                    (double) chunk_sizes[0] <= (pm->ratio + 0.005) * (double) alloc->live_max;
+                if (nc == 1 && (chunk_sizes[0] <= alloc->live_max + alloc->live_max / 100 || rel_ok)) {
+                    n_chunks   = nc;
+                    reordered  = true;
+                    plan_ratio = pm->ratio;
                 }
                 break;   // one pass at most: the full plan otherwise
             }
@@ -1243,6 +1255,14 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
                 pm->n = n;
                 pm->n_chunks = n_chunks;
                 memcpy(pm->chunk_sizes, chunk_sizes, sizeof(chunk_sizes));
+                if (!reordered) {
+                    size_t tot = 0;
+                    for (int c = 0; c < n_chunks; c++) {
+                        tot += chunk_sizes[c];
+                    }
+                    plan_ratio = alloc->live_max > 0 && n_chunks > 0 ? (double) tot / (double) alloc->live_max : 0.0;
+                }
+                pm->ratio = plan_ratio;
             }
         }
         const double plan_ms = (ggml_time_us() - t_plan) / 1000.0;
