@@ -4,6 +4,24 @@
 
 #include "moe-cache.cuh"
 
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(GGML_USE_HIP)
+// MSVC host compiler has no GCC __atomic builtins; on x86 a volatile access plus a compiler barrier is acquire/release
+#include <intrin.h>
+#define __ATOMIC_RELAXED 0
+#define __ATOMIC_ACQUIRE 2
+#define __ATOMIC_RELEASE 3
+#define __ATOMIC_ACQ_REL 4
+template <typename T> static inline T __atomic_load_n(const T * p, int) {
+    const T v = *(const volatile T *) p; _ReadWriteBarrier(); return v;
+}
+template <typename T, typename V> static inline void __atomic_store_n(T * p, V v, int) {
+    _ReadWriteBarrier(); *(volatile T *) p = (T) v; _ReadWriteBarrier();
+}
+static inline int __atomic_add_fetch(int * p, int v, int) {
+    return _InterlockedExchangeAdd((volatile long *) p, v) + v;
+}
+#endif
+
 #if defined(GGML_USE_MUSA)
 
 extern "C" size_t ggml_moe_cache_trim(int device) {
