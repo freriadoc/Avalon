@@ -998,6 +998,19 @@ static size_t ggml_sched_packed_expert_step(const struct ggml_tensor * t) {
     return step;
 }
 
+// whether the prefill ring (GGML_CUDA_MOE_RING_PREFILL) streams the experts of this expert tensor's layer: a packed one,
+// or an unpacked one (each expert's rows after the previous expert's), which ggml-cuda copies by parts.
+// GGML_CUDA_MOE_RING_UNPACKED=0: packed layers only, an unpacked model keeps the prefetch (#49)
+static bool ggml_sched_ring_layer(const struct ggml_tensor * t) {
+    if (ggml_sched_packed_expert_step(t) != 0) {
+        return true;
+    }
+    static const bool unpacked = !getenv("GGML_CUDA_MOE_RING_UNPACKED") || atoi(getenv("GGML_CUDA_MOE_RING_UNPACKED")) != 0;
+    return unpacked && t->ne[2] > 1 && t->ne[3] == 1 && ggml_is_quantized(t->type) && t->nb[1] == ggml_row_size(t->type, t->ne[0]) &&
+        t->nb[2] == t->nb[1]*t->ne[1] && t->buffer && !t->view_src &&
+        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
 // experts e0 .. e1 - 1 of an expert tensor of a packed layer into its copy (at their step), each with its pad, one 2D
 // copy; the last expert of the tensor without its pad (past ggml_nbytes: the copy's padding, zeroed by the caller)
 static void ggml_sched_copy_packed_experts(ggml_backend_t backend, struct ggml_tensor * dst, const struct ggml_tensor * src,
@@ -1625,13 +1638,14 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
         if (!((gate == graph->nodes[i] && up == graph->nodes[i + 1]) || (gate == graph->nodes[i + 1] && up == graph->nodes[i])) ||
             !host_weights(gate) || !host_weights(up) || !host_weights(down) ||
             gate->src[2] != ids || up->src[2] != ids || gate->src[1] != up->src[1] ||
-            (!in_limits && !(ring_prefill && ids->ne[1] >= 128 && ggml_sched_packed_expert_step(gate->src[0])))) {
+            (!in_limits && !(ring_prefill && ids->ne[1] >= 128 && ggml_sched_ring_layer(gate->src[0])))) {
             continue;
         }
-        // the ring streams a packed layer's experts (gate, up and down of an expert in one row) and nothing else: an
-        // unpacked model's blocks keep the hosted path and the prefetch (before: every block of a prompt was hosted for
-        // the ring, which declined it, and ggml-cuda copied the whole layer into pool memory: out of memory, #49)
-        const bool ring_block = ring_prefill && ids->ne[1] >= 128 && ggml_sched_packed_expert_step(gate->src[0]) != 0;
+        // the ring streams a packed layer's experts (gate, up and down of an expert in one row), or an unpacked one's by
+        // parts (ggml_sched_ring_layer), and nothing else: other blocks keep the hosted path and the prefetch (before
+        // 12 Nov.: every block of a prompt was hosted for the ring, which declined an unpacked layer, and ggml-cuda
+        // copied the whole layer into pool memory: out of memory, #49)
+        const bool ring_block = ring_prefill && ids->ne[1] >= 128 && ggml_sched_ring_layer(gate->src[0]);
         // a block the cache does not hold (a tensor under its floor: the IQ3_S GGUF's Q2_0 down, 450 KiB an expert
         // under 512): ggml-cuda cannot host it, it runs on the CPU (before: an abort in ggml-cuda at the first graph)
         if (ggml_moe_cache.hosts &&
@@ -4439,10 +4453,11 @@ static void ggml_backend_sched_prime_moe_cache(ggml_backend_sched_t sched, struc
         // GGML_CUDA_MOE_RING_PREFILL=MiB (more than 1): the prompt's expert ring in two zones of half that each, instead
         // of the prefetch's slots (the cache keeps the rest)
         static const long ring_mib = getenv("GGML_CUDA_MOE_RING_PREFILL") ? atol(getenv("GGML_CUDA_MOE_RING_PREFILL")) : 0;
-        // for a packed model only (the ring takes nothing else): an unpacked one keeps the prefetch's slots
+        // for a model whose layers the ring takes (packed, or unpacked: ggml_sched_ring_layer): another keeps the
+        // prefetch's slots
         bool packed = false;
         for (const ggml_tensor * node : experts) {
-            packed = packed || ggml_sched_packed_expert_step(node->src[0]) != 0;
+            packed = packed || ggml_sched_ring_layer(node->src[0]);
         }
         if (ring_mib > 1 && packed && (!ggml_moe_cache.ring_usable || ggml_moe_cache.ring_usable())) {
             sched->prefetch_slot_bytes = GGML_PAD((size_t) ring_mib << 19, 4096);   // half, 4 KiB aligned

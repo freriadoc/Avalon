@@ -12804,15 +12804,23 @@ static void moe_ring_cpu_to_f16(const float * src, uint16_t * dst, int64_t n) {
 }
 #endif
 
+// GGML_CUDA_MOE_RING_UNPACKED=0: the prefill ring for packed layers only (ggml_cuda_moe_ring_block)
+bool ggml_cuda_moe_ring_unpacked() {
+    static const bool on = !getenv("GGML_CUDA_MOE_RING_UNPACKED") || atoi(getenv("GGML_CUDA_MOE_RING_UNPACKED")) != 0;
+    return on;
+}
+
 bool ggml_cuda_moe_ring_takes(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
     static const bool ring_prefill = getenv("GGML_CUDA_MOE_RING_PREFILL") && atoi(getenv("GGML_CUDA_MOE_RING_PREFILL")) > 0;
     if (!ring_prefill || !moe_cache_ring_usable() || node->op != GGML_OP_MUL_MAT_ID || !node->src[2] || node->src[2]->ne[1] < 128 || !node->src[0]->buffer ||
             !ggml_backend_buffer_is_host(node->src[0]->buffer)) {
         return false;
     }
-    // a packed layer only (its experts a row apart, more than this tensor's bytes): the ring block takes nothing else
-    // and the whole-layer copy that replaced it does not fit a card the cache fills (#49)
-    if (node->src[0]->nb[2] <= node->src[0]->nb[1]*node->src[0]->ne[1]) {
+    // a packed layer (its experts a row apart, more than this tensor's bytes), or an unpacked one when the ring takes
+    // it (its experts one after the other): the whole-layer copy that replaced a declined block does not fit a card the
+    // cache fills (#49)
+    if (node->src[0]->nb[2] < node->src[0]->nb[1]*node->src[0]->ne[1] ||
+            (node->src[0]->nb[2] == node->src[0]->nb[1]*node->src[0]->ne[1] && !ggml_cuda_moe_ring_unpacked())) {
         return false;
     }
     if (node->src[2]->ne[0] * node->src[2]->ne[1] > moe_hosted_max_rows() || node->src[2]->ne[1] > moe_hosted_tokens_max) {
@@ -12902,15 +12910,18 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         gp_l = -1;
     }
     const int64_t n_expert = w[0]->ne[2];
-    const size_t stride = w[0]->nb[2];
+    size_t stride = w[0]->nb[2];
     const char * lo = nullptr;
+    bool packed = true;
     for (const ggml_tensor * t : w) {
-        if (t->nb[2] != stride || t->ne[2] != n_expert || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) {
+        if (t->ne[2] != n_expert || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) {
             return 0;
         }
+        packed = packed && t->nb[2] == stride;
         lo = lo ? std::min(lo, (const char *) t->data) : (const char *) t->data;
     }
     size_t role_off[3];
+    size_t role_bytes[3];   // an expert's bytes of each tensor
     // the bytes of an expert's row its three parts cover: the row's tail past them is the margin MMQ reads past the
     // down's last row (256 B), which for a layer's last expert lies past its tensors, maybe outside the registered
     // memory (blk.22 of the IQ3_KS hybrid: invalid argument from the copy, CUDA and HIP): that one copies its parts
@@ -12918,12 +12929,38 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     size_t span = 0;
     for (int k = 0; k < 3; k++) {
         role_off[k] = (const char *) w[k]->data - lo;
+        role_bytes[k] = w[k]->nb[1]*w[k]->ne[1];
         // a packed layer: the three parts within one row of `stride` bytes
-        if (role_off[k] + w[k]->nb[1]*w[k]->ne[1] > stride) {
+        packed = packed && role_off[k] + role_bytes[k] <= stride;
+        span = std::max(span, role_off[k] + role_bytes[k]);
+    }
+    // An unpacked layer (three tensors, each expert's rows after the previous expert's: Unsloth's UD quants, any GGUF not
+    // rewritten by scripts/pack-experts.py): its entry in the ring laid out as the cache's (each part at a multiple of
+    // 256 bytes, followed by what MMQ reads past its last row, moe_cache_role_pad), filled by three copies (one a part)
+    // for a run of experts. Before, the ring took packed layers only and an unpacked model kept the prefetch (#49): its
+    // prompt copied each layer's expert tensors whole into the compute buffer, summed no down, and reserved the down's
+    // [n_embd, n_used, n_tokens] products (Qwen4-35B-A3B UD-Q4_K_XL at -ub 32768: 5315 MiB lent at the first prompt).
+    // GGML_CUDA_MOE_RING_UNPACKED=0: packed layers only (and ggml_cuda_moe_ring_takes declines the others)
+    if (!packed) {
+        if (!ggml_cuda_moe_ring_unpacked()) {
             return 0;
         }
-        span = std::max(span, role_off[k] + w[k]->nb[1]*w[k]->ne[1]);
+        size_t off = 0;
+        for (int k = 0; k < 3; k++) {
+            if (w[k]->nb[2] != role_bytes[k]) {   // the experts of a tensor one after the other
+                return 0;
+            }
+            role_off[k] = off;
+            off += GGML_PAD(role_bytes[k] + moe_cache_role_pad(w[k]->type, w[k]->ne[0]), 256);
+        }
+        stride = off;
+        span = stride;
+        lo = nullptr;
     }
+    // an expert's part k in host memory (an arena's row src_row, read for a packed layer only, else the mapping)
+    const auto host_part = [&](const char * row, int64_t e, int k) -> const char * {
+        return packed ? (row ? row : lo + (size_t) e*stride) + role_off[k] : (const char *) w[k]->data + (size_t) e*role_bytes[k];
+    };
     // GGML_CUDA_MOE_RING_GROUP=G: the experts of a group (128 by default): a larger group, fewer launches and fewer idle
     // SMs in each launch's last wave, against a ring that must hold a group and later reads of a group's first copies.
     // RX 7900 XT, prompts of 32k / 131k tokens, the FP16 kernels: -ub 9536 2288 / 2245 t/s (32) -> 2357 / 2311 (64);
@@ -12985,7 +13022,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     // tensors are registered in place, and as a last resort (zone full, read failed), counted.
     std::vector<const char *> src_row(n_expert, nullptr);
     static const bool ring_ahead = !getenv("GGML_CUDA_MOE_RING_AHEAD") || atoi(getenv("GGML_CUDA_MOE_RING_AHEAD")) != 0;
-    if (ring_ahead && !device->arenas.empty() && device->arena_readers) {
+    if (packed && ring_ahead && !device->arenas.empty() && device->arena_readers) {
         // the reads ahead: this layer's place in the plan (a new graph: the plan of its layers from this one on), the
         // wait for the thread to be done with it, then its slots taken over
         auto & A = r.ahead;
@@ -13098,7 +13135,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             }
         }
     }
-    if (!device->arenas.empty() && device->arena_readers) {
+    if (packed && !device->arenas.empty() && device->arena_readers) {
         struct load { int slot; int32_t e; moe_cache_job job; };
         std::vector<load> loads;
         std::vector<std::pair<int32_t, moe_cache_job>> full;   // absent experts the zone had no free slot for
@@ -13323,10 +13360,29 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             r.waited = p.wait;
         }
         char * dst = r.base + (size_t) p.off;
+        GGML_ASSERT(p.run >= 1);
+        if (!packed) {
+            // an unpacked layer: each part of the run's experts, one after the other in its tensor, into the entries
+            // (rows of `stride` bytes); the gaps between the parts keep the finite bytes of earlier copies (the zones are
+            // zeroed once), as the margin of a packed entry does
+            for (int k = 0; k < 3; k++) {
+                const char * from = host_part(nullptr, p.e, k);
+#if defined(GGML_USE_HIP)
+                if (!ggml_cuda_host_copy_bounce(dst + role_off[k], stride, from, role_bytes[k], role_bytes[k], (size_t) p.run, r.copy))
+#endif
+                {
+                    CUDA_CHECK(cudaMemcpy2DAsync(dst + role_off[k], stride, from, role_bytes[k], role_bytes[k], (size_t) p.run,
+                            cudaMemcpyHostToDevice, r.copy));
+                }
+            }
+            r.from_mapping += !device->arenas.empty();
+            r.copies += p.run;
+            r.calls += 3;
+            return;
+        }
         const size_t bytes = p.e == n_expert - 1 ? span : stride;
         const char * from = src_row[p.e] ? src_row[p.e] : lo + (size_t) p.e*stride;
         r.from_mapping += !src_row[p.e] && !device->arenas.empty();
-        GGML_ASSERT(p.run >= 1);
         const size_t run_bytes = (size_t) (p.run - 1)*stride + bytes;
 #if defined(GGML_USE_HIP)
         // the mapping is pageable: the runtime stages such a copy on the SDMA ring, whose one
@@ -13689,7 +13745,10 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                 }
                 n_copy++;
                 dg_cand += rows_e <= 256;
-                if (rows_e <= 256 && (src_row[e] || pinned(lo + (size_t) e*stride, e == n_expert - 1 ? span : stride))) {
+                const bool host_ok = packed ? (src_row[e] || pinned(lo + (size_t) e*stride, e == n_expert - 1 ? span : stride)) :
+                    pinned(host_part(nullptr, e, 0), role_bytes[0]) && pinned(host_part(nullptr, e, 1), role_bytes[1]) &&
+                    pinned(host_part(nullptr, e, 2), role_bytes[2]);
+                if (rows_e <= 256 && host_ok) {
                     cand.push_back({rows_e, (int32_t) e});
                 }
             }
@@ -13762,7 +13821,9 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             for (int64_t e = 0; e < n_expert; e++) {
                 if (on_cpu[e]) {
                     r.cpu_list.push_back({b[e], b[e + 1] - b[e], off});
-                    base.push_back(src_row[e] ? src_row[e] : lo + (size_t) e*stride);
+                    for (int k = 0; k < 3; k++) {   // its three parts
+                        base.push_back(host_part(src_row[e], e, k));
+                    }
                     off += b[e + 1] - b[e];
                 }
             }
@@ -13801,7 +13862,6 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             const cudaEvent_t q8_ev = r.q8_ev;
             const std::vector<int32_t> passes = pass_starts;
             const ggml_tensor * wg = w[0], * wu = w[1], * wd = w[2];
-            const size_t ro[3] = { role_off[0], role_off[1], role_off[2] };
             const int n_threads = moe_hosted_state_for(session, *device)->n_threads;
             moe_ring_state * rp = &r;
             const int64_t nu = n_used, ne = n_embd;
@@ -13810,7 +13870,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             r.cpu_experts += k_best;
             r.cpu_out_rows = off;
             __atomic_store_n((int32_t *) r.h_flag, 0, __ATOMIC_RELEASE);   // the worker idle (settled), the stream synchronized
-            r.cpu.run([rp, base, ex_of, rslot, rdst, q8_ev, passes, wg, wu, wd, ro, n_threads, ne]() {
+            r.cpu.run([rp, base, ex_of, rslot, rdst, q8_ev, passes, wg, wu, wd, n_threads, ne]() {
                 const int64_t t0 = ggml_time_us();
                 CUDA_CHECK(cudaEventSynchronize(q8_ev));   // the activations gathered
                 rp->cpu_t0 = ggml_time_us();
@@ -13854,9 +13914,9 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                         a8.resize(o + q8_row);
                         memcpy(a8.data() + o, (const uint8_t *) rp->h_q8 + (size_t) rslot[i] * q8_row, q8_row);
                         ex.push_back(ex_of[k]);
-                        src.push_back(base[k] + ro[0]);
-                        src.push_back(base[k] + ro[1]);
-                        src.push_back(base[k] + ro[2]);
+                        src.push_back(base[3*k + 0]);
+                        src.push_back(base[3*k + 1]);
+                        src.push_back(base[3*k + 2]);
                         at.push_back(passes.empty() ? rdst[i] : rr - passes[pass]);
                     }
                 }

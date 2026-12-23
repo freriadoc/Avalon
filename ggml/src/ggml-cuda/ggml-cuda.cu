@@ -3367,19 +3367,24 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 // ggml_mul_mat_id_sum outside the grouped block (mmq.cu): every product into pool memory, then each token's rows
 // weighted and summed in the order of its slots by the weighted reduction kernel (the graph's mul and adds)
+// GGML_CUDA_MOE_SUM_MMQ=1 (off by default): MMQ's summed variant, as the grouped block's down (mmq.cu): each row's
+// product weighted and added into its token's row of the zeroed output (atomic adds: the order of the adds, so the last
+// bits, vary from run to run), no [ne0, n_used, n_tokens] products in pool memory nor reduction
+static bool ggml_cuda_moe_sum_mmq_on() {
+    static const bool on = getenv("GGML_CUDA_MOE_SUM_MMQ") && atoi(getenv("GGML_CUDA_MOE_SUM_MMQ")) != 0;
+    return on;
+}
+
 static void ggml_cuda_mul_mat_id_sum(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * ids = dst->src[2], * w = dst->src[3];
     const int64_t ne0 = dst->ne[0], nu = ids->ne[0], nt = ids->ne[1];
-#if !defined(GGML_USE_HIP)
-    // GGML_CUDA_MOE_SUM_MMQ=1 (NVIDIA, off by default): MMQ's summed variant, as the grouped block's down (mmq.cu): each
-    // row's product weighted and added into its token's row of the zeroed output (atomic adds: the order of the adds,
-    // so the last bits, vary from run to run), no [ne0, n_used, n_tokens] products in pool memory nor reduction
     {
-        static const bool sum_mmq = getenv("GGML_CUDA_MOE_SUM_MMQ") && atoi(getenv("GGML_CUDA_MOE_SUM_MMQ")) != 0;
+        const bool sum_mmq = ggml_cuda_moe_sum_mmq_on();
         const int cc = ggml_cuda_info().devices[ctx.device].cc;
         const ggml_tensor * src0 = dst->src[0], * src1 = dst->src[1];
-        if (sum_mmq && nt > MMVQ_MAX_BATCH_SIZE && w->type == GGML_TYPE_F32 && w->ne[0] == nu && w->nb[0] == sizeof(float) &&
-                w->nb[1] == nu*sizeof(float) && ggml_nelements(w) == nu*nt && ggml_is_contiguous(dst) && dst->ne[1] == 1 &&
+        // the weights: [1, n_used, n_tokens] as the graph builds them (llama-graph), or [n_used, n_tokens]
+        if (sum_mmq && nt > MMVQ_MAX_BATCH_SIZE && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
+                ggml_nelements(w) == nu*nt && ggml_is_contiguous(dst) && dst->ne[1] == 1 &&
                 ggml_is_quantized(src0->type) && ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], src0->ne[2]) &&
                 ggml_cuda_mul_mat_q_summed_ok(src0, dst, cc)) {
             ggml_tensor p = *dst;
@@ -3390,8 +3395,15 @@ static void ggml_cuda_mul_mat_id_sum(ggml_backend_cuda_context & ctx, ggml_tenso
             ggml_cuda_mul_mat_q_summed(ctx, src0, src1, ids, &p, (const float *) w->data, (int) nu);
             return;
         }
+        // the products in pool memory, outside the compute buffer the cache lends (#47): said once
+        static bool said = false;
+        if (!said) {
+            said = true;
+            GGML_LOG_WARN("%s: %s (%s, %lld tokens) summed from products in pool memory (%.0f MiB)%s\n", __func__, dst->name,
+                    ggml_type_name(src0->type), (long long) nt, ne0*nu*nt*sizeof(float)/1048576.0,
+                    sum_mmq ? "" : ", GGML_CUDA_MOE_SUM_MMQ=1 sums them in place");
+        }
     }
-#endif // !defined(GGML_USE_HIP)
     ggml_cuda_pool_alloc<float> prod(ctx.pool(), ne0*nu*nt);
     ggml_tensor p = *dst;
     p.ne[1] = nu; p.nb[1] = ne0*sizeof(float); p.nb[2] = p.nb[1]*nu; p.nb[3] = p.nb[2]*nt;
