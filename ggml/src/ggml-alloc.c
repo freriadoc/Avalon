@@ -1195,14 +1195,15 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
         // grow, the plan was made again for each batch, ~70 ms of 6.6 s at 22 260 tokens): the order of that plan places
         // this graph in one pass, kept when it is in one chunk within 1 % of the live maximum (the bound at which
         // ggml_alloc_plan stops trying orders). GGML_ALLOC_PLAN_REORDER=0: planned again
-        // GGML_ALLOC_PLAN_REORDER_REL=1 (22 Dec., off by default): the pass also kept when its total over the live maximum
+        // GGML_ALLOC_PLAN_REORDER_REL (22 Dec., on by default since 23 Dec., NVIDIA before; 0: off): the pass also kept when its total over the live maximum
         // is within 0.5 % of the full plan's own (a 19k prompt's best plan is 2.8 % over its live maximum: the 1 % bound
         // sent every new prompt size to the full plan, ~95 ms of the host before the prompt on an RTX 3090 host)
         bool   reordered   = false;
         double plan_ratio  = 0.0;
         static int reorder_rel = -1;
         if (reorder_rel < 0) {
-            reorder_rel = getenv("GGML_ALLOC_PLAN_REORDER_REL") ? atoi(getenv("GGML_ALLOC_PLAN_REORDER_REL")) : 0;
+            // 7900 XT, Qwen4 IQ4K (23 Dec.): a 40k prompt's second ubatch 75 -> 3.4 ms, a 60k's 120 -> 5.5, same placed sizes
+            reorder_rel = getenv("GGML_ALLOC_PLAN_REORDER_REL") ? atoi(getenv("GGML_ALLOC_PLAN_REORDER_REL")) : 1;
         }
         if (!memo_hit && order && !getenv("GGML_ALLOC_PLAN_BY_SIZE") && !(getenv("GGML_ALLOC_PLAN_REORDER") && atoi(getenv("GGML_ALLOC_PLAN_REORDER")) == 0)) {
             for (int q = 0; q < 8 && !reordered; q++) {

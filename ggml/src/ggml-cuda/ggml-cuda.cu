@@ -462,14 +462,10 @@ __attribute__((constructor)) static void ggml_hip_set_hw_queues() {
 // The prompt's expert ring (GGML_CUDA_MOE_RING_PREFILL, MiB of the zones the scheduler borrows) on NVIDIA by default: the
 // MoE blocks of a prompt hosted, their experts streamed through the ring and read in place from the cache, gate and up
 // grouped (every RTX 4090 measurement of the 8th and 9th of November ran with 900). An explicit value is kept, 0 turns it off.
-//
-// GGML_ALLOC_PLAN_REORDER_REL (ggml-alloc.c) on NVIDIA by default: a new prompt size of a known graph structure placed in one
-// pass from an earlier plan's order (RTX 3090, Qwen4 UD-Q3_K_XL, a 40k prompt's two ubatches: 2 x ~95 ms of plan -> 2 x 4 ms,
-// TTFT 5.94 -> 5.75 s, same placed size). An explicit value is kept, 0 turns it off.
+
 __attribute__((constructor)) static void ggml_cuda_set_module_loading() {
     setenv("CUDA_MODULE_LOADING", "EAGER", /*overwrite =*/ 0);
     setenv("GGML_CUDA_MOE_RING_PREFILL", "900", /*overwrite =*/ 0);
-    setenv("GGML_ALLOC_PLAN_REORDER_REL", "1", /*overwrite =*/ 0);
 }
 #endif
 

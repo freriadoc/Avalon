@@ -445,6 +445,119 @@ static size_t ggml_alloc_plan_search(struct ggml_alloc_plan_block * blocks, int 
 static const int64_t ggml_alloc_plan_life_caps[] = { 8, 24,    64, 24, 12, 0, 32, 4, 16, 64, 24, 256 };
 static const int     ggml_alloc_plan_ties[]      = { 0, 2 | 4, 1,  2,  2,  0, 0,  0, 0,  0,  0,  0   };
 
+// The orders tried at once, one thread each (23 Dec.): on a prompt graph no order reaches the bound and every one is
+// placed in turn (Qwen4 IQ4K at 19k tokens, 4 268 blocks: 116 ms on a Ryzen 7 3800XT, the second order and its local
+// search 49 of them), each time a prompt brings a graph of a new shape. The results are taken in the sequential order
+// with the same rule (the best total, up to the first order that reaches the bound): the same placement, 116 -> 55 ms.
+// GGML_ALLOC_PLAN_THREADS=0: one order after the other; not on Windows (no pthreads)
+#if !defined(_WIN32)
+#include <pthread.h>
+#define GGML_ALLOC_PLAN_PAR 1
+struct ggml_alloc_plan_job {
+    const struct ggml_alloc_plan_block * src;
+    int n, max_chunks, o;
+    size_t chunk_cap, live_max;
+    struct ggml_alloc_plan_block * blocks;
+    size_t * chunk_sizes;
+    int * order;
+    int n_chunks;
+    size_t total;
+};
+static int ggml_alloc_plan_place(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
+        int64_t life_cap, int tie, int * order_io, int order_given, size_t stop);
+static size_t ggml_alloc_plan_search(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
+        int * order, size_t total, size_t live_max, int budget);
+static void * ggml_alloc_plan_job_run(void * arg) {
+    struct ggml_alloc_plan_job * j = (struct ggml_alloc_plan_job *) arg;
+    for (int i = 0; i < j->n; i++) {
+        j->blocks[i] = j->src[i];
+    }
+    j->n_chunks = ggml_alloc_plan_place(j->blocks, j->n, j->chunk_cap, j->chunk_sizes, j->max_chunks,
+        ggml_alloc_plan_life_caps[j->o], ggml_alloc_plan_ties[j->o], j->order, 0, 0);
+    j->total = 0;
+    for (int c = 0; c < j->n_chunks; c++) {
+        j->total += j->chunk_sizes[c];
+    }
+    if (j->o == 1 && j->order && j->n_chunks == 1 && j->live_max > 0 && j->total > j->live_max + j->live_max / 100) {
+        j->total = ggml_alloc_plan_search(j->blocks, j->n, j->chunk_cap, j->chunk_sizes, j->max_chunks, j->order, j->total,
+            j->live_max, GGML_ALLOC_PLAN_SEARCH);
+    }
+    return NULL;
+}
+// the jobs [lo, hi) at once, lo's on the calling thread
+static void ggml_alloc_plan_jobs_run(struct ggml_alloc_plan_job * jobs, int lo, int hi) {
+    pthread_t th[16];
+    int started[16] = {0};
+    for (int o = lo + 1; o < hi; o++) {
+        started[o] = pthread_create(&th[o], NULL, ggml_alloc_plan_job_run, &jobs[o]) == 0;
+    }
+    ggml_alloc_plan_job_run(&jobs[lo]);
+    for (int o = lo + 1; o < hi; o++) {
+        if (started[o]) {
+            pthread_join(th[o], NULL);
+        } else {
+            ggml_alloc_plan_job_run(&jobs[o]);
+        }
+    }
+}
+// In two rounds, so that nothing is placed that the sequential rule would not place: the first two orders (the second
+// is where a small graph stops, and the longest, with its local search), then, when neither reached the bound, the
+// ten others. Returns the number of chunks, or -2 when it could not run (the caller then goes one order at a time)
+static int ggml_alloc_plan_ex_par(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
+        size_t live_max, int * order_out, int n_orders) {
+    struct ggml_alloc_plan_job jobs[16];
+    if (n_orders > 16 || n_orders < 2 || max_chunks <= 0) {
+        return -2;
+    }
+    int ok = 1;
+    for (int o = 0; o < n_orders; o++) {
+        struct ggml_alloc_plan_job * j = &jobs[o];
+        j->src = blocks; j->n = n; j->max_chunks = max_chunks; j->o = o; j->chunk_cap = chunk_cap; j->live_max = live_max;
+        j->blocks = (struct ggml_alloc_plan_block *) malloc((size_t) n * sizeof(struct ggml_alloc_plan_block));
+        j->chunk_sizes = (size_t *) calloc((size_t) max_chunks, sizeof(size_t));
+        j->order = (int *) malloc((size_t) n * sizeof(int));
+        j->n_chunks = -1; j->total = 0;
+        ok = ok && j->blocks && j->chunk_sizes && j->order;
+    }
+    int best = -1;
+    if (ok) {
+        // the sequential rule over the results, in the orders' own sequence
+        int done = 0, stop = 0;
+        for (int o = 0; o < n_orders && !stop; o++) {
+            if (o == done) {
+                const int hi = o == 0 ? 2 : n_orders;
+                ggml_alloc_plan_jobs_run(jobs, o, hi);
+                done = hi;
+            }
+            if (jobs[o].n_chunks < 0) {
+                continue;
+            }
+            if (best < 0 || jobs[o].total < jobs[best].total) {
+                best = o;
+            }
+            stop = jobs[best].total <= live_max || (o >= 1 && jobs[best].total <= live_max + live_max / 100);
+        }
+    }
+    int ret = ok ? -1 : -2;
+    if (best >= 0) {
+        for (int i = 0; i < n; i++) {
+            blocks[i] = jobs[best].blocks[i];
+        }
+        for (int c = 0; c < max_chunks; c++) {
+            chunk_sizes[c] = jobs[best].chunk_sizes[c];
+        }
+        for (int i = 0; order_out && i < n; i++) {
+            order_out[i] = jobs[best].order[i];
+        }
+        ret = jobs[best].n_chunks;
+    }
+    for (int o = 0; o < n_orders; o++) {
+        free(jobs[o].blocks); free(jobs[o].chunk_sizes); free(jobs[o].order);
+    }
+    return ret;
+}
+#endif
+
 // order_out (n block indices, or NULL): the order of the placement kept, for ggml_alloc_plan_place to place a graph of
 // the same topology again in one pass (order_out[0] = -1 when it is not known)
 static int ggml_alloc_plan_ex(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
@@ -453,6 +566,21 @@ static int ggml_alloc_plan_ex(struct ggml_alloc_plan_block * blocks, int n, size
         order_out[0] = -1;
     }
     const int n_orders = (int) (sizeof(ggml_alloc_plan_life_caps) / sizeof(ggml_alloc_plan_life_caps[0]));
+#if defined(GGML_ALLOC_PLAN_PAR)
+    {
+        static int par = -1;
+        if (par < 0) {
+            par = !getenv("GGML_ALLOC_PLAN_THREADS") || atoi(getenv("GGML_ALLOC_PLAN_THREADS")) != 0;
+        }
+        // small graphs (a few hundred blocks: under a ms for all the orders) one order at a time
+        if (par && n >= 1024) {
+            const int r = ggml_alloc_plan_ex_par(blocks, n, chunk_cap, chunk_sizes, max_chunks, live_max, order_out, n_orders);
+            if (r != -2) {
+                return r;
+            }
+        }
+    }
+#endif
     struct ggml_alloc_plan_block * best = (struct ggml_alloc_plan_block *) malloc((size_t) (n > 0 ? n : 1) * sizeof(struct ggml_alloc_plan_block));
     size_t * best_sizes = (size_t *) malloc((size_t) (max_chunks > 0 ? max_chunks : 1) * sizeof(size_t));
     if (!best || !best_sizes) {
