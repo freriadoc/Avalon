@@ -1783,8 +1783,7 @@ static void ggml_sched_ensure_arrays(ggml_backend_sched_t sched, size_t n_nodes,
     free(sched->prev_node_backend_ids);
     free(sched->prev_leaf_backend_ids);
 
-    const size_t max_nodes = sched->graph_size_max * (1 + 2*GGML_SCHED_MAX_SPLIT_INPUTS);
-    const size_t cap = std::min<size_t>(max_nodes, need_nodes + need_nodes / 4);
+    const size_t cap = need_nodes + need_nodes / 4;
     sched->node_backend_ids = (int *) calloc(cap, sizeof(sched->node_backend_ids[0]));
     sched->leaf_backend_ids = (int *) calloc(cap, sizeof(sched->leaf_backend_ids[0]));
     sched->prev_node_backend_ids = (int *) calloc(cap, sizeof(sched->prev_node_backend_ids[0]));
@@ -1803,6 +1802,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     ggml_backend_sched_find_hosted_moe(sched, graph);
 
+    ggml_free(sched->ctx);
+    sched->ctx = nullptr;
+
     const size_t context_buffer_need = ggml_sched_context_buffer_size_for(graph->n_nodes, graph->n_leafs);
     if (sched->context_buffer_size < context_buffer_need) {
         ggml_sched_context_buffer_free(sched->context_buffer);
@@ -1817,8 +1819,6 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         /* .no_alloc =   */ true
     };
 
-    ggml_free(sched->ctx);
-
     sched->ctx = ggml_init(params);
     if (sched->ctx == NULL) {
         GGML_ABORT("%s: failed to initialize context\n", __func__);
@@ -1826,8 +1826,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     // scratch tensors set by a previous split of this graph lived in the context just reset (add_scratch)
     for (int i = 0; i < graph->n_nodes; i++) {
-        const char * src = (const char *) graph->nodes[i]->src[GGML_SCHED_SCRATCH_SRC];
-        if (src >= (const char *) sched->context_buffer && src < (const char *) sched->context_buffer + sched->context_buffer_size) {
+        if (graph->nodes[i]->src[GGML_SCHED_SCRATCH_SRC] != nullptr) {
             graph->nodes[i]->src[GGML_SCHED_SCRATCH_SRC] = nullptr;
         }
         // and the memory a backend made a node take (GGML_SCHED_ALIAS_SRC): decided again by this split's graph_optimize
@@ -4046,11 +4045,13 @@ static void ggml_backend_sched_plan_swap(ggml_backend_sched_t sched, ggml_backen
 // the arrays of a plan, sized as ggml_backend_sched_new sizes the scheduler's
 static void ggml_backend_sched_plan_arrays(ggml_backend_sched_t sched, ggml_backend_sched_plan * p) {
     const size_t graph_size = sched->graph_size_max;
+
+    const struct ggml_cgraph * g = sched->plan_key;
+    GGML_ASSERT(g != nullptr);
     p->hash_set              = ggml_hash_set_new(graph_size);
     p->hv_tensor_backend_ids = (int *) malloc(p->hash_set.size * sizeof(p->hv_tensor_backend_ids[0]));
     p->hv_tensor_copies      = (ggml_tensor **) malloc(p->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
-    const struct ggml_cgraph * pg = sched->plan_key;
-    const size_t arrays_n = pg ? (size_t) (pg->n_nodes + pg->n_leafs) : 0;
+    const size_t arrays_n = (size_t) (g->n_nodes + g->n_leafs);
     const size_t nodes_size  = arrays_n * (1 + GGML_SCHED_MAX_SPLIT_INPUTS*2);
     p->node_backend_ids      = nodes_size ? (int *) calloc(nodes_size, sizeof(int)) : nullptr;
     p->leaf_backend_ids      = nodes_size ? (int *) calloc(nodes_size, sizeof(int)) : nullptr;
@@ -4065,9 +4066,9 @@ static void ggml_backend_sched_plan_arrays(ggml_backend_sched_t sched, ggml_back
     p->graph_inputs = (struct ggml_tensor **) calloc(p->graph_inputs_capacity, sizeof(struct ggml_tensor *));
     p->n_graph_inputs = 0;
     p->ctx = nullptr;
-    const struct ggml_cgraph * g = sched->plan_key;
-    p->context_buffer_size = g ? ggml_sched_context_buffer_size_for(g->n_nodes, g->n_leafs) : 0;
-    p->context_buffer = p->context_buffer_size ? ggml_sched_context_buffer_alloc(p->context_buffer_size) : nullptr;
+    p->context_buffer_size = ggml_sched_context_buffer_size_for(g->n_nodes, g->n_leafs);
+    p->context_buffer      = ggml_sched_context_buffer_alloc(p->context_buffer_size);
+    GGML_ASSERT(p->context_buffer != nullptr);
     p->moe_hosted = nullptr;
     p->is_alloc = false;
     p->is_reset = false;   // the hash arrays are filled by the next reset
