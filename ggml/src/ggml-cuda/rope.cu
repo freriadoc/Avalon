@@ -1022,7 +1022,7 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
             (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
             mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
             n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
-            freq_factors, row_indices, set_rows_stride, is_neox, sections, mrope, stream);
+            freq_factors, row_indices, set_rows_stride, is_neox, sections, mrope, stream, 0.0f, nullptr, ctx.mk);
     } else {
         GGML_ABORT("fatal error");
     }
