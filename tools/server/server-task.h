@@ -723,6 +723,28 @@ struct server_prompt_cache_state {
     }
 };
 
+// the prompt cache's staging: ordinary memory, or pinned host memory when a buffer type is given (set_pinned)
+struct server_stage_buffer {
+    server_stage_buffer() = default;
+    server_stage_buffer(const server_stage_buffer &) = delete;
+    server_stage_buffer & operator=(const server_stage_buffer &) = delete;
+    ~server_stage_buffer() { clear(); }
+
+    uint8_t * data()  const { return ptr; }
+    size_t    size()  const { return n; }
+    bool      empty() const { return n == 0; }
+
+    void clear();
+    void alloc(size_t size, ggml_backend_buffer_type_t buft);   // the former content is lost; throws std::bad_alloc
+    void swap(server_stage_buffer & other);
+
+private:
+    std::vector<uint8_t>  mem;
+    ggml_backend_buffer_t buf = nullptr;
+    uint8_t *             ptr = nullptr;
+    size_t                n   = 0;
+};
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
@@ -801,8 +823,14 @@ struct server_prompt_cache {
     void stage_reserve(size_t size_main, size_t size_drft);
     void finish_grow();
 
-    std::vector<uint8_t> stage_main;
-    std::vector<uint8_t> stage_drft;
+    // pinned host memory for the staging on NVIDIA cards: the state's read is one DMA per tensor instead of the driver's
+    // copy through its own pinned buffer. Not on HIP (KFD's limit on registered memory, which the experts fill).
+    // LLAMA_STAGE_PINNED=0: ordinary memory
+    static ggml_backend_buffer_type_t stage_pinned_buft();
+    ggml_backend_buffer_type_t stage_buft = stage_pinned_buft();
+
+    server_stage_buffer stage_main;
+    server_stage_buffer stage_drft;
 
     server_prompt_cache_state pending;
     bool    pending_on    = false;
@@ -815,8 +843,8 @@ struct server_prompt_cache {
     std::thread copy_thread;
     std::atomic<bool> copy_done{false};   // set by copy_thread at its end
 
-    std::vector<uint8_t> grow_main;   // written by grow_thread only until finish_grow
-    std::vector<uint8_t> grow_drft;
+    server_stage_buffer grow_main;   // written by grow_thread only until finish_grow
+    server_stage_buffer grow_drft;
     size_t      grow_bytes = 0;       // their planned size (counted in size())
     std::thread grow_thread;
 

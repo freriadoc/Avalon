@@ -2210,6 +2210,53 @@ static void stage_resize(std::vector<uint8_t> & v, size_t n) {
     v.resize(n);
 }
 
+void server_stage_buffer::clear() {
+    if (buf) {
+        ggml_backend_buffer_free(buf);
+        buf = nullptr;
+    }
+    mem = std::vector<uint8_t>();
+    ptr = nullptr;
+    n   = 0;
+}
+
+void server_stage_buffer::alloc(size_t size, ggml_backend_buffer_type_t buft) {
+    clear();
+    if (buft && size <= ggml_backend_buft_get_max_size(buft)) {
+        // (falls back to ordinary memory by itself when pinning is refused)
+        buf = ggml_backend_buft_alloc_buffer(buft, size);
+        if (buf) {
+            ptr = (uint8_t *) ggml_backend_buffer_get_base(buf);
+            n   = size;
+            return;
+        }
+    }
+    stage_resize(mem, size);
+    ptr = mem.data();
+    n   = size;
+}
+
+void server_stage_buffer::swap(server_stage_buffer & other) {
+    mem.swap(other.mem);   // the data's address does not change
+    std::swap(buf, other.buf);
+    std::swap(ptr, other.ptr);
+    std::swap(n,   other.n);
+}
+
+ggml_backend_buffer_type_t server_prompt_cache::stage_pinned_buft() {
+    if (getenv("LLAMA_STAGE_PINNED") && atoi(getenv("LLAMA_STAGE_PINNED")) == 0) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0) {
+            return ggml_backend_dev_host_buffer_type(dev);
+        }
+    }
+    return nullptr;
+}
+
 bool server_prompt_cache::sync_mode() {
     static const bool sync = getenv("LLAMA_PROMPT_CACHE_SYNC") && atoi(getenv("LLAMA_PROMPT_CACHE_SYNC")) != 0;
     return sync;
@@ -2231,17 +2278,24 @@ void server_prompt_cache::stage_reserve(size_t size_main, size_t size_drft) {
         return;
     }
     grow_bytes = want_main + want_drft;
+    // the former buffer goes with the thread, which frees it: 10 to 33 ms of the next request's time otherwise (finish_grow)
+    if (want_main) {
+        grow_main.swap(stage_main);
+    }
+    if (want_drft) {
+        grow_drft.swap(stage_drft);
+    }
     auto grow = [this, want_main, want_drft]() {
         try {
             if (want_main) {
-                stage_resize(grow_main, want_main);
+                grow_main.alloc(want_main, stage_buft);
             }
             if (want_drft) {
-                stage_resize(grow_drft, want_drft);
+                grow_drft.alloc(want_drft, stage_buft);
             }
         } catch (const std::bad_alloc &) {
-            grow_main = std::vector<uint8_t>();
-            grow_drft = std::vector<uint8_t>();
+            grow_main.clear();
+            grow_drft.clear();
         }
     };
     try {
@@ -2262,8 +2316,8 @@ void server_prompt_cache::finish_grow() {
     if (!grow_drft.empty()) {
         stage_drft.swap(grow_drft);
     }
-    grow_main  = std::vector<uint8_t>();
-    grow_drft  = std::vector<uint8_t>();
+    grow_main.clear();
+    grow_drft.clear();
     grow_bytes = 0;
 }
 
@@ -2293,8 +2347,8 @@ int server_prompt_cache::save_begin(server_prompt & prompt, int n_keep, size_t s
     const size_t stage_main_new = stage_main.size() < size_main ? size_main + size_main/8 : stage_main.size();
     const size_t stage_drft_new = stage_drft.size() < size_drft ? size_drft + size_drft/8 : stage_drft.size();
     if (limit_size > 0 && state_size_new + stage_main_new + stage_drft_new > limit_size) {
-        stage_main = std::vector<uint8_t>();
-        stage_drft = std::vector<uint8_t>();
+        stage_main.clear();
+        stage_drft.clear();
         return -1;
     }
 
@@ -2322,17 +2376,15 @@ int server_prompt_cache::save_begin(server_prompt & prompt, int n_keep, size_t s
 
     try {
         if (stage_main.size() < size_main) {
-            stage_main = std::vector<uint8_t>();
-            stage_resize(stage_main, stage_main_new);
+            stage_main.alloc(stage_main_new, stage_buft);
         }
         if (stage_drft.size() < size_drft) {
-            stage_drft = std::vector<uint8_t>();
-            stage_resize(stage_drft, stage_drft_new);
+            stage_drft.alloc(stage_drft_new, stage_buft);
         }
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for prompt cache staging: %s\n", e.what());
-        stage_main = std::vector<uint8_t>();
-        stage_drft = std::vector<uint8_t>();
+        stage_main.clear();
+        stage_drft.clear();
         return 0;
     }
 
@@ -2376,8 +2428,8 @@ void server_prompt_cache::save_end() {
         }
 #endif
         try {
-            pending.data.main.assign(stage_main.begin(), stage_main.begin() + pending_main);
-            pending.data.drft.assign(stage_drft.begin(), stage_drft.begin() + pending_drft);
+            pending.data.main.assign(stage_main.data(), stage_main.data() + pending_main);
+            pending.data.drft.assign(stage_drft.data(), stage_drft.data() + pending_drft);
             pending_ok = true;
         } catch (const std::bad_alloc &) {
             pending.data.main = std::vector<uint8_t>();
