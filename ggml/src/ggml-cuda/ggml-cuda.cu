@@ -6507,12 +6507,12 @@ static bool ggml_cuda_norm_gate_alias_ok(const ggml_tensor * out, const ggml_ten
     return true;
 }
 
-// GGML_CUDA_GDN_O16=1 (with GGML_CUDA_GDN_F16): a prompt batch's GDN (node i) writes its output in FP16 when its one reader is
+// GGML_CUDA_GDN_O16 (default 1 since 23 Dec., with GGML_CUDA_GDN_F16; 0: FP32 out): a prompt batch's GDN (node i) writes its output in FP16 when its one reader is
 // a gated norm whose out is read only by an FP16 product right after it: the norm then reads FP16 and writes FP16, and the
 // product reads it (compact FP16, row r at r * 128 halves, in the GDN's and the norm's own memory: none added).
 // The GDN does it only when it takes the chunks of 64 on the conv's FP16 (ggml_cuda_gdn_f16)
 static bool ggml_cuda_gdn_out16_plan(const ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i) {
-    static const bool on = getenv("GGML_CUDA_GDN_O16") && atoi(getenv("GGML_CUDA_GDN_O16")) != 0;
+    static const bool on = !getenv("GGML_CUDA_GDN_O16") || atoi(getenv("GGML_CUDA_GDN_O16")) != 0;
     const ggml_tensor * gdn = cgraph->nodes[i];
     if (!on || !ggml_cuda_gdn_f16() || ggml_cuda_fusion_disabled() || !ggml_cuda_gdn_wmma_usable(gdn)) {
         return false;

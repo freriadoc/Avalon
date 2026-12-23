@@ -2025,9 +2025,9 @@ static bool g2_active(int hv) {
 #endif // !GGML_USE_HIP && !GGML_USE_MUSA
 
 #ifdef GGML_USE_HIP
-// GGML_CUDA_GDN_C64=1: the chunks of 64 tokens (Radiance's structure)
+// the chunks of 64 tokens (Radiance's structure), by default on HIP since 23 Dec. (GGML_CUDA_GDN_C64=0: the chunks before)
 static bool g6_on() {
-    static const bool on = getenv("GGML_CUDA_GDN_C64") && atoi(getenv("GGML_CUDA_GDN_C64")) != 0;
+    static const bool on = !getenv("GGML_CUDA_GDN_C64") || atoi(getenv("GGML_CUDA_GDN_C64")) != 0;
     return on;
 }
 #endif
@@ -2100,7 +2100,8 @@ static void g6_launch(const ggml_cuda_gdn_wmma_args & a, const int64_t n6, cudaS
 
 bool ggml_cuda_gdn_f16() {
 #ifdef GGML_USE_HIP
-    static const bool on = g6_on() && getenv("GGML_CUDA_GDN_F16") && atoi(getenv("GGML_CUDA_GDN_F16")) != 0;
+    // by default with the chunks of 64 (23 Dec.; GGML_CUDA_GDN_F16=0: the conv's output in FP32)
+    static const bool on = g6_on() && (!getenv("GGML_CUDA_GDN_F16") || atoi(getenv("GGML_CUDA_GDN_F16")) != 0);
     return on;
 #else
     return false;
