@@ -259,6 +259,9 @@ struct ggml_moe_cache_api {
     // true if allocations of 'buft' are borrowed from a cache: ggml-alloc then also shrinks
     // them when a graph needs less, so that the cache gets the memory back
     bool (*borrows)(ggml_backend_buffer_type_t buft);
+    // true while the session wants its borrowed compute buffers back (it is resizing): the scheduler releases them
+    // before its next graph, whose reservation allocates its own
+    bool (*release_wanted)(void * session);
 
     // the cache's memory, counters and miss latency per device, for the server's metrics and log; false when the
     // session reports none (no device yet, or a provider without stats)

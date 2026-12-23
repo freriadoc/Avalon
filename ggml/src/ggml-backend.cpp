@@ -2786,7 +2786,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     // A prefill graph after another keeps them (and the in-place reads' pins) without waiting: the wait on the
     // previous graph's last expert products would serialize the ubatches of a pipeline over several GPUs; a slot's
     // reuse already waits on the GPU for its previous user (pf.free)
-    if (!ggml_backend_sched_graph_prefetches(sched)) {
+    // ... unless the MoE cache is waiting to resize (WATCH): then they go back now, and moe_cache_lend lends none until it has
+    if (!ggml_backend_sched_graph_prefetches(sched) ||
+            (sched->moe_cache_session && ggml_moe_cache.release_wanted && ggml_moe_cache.release_wanted(sched->moe_cache_session))) {
         ggml_backend_sched_prefetch_restore(sched);
     }
     // GGML_CUDA_MOE_RING_PREFILL: the zones of each GPU whose hosted prompt blocks stream their experts, as one ring
@@ -4501,6 +4503,11 @@ static void ggml_backend_sched_prime_moe_cache(ggml_backend_sched_t sched, struc
             (long long)experts[0]->src[2]->ne[0]);
 }
 
+bool ggml_backend_sched_moe_cache_release_wanted(ggml_backend_sched_t sched) {
+    return sched->moe_cache_session && ggml_moe_cache.release_wanted && ggml_moe_cache.release_wanted(sched->moe_cache_session) &&
+           (ggml_gallocr_borrowed(sched->galloc_main) || (sched->galloc_small && ggml_gallocr_borrowed(sched->galloc_small)));
+}
+
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
@@ -4508,6 +4515,24 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     // before split_graph, which redirects weight sources to their device copies
     ggml_backend_sched_prime_moe_cache(sched, graph);
+
+    // the MoE cache is resizing: its borrowed compute buffers go back to it, the reservation allocates others
+    if (sched->moe_cache_session && ggml_moe_cache.release_wanted && ggml_moe_cache.release_wanted(sched->moe_cache_session)) {
+        const bool main_borrowed  = ggml_gallocr_borrowed(sched->galloc_main);
+        const bool small_borrowed = sched->galloc_small && ggml_gallocr_borrowed(sched->galloc_small);
+        if (main_borrowed || small_borrowed) {
+            for (int i = 0; i < sched->n_backends; i++) {
+                ggml_backend_synchronize(sched->backends[i]);
+            }
+            ggml_backend_sched_prefill_unpin(sched);
+            if (main_borrowed) {
+                ggml_gallocr_release_borrowed(sched->galloc_main);
+            }
+            if (small_borrowed) {
+                ggml_gallocr_release_borrowed(sched->galloc_small);
+            }
+        }
+    }
 
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
