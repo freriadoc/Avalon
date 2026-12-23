@@ -5,6 +5,8 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2169,6 +2171,45 @@ void server_prompt_cache::evict_oldest() {
     drop(states.begin());
 }
 
+// the staging's pages touched by up to 8 threads before the vector's own zero-fill: the first save of a 40k-token
+// prompt grew it to 562 MiB in ~167 ms of page faults on one thread (RTX 3090 pod), and the next request waited for it
+// (stage_reserve's thread had not finished when the next prompt came). LLAMA_STAGE_TOUCH_THREADS=1: one thread (before)
+static void stage_resize(std::vector<uint8_t> & v, size_t n) {
+    static const unsigned n_thr = [] {
+        const char * e = getenv("LLAMA_STAGE_TOUCH_THREADS");
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        return e ? (unsigned) std::max(1, atoi(e)) : std::min(8u, hw);
+    }();
+    const size_t chunk = (size_t) 32 << 20;
+    if (n_thr > 1 && n > v.size() && n - v.size() >= 4*chunk) {
+        v.reserve(n);
+        uint8_t * p = v.data();
+        const size_t from = v.size();
+        std::atomic<size_t> next{from};
+        auto touch = [&]() {
+            for (;;) {
+                const size_t o = next.fetch_add(chunk);
+                if (o >= n) {
+                    break;
+                }
+                memset(p + o, 0, std::min(chunk, n - o));
+            }
+        };
+        std::vector<std::thread> th;
+        try {
+            for (unsigned i = 1; i < n_thr; i++) {
+                th.emplace_back(touch);
+            }
+        } catch (const std::system_error &) {
+        }
+        touch();
+        for (auto & t : th) {
+            t.join();
+        }
+    }
+    v.resize(n);
+}
+
 bool server_prompt_cache::sync_mode() {
     static const bool sync = getenv("LLAMA_PROMPT_CACHE_SYNC") && atoi(getenv("LLAMA_PROMPT_CACHE_SYNC")) != 0;
     return sync;
@@ -2193,10 +2234,10 @@ void server_prompt_cache::stage_reserve(size_t size_main, size_t size_drft) {
     auto grow = [this, want_main, want_drft]() {
         try {
             if (want_main) {
-                grow_main.resize(want_main);
+                stage_resize(grow_main, want_main);
             }
             if (want_drft) {
-                grow_drft.resize(want_drft);
+                stage_resize(grow_drft, want_drft);
             }
         } catch (const std::bad_alloc &) {
             grow_main = std::vector<uint8_t>();
@@ -2282,11 +2323,11 @@ int server_prompt_cache::save_begin(server_prompt & prompt, int n_keep, size_t s
     try {
         if (stage_main.size() < size_main) {
             stage_main = std::vector<uint8_t>();
-            stage_main.resize(stage_main_new);
+            stage_resize(stage_main, stage_main_new);
         }
         if (stage_drft.size() < size_drft) {
             stage_drft = std::vector<uint8_t>();
-            stage_drft.resize(stage_drft_new);
+            stage_resize(stage_drft, stage_drft_new);
         }
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for prompt cache staging: %s\n", e.what());
