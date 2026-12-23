@@ -1587,7 +1587,12 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
         const size_t step = ggml_sched_packed_expert_step(w);
         return step ? step * (size_t) w->ne[2] : ggml_nbytes(w);
     };
-    struct candidate { const struct ggml_tensor * gate, * up, * down; int64_t rows, tokens; bool ring; };
+    struct candidate { const struct ggml_tensor * gate, * up, * down; int64_t rows, tokens; bool ring; int64_t floor; };
+    // a block the prefetch would not take (fewer routed rows than twice its experts, compute_splits' criterion; any block
+    // of a scheduler without prefetch, the MTP draft's) is hosted whatever the costs: else its used experts are copied
+    // from host memory after a wait for the routing, the cache unused (RTX 3090, UD-Q3_K_XL, 65-token prompt: 0.42 s
+    // against 0.18 hosted)
+    const bool can_prefetch = sched->prefetch_experts && !sched->moe_cache_guest && !sched->callback_eval;
     std::vector<candidate> candidates;
     double row_us_seen = 0.0, fixed_us_seen = 0.0;
     int64_t cross_min = INT64_MAX, cross_max = 0;
@@ -1644,7 +1649,8 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
             i += 3;
             continue;
         }
-        candidates.push_back({ gate, up, down, ids->ne[0] * ids->ne[1], ids->ne[1], ring_block });
+        candidates.push_back({ gate, up, down, ids->ne[0] * ids->ne[1], ids->ne[1], ring_block,
+                               can_prefetch ? 2 * gate->src[0]->ne[2] : INT64_MAX });
         double rate = 0.0, fixed_us = 0.0, row_us = 0.0;
         if (!fixed_rows && ggml_moe_cache.hosted_cost &&
             ggml_moe_cache.hosted_cost(sched->moe_cache_session, &rate, &fixed_us, &row_us) && rate > 0.0 && row_us > 0.0) {
@@ -1668,11 +1674,11 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
     // ring against 1.3 - 1.5 / 1.7 - 1.9 / 2.3 - 2.7 s hosted; they meet at ~800 tokens, the hosted path's 8191 rows
     // (12 Nov.; seen on an RX 6800 XT too, #46)
     for (const auto & c : candidates) {
-        if (c.rows <= limit || c.ring) {
+        if (c.rows <= limit || c.ring || c.rows < c.floor) {
             sched->moe_hosted->insert(c.gate);
             sched->moe_hosted->insert(c.up);
             sched->moe_hosted->insert(c.down);
-            if (c.rows > limit) {
+            if (c.rows > limit && c.ring) {
                 sched->moe_hosted_ring_rows = std::min<int64_t>(sched->moe_hosted_ring_rows, limit);
             }
         }
