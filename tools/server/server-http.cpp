@@ -655,8 +655,13 @@ static void process_handler_response(server_http_req_ptr && request, server_http
             if (!has_next) {
                 sink.done();
                 SRV_DBG("%s", "http: stream ended\n");
+                // a false return from a content provider is a cancel for
+                // cpp-httplib (Error::Canceled in write_content_chunked),
+                // which drops a perfectly good keep-alive connection after
+                // every streamed response (llama.cpp #29680 / PR #30492)
+                return true;
             }
-            return has_next;
+            return true;
         };
         const auto on_complete = [request = q_ptr, response = r_ptr](bool) mutable {
             response->on_complete();
