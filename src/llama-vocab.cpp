@@ -20,6 +20,8 @@
 #include <map>
 #include <queue>
 #include <set>
+#include <thread>
+#include <atomic>
 #include <unordered_map>
 
 //
@@ -2139,6 +2141,10 @@ struct llama_vocab::impl {
 
     void tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const;
 
+    // a long text's raw pieces tokenized on several threads (BPE, Qwen2 / Qwen3.5 pre-tokenizers); false: not taken
+    bool tokenize_par(const std::forward_list<fragment_buffer_variant> & fragments, std::vector<llama_token> & output,
+            const llm_tokenizer_bpe & tok_bpe) const;
+
     std::string token_to_piece_for_cache(
                   llama_token   token,
                          bool   special) const;
@@ -3716,6 +3722,85 @@ static std::string llama_decode_text(const std::string & text) {
     return decoded_text;
 }
 
+bool llama_vocab::impl::tokenize_par(const std::forward_list<fragment_buffer_variant> & fragments, std::vector<llama_token> & output,
+        const llm_tokenizer_bpe & tok_bpe) const {
+    static const int n_threads = [] {
+        const char * e = getenv("LLAMA_TOKENIZE_THREADS");
+        const int hw = (int) std::thread::hardware_concurrency();
+        return e ? atoi(e) : std::min(8, std::max(1, hw));
+    }();
+    if (n_threads <= 1 || escape_whitespaces || (pre_type != LLAMA_VOCAB_PRE_TYPE_QWEN2 && pre_type != LLAMA_VOCAB_PRE_TYPE_QWEN35) ||
+            vocab.get_tokenizer_model() == "hybriddna" || vocab.get_tokenizer_model() == "whitespace") {
+        return false;
+    }
+    size_t total = 0;
+    for (const auto & f : fragments) {
+        if (f.type == FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
+            total += f.length;
+        }
+    }
+    // under 64 KiB of text (~15k tokens) the threads would not pay for themselves
+    if (total < 65536) {
+        return false;
+    }
+    // the items in order: a piece of text (text != nullptr) or a special token
+    struct item { const std::string * text; size_t off, len; llama_token tok; };
+    std::vector<item> items;
+    const size_t piece = std::max<size_t>(16384, total / ((size_t) n_threads * 4));
+    const auto safe_start = [](unsigned char c) { return c > 0x20 && c < 0x7f; };
+    for (const auto & f : fragments) {
+        if (f.type != FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
+            items.push_back({ nullptr, 0, 0, f.token });
+            continue;
+        }
+        const std::string & t = f.raw_text;
+        size_t pos = f.offset;
+        const size_t end = f.offset + f.length;
+        while (pos < end) {
+            size_t cut = end;
+            for (size_t i = pos + piece; i < end; i++) {
+                if (t[i - 1] == '\n' && safe_start((unsigned char) t[i])) {
+                    cut = i;
+                    break;
+                }
+            }
+            items.push_back({ &t, pos, cut - pos, LLAMA_TOKEN_NULL });
+            pos = cut;
+        }
+    }
+    std::vector<std::vector<llama_token>> outs(items.size());
+    std::atomic<size_t> next{0};
+    const auto work = [&]() {
+        llm_tokenizer_bpe_session session(vocab, tok_bpe);   // vocab: the impl's owner
+        for (size_t k; (k = next.fetch_add(1)) < items.size(); ) {
+            if (items[k].text) {
+                session.tokenize(items[k].text->substr(items[k].off, items[k].len), outs[k]);
+            }
+        }
+    };
+    size_t n_text = 0;
+    for (const auto & it : items) {
+        n_text += it.text != nullptr;
+    }
+    const int nt = (int) std::min<size_t>((size_t) n_threads, n_text);
+    std::vector<std::thread> threads;
+    for (int i = 1; i < nt; i++) {
+        threads.emplace_back(work);
+    }
+    work();
+    for (auto & th : threads) {
+        th.join();
+    }
+    for (size_t k = 0; k < items.size(); k++) {
+        if (items[k].text) {
+            output.insert(output.end(), outs[k].begin(), outs[k].end());
+        } else {
+            output.push_back(items[k].tok);
+        }
+    }
+    return true;
+}
+
 std::vector<llama_token> llama_vocab::impl::tokenize(
         const std::string & raw_text,
         bool add_special,
@@ -3799,6 +3884,18 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 
                 if (add_special) {
                     session->append_bos(output);
+                }
+                // a long prompt's text in pieces tokenized at once, one session a thread (23 Dec., after Paiton's
+                // parallel tokenization: ~45 ms of the host before a 40k prompt). A piece ends right after a newline
+                // followed by a printable ASCII character: none of the Qwen2 / Qwen3.5 pre-tokenizer's patterns crosses
+                // that point (a newline is only ever the end of a word, and the next starts there), so the words, and
+                // the merges within each, are those of the whole text. LLAMA_TOKENIZE_THREADS=1: one thread
+                if (tokenize_par(fragment_buffer, output, *tok_bpe)) {
+                    if (add_special) {
+                        session->append_eos(output);
+                        session->check_double_bos_eos(output);
+                    }
+                    break;
                 }
                 for (const auto & fragment : fragment_buffer) {
                     if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
