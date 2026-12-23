@@ -4249,6 +4249,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
     }
     cuda_ctx->split_wait_queued = false;
+    ggml_cuda_moe4_check();   // a router that saw NaN logits (MOE4's top-k left its record)
 
     GGML_UNUSED(backend);
 }

@@ -256,6 +256,9 @@ static inline cudaError_t ggml_cuda_memset_now(void * ptr, int value, size_t byt
 // greatest priority, the cache's fill stream has the least one, the others share the context's queue (8 queues). Under
 // any other runtime: cudaStreamCreateWithFlags / WithPriority
 bool ggml_cuda_runtime_is_hrx();
+
+// aborts with MOE4's record if its top-k found no expert (NaN router logits) since the last call
+void ggml_cuda_moe4_check();
 cudaError_t ggml_cuda_stream_create(cudaStream_t * stream, unsigned int flags, int priority = 0, bool own_queue = false);
 // A copy-only stream (copies, memsets, host functions; no kernel): under HRX with the local entry point
 // hipHRXStreamCreateTransfer, on an SDMA queue (HRX's HIP streams are all on compute queues, whose copies take CUs from

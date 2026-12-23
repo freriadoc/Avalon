@@ -4623,6 +4623,13 @@ static __device__ __forceinline__ void moe4_input_body(const float * __restrict_
 // one block of 256 threads, a wave a token: its top-8 (lowest index on ties), their softmax weights, then for each chosen
 // expert the tokens that chose it (4 bits a token: its slot + 1), kept by the first of them (masks[t][slot], 0 for the
 // others); slot 8, the shared expert, by token 0 for all
+// what MOE4's top-k saw when it found no expert (moe4_bad_logits), in pinned host memory
+struct moe4_diag {
+    uint32_t magic;   // 0x4D4F4534 ("MOE4") once written
+    int      t, k;
+    float    logit[4];
+};
+
 struct moe4_plan_args {
     const char * gate; const char * up; const char * down; uint64_t gnb2, unb2, dnb2;   // experts on the device
     const uint64_t * table; uint64_t roff[3];                                           // or the cache's entries
@@ -4636,7 +4643,27 @@ struct moe4_plan_args {
     // GGML_CUDA_MOE4_ACT8_FENCE=3: the q8_0 activations for the host's CPU rows copied here from the input's q8_1 (same
     // codes, same d) before the publication's fence, instead of by the input kernel behind a fence of its own
     const block_q8_1 * xq8; block_q8_0 * h_act8;
+    moe4_diag * diag;   // pinned host memory: what the top-k saw when it found no expert (moe4_bad_logits)
 };
+
+// MOE4's top-k found no expert: every logit left was NaN (a NaN router input, from an earlier layer). Without this the plan
+// read its tables at 0xFFFFFFFF (an illegal address, or a fault on a wild address under HIP). No printf (HRX refuses to
+// launch a kernel that has one) and no trap (HRX hangs on it, nothing reported): the record goes to pinned host memory,
+// read after each synchronize of the backend (ggml_cuda_moe4_check), which aborts with it
+static __device__ __noinline__ void moe4_bad_logits(moe4_diag * diag, const float * __restrict__ logits, const int t, const int k) {
+    // no atomic on host memory (PCIe atomics are not everywhere): two tokens writing at once may mix their fields, the
+    // abort it leads to is the same
+    if (diag && ((volatile moe4_diag *) diag)->magic == 0) {
+        diag->t = t;
+        diag->k = k;
+        for (int j = 0; j < 4; j++) {
+            diag->logit[j] = logits[t*(MOE4_NEXP + 1) + j];
+        }
+        __threadfence_system();
+        diag->magic = 0x4D4F4534u;
+        __threadfence_system();
+    }
+}
 
 // addr[3 r + {0, 1, 2}]: row r's (token t, its k-th expert) gate, up, down weights; 0: a row for the CPU (cache)
 // plain: no cache, no host (no table, plan, mail, ids for the host, check, deferral or timeline): a smaller kernel, whose code
@@ -4702,11 +4729,22 @@ static __device__ __forceinline__ void moe4_plan_body(const float * __restrict__
                 }
             }
         }
+        // no expert left with a finite logit (NaN logits): cand stayed 0xFFFFFFFF. Record it for the host, which aborts at
+        // its next synchronize, and give each pick a valid expert (its lane) at a weight of 0, so nothing reads past the
+        // tables meanwhile. After the loop, so the loop is the same code as without the guard
+        const bool bad = __any_sync(0xFFFFFFFF, lane < MOE4_USED && assigned >= MOE4_NEXP);
+        if (bad) {
+            if (lane == 0) {
+                moe4_bad_logits(pa.diag, logits, t, 0);
+            }
+            assigned = lane < MOE4_USED ? lane : 0;
+            weight   = 0.0f;
+        }
         const float total = warp_reduce_sum<32>(weight);
         if (lane < MOE4_USED) {
             const int r = t*MOE4_USED + lane;
             ids[r] = assigned;
-            routing[r] = weight / total;
+            routing[r] = bad ? 0.0f : weight / total;
             if (!plain && pa.h_ids) {
                 pa.h_ids[r] = assigned;
             }
@@ -5554,6 +5592,33 @@ bool ggml_cuda_moe4_supported(const ggml_type gu_type, const ggml_type down_type
     return (moe4_type_ok(gu_type) || gu_type == GGML_TYPE_IQ1_M) && moe4_type_ok(down_type);
 }
 
+// the guard's record (moe4_diag), allocated once, read after each synchronize of the backend (ggml_cuda_moe4_check)
+static moe4_diag * g_moe4_diag = nullptr;
+
+void ggml_cuda_moe4_check() {
+    const volatile moe4_diag * d = g_moe4_diag;
+    if (d && d->magic == 0x4D4F4534u) {
+        GGML_ABORT("MOE4: no expert for token %d at its pick %d, its router logits not finite (first: %g %g %g %g): a NaN "
+                   "reached this layer's router (GGML_CUDA_MOE4=0 to compare)", d->t, d->k,
+                   d->logit[0], d->logit[1], d->logit[2], d->logit[3]);
+    }
+}
+
+static moe4_diag * ggml_cuda_moe4_diag() {
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        void * p = nullptr;
+        if (cudaHostAlloc(&p, sizeof(moe4_diag), cudaHostAllocMapped) == cudaSuccess) {
+            memset(p, 0, sizeof(moe4_diag));
+            g_moe4_diag = (moe4_diag *) p;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    return g_moe4_diag;
+}
+
 static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a, char * keep, bool legacy = false);
 
 // SPLIT with the host's plan: the experts the host moved to the card (h_plan2: up, gate, down entry addresses of their
@@ -5762,6 +5827,7 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
         CUDA_CHECK(cudaEventRecord(s_join[dev], s_side[dev]));
     }
     moe4_plan_args pa = {};
+    pa.diag = ggml_cuda_moe4_diag();
     pa.gate = (const char *) a.gate; pa.up = (const char *) a.up; pa.down = (const char *) a.down;
     pa.gnb2 = a.gate_nb2; pa.unb2 = a.up_nb2; pa.dnb2 = a.down_nb2;
     pa.table = a.table; pa.roff[0] = a.roff[0]; pa.roff[1] = a.roff[1]; pa.roff[2] = a.roff[2];
