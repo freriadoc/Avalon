@@ -81,6 +81,7 @@
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
+#include "ggml-cuda/router-thin.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -6015,6 +6016,290 @@ static bool ggml_cuda_router_read(const ggml_backend_cuda_context & ctx, const g
     return false;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// GGML_CUDA_ROUTER_THIN (NVIDIA Ampere and newer, on by default; 0: the products apart): a prompt's MoE router and the shared expert's gate
+// (ffn_gate_inp_shexp: one row, the same activation) in one thin BF16 product, a port of Basalt's thin_kernel
+// (router-thin.cu, MIT). In place of the F32 -> BF16 conversion of the activation, the router's cuBLAS product and the
+// gate's own mul_mat_vec_f (RTX 3090, Qwen4-35B-A3B: 15.0 ms at 8k, 67.7 at 40k; Basalt 8.3 / 39.8). The router's
+// arithmetic changes (BF16 activation as before, FP32 accumulation in another order than cuBLAS), the gate's too (FP32,
+// another order). RTX 3090, Qwen4-35B-A3B UD-Q3_K_XL, 23 Dec.: TTFT -8 / -14 / -28 ms at 8k / 19k / 40k (4 runs each);
+// GGML_CUDA_ROUTER_THIN_CHECK=1: 3.07 M token-layers, no top-k flip, the logits identical, the gate within 9.5e-7.
+// GGML_CUDA_ROUTER_THIN_MIN: the fewest tokens (default 64; at least 9: MOE4 and the hosted blocks take 8 at most)
+static bool ggml_cuda_router_thin_on() {
+    static const bool on = !getenv("GGML_CUDA_ROUTER_THIN") || atoi(getenv("GGML_CUDA_ROUTER_THIN")) != 0;
+    return on;
+}
+
+static int64_t ggml_cuda_router_thin_min() {
+    static const int64_t m = getenv("GGML_CUDA_ROUTER_THIN_MIN") ? std::max<int64_t>(9, atoll(getenv("GGML_CUDA_ROUTER_THIN_MIN"))) : 64;
+    return m;
+}
+
+// a prompt batch's MoE router at node i: BF16 weights [K, N] in device memory (K % 64 == 0, N <= 1024), an F32
+// activation [K, T] of unit stride (T >= the minimum), an F32 contiguous output read by the next node's SOFT_MAX.
+// Shapes only (graph_optimize, before allocation)
+static bool ggml_cuda_router_thin_router(const ggml_cgraph * cgraph, const int i, const int device) {
+    if (!ggml_cuda_router_thin_on() || i < 0 || i + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * node = cgraph->nodes[i];
+    const ggml_tensor * next = cgraph->nodes[i + 1];
+    if (node->op != GGML_OP_MUL_MAT || next->op != GGML_OP_SOFT_MAX || next->src[0] != node) {
+        return false;
+    }
+    const ggml_tensor * w = node->src[0];
+    const ggml_tensor * y = node->src[1];
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return ampere_mma_available(cc) && w->type == GGML_TYPE_BF16 && w->ne[1] >= 2 && w->ne[1] <= 1024 &&
+           w->ne[0] % 64 == 0 && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && w->buffer &&
+           ggml_backend_buft_is_cuda(w->buffer->buft) &&
+           y->type == GGML_TYPE_F32 && y->ne[0] == w->ne[0] && y->ne[1] >= ggml_cuda_router_thin_min() &&
+           y->ne[2] == 1 && y->ne[3] == 1 && y->nb[0] == sizeof(float) && y->nb[1] % 16 == 0 &&
+           node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && !ggml_cuda_op_mul_mat_use_fwht(node);
+}
+
+// the shared expert's gate of a router: a MUL_MAT of one row of the router's width (F32 or BF16, device memory) by the
+// router's activation (the same tensor, or the same view of the same tensor), an F32 contiguous output. Shapes only
+static bool ggml_cuda_router_thin_gate(const ggml_tensor * router, const ggml_tensor * t) {
+    if (t->op != GGML_OP_MUL_MAT || t->type != GGML_TYPE_F32 || t->ne[0] != 1 || !ggml_is_contiguous(t)) {
+        return false;
+    }
+    const ggml_tensor * y  = router->src[1];
+    const ggml_tensor * tw = t->src[0];
+    const ggml_tensor * ty = t->src[1];
+    const bool same_y = ty == y || (ty->view_src && ty->view_src == y->view_src && ty->view_offs == y->view_offs &&
+                                    ggml_are_same_shape(ty, y) && ggml_are_same_stride(ty, y));
+    return same_y && (tw->type == GGML_TYPE_F32 || tw->type == GGML_TYPE_BF16) && tw->ne[0] == router->src[0]->ne[0] &&
+           tw->ne[1] == 1 && tw->ne[2] == 1 && tw->ne[3] == 1 && ggml_is_contiguous(tw) && tw->buffer &&
+           ggml_backend_buft_is_cuda(tw->buffer->buft) && !ggml_cuda_op_mul_mat_use_fwht(t);
+}
+
+// GGML_CUDA_ROUTER_THIN, in graph_optimize (before allocation): the shared expert's gate, which the graph computes after
+// the routed experts (moe_interleave), moved right BEFORE its router, so that ggml-alloc places its output while the
+// router's logits are placed (nothing between them to clash with) and the router stays next to its SOFT_MAX (the top-k
+// fusions start there). Only when the gate reads nothing computed from the router on (its activation is the router's).
+// Returns the number of gates moved
+static int ggml_cuda_router_thin_reorder(const int device, ggml_cgraph * cgraph) {
+    if (!ggml_cuda_router_thin_on()) {
+        return 0;
+    }
+    int moved = 0;
+    for (int i = 0; i + 2 < cgraph->n_nodes; i++) {
+        if (!ggml_cuda_router_thin_router(cgraph, i, device)) {
+            continue;
+        }
+        ggml_tensor * router = cgraph->nodes[i];
+        if (i > 0 && ggml_cuda_router_thin_gate(router, cgraph->nodes[i - 1])) {
+            continue;   // already in place (a graph optimized twice)
+        }
+        int g = -1;
+        for (int j = i + 2; j < std::min(i + 256, cgraph->n_nodes) && g < 0; j++) {
+            if (ggml_cuda_router_thin_router(cgraph, j, device)) {
+                break;   // the next layer's router
+            }
+            if (ggml_cuda_router_thin_gate(router, cgraph->nodes[j])) {
+                g = j;
+            }
+        }
+        if (g < 0) {
+            continue;
+        }
+        const ggml_tensor * gate = cgraph->nodes[g];
+        bool reads_after = false;
+        for (int s = 0; s < GGML_MAX_SRC && !reads_after; s++) {
+            const ggml_tensor * src = gate->src[s];
+            for (int k = i; k < g && src && !reads_after; k++) {
+                reads_after = src == cgraph->nodes[k] || src->view_src == cgraph->nodes[k];
+            }
+        }
+        if (reads_after) {
+            continue;
+        }
+        std::rotate(cgraph->nodes + i, cgraph->nodes + g, cgraph->nodes + g + 1);
+        moved++;
+        i++;   // the router, now at i + 1
+    }
+    return moved;
+}
+
+// GGML_CUDA_ROUTER_THIN, at run time, node i: the shared expert's gate moved before its router (i + 1), or a router alone
+// (no gate, or a gate left where it was). Fills *router and *gate (or nullptr); returns the number of nodes after i that
+// the launch covers (1 with the gate, 0 without), -1: not taken. Addresses: the outputs overlap neither the activation
+// nor each other; the activation is written whole (not elided, not at half precision)
+static int ggml_cuda_router_thin_match(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i,
+                                       ggml_tensor ** router_out, ggml_tensor ** gate_out) {
+    if (!ggml_cuda_router_thin_on() || cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
+        return -1;
+    }
+    ggml_tensor * node   = cgraph->nodes[i];
+    ggml_tensor * gate   = nullptr;
+    ggml_tensor * router = nullptr;
+    if (ggml_cuda_router_thin_router(cgraph, i + 1, ctx.device) && ggml_cuda_router_thin_gate(cgraph->nodes[i + 1], node) &&
+            (cgraph->nodes[i + 1]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+        gate   = node;
+        router = cgraph->nodes[i + 1];
+    } else if (ggml_cuda_router_thin_router(cgraph, i, ctx.device)) {
+        router = node;
+    } else {
+        return -1;
+    }
+    const ggml_tensor * y = router->src[1];
+    const ggml_tensor * yr = y->view_src ? y->view_src : y;
+    if (((y->flags | yr->flags) & (GGML_TENSOR_FLAG_ELIDED | GGML_TENSOR_FLAG_HALF)) || !y->data || !router->data ||
+            (gate && (!gate->data || gate->src[1]->data != y->data))) {
+        return -1;
+    }
+    const auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data, * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    if (overlap(router, y) || (gate && (overlap(gate, y) || overlap(gate, router)))) {
+        return -1;
+    }
+    *router_out = router;
+    *gate_out   = gate;
+    return gate ? 1 : 0;
+}
+
+// GGML_CUDA_ROUTER_THIN_CHECK=1 (diagnostic): the old path (cuBLAS router, mul_mat_vec_f
+// gate) into a scratch beside the thin product, compared: max abs / relative difference of the logits and the gate, and
+// the tokens whose top-k expert set differs (k from the MoE block's ids). The first 8 launches one line each, then a
+// running summary every 40. Not while a CUDA graph is captured (synchronous copies)
+struct ggml_cuda_router_thin_stats {
+    int64_t calls = 0, tokens = 0, flips = 0, gate_calls = 0;
+    double  max_dl = 0.0, max_rl = 0.0, max_dg = 0.0, max_rg = 0.0;
+};
+
+static void ggml_cuda_router_thin_compare(const ggml_cgraph * cgraph, const int r, const ggml_tensor * router,
+        const float * ref_l, const ggml_tensor * gate, const float * ref_g, cudaStream_t stream) {
+    static ggml_cuda_router_thin_stats st;
+    const int64_t N = router->ne[0], T = router->ne[1];
+    int64_t k = 8;
+    for (int j = r + 1; j < std::min(r + 64, cgraph->n_nodes); j++) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (t->op == GGML_OP_MUL_MAT_ID && t->src[2]) {
+            k = t->src[2]->ne[0];
+            break;
+        }
+    }
+    k = std::min(k, N);
+    std::vector<float> a(N*T), b(N*T), ga, gb;
+    CUDA_CHECK(cudaMemcpyAsync(a.data(), router->data, N*T*sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(b.data(), ref_l, N*T*sizeof(float), cudaMemcpyDeviceToHost, stream));
+    if (gate) {
+        ga.resize(T);
+        gb.resize(T);
+        const int64_t ldg = gate->nb[1] / sizeof(float);
+        CUDA_CHECK(cudaMemcpy2DAsync(ga.data(), sizeof(float), gate->data, ldg*sizeof(float), sizeof(float), T, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpy2DAsync(gb.data(), sizeof(float), ref_g, ldg*sizeof(float), sizeof(float), T, cudaMemcpyDeviceToHost, stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    double dl = 0.0, ml = 0.0, dg = 0.0, mg = 0.0;
+    int64_t flips = 0, first_flip = -1;
+    std::vector<int> ia(N), ib(N);
+    for (int64_t t = 0; t < T; t++) {
+        const float * pa = a.data() + t*N, * pb = b.data() + t*N;
+        for (int64_t n = 0; n < N; n++) {
+            dl = std::max(dl, (double) fabsf(pa[n] - pb[n]));
+            ml = std::max(ml, (double) fabsf(pb[n]));
+        }
+        for (int64_t n = 0; n < N; n++) {
+            ia[n] = (int) n;
+            ib[n] = (int) n;
+        }
+        std::partial_sort(ia.begin(), ia.begin() + k, ia.end(), [&](int u, int v) { return pa[u] > pa[v] || (pa[u] == pa[v] && u < v); });
+        std::partial_sort(ib.begin(), ib.begin() + k, ib.end(), [&](int u, int v) { return pb[u] > pb[v] || (pb[u] == pb[v] && u < v); });
+        std::sort(ia.begin(), ia.begin() + k);
+        std::sort(ib.begin(), ib.begin() + k);
+        if (!std::equal(ia.begin(), ia.begin() + k, ib.begin())) {
+            flips++;
+            if (first_flip < 0) {
+                first_flip = t;
+            }
+        }
+        if (gate) {
+            dg = std::max(dg, (double) fabsf(ga[t] - gb[t]));
+            mg = std::max(mg, (double) fabsf(gb[t]));
+        }
+    }
+    const double rl = ml > 0.0 ? dl / ml : 0.0, rg = mg > 0.0 ? dg / mg : 0.0;
+    st.calls++;
+    st.tokens += T;
+    st.flips  += flips;
+    st.gate_calls += gate ? 1 : 0;
+    st.max_dl = std::max(st.max_dl, dl);
+    st.max_rl = std::max(st.max_rl, rl);
+    st.max_dg = std::max(st.max_dg, dg);
+    st.max_rg = std::max(st.max_rg, rg);
+    if (st.calls <= 8) {
+        GGML_LOG_INFO("router thin check %s%s%s: %lld tokens, %lld rows, logits max |d| %.3e (rel %.3e of max |ref| %.3g), "
+                      "gate max |d| %.3e (rel %.3e), top-%lld set differs on %lld tokens (first %lld)\n",
+                router->name, gate ? " + " : "", gate ? gate->name : "", (long long) T, (long long) N, dl, rl, ml, dg, rg,
+                (long long) k, (long long) flips, (long long) first_flip);
+    }
+    if (st.calls % 40 == 0) {
+        GGML_LOG_INFO("router thin check summary: %lld launches (%lld with the gate), %lld token-layers, top-k flips %lld "
+                      "(%.4f %%), logits max |d| %.3e (rel %.3e), gate max |d| %.3e (rel %.3e)\n",
+                (long long) st.calls, (long long) st.gate_calls, (long long) st.tokens, (long long) st.flips,
+                st.tokens ? 100.0 * st.flips / st.tokens : 0.0, st.max_dl, st.max_rl, st.max_dg, st.max_rg);
+    }
+}
+
+// GGML_CUDA_ROUTER_THIN: the launch for a match (ggml_cuda_router_thin_match); false: nothing launched (the nodes go
+// their usual way)
+static bool ggml_cuda_router_thin_run(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int r,
+                                      ggml_tensor * router, ggml_tensor * gate) {
+    static const bool check = getenv("GGML_CUDA_ROUTER_THIN_CHECK") && atoi(getenv("GGML_CUDA_ROUTER_THIN_CHECK")) != 0;
+    const ggml_tensor * w = router->src[0];
+    const ggml_tensor * y = router->src[1];
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    cudaStream_t stream = ctx.stream();
+
+    ggml_cuda_pool_alloc<float> ref_l(ctx.pool());
+    ggml_cuda_pool_alloc<float> ref_g(ctx.pool());
+    bool do_check = false;
+    if (check) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &cs));
+        if (cs == cudaStreamCaptureStatusNone) {
+            do_check = true;
+            // the old path, on copies of the nodes whose outputs go to the scratch
+            ggml_tensor tr = *router;
+            tr.data = ref_l.alloc(ggml_nelements(router));
+            GGML_ASSERT(ggml_cuda_compute_forward(ctx, &tr));
+            if (gate) {
+                ggml_tensor tg = *gate;
+                tg.data = ref_g.alloc(ggml_nelements(gate));
+                GGML_ASSERT(ggml_cuda_compute_forward(ctx, &tg));
+            }
+        } else {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                GGML_LOG_WARN("%s: GGML_CUDA_ROUTER_THIN_CHECK: no check while a CUDA graph is captured\n", __func__);
+            }
+        }
+    }
+    const ggml_tensor * gw = gate ? gate->src[0] : nullptr;
+    const bool ok = ggml_cuda_router_thin_launch(cc, (const float *) y->data, (int64_t) (y->nb[1] / sizeof(float)), w->data,
+            (int) w->ne[1], (float *) router->data, (int64_t) (router->nb[1] / sizeof(float)), gw ? gw->data : nullptr,
+            gw && gw->type == GGML_TYPE_BF16, gate ? (float *) gate->data : nullptr,
+            gate ? (int64_t) (gate->nb[1] / sizeof(float)) : 0, (int) y->ne[1], (int) w->ne[0], stream);
+    if (!ok) {
+        return false;   // the scratch of a check is freed unused; the nodes compute themselves
+    }
+    static std::atomic<int> n_log{0};
+    if (n_log.load(std::memory_order_relaxed) < 2 && n_log.fetch_add(1) < 2) {
+        GGML_LOG_INFO("router thin: %s%s%s in one product (%lld tokens)\n", router->name, gate ? " and " : "",
+                gate ? gate->name : "", (long long) y->ne[1]);
+    }
+    if (do_check) {
+        ggml_cuda_router_thin_compare(cgraph, r, router, ref_l.get(), gate, gate ? ref_g.get() : nullptr, stream);
+    }
+    return true;
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 // SCALE, SIGMOID, SCALE, DSV4_HC_POST (the gated hc_combine), RMS_NORM of its result, MUL by the [n_embd, hc] norm
 // weights: the outputs are the combined streams (the next residual) and the normalized ones. xn may take the residual's
 // own memory (ggml-alloc gives the norm the buffer hc_post freed; each thread reads its residual values before it writes
@@ -9460,6 +9745,24 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     written(i, i);
                     continue;
                 }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                // GGML_CUDA_ROUTER_THIN: a prompt's router, and the shared expert's gate moved before it, in one product
+                if (node->op == GGML_OP_MUL_MAT && !ggml_cuda_fusion_disabled()) {
+                    ggml_tensor * rt_router = nullptr;
+                    ggml_tensor * rt_gate   = nullptr;
+                    const int rt_skip = ggml_cuda_router_thin_match(*cuda_ctx, cgraph, i, &rt_router, &rt_gate);
+                    if (rt_skip >= 0) {
+                        if (cuda_ctx->mk) {
+                            ggml_cuda_mk_flush(cuda_ctx->mk, cuda_ctx->stream());
+                        }
+                        if (ggml_cuda_router_thin_run(*cuda_ctx, cgraph, i + rt_skip, rt_router, rt_gate)) {
+                            written(i, i + rt_skip);
+                            i += rt_skip;
+                            continue;
+                        }
+                    }
+                }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
                 // rows written by the host after the launch (qwen4exp's PLE rows): a kernel waits for them
                 if (ggml_cuda_host_rows_node(*cuda_ctx, node)) {
@@ -10466,6 +10769,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     };
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // GGML_CUDA_ROUTER_THIN: each prompt router's shared expert gate moved before it, ahead of every other pass
+    if (!disable_fusion && !graph_opt) {
+        ggml_cuda_router_thin_reorder(cuda_ctx->device, cgraph);
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (!disable_fusion) {
         // the gated hc_post + RMS_NORM + MUL (+ the inject product) kernel reads the block output, the residual and the
         // raw gate while writing the new residual, the normalized streams and the inject: kept alive until its last node,
