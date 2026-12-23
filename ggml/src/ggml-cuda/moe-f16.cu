@@ -30,12 +30,15 @@ struct moe_f16_tile { int e, row0, n; };   // up to 128 routed rows of expert e,
 
 static constexpr int T_IQ4_NL = GGML_TYPE_IQ4_NL, T_IQ2_S = GGML_TYPE_IQ2_S, T_Q2_0 = GGML_TYPE_Q2_0, T_IQ3_K = GGML_TYPE_IQ3_K, T_IQ3_KS = GGML_TYPE_IQ3_KS, T_IQ4_XS = GGML_TYPE_IQ4_XS;
 static constexpr int T_IQ4_K = GGML_TYPE_IQ4_K, T_IQ5_K = GGML_TYPE_IQ5_K, T_IQ6_K = GGML_TYPE_IQ6_K;
+static constexpr int T_Q8_0 = GGML_TYPE_Q8_0, T_Q2_K = GGML_TYPE_Q2_K, T_Q3_K = GGML_TYPE_Q3_K, T_Q4_K = GGML_TYPE_Q4_K, T_Q5_K = GGML_TYPE_Q5_K, T_Q6_K = GGML_TYPE_Q6_K;
 static __host__ __device__ constexpr int block_bytes(int t) {
-    return t == T_IQ2_S ? 82 : t == T_IQ3_K ? 110 : t == T_IQ3_KS ? 104 : t == T_IQ4_XS ? 136 : t == T_IQ4_K ? 144 : t == T_IQ5_K ? 176 : t == T_IQ6_K ? 212 : 18;
+    return t == T_IQ2_S ? 82 : t == T_IQ3_K ? 110 : t == T_IQ3_KS ? 104 : t == T_IQ4_XS ? 136 : t == T_IQ4_K ? 144 : t == T_IQ5_K ? 176 : t == T_IQ6_K ? 212 :
+           t == T_Q8_0 ? 34 : t == T_Q2_K ? 84 : t == T_Q3_K ? 110 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q6_K ? 210 : 18;
 }
-static __host__ __device__ constexpr int block_vals(int t)  { return t == T_IQ4_NL ? 32 : t == T_Q2_0 ? 64 : 256; }
+static __host__ __device__ constexpr int block_vals(int t)  { return t == T_IQ4_NL || t == T_Q8_0 ? 32 : t == T_Q2_0 ? 64 : 256; }
 static __host__ __device__ constexpr int raw_words(int t)   {
-    return t == T_IQ4_NL || t == T_IQ4_XS || t == T_IQ4_K ? 5 : t == T_IQ5_K ? 9 : t == T_IQ3_K || t == T_IQ3_KS || t == T_IQ6_K ? 10 : 3;
+    return t == T_IQ4_NL || t == T_IQ4_XS || t == T_IQ4_K ? 5 : t == T_IQ5_K || t == T_Q8_0 || t == T_Q3_K || t == T_Q6_K ? 9 :
+           t == T_IQ3_K || t == T_IQ3_KS || t == T_IQ6_K || t == T_Q2_K || t == T_Q4_K || t == T_Q5_K ? 10 : 3;
 }
 
 // MOE_F16_KSCALE_F32 (1): IQ4_K, IQ5_K, IQ6_K decoded with their sub-block scale d x ls in FP32, each value rounded once
@@ -149,6 +152,84 @@ template <int WT> static __device__ __forceinline__ void load_unit(const uint8_t
         raw[0] = ld32(bp + 2 + 4*ib);
         raw[1] = ld32(bp + 34 + 4*ib);
         raw[2] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16) | ((uint32_t) bp[74 + ib] << 24);
+    } else if constexpr (WT == T_Q8_0) {   // a block of 32 int8 a unit
+        const uint8_t * bp = wrow + (2*s + uj)*34;
+#pragma unroll
+        for (int m = 0; m < 8; m++) raw[m] = ld32(bp + 2 + 4*m);
+        raw[8] = ld16(bp);
+    } else if constexpr (WT == T_Q4_K || WT == T_Q5_K) {
+        // the 32 values of unit ib: nibble uj of 32 bytes (Q5_K: and bit ib of qh), its 6-bit scale and min (the
+        // block's 12 bytes as get_scale_min_k4), d and dmin
+        constexpr bool K5 = WT == T_Q5_K;
+        const uint8_t * bp = wrow + (s >> 2)*block_bytes(WT);
+        const int ib = 2*(s & 3) + uj;
+        const uint8_t * qs = bp + (K5 ? 48 : 16) + 32*(s & 3), * sc = bp + 4;
+        if constexpr (K5) {
+            if (MOE_F16_PL_ALWAYS || (s & 3) == 0) {
+#pragma unroll
+                for (int m = 0; m < 8; m++) pl[8 + m] = ld32(bp + 16 + 4*m);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < 8; m++) {
+            raw[m] = (ld32(qs + 4*m) >> (4*uj)) & 0x0f0f0f0fu;
+            if constexpr (K5) {
+                raw[m] |= ((pl[8 + m] >> ib) & 0x01010101u) << 4;
+            }
+        }
+        const uint32_t d6 = ib < 4 ? sc[ib] & 63 : (sc[ib + 4] & 15) | ((sc[ib - 4] >> 6) << 4);
+        const uint32_t m6 = ib < 4 ? sc[ib + 4] & 63 : (sc[ib + 4] >> 4) | ((sc[ib] >> 6) << 4);
+        raw[8] = ld32(bp);   // d, dmin
+        raw[9] = d6 | (m6 << 8);
+    } else if constexpr (WT == T_Q2_K || WT == T_Q3_K) {
+        // unit ib: the 2-bit field j = ib % 4 of 32 bytes of half n = ib / 4 (Q3_K: and bit 4 n + j of hmask, kept in
+        // pl for the block), the 4-bit scales and mins (Q2_K) or 6-bit scales (Q3_K) of its two blocks of 16
+        constexpr bool K3 = WT == T_Q3_K;
+        const uint8_t * bp = wrow + (s >> 2)*block_bytes(WT);
+        const int ib = 2*(s & 3) + uj, n = ib >> 2, j = ib & 3;
+        const uint8_t * qs = bp + (K3 ? 32 : 16) + 32*n;
+        if constexpr (K3) {
+            if (MOE_F16_PL_ALWAYS || (s & 3) == 0) {
+#pragma unroll
+                for (int m = 0; m < 8; m++) pl[8 + m] = ld32(bp + 4*m);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < 8; m++) {
+            raw[m] = (ld32(qs + 4*m) >> (2*j)) & 0x03030303u;
+            if constexpr (K3) {
+                raw[m] |= ((pl[8 + m] >> (4*n + j)) & 0x01010101u) << 2;   // the value + 4 when the bit is set
+            }
+        }
+        if constexpr (K3) {
+            const uint8_t * sc = bp + 96;
+            uint32_t v[2];
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const int i = 8*n + 2*j + h;
+                const uint32_t lo = i < 8 ? sc[i] & 15 : sc[i - 8] >> 4;
+                v[h] = lo | (((uint32_t) (sc[8 + (i & 3)] >> (2*(i >> 2))) & 3) << 4);
+            }
+            raw[8] = ld16(bp + 108) | (v[0] << 16) | (v[1] << 24);   // d, the two 6-bit scales (+ 32)
+        } else {
+            raw[8] = ld32(bp + 80);   // d, dmin
+            raw[9] = ld16(bp + 8*n + 2*j);   // the two blocks' scale | min << 4
+        }
+    } else if constexpr (WT == T_Q6_K) {
+        // unit ib of half n = ib / 4, r = ib % 4: nibble r / 2 of 32 bytes of ql at 64 n + 32 (r % 2), bits 2 r of
+        // qh (32 bytes of the half, kept in pl), the int8 scales of its two blocks of 16
+        const uint8_t * bp = wrow + (s >> 2)*210;
+        const int ib = 2*(s & 3) + uj, n = ib >> 2, r = ib & 3;
+        const uint8_t * ql = bp + 64*n + 32*(r & 1);
+        if (MOE_F16_PL_ALWAYS || (s & 1) == 0) {
+#pragma unroll
+            for (int m = 0; m < 8; m++) pl[8 + m] = ld32(bp + 128 + 32*n + 4*m);
+        }
+#pragma unroll
+        for (int m = 0; m < 8; m++) {
+            raw[m] = ((ld32(ql + 4*m) >> (4*(r >> 1))) & 0x0f0f0f0fu) | (((pl[8 + m] >> (2*r)) & 0x03030303u) << 4);
+        }
+        raw[8] = ld16(bp + 208) | (ld16(bp + 192 + 8*n + 2*r) << 16);   // d, the int8 scales of the two blocks of 16
     } else if constexpr (WT == T_IQ4_K) {   // 16 bytes a block of 32: low nibbles its values 0..15, high ones 16..31
         const uint8_t * bp = wrow + (s >> 2)*144;
         const int ib = 2*(s & 3) + uj;
@@ -226,6 +307,35 @@ template <int WT> static __device__ __forceinline__ void put_unit(const uint32_t
             conv4(table16_one(raw[k],      0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u), sc, hw[2*k],     hw[2*k + 1]);
             conv4(table16_one(raw[k] >> 4, 0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u), sc, hw[2*k + 8], hw[2*k + 9]);
         }
+    } else if constexpr (WT == T_Q8_0) {   // c x d: c exact in FP16, the product rounded once
+        const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) raw[8]);
+        const h2 sc = {d, d};
+#pragma unroll
+        for (int m = 0; m < 8; m++) conv4(raw[m], sc, hw[2*m], hw[2*m + 1]);
+    } else if constexpr (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q2_K || WT == T_Q3_K || WT == T_Q6_K) {
+        // the K-quants: q x (d sc) - dmin m (Q2_K, Q4_K, Q5_K) or (q - 32) x d sc (Q6_K), (q - 4) x d sc (Q3_K, q with its
+        // hmask bit as + 4), the scale in FP32 and each value rounded once to FP16 (conv4f: fma(q + 128, sc, osc))
+        float sc0, osc0, sc1, osc1;
+        if constexpr (WT == T_Q4_K || WT == T_Q5_K) {
+            const float d = (float) __builtin_bit_cast(_Float16, (uint16_t) raw[8]), dm = (float) __builtin_bit_cast(_Float16, (uint16_t) (raw[8] >> 16));
+            sc0 = sc1 = d*(float) (raw[9] & 255);
+            osc0 = osc1 = -128.0f*sc0 - dm*(float) (raw[9] >> 8);
+        } else if constexpr (WT == T_Q2_K) {
+            const float d = (float) __builtin_bit_cast(_Float16, (uint16_t) raw[8]), dm = (float) __builtin_bit_cast(_Float16, (uint16_t) (raw[8] >> 16));
+            sc0 = d*(float) (raw[9] & 15);        osc0 = -128.0f*sc0 - dm*(float) ((raw[9] >> 4) & 15);
+            sc1 = d*(float) ((raw[9] >> 8) & 15); osc1 = -128.0f*sc1 - dm*(float) ((raw[9] >> 12) & 15);
+        } else {
+            constexpr float bias = WT == T_Q6_K ? 32.0f : 4.0f;
+            const float d = (float) __builtin_bit_cast(_Float16, (uint16_t) raw[8]);
+            if constexpr (WT == T_Q6_K) {
+                sc0 = d*(float) (int8_t) (raw[8] >> 16); sc1 = d*(float) (int8_t) (raw[8] >> 24);
+            } else {
+                sc0 = d*(float) ((int) ((raw[8] >> 16) & 255) - 32); sc1 = d*(float) ((int) (raw[8] >> 24) - 32);
+            }
+            osc0 = (-128.0f - bias)*sc0; osc1 = (-128.0f - bias)*sc1;
+        }
+#pragma unroll
+        for (int m = 0; m < 8; m++) conv4f(raw[m], m < 4 ? sc0 : sc1, m < 4 ? osc0 : osc1, hw[2*m], hw[2*m + 1]);
     } else if constexpr (WT == T_Q2_0) {   // a code c as the half 1024 + 256 c, / 256 - 5 = c - 1 (Strata's Q2FAST)
         const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) raw[2]);
         const h2 sc = {d, d}, k256 = {(_Float16) 0.00390625f, (_Float16) 0.00390625f}, m5 = {(_Float16) -5.0f, (_Float16) -5.0f};
@@ -611,6 +721,12 @@ bool ggml_cuda_moe_f16_decode_rows(const int type, const void * w, const int64_t
         case GGML_TYPE_IQ3_K:  k_moe_f16_decode<T_IQ3_K><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
         case GGML_TYPE_IQ3_KS: k_moe_f16_decode<T_IQ3_KS><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
         case GGML_TYPE_Q2_0:   k_moe_f16_decode<T_Q2_0><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
+        case GGML_TYPE_Q8_0:   k_moe_f16_decode<T_Q8_0><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
+        case GGML_TYPE_Q2_K:   k_moe_f16_decode<T_Q2_K><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
+        case GGML_TYPE_Q3_K:   k_moe_f16_decode<T_Q3_K><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
+        case GGML_TYPE_Q4_K:   k_moe_f16_decode<T_Q4_K><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
+        case GGML_TYPE_Q5_K:   k_moe_f16_decode<T_Q5_K><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
+        case GGML_TYPE_Q6_K:   k_moe_f16_decode<T_Q6_K><<<grid, 256>>>(wp, row_bytes, (int) n_rows, (int) K, op); break;
         default: return false;
     }
     CUDA_CHECK(cudaGetLastError());
@@ -825,12 +941,17 @@ bool ggml_cuda_moe_f16_applies(const int cc, const ggml_tensor * wg, const ggml_
     // the layer's sizes the kernels are built for (k_exp_f16's E, F): Qwen3.8-Flash-Next and Qwen4-35B-A3B
     const int64_t E = wg->ne[0], F = wg->ne[1];
     const bool shape_ok = (E == 2560 && F == 640) || (E == 2048 && F == 512);
+    // the K-quants and Q8_0 (Unsloth's UD quants: Q4_K, Q5_K, Q6_K, Q8_0 experts; Q2_K, Q3_K in the smaller ones), decoded
+    // as ggml's dequantize_row (23 Dec.); GGML_CUDA_MOE_F16_KQUANTS=0: MMQ for them as before
+    static const bool kq_on = !getenv("GGML_CUDA_MOE_F16_KQUANTS") || atoi(getenv("GGML_CUDA_MOE_F16_KQUANTS")) != 0;
+    const auto kq_ok = [](ggml_type t) { return kq_on && (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K ||
+                                                          t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K); };
     // the types of 256 values a block for down only when its rows (F values) are a whole number of them (Qwen4's 512,
     // not Qwen3.8's 640)
-    const auto gu_ok = [](ggml_type t) { return t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_K || t == GGML_TYPE_IQ3_KS || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS ||
-                                                t == GGML_TYPE_IQ4_K || t == GGML_TYPE_IQ5_K || t == GGML_TYPE_IQ6_K; };
-    const auto d_ok  = [&](ggml_type t) { return t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_Q2_0 ||
-                                                 (F % 256 == 0 && (t == GGML_TYPE_IQ4_K || t == GGML_TYPE_IQ5_K || t == GGML_TYPE_IQ6_K)); };
+    const auto gu_ok = [&](ggml_type t) { return t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_K || t == GGML_TYPE_IQ3_KS || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS ||
+                                                t == GGML_TYPE_IQ4_K || t == GGML_TYPE_IQ5_K || t == GGML_TYPE_IQ6_K || kq_ok(t); };
+    const auto d_ok  = [&](ggml_type t) { return t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_Q2_0 || (kq_ok(t) && t == GGML_TYPE_Q8_0) ||
+                                                 (F % 256 == 0 && (t == GGML_TYPE_IQ4_K || t == GGML_TYPE_IQ5_K || t == GGML_TYPE_IQ6_K || kq_ok(t))); };
     // DIAGNOSTIC GGML_CUDA_MOE_F16_ONLY_GU=T / _ONLY_D=T: only the layers whose gate/up (down) is of ggml type T
     static const int only_gu = getenv("GGML_CUDA_MOE_F16_ONLY_GU") ? atoi(getenv("GGML_CUDA_MOE_F16_ONLY_GU")) : -1;
     static const int only_d  = getenv("GGML_CUDA_MOE_F16_ONLY_D")  ? atoi(getenv("GGML_CUDA_MOE_F16_ONLY_D"))  : -1;
@@ -980,6 +1101,12 @@ static void moe_f16_group_impl(char * buf, const int64_t n_tok, const int64_t ro
         case GGML_TYPE_IQ4_K:  launch<T_IQ4_K, true, false, E, F>(a, n_tiles, stream); break;
         case GGML_TYPE_IQ5_K:  launch<T_IQ5_K, true, false, E, F>(a, n_tiles, stream); break;
         case GGML_TYPE_IQ6_K:  launch<T_IQ6_K, true, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_Q8_0:   launch<T_Q8_0, true, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_Q2_K:   launch<T_Q2_K, true, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_Q3_K:   launch<T_Q3_K, true, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_Q4_K:   launch<T_Q4_K, true, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_Q5_K:   launch<T_Q5_K, true, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_Q6_K:   launch<T_Q6_K, true, false, E, F>(a, n_tiles, stream); break;
         default: GGML_ABORT("fatal error");
     }
     a.xw0 = xe + 2*n_expert; a.xw1 = nullptr; a.row_bytes = (int) row_d; a.X = h16; a.out16 = nullptr;
@@ -998,11 +1125,18 @@ static void moe_f16_group_impl(char * buf, const int64_t n_tok, const int64_t ro
         if (sum_w) launch<T_IQ4_NL, false, true, E, F>(a, n_tiles, stream); else launch<T_IQ4_NL, false, false, E, F>(a, n_tiles, stream);
     } else if (type_d == GGML_TYPE_Q2_0) {
         if (sum_w) launch<T_Q2_0, false, true, E, F>(a, n_tiles, stream); else launch<T_Q2_0, false, false, E, F>(a, n_tiles, stream);
+    } else if (type_d == GGML_TYPE_Q8_0) {
+        if (sum_w) launch<T_Q8_0, false, true, E, F>(a, n_tiles, stream); else launch<T_Q8_0, false, false, E, F>(a, n_tiles, stream);
     } else if constexpr (F % 256 == 0) {   // the types of 256 values a block (Qwen4's rows of 512)
         switch (type_d) {
             case GGML_TYPE_IQ4_K: if (sum_w) launch<T_IQ4_K, false, true, E, F>(a, n_tiles, stream); else launch<T_IQ4_K, false, false, E, F>(a, n_tiles, stream); break;
             case GGML_TYPE_IQ5_K: if (sum_w) launch<T_IQ5_K, false, true, E, F>(a, n_tiles, stream); else launch<T_IQ5_K, false, false, E, F>(a, n_tiles, stream); break;
             case GGML_TYPE_IQ6_K: if (sum_w) launch<T_IQ6_K, false, true, E, F>(a, n_tiles, stream); else launch<T_IQ6_K, false, false, E, F>(a, n_tiles, stream); break;
+            case GGML_TYPE_Q2_K:  if (sum_w) launch<T_Q2_K, false, true, E, F>(a, n_tiles, stream); else launch<T_Q2_K, false, false, E, F>(a, n_tiles, stream); break;
+            case GGML_TYPE_Q3_K:  if (sum_w) launch<T_Q3_K, false, true, E, F>(a, n_tiles, stream); else launch<T_Q3_K, false, false, E, F>(a, n_tiles, stream); break;
+            case GGML_TYPE_Q4_K:  if (sum_w) launch<T_Q4_K, false, true, E, F>(a, n_tiles, stream); else launch<T_Q4_K, false, false, E, F>(a, n_tiles, stream); break;
+            case GGML_TYPE_Q5_K:  if (sum_w) launch<T_Q5_K, false, true, E, F>(a, n_tiles, stream); else launch<T_Q5_K, false, false, E, F>(a, n_tiles, stream); break;
+            case GGML_TYPE_Q6_K:  if (sum_w) launch<T_Q6_K, false, true, E, F>(a, n_tiles, stream); else launch<T_Q6_K, false, false, E, F>(a, n_tiles, stream); break;
             default: GGML_ABORT("fatal error");
         }
     } else {
