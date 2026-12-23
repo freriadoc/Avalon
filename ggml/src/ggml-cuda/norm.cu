@@ -764,22 +764,38 @@ struct rms_norm_inject_post {
     bool nt = false;
 };
 
+#if defined(GGML_USE_HIP)
 // through clang's vector types: on HIP's float4 / half2 (structs over unions) the optimizer dropped the non-temporal mark
 typedef float hc_f4v __attribute__((ext_vector_type(4)));
+typedef uint32_t hc_u2v __attribute__((ext_vector_type(2)));
+#define HC_NT_LD4(p)     ([&] { const hc_f4v v_ = __builtin_nontemporal_load((const hc_f4v *) (p)); return make_float4(v_.x, v_.y, v_.z, v_.w); }())
+#define HC_NT_LD2U(p)    ([&] { const hc_u2v v_ = __builtin_nontemporal_load((const hc_u2v *) (p)); return make_uint2(v_.x, v_.y); }())
+#define HC_NT_ST2U(p, u) do { const hc_u2v v_ = {(u).x, (u).y}; __builtin_nontemporal_store(v_, (hc_u2v *) (p)); } while (0)
+#define HC_NT_ST4(p, v)  do { const hc_f4v w_ = {(v).x, (v).y, (v).z, (v).w}; __builtin_nontemporal_store(w_, (hc_f4v *) (p)); } while (0)
+#define HC_U2H2(u)       __builtin_bit_cast(half2, (u))
+#define HC_H22U(h)       __builtin_bit_cast(uint32_t, (h))
+#else
+// nvcc has no __builtin_nontemporal_*: the streaming cache hints (evict-first) instead
+#define HC_NT_LD4(p)     __ldcs((const float4 *) (p))
+#define HC_NT_LD2U(p)    __ldcs((const uint2 *) (p))
+#define HC_NT_ST2U(p, u) __stcs((uint2 *) (p), (u))
+#define HC_NT_ST4(p, v)  __stcs((float4 *) (p), (v))
+// CUDA's half2 is not trivially copyable (no __builtin_bit_cast)
+#define HC_U2H2(u)       (*reinterpret_cast<const half2 *>(&(u)))
+#define HC_H22U(h)       (*reinterpret_cast<const uint32_t *>(&(h)))
+#endif
 static __device__ __forceinline__ float4 hc_ld4(const float4 * p, const bool nt) {
     if (nt) {
-        const hc_f4v v = __builtin_nontemporal_load((const hc_f4v *) p);
-        return make_float4(v.x, v.y, v.z, v.w);
+        return HC_NT_LD4(p);
     }
     return *p;
 }
-typedef uint32_t hc_u2v __attribute__((ext_vector_type(2)));
 // two consecutive half2 (8 bytes, aligned)
 static __device__ __forceinline__ void hc_ld2h2(const half2 * p, half2 & a, half2 & b, const bool nt) {
     if (nt) {
-        const hc_u2v v = __builtin_nontemporal_load((const hc_u2v *) p);
-        a = __builtin_bit_cast(half2, (uint32_t) v.x);
-        b = __builtin_bit_cast(half2, (uint32_t) v.y);
+        const uint2 v = HC_NT_LD2U(p);
+        a = HC_U2H2(v.x);
+        b = HC_U2H2(v.y);
     } else {
         a = p[0];
         b = p[1];
@@ -787,8 +803,8 @@ static __device__ __forceinline__ void hc_ld2h2(const half2 * p, half2 & a, half
 }
 static __device__ __forceinline__ void hc_st2h2(half2 * p, const half2 a, const half2 b, const bool nt) {
     if (nt) {
-        const hc_u2v v = {__builtin_bit_cast(uint32_t, a), __builtin_bit_cast(uint32_t, b)};
-        __builtin_nontemporal_store(v, (hc_u2v *) p);
+        const uint2 u = make_uint2(HC_H22U(a), HC_H22U(b));
+        HC_NT_ST2U(p, u);
     } else {
         p[0] = a;
         p[1] = b;
@@ -796,8 +812,7 @@ static __device__ __forceinline__ void hc_st2h2(half2 * p, const half2 a, const 
 }
 static __device__ __forceinline__ void hc_st4(float4 * p, const float4 v, const bool nt) {
     if (nt) {
-        const hc_f4v w = {v.x, v.y, v.z, v.w};
-        __builtin_nontemporal_store(w, (hc_f4v *) p);
+        HC_NT_ST4(p, v);
     } else {
         *p = v;
     }
