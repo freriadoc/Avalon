@@ -993,6 +993,10 @@ void llama_context::sched_reserve() {
 
     sched_need_reserve = false;
 
+    if (sched) {
+        ggml_backend_sched_plan_clear(sched.get());
+    }
+
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
