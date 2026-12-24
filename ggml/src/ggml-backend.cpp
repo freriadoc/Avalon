@@ -32,6 +32,7 @@ void ggml_moe_cache_unregister(const void * owner) {
 #include <string.h>
 #include <algorithm>
 #include <map>
+#include <mutex>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -1198,6 +1199,7 @@ struct ggml_backend_sched {
     void * moe_cache_session;
     // the session belongs to another scheduler (ggml_backend_sched_share_moe_cache)
     bool moe_cache_guest;
+    bool moe_cache_taken;   // its borrowed compute buffers were given back for a resize by the session's owner: no graph is reused
     // MUL_MAT_ID nodes of the MoE blocks left on the GPU with their weights in host memory
     // (unless GGML_MOE_GPU=0), found again by every split_graph
     std::unordered_set<const struct ggml_tensor *> * moe_hosted;
@@ -2342,6 +2344,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         sched->splits[i].graph.uid = ggml_graph_next_uid();
     }
 }
+
+// every scheduler, to find those that share a MoE cache session
+static std::mutex g_scheds_mu;
+static std::vector<ggml_backend_sched_t> g_scheds;
 
 static void ggml_backend_sched_prefill_unpin(ggml_backend_sched_t sched);
 
@@ -3687,6 +3693,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
     }
 
     ggml_backend_sched_reset(sched);
+    {
+        std::lock_guard<std::mutex> lock(g_scheds_mu);
+        g_scheds.push_back(sched);
+    }
 
     return sched;
 }
@@ -3863,6 +3873,10 @@ void ggml_backend_sched_share_moe_cache(ggml_backend_sched_t sched, void * sessi
 void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_scheds_mu);
+        g_scheds.erase(std::remove(g_scheds.begin(), g_scheds.end(), sched), g_scheds.end());
     }
     ggml_backend_sched_prefetch_restore(sched);
     // the compute buffers may be borrowed from the cache: give them back while the
@@ -4504,8 +4518,10 @@ static void ggml_backend_sched_prime_moe_cache(ggml_backend_sched_t sched, struc
 }
 
 bool ggml_backend_sched_moe_cache_release_wanted(ggml_backend_sched_t sched) {
-    return sched->moe_cache_session && ggml_moe_cache.release_wanted && ggml_moe_cache.release_wanted(sched->moe_cache_session) &&
-           (ggml_gallocr_borrowed(sched->galloc_main) || (sched->galloc_small && ggml_gallocr_borrowed(sched->galloc_small)));
+    if (sched->moe_cache_guest) {
+        return sched->moe_cache_taken;
+    }
+    return sched->moe_cache_session && ggml_moe_cache.release_wanted && ggml_moe_cache.release_wanted(sched->moe_cache_session);
 }
 
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
@@ -4516,22 +4532,28 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     // before split_graph, which redirects weight sources to their device copies
     ggml_backend_sched_prime_moe_cache(sched, graph);
 
-    // the MoE cache is resizing: its borrowed compute buffers go back to it, the reservation allocates others
-    if (sched->moe_cache_session && ggml_moe_cache.release_wanted && ggml_moe_cache.release_wanted(sched->moe_cache_session)) {
-        const bool main_borrowed  = ggml_gallocr_borrowed(sched->galloc_main);
-        const bool small_borrowed = sched->galloc_small && ggml_gallocr_borrowed(sched->galloc_small);
-        if (main_borrowed || small_borrowed) {
-            for (int i = 0; i < sched->n_backends; i++) {
-                ggml_backend_synchronize(sched->backends[i]);
+    // the MoE cache waits to resize: the compute buffers borrowed by the session's schedulers (its guests too, the MTP
+    // draft's: idle here, both are driven by one thread) and the prefetch's zones go back, the cache is resized, and this
+    // graph's buffers are borrowed from the new slab
+    sched->moe_cache_taken = false;
+    if (sched->moe_cache_session && !sched->moe_cache_guest && ggml_moe_cache.release_wanted && ggml_moe_cache.resize_pending &&
+            ggml_moe_cache.release_wanted(sched->moe_cache_session)) {
+        std::lock_guard<std::mutex> lock(g_scheds_mu);
+        for (ggml_backend_sched_t s : g_scheds) {
+            if (s->moe_cache_session != sched->moe_cache_session) {
+                continue;
             }
-            ggml_backend_sched_prefill_unpin(sched);
-            if (main_borrowed) {
-                ggml_gallocr_release_borrowed(sched->galloc_main);
+            for (int i = 0; i < s->n_backends; i++) {
+                ggml_backend_synchronize(s->backends[i]);
             }
-            if (small_borrowed) {
-                ggml_gallocr_release_borrowed(sched->galloc_small);
+            ggml_backend_sched_prefetch_restore(s);
+            ggml_gallocr_release_borrowed(s->galloc_main);
+            if (s->galloc_small) {
+                ggml_gallocr_release_borrowed(s->galloc_small);
             }
+            s->moe_cache_taken = s != sched;
         }
+        ggml_moe_cache.resize_pending(sched->moe_cache_session);
     }
 
     sched->cur_copy = sched->next_copy;

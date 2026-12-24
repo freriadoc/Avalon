@@ -690,6 +690,9 @@ struct moe_cache_device {
     uint64_t watch_launch_budget = 0; // the budget at the first reading: a grow never plans past it (a passing rise)
     int64_t watch_short_us = 0;       // since when the footprint is over the budget (0: it is not)
     int64_t watch_room_us = 0;        // since when there is room to grow (0: there is not)
+    int64_t watch_check_us = 0;       // the last reading before a graph's allocation (moe_cache_release_wanted)
+    bool watch_pending = false;       // a resize to watch_pending_limit waits for the memory lent (moe_cache_resize_pending)
+    size_t watch_pending_limit = 0;
     size_t preload_bytes = 0;   // what moe_cache_preload installed (EXPERT SPLIT, DEAL=2: where the next card's band starts)
     int64_t preload_us = 0;     // the time its copies took, from the first to the end of the last (the link's measured rate)
     size_t coordinator_allocated_bytes = 0;
@@ -7797,7 +7800,9 @@ static bool moe_cache_plan_borrows(ggml_backend_buffer_type_t buft, const size_t
 // Returns nullptr when no pool can spare that much.
 static void * moe_cache_borrow(void * opaque, void * backend, size_t bytes) {
     moe_cache_session * session = (moe_cache_session *)opaque;
-    if (!session || !bytes || session->release_wanted.load()) {
+    // (while a resize waits too: allocated outside the slab instead, the compute buffers came on top of a full card - usage
+    // 24.9 - 25.3 GB of 24.5, 24 Dec. - and WDDM could not page the process in: the submit failed, error 719)
+    if (!session || !bytes) {
         return nullptr;
     }
     moe_cache_device * device = moe_cache_device_for_backend(*session, backend);
@@ -14957,7 +14962,8 @@ void ggml_cuda_moe_hosted_flush(ggml_backend_cuda_context & ctx, const ggml_tens
 static bool moe_cache_rebuild(moe_cache_session & session, moe_cache_device & device, size_t limit, void * stream,
                               size_t & freed, size_t & built) {
     freed = built = 0;
-    if (!ggml_cuda_moe_hosted_wait(stream, nullptr, device.logical)) {
+    // (stream null: the caller synchronized the backends)
+    if (stream && !ggml_cuda_moe_hosted_wait(stream, nullptr, device.logical)) {
         (void) cudaStreamSynchronize((cudaStream_t) stream);
     }
     std::unique_lock<std::mutex> dispatch_lock(device.dispatch_mu);
@@ -15098,6 +15104,11 @@ static bool moe_cache_rebuild(moe_cache_session & session, moe_cache_device & de
 // WATCH: one reading of the budget for a device's cache. The footprint is the usage while the budget leaves room (none of
 // it moved out); short of budget for 3 s with the budget steady (15 s at most), the cache gives back the shortfall and a margin
 static void moe_cache_watch_device(moe_cache_session & session, moe_cache_device & d, uint64_t budget, uint64_t usage,
+                                   int64_t now, void * stream);
+static bool moe_cache_watch_resize(moe_cache_session & session, moe_cache_device & d, size_t limit, uint64_t budget,
+                                   uint64_t usage, void * stream);
+
+static void moe_cache_watch_device(moe_cache_session & session, moe_cache_device & d, uint64_t budget, uint64_t usage,
                                    int64_t now, void * stream) {
     // the headroom kept under the budget: the device's reserve (GGML_CUDA_MOE_CACHE_RESERVE_MB, 1024 by default here)
     const uint64_t margin = d.budget_reserve_bytes;
@@ -15142,6 +15153,7 @@ static void moe_cache_watch_device(moe_cache_session & session, moe_cache_device
         if (d.budget_limit >= d.watch_full_limit || room < margin + grow_min || change >= steady) {
             d.watch_room_us = 0;   // (and the budget steady for the whole wait)
             session.release_wanted.store(false);   // no resize waits any more
+            d.watch_pending = false;
             return;
         }
         if (!d.watch_room_us) {
@@ -15152,12 +15164,22 @@ static void moe_cache_watch_device(moe_cache_session & session, moe_cache_device
         }
         limit = std::min(d.watch_full_limit, d.budget_limit + (size_t) (room - margin));
     }
+    if (!moe_cache_watch_resize(session, d, limit, budget, usage, stream)) {
+        d.watch_pending = session.release_wanted.load();   // before the next graph's allocation, or at the next reading
+        d.watch_pending_limit = limit;
+    }
+}
+
+static bool moe_cache_watch_resize(moe_cache_session & session, moe_cache_device & d, size_t limit, uint64_t budget,
+                                   uint64_t usage, void * stream) {
+    const uint64_t fp = d.watch_footprint;
     const size_t old_limit = d.budget_limit;
     size_t freed = 0, built = 0;
     const int64_t t0 = ggml_time_us();
     if (!moe_cache_rebuild(session, d, limit, stream, freed, built)) {
-        return;   // tried again at the next reading
+        return false;
     }
+    d.watch_pending = false;
     d.watch_footprint = fp + built > freed ? fp + built - freed : 0;
     d.watch_short_us = 0;
     d.watch_room_us = 0;
@@ -15166,12 +15188,68 @@ static void moe_cache_watch_device(moe_cache_session & session, moe_cache_device
             "slabs_old_mib=%zu slabs_new_mib=%zu ms=%.1f\n", d.physical, (unsigned long long) (budget >> 20),
             (unsigned long long) (usage >> 20), old_limit >> 20, limit >> 20, d.watch_full_limit >> 20, freed >> 20, built >> 20,
             (ggml_time_us() - t0) / 1000.0);
+    return true;
 }
 #endif
 
+// The resize that waits (release_wanted), made by the scheduler between giving its borrowed buffers back and allocating
+// the next graph's: those come from the new slab. Not possible now: asked for again at the watch's next reading
+static void moe_cache_resize_pending(void * opaque) {
+    moe_cache_session * session = (moe_cache_session *) opaque;
+    if (!session) {
+        return;
+    }
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+    std::lock_guard<std::mutex> registry_lock(g_registry_mu);
+    for (auto & d : session->devices) {
+        if (!d->watch_pending || !d->pools_built || d->dead.load()) {
+            continue;
+        }
+        uint64_t budget = 0, usage = 0;
+        (void) moe_cache_d3dkmt_budget(d->physical, budget, usage);
+        (void) moe_cache_watch_resize(*session, *d, d->watch_pending_limit, budget, usage, nullptr);
+        d->watch_pending = false;
+    }
+#endif
+    session->release_wanted.store(false);
+}
+
+// Asked before each graph's allocation. A shortage of 256 MiB or more is acted on here, at the first reading: the watch
+// reads the budget once the graph is allocated and waits 3 s, so with prompt chunks of 4 to 10 s the cache stayed over
+// the budget for two of them, and the process could not be paged in (the submit failed, error 719)
 static bool moe_cache_release_wanted(void * opaque) {
-    const moe_cache_session * session = (const moe_cache_session *) opaque;
-    return session && session->release_wanted.load(std::memory_order_relaxed);
+    moe_cache_session * session = (moe_cache_session *) opaque;
+    if (!session) {
+        return false;
+    }
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+    if (!session->release_wanted.load(std::memory_order_relaxed) && moe_cache_watch_on() &&
+            moe_cache_env_mb("GGML_CUDA_MOE_CACHE_WATCH_MS", 2000) > 0) {
+        const int64_t now = ggml_time_us();
+        for (auto & d : session->devices) {
+            if (!d->pools_built || d->dead.load() || !d->watch_footprint || now - d->watch_check_us < 100000) {
+                continue;
+            }
+            d->watch_check_us = now;
+            uint64_t budget = 0, usage = 0;
+            if (!moe_cache_d3dkmt_budget(d->physical, budget, usage) || budget == 0) {
+                continue;
+            }
+            const uint64_t fp = std::max(d->watch_footprint, usage);
+            if (fp < budget + (256ull << 20)) {
+                continue;
+            }
+            const uint64_t cut = fp - budget + d->budget_reserve_bytes;
+            d->watch_footprint = fp;
+            d->watch_pending = true;
+            d->watch_pending_limit = d->budget_limit > cut ? d->budget_limit - (size_t) cut : 0;
+            session->release_wanted.store(true);
+            GGML_LOG_WARN("[moe-cache] over-budget: device=%d budget_mib=%llu wants_mib=%llu (resize now)\n", d->physical,
+                    (unsigned long long) (budget >> 20), (unsigned long long) (fp >> 20));
+        }
+    }
+#endif
+    return session->release_wanted.load(std::memory_order_relaxed);
 }
 
 void ggml_cuda_moe_cache_watch(int device, void * stream) {
@@ -15267,6 +15345,7 @@ void ggml_moe_cache_register(const void * owner) {
     ggml_moe_cache.plan_borrows = moe_cache_plan_borrows;
     ggml_moe_cache.borrows = moe_cache_borrows;
     ggml_moe_cache.release_wanted = moe_cache_release_wanted;
+    ggml_moe_cache.resize_pending = moe_cache_resize_pending;
     ggml_moe_cache.stats = moe_cache_stats;
     ggml_moe_cache.cpu_counts = moe_cache_cpu_counts;
 }

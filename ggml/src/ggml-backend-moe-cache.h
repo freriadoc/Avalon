@@ -262,6 +262,8 @@ struct ggml_moe_cache_api {
     // true while the session wants its borrowed compute buffers back (it is resizing): the scheduler releases them
     // before its next graph, whose reservation allocates its own
     bool (*release_wanted)(void * session);
+    // the resize that waits, made now: no graph runs, the borrowed buffers and the zones are back
+    void (*resize_pending)(void * session);
 
     // the cache's memory, counters and miss latency per device, for the server's metrics and log; false when the
     // session reports none (no device yet, or a provider without stats)
