@@ -257,6 +257,9 @@ static void ggml_cuda_op_gated_delta_net_impl(
             wa.qk_k0    = (int64_t) (src_k->view_offs / sizeof(float));
             wa.qk_eps   = qk_fuse->eps;
             wa.qk_scale = qk_fuse->scale;
+            // GGML_CUDA_GDN_PREP_SLIDE (on by default, 0: off): the conv's window slides over a warp's tokens (the same bits)
+            static const bool qk_slide = !getenv("GGML_CUDA_GDN_PREP_SLIDE") || atoi(getenv("GGML_CUDA_GDN_PREP_SLIDE")) != 0;
+            wa.qk_slide = qk_slide;
             if (qk_fuse->v_out != nullptr && src_v->view_src == qk_fuse->v_out) {   // GGML_CUDA_GDN_V_FUSE
                 wa.v_fuse = true;
                 wa.v_c0   = (int64_t) (src_v->view_offs / sizeof(float));

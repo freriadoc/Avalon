@@ -75,6 +75,9 @@ struct ggml_cuda_img {
     int     kind = GGML_CUDA_IMG_F16;
     int64_t ne10 = 0;         // q8_1: the values of a row (the product's K) and the rows (its columns)
     int64_t ne11 = 0;
+    // q8_1 as dense-kx.cu's planes (GGML_CUDA_DENSE_KX_IMG): the same codes [ne11][ne10], then the same scales [ne10 / 32][ld]
+    bool    planes = false;
+    int64_t ld     = 0;
 
     // F16 / BF16: value i of the contiguous result
     __device__ __forceinline__ void store(int64_t i, float v) const {
@@ -106,13 +109,20 @@ struct ggml_cuda_img {
         const float d_inv = 127.0f / amax;
         const int64_t t   = i0 / ne10;
         const int64_t k   = i0 % ne10;
-        char * blk = (char *) p + ((k / 128)*ne11 + t)*144;
-        const int iqs = (int) (k % 128);
         char4 q;
         q.x = roundf(v[0]*d_inv);
         q.y = roundf(v[1]*d_inv);
         q.z = roundf(v[2]*d_inv);
         q.w = roundf(v[3]*d_inv);
+        if (planes) {
+            *(char4 *) ((char *) p + i0) = q;
+            if (k % 32 == 0) {
+                ((float *) ((char *) p + ne11*ne10))[(k / 32)*ld + t] = 1.0f / d_inv;
+            }
+            return;
+        }
+        char * blk = (char *) p + ((k / 128)*ne11 + t)*144;
+        const int iqs = (int) (k % 128);
         ((char4 *) (blk + 16))[iqs / 4] = q;
         if (iqs % 32 == 0) {
             ((float *) blk)[iqs / 32] = 1.0f / d_inv;
@@ -133,6 +143,13 @@ struct ggml_cuda_img {
         const float d_inv = 127.0f / amax;
         const int64_t t   = i / ne10;
         const int64_t k   = i % ne10;
+        if (planes) {
+            ((char *) p)[i] = (int8_t) roundf(v*d_inv);
+            if (k % 32 == 0) {
+                ((float *) ((char *) p + ne11*ne10))[(k / 32)*ld + t] = 1.0f / d_inv;
+            }
+            return;
+        }
         char * blk = (char *) p + ((k / 128)*ne11 + t)*144;
         const int iqs = (int) (k % 128);
         blk[16 + iqs] = (int8_t) roundf(v*d_inv);

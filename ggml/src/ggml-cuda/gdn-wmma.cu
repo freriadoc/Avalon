@@ -1585,12 +1585,8 @@ __global__ void __launch_bounds__(256) gdn_tc2_prep(const ggml_cuda_gdn_wmma_arg
                 const float * sd = a.qk_side + c * 3 + 3 + tok;
                 return make_float4(sd[0], sd[3], sd[6], sd[9]);
             };
-            const auto conv = [&](int64_t c, const float4 (&w)[4], int64_t tok) {
-                float4 x4[4];
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    x4[k] = in4(c, tok - 3 + k);
-                }
+            // the conv, SiLU and l2 norm of a token's head from its 4 input rows x4 (the warp: the head's 128 channels)
+            const auto conv_rows = [&](const float4 * x4, const float4 (&w)[4]) {
                 float y[4];
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
@@ -1611,12 +1607,42 @@ __global__ void __launch_bounds__(256) gdn_tc2_prep(const ggml_cuda_gdn_wmma_arg
                 const float sc = rsqrtf(sq / GW_S + a.qk_eps);
                 return make_float4(a.qk_scale * (sc * y[0]), a.qk_scale * (sc * y[1]), a.qk_scale * (sc * y[2]), a.qk_scale * (sc * y[3]));
             };
+            const auto conv = [&](int64_t c, const float4 (&w)[4], int64_t tok) {
+                float4 x4[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    x4[k] = in4(c, tok - 3 + k);
+                }
+                return conv_rows(x4, w);
+            };
+            const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (a.qk_slide) {
+                // the warp's tokens 4 warp .. 4 warp + 3: their 7 input rows read once (16 loads of a row otherwise), the
+                // window sliding over them as in Basalt's gdn_prepare_kernel (gdn_prompt.cu, MIT, adapted from Infernix,
+                // Apache-2.0); a token's sums and their order are the same
+                static_assert(NR == 4, "4 tokens a warp");
+                float4 xk[NR + 3], xq[NR + 3];
+#pragma unroll
+                for (int r7 = 0; r7 < NR + 3; ++r7) {
+                    const int  tr = NR * warp - 3 + r7;
+                    const bool ok = tr < n;
+                    xk[r7] = ok ? in4(ck, tb + tr) : z4;
+                    xq[r7] = ok ? in4(cq, tb + tr) : z4;
+                }
+#pragma unroll
+                for (int m = 0; m < NR; ++m) {
+                    const bool ok = NR * warp + m < n;
+                    const float4 k4 = conv_rows(xk + m, wk), q4 = conv_rows(xq + m, wq);
+                    kv[m] = ok ? k4 : z4;
+                    qv[m] = ok ? q4 : z4;
+                }
+            } else {
 #pragma unroll
             for (int m = 0; m < NR; ++m) {
                 const int t = warp + (256 / (GW_S / 4)) * m;   // = (tid + 256 m) / (GW_S / 4)
-                const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 kv[m] = t < n ? conv(ck, wk, tb + t) : z4;
                 qv[m] = t < n ? conv(cq, wq, tb + t) : z4;
+            }
             }
         } else {
 #pragma unroll
@@ -1630,7 +1656,7 @@ __global__ void __launch_bounds__(256) gdn_tc2_prep(const ggml_cuda_gdn_wmma_arg
         uint16_t * img = sp.kq + ((size_t) ch * GW_HK + qh) * NIMG * G2_CH * GW_S;
 #pragma unroll
         for (int m = 0; m < NR; ++m) {
-            const int p = tid + 256 * m, t = p / (GW_S / 4), r = (p % (GW_S / 4)) * 4;
+            const int p = tid + 256 * m, t = a.qk_x != nullptr && a.qk_slide ? NR * warp + m : p / (GW_S / 4), r = (p % (GW_S / 4)) * 4;
             const int o = t * G2_KP + r, og = t * GW_S + r;
             g2_store4(im + o, im + G2_CH * G2_KP + o, kv[m], 256.0f);
             g2_store4(im + 2 * G2_CH * G2_KP + o, im + 3 * G2_CH * G2_KP + o, qv[m], 256.0f);

@@ -44,6 +44,7 @@ struct ggml_cuda_gdn_wmma_args {
     int64_t         qk_k0   = 0;
     float           qk_eps  = 0.0f;
     float           qk_scale = 1.0f;
+    bool            qk_slide = false;   // GGML_CUDA_GDN_PREP_SLIDE: a warp of the prep takes 4 consecutive tokens (7 input rows for 16)
     // GGML_CUDA_GDN_V_FUSE (with the above, TC2): the scan's stage computes v from the conv's input (conv
     // of 4 taps, SiLU, as ssm_conv_cached_long_f32), the conv leaves every channel; qk_side then holds every channel's state
     bool            v_fuse  = false;

@@ -11,7 +11,7 @@
 #define MMQ_NWARPS               8
 
 typedef void (*ggml_cuda_mmq_load_tiles_t)(const char * __restrict__ x, int * x_tile, const int kbx0, const int i_max, const int stride);
-typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00);
+typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max);
 typedef void (*ggml_cuda_mmq_write_back_t)(const float * __restrict__ sum, const int32_t * __restrict__ get_rows_to_sorted,
     float * __restrict__ dst, const float * __restrict__ y_scale, const int stride, const int i_max, const int j_max);
 
@@ -993,7 +993,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         const int * __restrict__ ids_dst, float * __restrict__ dst, float * __restrict__ tmp_fixup,
         const float * __restrict__ y_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
-        const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop) {
+        const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop, const int trim = 0) {
 
     constexpr int              warp_size  = ggml_cuda_get_physical_warp_size();
     constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
@@ -1023,40 +1023,55 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
-    for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
-        {
-            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
-#pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                tile_y[l] = by0[l];
-            }
-        }
-
-        __syncthreads();
-
-        vec_dot(tile_x, tile_y, sum, 0);
-
-        __syncthreads();
-
-        {
-            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
-#pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                tile_y[l] = by0[l];
-            }
-        }
-
-        __syncthreads();
-
-        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
-
-        __syncthreads();
+    // GGML_CUDA_MMQ_TRIM (NVIDIA, the mma kernels): the columns past the tile's last row (a MoE expert's last tile, a batch's
+    // last one) are neither staged nor multiplied, by warps of 8 columns (MMQ_TRIM_BREAK); they were never written back
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    constexpr bool trims = write_back == ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1> &&
+        type != GGML_TYPE_MXFP4 && type != GGML_TYPE_NVFP4;
+#else
+    constexpr bool trims = false;
+#endif
+    // two copies of the loop: the full tile's with its bounds known at compile time (the code of before: a run-time bound
+    // in every tile cost 9 % of a 16k prompt, 24 Dec.), the last tile's with the bounds of its rows
+#define MMQ_TILE_K_LOOP(J_MAX, L_OK)                                                              \
+    for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {                           \
+        load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);                        \
+        {                                                                                         \
+            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;                           \
+            _Pragma("unroll")                                                                     \
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {                   \
+                int l = l0 + threadIdx.y*warp_size + threadIdx.x;                                 \
+                if (L_OK) {                                                                       \
+                    tile_y[l] = by0[l];                                                           \
+                }                                                                                 \
+            }                                                                                     \
+        }                                                                                         \
+        __syncthreads();                                                                          \
+        vec_dot(tile_x, tile_y, sum, 0, J_MAX);                                                   \
+        __syncthreads();                                                                          \
+        {                                                                                         \
+            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);                    \
+            _Pragma("unroll")                                                                     \
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {                   \
+                int l = l0 + threadIdx.y*warp_size + threadIdx.x;                                 \
+                if (L_OK) {                                                                       \
+                    tile_y[l] = by0[l];                                                           \
+                }                                                                                 \
+            }                                                                                     \
+        }                                                                                         \
+        __syncthreads();                                                                          \
+        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K, J_MAX);                                       \
+        __syncthreads();                                                                          \
     }
+
+    if (trims && trim && tile_y_max_j < J - 8) {
+        const int j_max  = tile_y_max_j;
+        const int l_stop = (tile_y_max_j / 8 + 1) * 8 * MMQ_TILE_Y_K;
+        MMQ_TILE_K_LOOP(j_max, l < l_stop)
+    } else {
+        MMQ_TILE_K_LOOP(0x7fffffff, true)
+    }
+#undef MMQ_TILE_K_LOOP
 
     if (fixup) {
         write_back(sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J);
@@ -1111,7 +1126,7 @@ static __global__ void mul_mat_q(
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const uint3 ntx, const int32_t * __restrict__ tile_prefix, const int n_experts_tp,
         const int nty_split, const uint64_t * __restrict__ x_experts2, const int64_t x2_off, const int64_t dst2_off,
-        const int sum_n_used, const uint8_t * __restrict__ sum_first) {
+        const int sum_n_used, const uint8_t * __restrict__ sum_first, const int trim) {
 
     // Skip unused template specializations for faster compilation:
     if (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT) {
@@ -1234,7 +1249,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, summed>
             (x_tile, offset_x, y + offset_y, ids_dst_shared, dst + (second ? dst2_off : 0) + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
-             tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
+             tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z, trim);
         return;
     }
 
@@ -1349,7 +1364,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, summed>
             (x_tile, offset_x, y + offset_y, ids_dst_shared, dst + (second ? dst2_off : 0) + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
-             tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop);
+             tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, trim);
 
         kbc += blocks_per_ne00.z;
         kbc -= fastmodulo(kbc, blocks_per_ne00);
@@ -1441,7 +1456,7 @@ static __global__ void mul_mat_q(
     mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1>
         (x_tile, offset_x, y + offset_y, ids_dst_shared, dst + (second ? dst2_off : 0) + offset_dst, tmp_fixup, y_scale_tile,
          stride_row_x, ncols_y, stride_col_dst,
-         tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop);
+         tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, trim);
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
@@ -1582,6 +1597,12 @@ static __global__ void mul_mat_q_stream_k_fixup(
     }
 }
 
+// GGML_CUDA_MMQ_TRIM (on by default, 0: off): see mul_mat_q_process_tile
+static inline int mmq_trim_on() {
+    static const int on = getenv("GGML_CUDA_MMQ_TRIM") ? atoi(getenv("GGML_CUDA_MMQ_TRIM")) : 1;
+    return on;
+}
+
 struct mmq_args {
     const char * x; ggml_type type_x; const int * y; const int32_t * ids_dst; const int32_t * expert_bounds; float * dst;
     const float * y_scale;
@@ -1684,7 +1705,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
              ntx_fd, args.tile_prefix, (int) args.nchannels_y, nty_split, args.x_experts2, args.x2_off, args.dst2_off,
-             args.sum_n_used, args.sum_first);
+             args.sum_n_used, args.sum_first, mmq_trim_on());
         return;
     }
 
@@ -1717,7 +1738,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
          ntx_fd, args.tile_prefix, (int) args.nchannels_y, nty_split, args.x_experts2, args.x2_off, args.dst2_off,
-             args.sum_n_used, args.sum_first);
+             args.sum_n_used, args.sum_first, mmq_trim_on());
 
     if (!fixup_needed) {
         return;

@@ -361,6 +361,43 @@ size_t ggml_cuda_mmq_scratch_size(const ggml_tensor * dst, int cc, int64_t key[G
     return act;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static int64_t mmq_kx_min() {
+    static const int64_t v = getenv("GGML_CUDA_DENSE_KX") ? atoll(getenv("GGML_CUDA_DENSE_KX")) : 4000;
+    return v;
+}
+
+// GGML_CUDA_DENSE_KX_IMG (on by default, 0: off): whether the producer of mm's activation writes its image as dense-kx.cu's
+// planes and not as q8_1 blocks: the tests of ggml_cuda_mul_mat_q for a product that finds its planes in the scratch
+// (the same shapes, addresses and bytes; nothing there depends on the activation's own memory)
+bool ggml_cuda_dense_kx_image_ok(ggml_backend_cuda_context & ctx, const ggml_tensor * mm) {
+    static const bool on = !getenv("GGML_CUDA_DENSE_KX_IMG") || atoi(getenv("GGML_CUDA_DENSE_KX_IMG")) != 0;
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const int    id    = ggml_cuda_get_device();
+    const int    cc    = ggml_cuda_info().devices[id].cc;
+    const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+    const int64_t kx_min = mmq_kx_min();
+    if (!on || mm->op != GGML_OP_MUL_MAT || kx_min <= 0 || src1->ne[1] < kx_min || src0->type != GGML_TYPE_Q8_0 ||
+            !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || smpbo < 100000 ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            src0->ne[0] % 128 != 0 || src0->ne[0] != src1->ne[0] || src1->ne[0] % MATRIX_ROW_PADDING != 0 ||
+            ggml_cuda_mmq_get_prec_src1(src0, mm, cc) != GGML_PREC_Q8) {
+        return false;
+    }
+    int64_t key[GGML_CUDA_MMQ_SCRATCH_KEY];
+    const size_t        need      = ggml_cuda_mmq_scratch_size(mm, cc, key);
+    const ggml_tensor * scratch_t = mm->src[GGML_SCHED_SCRATCH_SRC];
+    if (need == 0 || !scratch_t || !scratch_t->data || ggml_nbytes(scratch_t) < need) {
+        return false;
+    }
+    const char * src1_q8_1 = (const char *) scratch_t->data + mmq_scratch_get_layout(mm, cc).src1_q8_1;
+    const size_t nbytes    = src1->ne[1]*src1->ne[0] * sizeof(block_q8_1_mmq)/QK8_1_MMQ + mmq_src1_tail;
+    return (uintptr_t) src1_q8_1 % 16 == 0 && src1_q8_1 == (const char *) scratch_t->data && ggml_cuda_dense_kx_fits(src0->ne[0]) &&
+        ggml_cuda_dense_kx_act_bytes(src0->ne[0], src1->ne[1]) <= nbytes && ggml_cuda_dense_kx_ready(ctx);
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 size_t ggml_cuda_dense_f16_min_bytes(const ggml_tensor * src0);
 void ggml_cuda_dense_f16(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, char * w16, size_t w16_bytes,
         cudaStream_t stream, const void * x16 = nullptr, const ggml_cuda_dense_f16_res * res = nullptr);
@@ -534,12 +571,14 @@ void ggml_cuda_mul_mat_q(
         // (the same bits), its activation quantized to planes in the place of the q8_1 blocks (no byte more) and found there by
         // the group's next product; the former kernel when the blocks are already there (a producer's image), when the
         // planes do not fit or without memory for the weight's slice
-        static const int64_t kx_min = getenv("GGML_CUDA_DENSE_KX") ? atoll(getenv("GGML_CUDA_DENSE_KX")) : 4000;
+        static const int64_t kx_min = mmq_kx_min();
         const bool planes_there = scratch_reuse && ctx.kx_planes == scratch_t;
+        // the planes written by the activation's producer (GGML_CUDA_DENSE_KX_IMG, ggml_cuda_dense_kx_image_ok): nothing read of src1
         const bool kx = kx_min > 0 && ne11 >= kx_min && (!scratch_reuse || planes_there) && src0->type == GGML_TYPE_Q8_0 && !use_native_fp4 &&
             GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && smpbo >= 100000 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
-            ne00 % 128 == 0 && ne00 == ne10 && ne00 == ne10_padded && (uintptr_t) src1_q8_1 % 16 == 0 && (uintptr_t) src1_d % 16 == 0 &&
-            src1->nb[1] % 16 == 0 && ggml_cuda_dense_kx_fits(ne00) && ggml_cuda_dense_kx_act_bytes(ne00, ne11) <= nbytes_src1_q8_1 &&
+            ne00 % 128 == 0 && ne00 == ne10 && ne00 == ne10_padded && (uintptr_t) src1_q8_1 % 16 == 0 &&
+            (planes_there || ((uintptr_t) src1_d % 16 == 0 && src1->nb[1] % 16 == 0)) &&
+            ggml_cuda_dense_kx_fits(ne00) && ggml_cuda_dense_kx_act_bytes(ne00, ne11) <= nbytes_src1_q8_1 &&
             ggml_cuda_dense_kx_ready(ctx);
         if (kx) {
             if (!planes_there) {

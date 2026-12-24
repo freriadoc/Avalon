@@ -35,6 +35,7 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
+#include "ggml-cuda/dense-kx.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
@@ -2971,6 +2972,23 @@ static ggml_cuda_img ggml_cuda_f16_image_target(const ggml_backend_cuda_context 
         img.kind = kind;
         img.ne10 = mm->src[1]->ne[0];
         img.ne11 = mm->src[1]->ne[1];
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // GGML_CUDA_DENSE_KX_IMG: the image as the planes of dense-kx.cu when every product that would find it (the same
+        // activation and scratch: the same key) takes that kernel; else the q8_1 blocks, read by mul_mat_q
+        if (kind == GGML_CUDA_IMG_Q8_1_D4 && !too_small) {
+            bool planes = true;
+            for (int q = i + 1; q < cgraph->n_nodes && planes; q++) {
+                const ggml_tensor * n = cgraph->nodes[q];
+                if (n->op == GGML_OP_MUL_MAT && n->src[1] == mm->src[1] && n->src[GGML_SCHED_SCRATCH_SRC] == scratch_t) {
+                    planes = ggml_cuda_dense_kx_image_ok(const_cast<ggml_backend_cuda_context &>(ctx), n);
+                }
+            }
+            if (planes) {
+                img.planes = true;
+                img.ld     = ggml_cuda_dense_kx_act_ld(img.ne11);
+            }
+        }
+#endif
         return img;
     }
     if (getenv("GGML_CUDA_HC_XN_LOG") && (out->flags & GGML_TENSOR_FLAG_HALF)) {
@@ -3002,7 +3020,11 @@ static ggml_cuda_img ggml_cuda_f16_image_if_free(const ggml_cgraph * cgraph, int
     if (!img.p) {
         return img;
     }
-    const size_t n  = std::min(cap, img.kind == GGML_CUDA_IMG_Q8_1_D4 ? (size_t) ggml_nelements(out) / 128 * 144 :
+    const size_t n  = std::min(cap,
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                               img.planes ? ggml_cuda_dense_kx_act_bytes(img.ne10, img.ne11) :
+#endif
+                               img.kind == GGML_CUDA_IMG_Q8_1_D4 ? (size_t) ggml_nelements(out) / 128 * 144 :
                                                                          (size_t) ggml_nelements(out) * sizeof(half));
     const char * a0 = (const char *) img.p, * a1 = a0 + n;
     const auto overlaps = [&](const ggml_tensor * t) {
@@ -3064,7 +3086,7 @@ static void ggml_cuda_f16_image_written(ggml_backend_cuda_context & ctx, const g
     }
     ctx.mmq_scratch_last = mm->src[GGML_SCHED_SCRATCH_SRC];
     memcpy(ctx.mmq_scratch_key, key, sizeof(key));
-    ctx.kx_planes = nullptr;
+    ctx.kx_planes = img.planes ? mm->src[GGML_SCHED_SCRATCH_SRC] : nullptr;   // GGML_CUDA_DENSE_KX_IMG
 }
 
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -6700,8 +6722,9 @@ static bool ggml_cuda_hc_down16(ggml_backend_cuda_context * cuda_ctx, const ggml
             (uintptr_t) mul->data % 64 != 0 || scales + ggml_nelements(mul)*sizeof(half) > ggml_cuda_nbytes_own(mul)) {
         return false;
     }
-    img->p    = (char *) mul->data + scales;
-    img->kind = GGML_CUDA_IMG_F16;
+    img->p      = (char *) mul->data + scales;
+    img->kind   = GGML_CUDA_IMG_F16;
+    img->planes = false;
     cuda_ctx->x16_mm = down;
     cuda_ctx->x16_p  = img->p;
     return true;

@@ -217,6 +217,7 @@ bool ggml_cuda_dense_kx_ready(ggml_backend_cuda_context & ctx) {
 }
 
 static int64_t kx_a_ld(int64_t T) { return (T + 3) & ~(int64_t) 3; }
+int64_t ggml_cuda_dense_kx_act_ld(int64_t T) { return kx_a_ld(T); }
 
 // the activation's planes: bytes (codes, scales, the last tile's read past the last token)
 size_t ggml_cuda_dense_kx_act_bytes(int64_t K, int64_t T) {
