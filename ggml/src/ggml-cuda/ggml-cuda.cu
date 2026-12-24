@@ -1098,6 +1098,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (gdn_qk_side != nullptr) {
         CUDA_CHECK(cudaFree(gdn_qk_side));
     }
+    if (kx_slice != nullptr) {
+        CUDA_CHECK(cudaFree(kx_slice));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -2206,6 +2209,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         memcmp(ctx.mmq_scratch_key, src1_key, sizeof(src1_key)) == 0;
     ctx.mmq_scratch_last = scratch ? scratch_t : nullptr;
     memcpy(ctx.mmq_scratch_key, src1_key, sizeof(src1_key));
+    ctx.kx_planes = nullptr;
 
     if (src0->type == compute_type) {
         src0_ptr = (const cuda_t *) src0->data;
@@ -3060,6 +3064,7 @@ static void ggml_cuda_f16_image_written(ggml_backend_cuda_context & ctx, const g
     }
     ctx.mmq_scratch_last = mm->src[GGML_SCHED_SCRATCH_SRC];
     memcpy(ctx.mmq_scratch_key, key, sizeof(key));
+    ctx.kx_planes = nullptr;
 }
 
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -6788,6 +6793,20 @@ static bool ggml_cuda_norm_gate_alias_ok(const ggml_tensor * out, const ggml_ten
     return true;
 }
 
+// GGML_CUDA_NORM_GATE_SKIP_DST (NVIDIA, on by default; 0: off): a prompt batch's gated norm leaves its FP32 output unwritten
+// when the product that reads its image is its only reader (ggml_cuda_only_image_reader); never under
+// GGML_CUDA_F16_IMAGE_CHECK, which compares the image with it
+static bool ggml_cuda_norm_gate_skip_dst() {
+#ifdef GGML_USE_HIP
+    static const bool on = getenv("GGML_CUDA_NORM_GATE_SKIP_DST") && atoi(getenv("GGML_CUDA_NORM_GATE_SKIP_DST")) != 0 &&
+                           !getenv("GGML_CUDA_F16_IMAGE_CHECK");
+#else
+    static const bool on = (!getenv("GGML_CUDA_NORM_GATE_SKIP_DST") || atoi(getenv("GGML_CUDA_NORM_GATE_SKIP_DST")) != 0) &&
+                           !getenv("GGML_CUDA_F16_IMAGE_CHECK");
+#endif
+    return on;
+}
+
 // GGML_CUDA_GDN_O16 (default 1 since 23 Dec., with GGML_CUDA_GDN_F16; 0: FP32 out): a prompt batch's GDN (node i) writes its output in FP16 when its one reader is
 // a gated norm whose out is read only by an FP16 product right after it: the norm then reads FP16 and writes FP16, and the
 // product reads it (compact FP16, row r at r * 128 halves, in the GDN's and the norm's own memory: none added).
@@ -6795,7 +6814,13 @@ static bool ggml_cuda_norm_gate_alias_ok(const ggml_tensor * out, const ggml_ten
 static bool ggml_cuda_gdn_out16_plan(const ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i) {
     static const bool on = !getenv("GGML_CUDA_GDN_O16") || atoi(getenv("GGML_CUDA_GDN_O16")) != 0;
     const ggml_tensor * gdn = cgraph->nodes[i];
-    if (!on || !ggml_cuda_gdn_f16() || ggml_cuda_fusion_disabled() || !ggml_cuda_gdn_wmma_usable(gdn)) {
+    // NVIDIA: the output of TC2 alone, read by the gated norm that writes only its product's image (norm.cu, 4 rows a warp)
+#ifndef GGML_USE_HIP
+    const bool nv = ggml_cuda_norm_gate_skip_dst() && ggml_cuda_gdn_tc2((int) gdn->src[2]->ne[1]);
+#else
+    const bool nv = false;
+#endif
+    if (!on || !(ggml_cuda_gdn_f16() || nv) || ggml_cuda_fusion_disabled() || !ggml_cuda_gdn_wmma_usable(gdn)) {
         return false;
     }
     const ggml_tensor * v = gdn->src[2];
@@ -6834,6 +6859,19 @@ static bool ggml_cuda_gdn_out16_plan(const ggml_backend_cuda_context * ctx, cons
             !ggml_is_contiguous(rms->src[0])) {
         return false;
     }
+    if (nv) {   // out is not written (the norm asserts it); x in place of the GDN's FP32 rows
+        const ggml_tensor * mmn = nullptr;
+        for (int j = idx[2] + 1; j < cgraph->n_nodes && !mmn; j++) {
+            if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                mmn = cgraph->nodes[j];
+            }
+        }
+        // the same tests as the norm's own launch: an image for that product, the kernel that reads FP16
+        const ggml_tensor * img_mm = nullptr;
+        return mmn && mmn->op == GGML_OP_MUL_MAT && ggml_cuda_view_root(mmn->src[1]) == out && ggml_cuda_only_image_reader(cgraph, idx[2], out, mmn) &&
+            ggml_nrows(out) > MMVQ_MAX_BATCH_SIZE && ggml_cuda_norm_gate_w4_applies(rms->src[0], w, sig->src[0], out) &&
+            ggml_cuda_f16_image_target(*ctx, cgraph, jn, out, &img_mm, true).p != nullptr && img_mm == mmn;
+    }
     {   // FP16 out compact: row r over FP32 rows r / 2 of gate, read by other waves: out apart from gate
         const ggml_tensor * gate = sig->src[0];
         const char * lo = (const char *) out->data, * hi = lo + ggml_nbytes(out);
@@ -6868,6 +6906,45 @@ static ggml_tensor * ggml_cuda_gdn_qk_fuse_gdn(const ggml_cgraph * cgraph, int s
 static int ggml_cuda_gdn_qk_fuse_mode() {
     static const int v = getenv("GGML_CUDA_GDN_QK_FUSE") ? atoi(getenv("GGML_CUDA_GDN_QK_FUSE")) : 1;
     return v == 1 || v == 2 ? v : 0;
+}
+// GGML_CUDA_GDN_V_FUSE (on by default, 0: off; with GGML_CUDA_GDN_QK_FUSE=1): the scan of the chunked delta rule computes v from
+// the conv's input too (the same conv of 4 taps and SiLU, the same bits), the conv writes no channel
+static bool ggml_cuda_gdn_v_fuse_on() {
+    static const bool on = !getenv("GGML_CUDA_GDN_V_FUSE") || atoi(getenv("GGML_CUDA_GDN_V_FUSE")) != 0;
+    return on && ggml_cuda_gdn_qk_fuse_mode() == 1;
+}
+// whether the delta rule gdn is the only reader of the conv output's channels (its v; q and k go through the elided norm)
+static bool ggml_cuda_gdn_v_only_reader(const ggml_cgraph * cgraph, const ggml_tensor * conv_out, const ggml_tensor * rms,
+        const ggml_tensor * gdn) {
+    if (gdn == nullptr || gdn->src[2] == nullptr || gdn->src[2]->view_src != conv_out || (conv_out->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+            gdn->src[2]->nb[0] != sizeof(float) || gdn->src[2]->view_offs % 16 != 0) {
+        return false;
+    }
+    for (int j = 0; j < cgraph->n_nodes; j++) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n == gdn || n == rms || n == conv_out || ggml_cuda_is_view_or_noop(n)) {
+            if (n != gdn && n != rms && n != conv_out && (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                const ggml_tensor * r = n;
+                while (r->view_src) {
+                    r = r->view_src;
+                }
+                if (r == conv_out) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        for (int k = 0; k < GGML_MAX_SRC; k++) {
+            const ggml_tensor * r = n->src[k];
+            while (r && r->view_src) {
+                r = r->view_src;
+            }
+            if (r == conv_out) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 #endif
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -7243,18 +7320,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_tensor * sc = cgraph->nodes[sc_idx];
                 const ggml_tensor * rms = cgraph->nodes[sc_idx - 1];
                 const int64_t n_qk = rms->src[0]->ne[0] * rms->src[0]->ne[1];
-                if (ggml_cuda_gdn_qk_fuse_gdn(cgraph, sc_idx, m, rms, sc) != nullptr && state->ne[2] == 1 &&
+                ggml_tensor * fgdn = ggml_cuda_gdn_qk_fuse_gdn(cgraph, sc_idx, m, rms, sc);
+                if (fgdn != nullptr && state->ne[2] == 1 &&
                         cuda_ctx->gdn_qk_side_size >= (size_t) n_qk * 3 * sizeof(float) && (uintptr_t) m.x->data % 16 == 0 &&
                         (uintptr_t) m.w->data % 16 == 0) {
                     float eps;
                     memcpy(&eps, rms->op_params, sizeof(float));
                     float * side = (float *) cuda_ctx->gdn_qk_side;
+                    const bool v_fuse = ggml_cuda_gdn_v_fuse_on() && cuda_ctx->gdn_qk_side_size >= (size_t) state->ne[1] * 3 * sizeof(float) &&
+                                        state->ne[1] % 128 == 0 && ggml_cuda_gdn_v_only_reader(cgraph, m.out, rms, fgdn);
                     ggml_cuda_op_ssm_conv_cached(*cuda_ctx, st, ids, row, m.x, m.w, (float *) m.out->data,
                                                  state->ne[1], m.x->ne[0], state->ne[2], m.silu, m.slots,
-                                                 side, n_qk, eps, ggml_get_op_params_f32(sc, 0), true, nullptr, false, false, side);
+                                                 side, n_qk, eps, ggml_get_op_params_f32(sc, 0), true, nullptr, false, false, side, true,
+                                                 v_fuse);
                     cuda_ctx->gdn_qk_fused[sc] = { (const float *) m.x->data, (int64_t) (m.x->nb[0] / sizeof(float)),
                                                    (const float *) m.w->data, (int64_t) (m.w->nb[1] / sizeof(float)), side,
-                                                   eps, ggml_get_op_params_f32(sc, 0) };
+                                                   eps, ggml_get_op_params_f32(sc, 0), v_fuse ? m.out : nullptr, m.silu };
                     static bool said = false;
                     if (!said) {
                         said = true;
@@ -8182,6 +8263,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             };
             // its x the FP16 output of the GDN before it (ggml_cuda_gdn_out16_plan, which checked all of this): FP16 out,
             // read by the product right after it
+            bool x16_nv = false;
+#ifndef GGML_USE_HIP
+            if (cuda_ctx->gdn_o16_done != nullptr && x->view_src == cuda_ctx->gdn_o16_done) {
+                cuda_ctx->gdn_o16_done = nullptr;
+                x16_nv = true;
+            }
+#endif
             if (cuda_ctx->gdn_o16_done != nullptr && x->view_src == cuda_ctx->gdn_o16_done) {
                 cuda_ctx->gdn_o16_done = nullptr;
                 GGML_ASSERT(aliasing_ok());
@@ -8203,23 +8291,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 cuda_ctx->x16_res = ggml_cuda_dense_f16_res();
                 return count - 1;
             }
-            if (aliasing_ok()) {
+            if (x16_nv || aliasing_ok()) {
                 // the q8_1 of the output too when the next product reads it (whole warps per q8_1 block)
                 void * q8_1 = x->ne[0] % QK8_1 == 0 ? ggml_cuda_q8_1_produce(*cuda_ctx, cgraph, out_idx) : nullptr;
                 const ggml_tensor * img_mm = nullptr;
                 // q8_1: whole warps when every lane takes a value of each row (blocks of 128 threads)
                 const ggml_cuda_img img = ggml_cuda_f16_image_target(*cuda_ctx, cgraph, i, out, &img_mm, x->ne[0] % 128 == 0);
-                // GGML_CUDA_NORM_GATE_SKIP_DST=1: out's FP32 values unwritten when the image's product is its only reader
-                // (ggml_cuda_only_image_reader); never under GGML_CUDA_F16_IMAGE_CHECK, which compares the image with them
-                static const bool skip_on = getenv("GGML_CUDA_NORM_GATE_SKIP_DST") && atoi(getenv("GGML_CUDA_NORM_GATE_SKIP_DST")) != 0 &&
-                                            !getenv("GGML_CUDA_F16_IMAGE_CHECK");
-                const bool dst_unused = skip_on && img.p && q8_1 == nullptr && ggml_cuda_only_image_reader(cgraph, out_idx, out, img_mm);
+                const bool dst_unused = ggml_cuda_norm_gate_skip_dst() && img.p && q8_1 == nullptr && ggml_cuda_only_image_reader(cgraph, out_idx, out, img_mm);
                 static bool skip_said = false;
                 if (dst_unused && !skip_said) {
                     skip_said = true;
                     GGML_LOG_INFO("%s: a prompt batch's gated norm writes only the image of %s for %s\n", __func__, out->name, img_mm->name);
                 }
-                ggml_cuda_op_rms_norm_mul_sigmoid_gate(*cuda_ctx, node, w, gate, out, q8_1, img, dst_unused);
+                GGML_ASSERT((!x16_nv || (img.p && dst_unused)) && "an FP16 input: the gated norm writes only the image");
+                ggml_cuda_op_rms_norm_mul_sigmoid_gate(*cuda_ctx, node, w, gate, out, q8_1, img, dst_unused, x16_nv);
                 if (img.p) {
                     ggml_cuda_f16_image_written(*cuda_ctx, img_mm, img);
                 }
@@ -11419,7 +11504,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         ggml_tensor * fgdn = ggml_cuda_gdn_qk_fuse_gdn(cgraph, sc_idx, m, rms, sc);
                         if (fgdn != nullptr) {
                             only = ggml_cuda_gdn_qk_fuse_mode() == 1;   // 2 (diagnostic): the norm written as before
-                            const size_t side = (size_t) rms->src[0]->ne[0] * rms->src[0]->ne[1] * 3 * sizeof(float);
+                            const size_t side = ggml_cuda_gdn_v_fuse_on() ? m.out->nb[1] * 3 :   // every channel of a token's row
+                                                (size_t) rms->src[0]->ne[0] * rms->src[0]->ne[1] * 3 * sizeof(float);
                             if (cuda_ctx->gdn_qk_side_size < side) {
                                 ggml_cuda_set_device(cuda_ctx->device);
                                 if (cuda_ctx->gdn_qk_side != nullptr) {

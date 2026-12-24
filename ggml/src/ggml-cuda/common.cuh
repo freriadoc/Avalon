@@ -1641,6 +1641,9 @@ struct ggml_backend_cuda_context {
     // the MUL_MAT(_ID) scratch (GGML_SCHED_SCRATCH_SRC) last filled by mmq, and what it holds: a node
     // with the same scratch and key reads the quantized activation (and expert ids) as they are
     const ggml_tensor * mmq_scratch_last = nullptr;
+    const ggml_tensor * kx_planes = nullptr;   // GGML_CUDA_DENSE_KX: this scratch holds the activation as planes, not q8_1 blocks
+    void * kx_slice = nullptr;                 // and the weight's planes, a slice of rows at a time (dense-kx.cu; freed with the context)
+    bool   kx_failed = false;                  // no memory for it: the former kernel
     // a product whose activation its producer wrote as an FP16 image (the hyper-connections' down, ggml_cuda_hc_down16):
     // the product's node and the image, until the product has run
     const ggml_tensor * x16_mm = nullptr;
@@ -1724,7 +1727,8 @@ struct ggml_backend_cuda_context {
     std::unordered_set<const ggml_tensor *> conv_out_f16;
     // the l2 norm of q and k (its SCALE node, GGML_TENSOR_FLAG_ELIDED, CUDA) computed by the chunked delta rule's prep
     // from the conv's input (GGML_CUDA_GDN_QK_FUSE): where it reads it, and the conv state before the batch
-    struct gdn_qk_fuse { const float * x; int64_t xs; const float * w; int64_t ws; const float * side; float eps, scale; };
+    struct gdn_qk_fuse { const float * x; int64_t xs; const float * w; int64_t ws; const float * side; float eps, scale;
+                         const ggml_tensor * v_out = nullptr; bool silu = true; };   // v_out: the conv output whose v channels the scan computes (GGML_CUDA_GDN_V_FUSE)
     std::unordered_map<const ggml_tensor *, gdn_qk_fuse> gdn_qk_fused;
     void * gdn_qk_side = nullptr;   // device memory for the state copy, gdn_qk_side_size bytes (freed with the context)
     size_t gdn_qk_side_size = 0;

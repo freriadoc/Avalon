@@ -1,6 +1,8 @@
 Basalt-Ampere (https://github.com/whiteh4cker-tr/Basalt-Ampere, the Ampere port of Basalt, https://github.com/jesdga95/basalt),
-commit d1b7be1, MIT License. Ported here: the thin product of src/models/qwen4exp/prefill/gemm.cu (thin_kernel;
-ggml/src/ggml-cuda/router-thin.cu).
+commit d1b7be1, MIT License. Ported here: from src/models/qwen4exp/prefill/gemm.cu, the thin product (thin_kernel;
+ggml/src/ggml-cuda/router-thin.cu) and the load pipeline of the dense product (gemm_64x64_ada; ggml/src/ggml-cuda/dense-kx.cu);
+from src/kernels/cuda/gdn_prompt.cu, the values' convolution inside the chunked delta rule's scan (v_conv in gdn_tc2_scan,
+ggml/src/ggml-cuda/gdn-wmma.cu), a file itself adapted from Infernix: see LICENSE-infernix.
 
 MIT License
 

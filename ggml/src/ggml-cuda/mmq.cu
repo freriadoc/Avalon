@@ -49,6 +49,7 @@ static __global__ void k_mmq_tile_prefix_groups(const int32_t * __restrict__ bou
 #include <set>
 #include <string>
 #include <cstring>
+#include "dense-kx.cuh"
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
@@ -457,7 +458,10 @@ void ggml_cuda_mul_mat_q(
     char * scratch = scratch_need > 0 && scratch_t && scratch_t->data && ggml_nbytes(scratch_t) >= scratch_need ?
         (char *) scratch_t->data : nullptr;
     const bool scratch_reuse = scratch && ctx.mmq_scratch_last == scratch_t &&
-        memcmp(ctx.mmq_scratch_key, key, sizeof(key)) == 0;
+        memcmp(ctx.mmq_scratch_key, key, sizeof(key)) == 0 && !(ids && ctx.kx_planes == scratch_t);
+    if (ids) {
+        ctx.kx_planes = nullptr;
+    }
     ctx.mmq_scratch_last = scratch ? scratch_t : nullptr;
     memcpy(ctx.mmq_scratch_key, key, sizeof(key));
     const mmq_scratch_layout scratch_l = scratch ? mmq_scratch_get_layout(dst, cc) : mmq_scratch_layout();
@@ -525,7 +529,35 @@ void ggml_cuda_mul_mat_q(
             src1_scale.alloc(ne13*ne12*ne11);
         }
 
-        if (!scratch_reuse) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // GGML_CUDA_DENSE_KX=N (NVIDIA sm_80 and later; 4000 by default, 0: off): from N tokens on, a 2D Q8_0 product by dense-kx.cu
+        // (the same bits), its activation quantized to planes in the place of the q8_1 blocks (no byte more) and found there by
+        // the group's next product; the former kernel when the blocks are already there (a producer's image), when the
+        // planes do not fit or without memory for the weight's slice
+        static const int64_t kx_min = getenv("GGML_CUDA_DENSE_KX") ? atoll(getenv("GGML_CUDA_DENSE_KX")) : 4000;
+        const bool planes_there = scratch_reuse && ctx.kx_planes == scratch_t;
+        const bool kx = kx_min > 0 && ne11 >= kx_min && (!scratch_reuse || planes_there) && src0->type == GGML_TYPE_Q8_0 && !use_native_fp4 &&
+            GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && smpbo >= 100000 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+            ne00 % 128 == 0 && ne00 == ne10 && ne00 == ne10_padded && (uintptr_t) src1_q8_1 % 16 == 0 && (uintptr_t) src1_d % 16 == 0 &&
+            src1->nb[1] % 16 == 0 && ggml_cuda_dense_kx_fits(ne00) && ggml_cuda_dense_kx_act_bytes(ne00, ne11) <= nbytes_src1_q8_1 &&
+            ggml_cuda_dense_kx_ready(ctx);
+        if (kx) {
+            if (!planes_there) {
+                ggml_cuda_f16_image_lost(dst, src1);
+                ggml_cuda_dense_kx_quantize(src1_d, src1->nb[1] / ts_src1, src1_q8_1, ne00, ne11, stream);
+            }
+            ctx.kx_planes = scratch ? scratch_t : nullptr;
+            ggml_cuda_dense_kx(ctx, src0_d, s01, src1_q8_1, dst_d, ne00, ne01, ne11, s1, stream);
+            return;
+        }
+        const bool q_reuse = scratch_reuse && !planes_there;   // the q8_1 blocks are there
+        if (!q_reuse) {
+            ctx.kx_planes = nullptr;
+        }
+#else
+        const bool q_reuse = scratch_reuse;
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (!q_reuse) {
             ggml_cuda_f16_image_lost(dst, src1);
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
@@ -547,7 +579,7 @@ void ggml_cuda_mul_mat_q(
         // in the scratch (left by the group's previous product or written by the producer, ggml_cuda_f16_image_target)
         // compared with a quantization made now
         static const bool img_check = getenv("GGML_CUDA_F16_IMAGE_CHECK") != nullptr;
-        if (img_check && scratch_reuse && !use_native_fp4) {
+        if (img_check && q_reuse && !use_native_fp4) {
             const size_t n = nbytes_src1_q8_1 - mmq_src1_tail;
             ggml_cuda_pool_alloc<char> ref(ctx.pool(), nbytes_src1_q8_1);
             quantize_mmq_q8_1_cuda(src1_d, nullptr, ref.get(), src0->type, ne10, src1->nb[1] / ts_src1, src1->nb[2] / ts_src1,

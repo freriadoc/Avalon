@@ -441,7 +441,7 @@ static __global__ void ssm_conv_cached_long_f32(const ssm_conv_cached_args a) {
     const int tid = threadIdx.x;
     const int64_t c  = (int64_t) blockIdx.x * 128 + tid;
     const int64_t t0 = (int64_t) blockIdx.z * max_t;
-    const bool qk = (a.qk_out != nullptr || a.qk_inplace) && (int64_t) blockIdx.x * 128 < a.n_qk;
+    const bool qk = (a.qk_out != nullptr || a.qk_inplace) && ((int64_t) blockIdx.x * 128 < a.n_qk || a.all_skip);
     if (c >= n_ch) {
         return;
     }
@@ -565,7 +565,7 @@ int ggml_cuda_ssm_conv_long_t() {
 void ggml_cuda_op_ssm_conv_cached(ggml_backend_cuda_context & ctx, const float * state, const int32_t * ids, int64_t state_row,
         const ggml_tensor * x, const ggml_tensor * w, float * dst, int64_t n_ch, int64_t n_t, int64_t n_s, bool apply_silu,
         const ggml_cuda_ssm_conv_slots & slots, float * qk_out, int64_t n_qk, float qk_eps, float qk_scale,
-        bool qk_dst_unused, float * row_tail, bool qk_inplace, bool out_f16, float * qk_side, bool qk_skip) {
+        bool qk_dst_unused, float * row_tail, bool qk_inplace, bool out_f16, float * qk_side, bool qk_skip, bool all_skip) {
     GGML_ASSERT(w->ne[0] == 4 && (n_t <= GGML_CUDA_SSM_CONV_CACHED_MAX_T || n_s == 1));
     GGML_ASSERT(!out_f16 || (qk_inplace && n_ch % 128 == 0));
     const int threads = 128;
@@ -582,6 +582,7 @@ void ggml_cuda_op_ssm_conv_cached(ggml_backend_cuda_context & ctx, const float *
     a.out_f16    = out_f16;
     a.qk_skip    = qk_side != nullptr && qk_skip;
     a.qk_side    = qk_side;
+    a.all_skip   = a.qk_skip && all_skip;
     GGML_ASSERT(qk_side == nullptr || (n_t > GGML_CUDA_SSM_CONV_CACHED_MAX_T && n_s == 1 && qk_out != nullptr && !qk_inplace &&
                                        row_tail == nullptr && !out_f16 && n_qk % threads == 0));
     GGML_ASSERT(!qk_inplace || (row_tail != nullptr && qk_out == nullptr && qk_dst_unused && n_qk % threads == 0 && n_qk <= n_ch));

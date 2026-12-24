@@ -33,6 +33,9 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 // x: a GDN's output in FP16 (ggml_cuda_gdn_out16_plan), dst in FP16 too (compact), for the FP16 product after it
 void ggml_cuda_op_rms_norm_mul_sigmoid_gate_h16(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm,
         const ggml_tensor * w, const ggml_tensor * gate, ggml_tensor * dst);
+// whether a prompt batch's gated norm with an image takes the kernel of 4 rows a warp (NVIDIA, GGML_CUDA_NORM_GATE_W4), the only
+// one that reads x in FP16 (x16: compact rows of 128 halves, the delta rule's output, GGML_CUDA_GDN_O16)
+bool ggml_cuda_norm_gate_w4_applies(const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * gate, const ggml_tensor * dst);
 void ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm,
         const ggml_tensor * w, const ggml_tensor * gate, ggml_tensor * dst,
-        void * dst_q8_1 = nullptr, ggml_cuda_img img = ggml_cuda_img(), bool dst_unused = false);
+        void * dst_q8_1 = nullptr, ggml_cuda_img img = ggml_cuda_img(), bool dst_unused = false, bool x16 = false);

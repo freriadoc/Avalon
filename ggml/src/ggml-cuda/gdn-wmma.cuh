@@ -44,6 +44,11 @@ struct ggml_cuda_gdn_wmma_args {
     int64_t         qk_k0   = 0;
     float           qk_eps  = 0.0f;
     float           qk_scale = 1.0f;
+    // GGML_CUDA_GDN_V_FUSE (with the above, TC2): the scan's stage computes v from the conv's input (conv
+    // of 4 taps, SiLU, as ssm_conv_cached_long_f32), the conv leaves every channel; qk_side then holds every channel's state
+    bool            v_fuse  = false;
+    int64_t         v_c0    = 0;         // channel of v's head 0, value 0 (its head h at v_c0 + h * sv1)
+    bool            v_silu  = true;
 };
 
 // the scratch the chunked kernels need for a prompt batch of T tokens (T and P of every chunk and value head, hv of them)
@@ -51,5 +56,7 @@ size_t ggml_cuda_gdn_wmma_scratch_size(int64_t T, int64_t hv);
 // whether the chunked kernels take this node (RDNA3, the Qwen3.8 or Qwen4-35B-A3B shape, a long batch of one sequence)
 bool   ggml_cuda_gdn_wmma_usable(const ggml_tensor * dst);
 // whether a conv output read only by the chunked kernels may be written in FP16 for them (chunks of 64, GGML_CUDA_GDN_F16)
+// whether the launch takes TC2 (NVIDIA, sm_80 and later): the kernels that know v_fuse and, there, o16
+bool   ggml_cuda_gdn_tc2(int hv);
 bool   ggml_cuda_gdn_f16();
 void   ggml_cuda_gdn_wmma_launch(const ggml_cuda_gdn_wmma_args & a, cudaStream_t stream);

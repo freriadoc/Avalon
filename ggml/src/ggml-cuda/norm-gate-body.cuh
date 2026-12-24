@@ -14,6 +14,7 @@ struct rms_norm_gate_args {
     block_q8_1 * dst_q8_1;
     int nrows, nchannels, nsamples;   // the grid
     bool dst_unused;   // with the image: dst unwritten (its product reads only the image)
+    bool x16 = false;  // w4 only: x in FP16, compact (row r at r * 128 halves; GGML_CUDA_GDN_O16)
 };
 
 // has_img: also the image of dst for the cuBLAS products after it (a prompt batch only; out of the arguments and of the

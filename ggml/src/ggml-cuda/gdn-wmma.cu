@@ -1,5 +1,6 @@
 #include "gdn-wmma.cuh"
 #include "ssm-conv.cuh"
+#include "unary.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include <mma.h>
@@ -1753,7 +1754,7 @@ struct g2_plan {
     static constexpr size_t KQ    = (size_t) 2 * NIMG * G2_CH * G2_KP * 2;
     static constexpr size_t SV    = (size_t) NV * G2_CH * VP * 4;
     static constexpr size_t TP    = (size_t) NV * NIMG * G2_CH * G2_PP * 2;
-    static constexpr size_t SMEM  = KQ + SV + TP + 2 * G2_CH * 16 + 16;
+    static constexpr size_t SMEM  = KQ + SV + TP + 2 * G2_CH * 16 + 16 + 3 * VP * 4;   // + 3 rows of the conv's input (V_FUSE)
 };
 
 // The scan, a block per (value head, tile of VC value columns), a warp per 16 columns, the state slice in registers as
@@ -1772,6 +1773,7 @@ __global__ void __launch_bounds__(g2_plan<NPS, NPO, NTL>::NT, 1) gdn_tc2_scan(co
     uint16_t * stp = reinterpret_cast<uint16_t *>(g2_ssm + P::KQ + P::SV);
     float4   * ssc = reinterpret_cast<float4 *>(g2_ssm + P::KQ + P::SV + P::TP);
     float    * ste = reinterpret_cast<float *>(ssc + 2 * G2_CH);
+    float    * svh = ste + 4;   // V_FUSE: the conv's input of the 3 tokens before the chunk, [3][VP]
     const int vh = blockIdx.x / NTL, qhd = vh % GW_HK, cb = (blockIdx.x % NTL) * VC;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const int64_t T = a.T;
@@ -1792,7 +1794,17 @@ __global__ void __launch_bounds__(g2_plan<NPS, NPO, NTL>::NT, 1) gdn_tc2_scan(co
                 g2_cp4(ste + b, sp.te + (size_t) ch * HV + vh);
             }
         }
-        if (parts & 2) {
+        if ((parts & 2) && a.v_fuse) {   // the conv's input rows, v_conv turns them into v in place
+            for (int p = tid; p < G2_CH * VC / 4; p += NT) {
+                const int t = p / (VC / 4), r = (p % (VC / 4)) * 4;
+                float * dst = sv + (bv * G2_CH + t) * VP + r;
+                if (t < n) {
+                    g2_cp16(dst, a.qk_x + (c_t0 + t) * a.qk_xs + a.v_c0 + (int64_t) vh * a.sv1 + cb + r);
+                } else {
+                    *reinterpret_cast<float4 *>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+            }
+        } else if (parts & 2) {
             for (int p = tid; p < G2_CH * VC / 4; p += NT) {
                 const int t = p / (VC / 4), r = (p % (VC / 4)) * 4;
                 float * dst = sv + (bv * G2_CH + t) * VP + r;
@@ -1802,6 +1814,8 @@ __global__ void __launch_bounds__(g2_plan<NPS, NPO, NTL>::NT, 1) gdn_tc2_scan(co
                     *reinterpret_cast<float4 *>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 }
             }
+        }
+        if (parts & 2) {
             const uint16_t * tpg = sp.tp + ((size_t) ch * HV + vh) * NIMG * G2_CH * G2_CH;
             for (int pc = tid; pc < NIMG * G2_CH * G2_CH / 8; pc += NT) {
                 const int m = pc / (G2_CH * G2_CH / 8), t = (pc % (G2_CH * G2_CH / 8)) / (G2_CH / 8), i = (pc % (G2_CH / 8)) * 8;
@@ -1822,6 +1836,72 @@ __global__ void __launch_bounds__(g2_plan<NPS, NPO, NTL>::NT, 1) gdn_tc2_scan(co
         const float2 u1 = *reinterpret_cast<const float2 *>(s_in + (int64_t) (ca + gid + 8) * GW_S + 8 * j + 2 * tig);
         s[j][0] = u0.x; s[j][1] = u0.y; s[j][2] = u1.x; s[j][3] = u1.y;
     }
+    // GGML_CUDA_GDN_V_FUSE (after Basalt's gdn_prompt.cu, MIT, itself adapted from Infernix, Apache-2.0: licenses/):
+    // v from the conv's input, as ssm_conv_cached_long_f32 computes it (4 taps in the same order, + 0,
+    // SiLU). The chunk's input rows land in v's buffer by cp.async (stage); v_conv, after the chunk's barrier, reads a
+    // thread's cells and their 3 rows before (the chunk before's last 3 rows in svh; before the batch: the conv state,
+    // qk_side, 3 floats a channel), then writes v in place and the next chunk's svh, every read done (a barrier)
+    constexpr int NVO = G2_CH * VC / 4 / NT, VTS = NT / (VC / 4);
+    static_assert(G2_CH * VC / 4 % NT == 0 && NT % (VC / 4) == 0 && 3 * VC / 4 <= NT, "a thread's columns");
+    const int v_r = (tid % (VC / 4)) * 4, v_t = tid / (VC / 4);
+    const int64_t v_c = a.v_c0 + (int64_t) vh * a.sv1 + cb + v_r;
+    float4 vw[4];
+    if (a.v_fuse) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            vw[e] = *reinterpret_cast<const float4 *>(a.qk_w + (v_c + e) * a.qk_ws);
+        }
+        if (v_t < 3) {
+            const int64_t tk = t0 - 3 + v_t;
+            float4 h4;
+            if (tk >= 0) {
+                h4 = *reinterpret_cast<const float4 *>(a.qk_x + tk * a.qk_xs + v_c);
+            } else {
+                const float * sd = a.qk_side + v_c * 3 + 3 + tk;
+                h4 = make_float4(sd[0], sd[3], sd[6], sd[9]);
+            }
+            *reinterpret_cast<float4 *>(svh + v_t * VP + v_r) = h4;
+        }
+    }
+    auto v_conv = [&](int ch, int bv) {
+        const int64_t c_t0 = t0 + (int64_t) ch * G2_CH;
+        const int n = (int) min((int64_t) G2_CH, T - c_t0);
+        float4 y4[NVO], raw[NVO];
+#pragma unroll
+        for (int m = 0; m < NVO; ++m) {
+            const int t = v_t + VTS * m;
+            float4 x4[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int row = t - 3 + k;
+                x4[k] = *reinterpret_cast<const float4 *>(row >= 0 ? sv + (bv * G2_CH + row) * VP + v_r : svh + (3 + row) * VP + v_r);
+            }
+            raw[m] = x4[3];
+            float y[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float * we = reinterpret_cast<const float *>(&vw[e]);
+                float sumf = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    sumf += reinterpret_cast<const float *>(&x4[k])[e] * we[k];
+                }
+                sumf += 0.0f;
+                y[e] = a.v_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+            }
+            y4[m] = t < n ? make_float4(y[0], y[1], y[2], y[3]) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int m = 0; m < NVO; ++m) {
+            const int t = v_t + VTS * m;
+            if (t >= G2_CH - 3) {
+                *reinterpret_cast<float4 *>(svh + (t - (G2_CH - 3)) * VP + v_r) = raw[m];
+            }
+            *reinterpret_cast<float4 *>(sv + (bv * G2_CH + t) * VP + v_r) = y4[m];
+        }
+        __syncthreads();
+    };
     stage(0, 0, 3);
     const float out_scale = rsqrtf((float) GW_S);
     for (int ch = 0; ch < nch; ++ch) {
@@ -1832,6 +1912,9 @@ __global__ void __launch_bounds__(g2_plan<NPS, NPO, NTL>::NT, 1) gdn_tc2_scan(co
         __syncthreads();   // chunk ch's buffers complete; every read of the other ones done
         if (ch + 1 < nch) {
             stage(ch + 1, b ^ 1, P::SPLIT ? 1 : 3);
+        }
+        if (a.v_fuse) {
+            v_conv(ch, bv);
         }
         const uint16_t * bk  = skq + b * NIMG * G2_CH * G2_KP;
         const uint16_t * bkh = bk;
@@ -1915,7 +1998,13 @@ __global__ void __launch_bounds__(g2_plan<NPS, NPO, NTL>::NT, 1) gdn_tc2_scan(co
             for (int q = 0; q < 4; ++q) {
                 const int t = 8 * nt + 2 * tig + (q & 1);
                 if (t < n) {
-                    a.dst[((c_t0 + t) * HV + vh) * GW_S + ca + gid + 8 * (q >> 1)] = (ot[nt][q] * sOi) * out_scale;
+                    const int64_t oi = ((c_t0 + t) * HV + vh) * GW_S + ca + gid + 8 * (q >> 1);
+                    const float ov = (ot[nt][q] * sOi) * out_scale;
+                    if (a.o16) {   // compact FP16 for the gated norm (GGML_CUDA_GDN_O16)
+                        reinterpret_cast<half *>(a.dst)[oi] = __float2half_rn(ov);
+                    } else {
+                        a.dst[oi] = ov;
+                    }
                 }
             }
         }
@@ -2031,6 +2120,15 @@ static bool g6_on() {
     return on;
 }
 #endif
+
+bool ggml_cuda_gdn_tc2(int hv) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return g2_active(hv);
+#else
+    GGML_UNUSED(hv);
+    return false;
+#endif
+}
 
 size_t ggml_cuda_gdn_wmma_scratch_size(int64_t T, int64_t hv) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

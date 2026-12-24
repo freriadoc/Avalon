@@ -27,6 +27,7 @@ struct ssm_conv_cached_args {
     // q and k from x itself; the blocks of those channels only copy the state before the batch to qk_side (3 floats a
     // channel, read by the prep after the slots below have overwritten the cache row) and write the slots
     bool    qk_skip = false;
+    bool    all_skip = false;   // with qk_skip: every channel (GGML_CUDA_GDN_V_FUSE: the delta rule's scan computes v)
     float * qk_side = nullptr;
 };
 

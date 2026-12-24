@@ -1523,7 +1523,7 @@ static __global__ void __launch_bounds__(256) rms_norm_mul_sigmoid_gate_h16(cons
 }
 
 #if !defined(GGML_USE_HIP)
-// GGML_CUDA_NORM_GATE_W4=1 (NVIDIA, off by default): the prompt's gated norm of 128 columns with its image, a warp 4
+// GGML_CUDA_NORM_GATE_W4 (NVIDIA, on by default; 0: off): the prompt's gated norm of 128 columns with its image, a warp 4
 // rows (4 values a lane, float4 loads) instead of a block of 128 threads a row and its shared-memory reduction; every
 // load of a warp's rows issued before its first write (dst may alias x or gate exactly, as above). The image by store4
 // (the same quantization as store1, 8 lanes a block of 32)
@@ -1535,7 +1535,13 @@ static __global__ void __launch_bounds__(256) rms_norm_mul_sigmoid_gate_w4(const
 #pragma unroll
     for (int k = 0; k < RW; k++) {
         const int r = min(r0 + k, nr - 1), row = r % a.nrows, channel = r / a.nrows;
-        xv[k] = reinterpret_cast<const float4 *>(a.x + channel*a.sx2 + row*a.sx1)[lane];
+        if (a.x16) {
+            const uint2 u = reinterpret_cast<const uint2 *>(reinterpret_cast<const half *>(a.x) + (int64_t) r*128)[lane];
+            const float2 lo = __half22float2(*reinterpret_cast<const half2 *>(&u.x)), hi = __half22float2(*reinterpret_cast<const half2 *>(&u.y));
+            xv[k] = make_float4(lo.x, lo.y, hi.x, hi.y);
+        } else {
+            xv[k] = reinterpret_cast<const float4 *>(a.x + channel*a.sx2 + row*a.sx1)[lane];
+        }
         gv[k] = reinterpret_cast<const float4 *>(a.gate + channel*a.sg2 + row*a.sg1)[lane];
     }
 #pragma unroll
@@ -1580,8 +1586,20 @@ void ggml_cuda_op_rms_norm_mul_sigmoid_gate_h16(ggml_backend_cuda_context & ctx,
     rms_norm_mul_sigmoid_gate_h16<<<(unsigned) ((nr + 31) / 32), 256, 0, ctx.stream()>>>(a);
 }
 
+bool ggml_cuda_norm_gate_w4_applies(const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * gate, const ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP)
+    static const bool on = !getenv("GGML_CUDA_NORM_GATE_W4") || atoi(getenv("GGML_CUDA_NORM_GATE_W4")) != 0;
+    return on && x->ne[0] == 128 && x->ne[3] == 1 && x->nb[1] % 16 == 0 && x->nb[2] % 16 == 0 && gate->nb[1] % 16 == 0 && gate->nb[2] % 16 == 0 &&
+        (uintptr_t) x->data % 16 == 0 && (uintptr_t) gate->data % 16 == 0 && (uintptr_t) w->data % 16 == 0 && (uintptr_t) dst->data % 16 == 0 &&
+        w->ne[0] == 128 && ggml_nelements(w) == 128;
+#else
+    GGML_UNUSED_VARS(x, w, gate, dst);
+    return false;
+#endif // !defined(GGML_USE_HIP)
+}
+
 void ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm,
-        const ggml_tensor * w, const ggml_tensor * gate, ggml_tensor * dst, void * dst_q8_1, ggml_cuda_img img, bool dst_unused) {
+        const ggml_tensor * w, const ggml_tensor * gate, ggml_tensor * dst, void * dst_q8_1, ggml_cuda_img img, bool dst_unused, bool x16) {
     const ggml_tensor * x = rms_norm->src[0];
     float eps = 0.0f;
     memcpy(&eps, rms_norm->op_params, sizeof(float));
@@ -1596,21 +1614,21 @@ void ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, con
     a.dst_q8_1 = (block_q8_1 *) dst_q8_1;
     a.nrows = (int) x->ne[1]; a.nchannels = (int) x->ne[2]; a.nsamples = (int) x->ne[3];
     a.dst_unused = img.p && dst_unused;
+    a.x16 = x16;
     if (img.p) {
         ggml_cuda_mk_direct(ctx.mk, ctx.stream());   // the image's variant is not recorded: the pending tasks first
 #if !defined(GGML_USE_HIP)
-        static const bool w4 = getenv("GGML_CUDA_NORM_GATE_W4") && atoi(getenv("GGML_CUDA_NORM_GATE_W4")) != 0;
-        if (w4 && ncols == 128 && x->ne[3] == 1 && !a.dst_q8_1 && sx1 % 4 == 0 && sx2 % 4 == 0 && sg1 % 4 == 0 && sg2 % 4 == 0 &&
-                (uintptr_t) x->data % 16 == 0 && (uintptr_t) gate->data % 16 == 0 && (uintptr_t) w->data % 16 == 0 &&
-                (uintptr_t) dst->data % 16 == 0 && w->ne[0] == 128 && ggml_nelements(w) == 128) {
+        if (!a.dst_q8_1 && ggml_cuda_norm_gate_w4_applies(x, w, gate, dst)) {
             const int64_t nr = x->ne[1] * x->ne[2];
             rms_norm_mul_sigmoid_gate_w4<<<(unsigned) ((nr + 31) / 32), 256, 0, ctx.stream()>>>(a, img);
             return;
         }
 #endif // !defined(GGML_USE_HIP)
+        GGML_ASSERT(!x16 && "an FP16 input: the gated norm of 4 rows a warp only");
         rms_norm_mul_sigmoid_gate_f32<block_size, true><<<blocks_num, block_size, 32 * sizeof(float), ctx.stream()>>>(a, img);
         return;
     }
+    GGML_ASSERT(!x16 && "an FP16 input: with an image only");
     if (ctx.mk && ggml_cuda_mk_add_norm_gate(ctx.mk, a)) {   // the multi-task kernel takes it (mk.cuh)
         return;
     }
