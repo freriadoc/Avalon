@@ -285,6 +285,47 @@ public:
         return false;
     }
 
+    // remove sequence seq_id from its cells with positions in [p0, p1): as seq_rm() of each of them, without a search in the
+    // sorted sets for every cell (a new conversation after a long one removes all of its cells at once)
+    // return the lowest index of the cells that become empty, size() if there is none
+    uint32_t seq_rm_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        auto & sp = seq_pos[seq_id];
+
+        const auto first = sp.lower_bound({ p0, 0u });
+
+        uint32_t res = size();
+
+        auto it = first;
+        auto iu = used.end(); // the used cell after the last one erased: the next one of a prompt that filled its cells in order
+        for (; it != sp.end() && it->first < p1; ++it) {
+            const uint32_t i = it->second;
+
+            seq[i].reset(seq_id);
+            if (seq[i].any()) {
+                continue;
+            }
+
+            pos[i] = -1;
+            pos_dirty_add(i);
+            ext[i].reset();
+            shift[i] = 0;
+
+            if (iu == used.end() || *iu != i) {
+                iu = used.find(i);
+            }
+            iu = used.erase(iu);
+
+            res = std::min(res, i);
+        }
+
+        sp.erase(first, it);
+
+        return res;
+    }
+
     // return true if the cell becomes empty (i.e. it did not contain seq_id before the call)
     bool seq_keep(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
