@@ -355,6 +355,10 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // released after a completion task: its prompt to be saved in the prompt cache once the server is idle
+    // (save_idle_slots)
+    bool save_idle = false;
+
     // the write-through disk entry the slot's state came from / was last saved to (--cache-disk-min-mib)
     server_disk_ref disk_ref;
 
@@ -781,6 +785,8 @@ struct server_slot {
             t_last_used = ggml_time_us();
 
             state = SLOT_STATE_IDLE;
+
+            save_idle = task->type == SERVER_TASK_TYPE_COMPLETION && !task->is_child();
 
             // do not keep context of the child slots - the parent's context is enough
             if (task->is_child()) {
@@ -2231,7 +2237,11 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
-                ret->prompt_save(*prompt_cache, &task.tokens);
+                // already saved when the previous request ended (save_idle_slots): the save would find it in the cache
+                ret->save_idle = false;
+                if (!prompt_cache->has(ret->prompt.tokens)) {
+                    ret->prompt_save(*prompt_cache, &task.tokens);
+                }
                 const int64_t t_s = ggml_time_us();
 
                 if (!ret->prompt_load(*prompt_cache, task.tokens)) {
@@ -3832,6 +3842,8 @@ private:
 
                 metrics_flush_idle();
 
+                save_idle_slots();
+
                 return; // skip further processing
 
             } else {
@@ -4961,15 +4973,33 @@ private:
             }
         }
 
+        // a prompt's batch followed by the draft's whole window (DFlash2: 2,048 positions) or more: the draft would read
+        // none of its rows (LLAMA_SPEC_PROMPT_SKIP=0: processed all the same)
+        bool spec_skip = false;
+        if (spec && !has_output) {
+            static const bool skip_on = !(getenv("LLAMA_SPEC_PROMPT_SKIP") && atoi(getenv("LLAMA_SPEC_PROMPT_SKIP")) == 0);
+            const int32_t w = skip_on ? common_speculative_window(spec.get()) : 0;
+            spec_skip = w > 0;
+            for (int i = 0; spec_skip && i < batch.view.size(); ++i) {
+                const llama_seq_id id = batch.view.tokens[i].seq_id;
+                if (i > 0 && id == batch.view.tokens[i - 1].seq_id) {
+                    continue;
+                }
+                const auto & slot = slots[id];
+                spec_skip = slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task &&
+                        slot.task->n_tokens() - slot.prompt.n_tokens() >= w;
+            }
+        }
+
         int ret = 0;
-        bool spec_done = false, spec_ok = true;   // the draft's processing done early (common_speculative_process_early)
+        bool spec_done = spec_skip, spec_ok = true;   // the draft's processing done early (common_speculative_process_early)
         const int64_t dt0 = ggml_time_us(); int64_t dw0 = 0, dw1 = 0;
         queue_tasks.yield_to_queue([&]() {
             dw0 = ggml_time_us();
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             // the draft's processing of the batch queued behind the target's graph, before the host waits for it: the
             // device goes from the verification to the draft's injection without a host round trip
-            if (ret == 0 && spec && common_speculative_process_early(spec.get())) {
+            if (ret == 0 && spec && !spec_skip && common_speculative_process_early(spec.get())) {
                 spec_ok = common_speculative_process(spec.get(), batch.view);
                 spec_done = true;
             }
@@ -5482,6 +5512,30 @@ private:
             auto & slot = slots[t.id_slot];
             if (t.is_prompt && slot.stats.is_set()) {
                 slot.stats.set_prompt_last(t_now);
+            }
+        }
+    }
+
+    // the prompt cache: the prompt of a slot released after a completion saved as soon as every slot is idle and no task
+    // waits, instead of at the next request's slot selection (get_available_slot: 22 to 70 ms before the first kernel,
+    // Qwen4 on NVIDIA). The same save (no next prompt known: the slot keeps every checkpoint, copied into the entry); a
+    // request that arrives meanwhile waits for it as it waited before, and its selection finds the prompt in the cache.
+    // LLAMA_PROMPT_SAVE_IDLE=0: saved at the next request only
+    void save_idle_slots() {
+        static const bool on = !getenv("LLAMA_PROMPT_SAVE_IDLE") || atoi(getenv("LLAMA_PROMPT_SAVE_IDLE")) != 0;
+        if (!on || !prompt_cache) {
+            return;
+        }
+        for (auto & slot : slots) {
+            if (!slot.save_idle || slot.is_processing()) {
+                continue;
+            }
+            if (queue_tasks.queue_tasks_size() > 0) {
+                return;   // saved by the waiting task's slot selection if it needs it
+            }
+            slot.save_idle = false;
+            if (!prompt_cache->has(slot.prompt.tokens) && slot.prompt_save(*prompt_cache)) {
+                prompt_cache->update();
             }
         }
     }

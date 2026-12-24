@@ -2448,6 +2448,18 @@ void server_prompt_cache::save_end() {
     }
 }
 
+bool server_prompt_cache::has(const server_tokens & tokens) const {
+    if (pending_on && pending.prompt.tokens.get_common_prefix(tokens) == tokens.size()) {
+        return true;
+    }
+    for (const auto & state : states) {
+        if (state.prompt.tokens.get_common_prefix(tokens) == tokens.size()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void server_prompt_cache::finish_pending() {
     if (!pending_on) {
         return;

@@ -4301,6 +4301,61 @@ static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t) {
            t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
 }
 
+// While graph_optimize plans a graph: the last node that reads each tensor or a view of it, or is a view of it. The
+// tests of a tensor's readers ("no other reader") went to the end of the graph from every site of every layer: 18 - 32 ms
+// of host time for each prompt batch of qwen4exp before its first kernel (RTX 3090 host, Ryzen 3800X). Past that node there
+// is nothing to find. Built at the first question, the order of the nodes no longer changes then
+struct ggml_cuda_last_touch {
+    const ggml_cgraph * cgraph = nullptr;   // the graph being planned
+    bool built = false;
+    size_t mask = 0;
+    std::vector<std::pair<const ggml_tensor *, int>> slots;
+
+    std::pair<const ggml_tensor *, int> & slot(const ggml_tensor * t) {
+        size_t h = (size_t) (((uintptr_t) t >> 4) * 0x9E3779B97F4A7C15ull >> 20) & mask;
+        while (slots[h].first != nullptr && slots[h].first != t) {
+            h = (h + 1) & mask;
+        }
+        return slots[h];
+    }
+    void touch(const ggml_tensor * t, int i) {
+        for (; t != nullptr; t = t->view_src) {
+            auto & e = slot(t);
+            e.first  = t;
+            e.second = i;
+        }
+    }
+    void build() {
+        size_t n = 1024;
+        while (n < (size_t) cgraph->n_nodes * 8) {   // 2 to 3 distinct tensors a node
+            n *= 2;
+        }
+        mask = n - 1;
+        slots.assign(n, { nullptr, -1 });
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            touch(node->view_src, i);
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                touch(node->src[j], i);
+            }
+        }
+        built = true;
+    }
+};
+static thread_local ggml_cuda_last_touch ggml_cuda_touch;
+
+// one past the last node a search for the readers of t (and of u) has to look at: n_nodes outside graph_optimize
+static int ggml_cuda_readers_end(const ggml_cgraph * cgraph, const ggml_tensor * t, const ggml_tensor * u = nullptr) {
+    auto & lt = ggml_cuda_touch;
+    if (lt.cgraph != cgraph) {
+        return cgraph->n_nodes;
+    }
+    if (!lt.built) {
+        lt.build();
+    }
+    return 1 + std::max(lt.slot(t).second, u ? lt.slot(u).second : -1);
+}
+
 #ifdef USE_CUDA_GRAPH
 static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
 
@@ -4758,7 +4813,7 @@ static bool ggml_cuda_conv_low_channels_unread(const ggml_cgraph * cgraph, int f
         int64_t n_ch_lo) {
     const int64_t rowb = conv_out->nb[1];
     const char * base = (const char *) conv_out->data;
-    for (int j = from + 1; j < cgraph->n_nodes; j++) {
+    for (int j = from + 1, end = ggml_cuda_readers_end(cgraph, conv_out); j < end; j++) {
         const ggml_tensor * n = cgraph->nodes[j];
         if (ggml_cuda_is_view_or_noop(n)) {
             continue;
@@ -6415,7 +6470,7 @@ static void ggml_cuda_hc_xn_count(const ggml_tensor * mul, bool lazy) {
 static const ggml_tensor * ggml_cuda_hc_bf16_down(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph,
         const int first, const ggml_tensor * mul, const int k_inject) {
     const ggml_tensor * down = nullptr;
-    for (int k = first; k < cgraph->n_nodes; k++) {
+    for (int k = first, end = ggml_cuda_readers_end(cgraph, mul); k < end; k++) {
         const ggml_tensor * n = cgraph->nodes[k];
         if (n == mul || k == k_inject || ggml_cuda_is_view_or_noop(n) || n->op != GGML_OP_MUL_MAT || !n->src[1] || n->src[1]->view_src != mul) {
             continue;
@@ -10261,7 +10316,7 @@ static ggml_tensor * ggml_cuda_hc_gate_planned(const ggml_backend_cuda_context *
 static bool ggml_cuda_hc_mix_planned(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int first,
         const int k_inject, const ggml_tensor * mul) {
     bool mixed = false;
-    for (int j = first; j < cgraph->n_nodes; j++) {
+    for (int j = first, end = ggml_cuda_readers_end(cgraph, mul); j < end; j++) {
         const ggml_tensor * n = cgraph->nodes[j];
         bool reads = false;
         for (int s = 0; s < GGML_SCHED_ALIAS_SRC; s++) {
@@ -10324,7 +10379,7 @@ static bool ggml_cuda_hc_xn_planned(const ggml_backend_cuda_context * cuda_ctx, 
         return false;
     }
     // the norm's own readers: the MUL only
-    for (int j = i + 2; j < cgraph->n_nodes; j++) {
+    for (int j = i + 2, end = ggml_cuda_readers_end(cgraph, rms); j < end; j++) {
         const ggml_tensor * n = cgraph->nodes[j];
         if (n->view_src == rms) {
             return false;
@@ -10354,7 +10409,7 @@ static size_t ggml_cuda_hc_down16_planned_scratch(const ggml_backend_cuda_contex
         k_inject++;
     }
     const ggml_tensor * down = nullptr;
-    for (int k = i + 2; k < cgraph->n_nodes; k++) {
+    for (int k = i + 2, end = ggml_cuda_readers_end(cgraph, mul); k < end; k++) {
         const ggml_tensor * n = cgraph->nodes[k];
         if (k == k_inject || ggml_cuda_is_view_or_noop(n) || n->op != GGML_OP_MUL_MAT || !n->src[1] || n->src[1]->view_src != mul) {
             continue;
@@ -10408,7 +10463,7 @@ static bool ggml_cuda_hc_res16_planned(const ggml_backend_cuda_context * cuda_ct
     };
     // the streams' readers: the norm, then the next write as its residual, which the same kernel takes
     bool next = false;
-    for (int j = i + 5; j < cgraph->n_nodes; j++) {
+    for (int j = i + 5, end = ggml_cuda_readers_end(cgraph, post); j < end; j++) {
         const ggml_tensor * n = cgraph->nodes[j];
         if (n->view_src == post) {
             return no("a view of them", n);
@@ -10724,7 +10779,7 @@ static ggml_tensor * ggml_cuda_gdn_qk_fuse_gdn(const ggml_cgraph * cgraph, int s
         return nullptr;
     }
     ggml_tensor * gdn = nullptr;
-    for (int k = sc_idx + 1; k < cgraph->n_nodes; k++) {
+    for (int k = sc_idx + 1, end = ggml_cuda_readers_end(cgraph, sc, rms); k < end; k++) {
         ggml_tensor * n = cgraph->nodes[k];
         if (n->op == GGML_OP_GATED_DELTA_NET && n->src[0] && n->src[1] && n->src[0]->view_src == sc && n->src[1]->view_src == sc) {
             if (gdn != nullptr) {
@@ -10837,6 +10892,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
     static const bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
 
+    // the index of the readers belongs to this call
+    struct touch_guard {
+        touch_guard()  { ggml_cuda_touch.cgraph = nullptr; ggml_cuda_touch.built = false; }
+        ~touch_guard() { ggml_cuda_touch.cgraph = nullptr; ggml_cuda_touch.built = false; }
+    } touch_guard;
     // not with GGML_CUDA_GRAPH_OPT: it reorders the nodes onto concurrent streams below
     static const bool graph_opt = getenv("GGML_CUDA_GRAPH_OPT") != nullptr && atoi(getenv("GGML_CUDA_GRAPH_OPT")) == 1;
     static const bool no_mmq_scratch = getenv("GGML_CUDA_SCRATCH") != nullptr && atoi(getenv("GGML_CUDA_SCRATCH")) == 0;
@@ -11082,6 +11142,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 break;
             }
         }
+        // the nodes are in their final order
+        ggml_cuda_touch.cgraph = cgraph;
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             // the l2 norm of q and k right after the cached conv (computed by the conv's kernel): the conv's inputs
             // (window, new tokens) live until the norm's last node, which is never placed over them. Not the window
@@ -11481,7 +11543,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         gdn->src[0]->view_src == sc && gdn->src[1]->view_src == sc &&
                         !((rms->flags | sc->flags) & GGML_TENSOR_FLAG_OUTPUT) &&
                         ggml_cuda_conv_low_channels_unread(cgraph, sc_idx, m.out, rms->src[0]->ne[0] * rms->src[0]->ne[1]);
-                    for (int k = sc_idx + 1; k < cgraph->n_nodes && only; k++) {
+                    for (int k = sc_idx + 1, end = ggml_cuda_readers_end(cgraph, sc, rms); k < end && only; k++) {
                         const ggml_tensor * n = cgraph->nodes[k];
                         if (n == gdn || ggml_cuda_is_view_or_noop(n)) {
                             only = n == gdn || n->view_src != rms;
@@ -11587,7 +11649,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             {
                 bool only = !((gate->flags | up->flags | glu->flags) & GGML_TENSOR_FLAG_OUTPUT) &&
                     ggml_cuda_moe_block_outputs_elided(down, ggml_cuda_info().devices[cuda_ctx->device].cc);
-                for (int k = 0; k < cgraph->n_nodes && only; k++) {
+                for (int k = 0, end = std::max(ggml_cuda_readers_end(cgraph, gate, up), ggml_cuda_readers_end(cgraph, glu)); k < end && only; k++) {
                     const ggml_tensor * n = cgraph->nodes[k];
                     if (n == up || n == glu || n == down) {
                         continue;

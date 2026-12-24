@@ -458,7 +458,8 @@ public:
         pos[i] = p;
         pos_dirty_add(i);
 
-        used.insert(i);
+        // a prompt fills its cells in order: tried at the end first (no search down the tree when it is the place)
+        used.insert(used.end(), i);
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
@@ -581,7 +582,8 @@ private:
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
-        seq_pos[s].insert({ pos[i], i });
+        // in order for a prompt, as `used`
+        seq_pos[s].insert(seq_pos[s].end(), { pos[i], i });
     }
 
     // remove cell i

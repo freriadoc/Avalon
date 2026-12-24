@@ -863,6 +863,12 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         // remember the position that we found
         res.push_back(sinfo_new);
 
+        // the last ubatch's slot is found: nothing is searched after it, so its cells are not filled here to be restored
+        // below (a prompt of one ubatch filled them twice)
+        if (&ubatch == &ubatches.back()) {
+            break;
+        }
+
         // store the old state of the cells in the recovery stack
         {
             state_t state = { sinfo_new, v_heads, {} };
@@ -880,7 +886,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         apply_ubatch(sinfo_new, ubatch);
     }
 
-    GGML_ASSERT(!states.empty() || !success);
+    GGML_ASSERT(!res.empty() || !success);
 
     // iterate backwards and restore the cells to their original state
     for (auto it = states.rbegin(); it != states.rend(); ++it) {
@@ -2076,6 +2082,16 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
 
             if (p < 0) {
                 continue;
+            }
+
+            // the token d places before in this very ubatch, when it is at that position of the same sequence and the one
+            // after it at the next (positions in order, none repeated): the cell found below is its own
+            if (!by_order && i >= (uint32_t) d) {
+                const uint32_t q = i - (uint32_t) d;
+                if (ubatch.pos[q] == p && ubatch.pos[q + 1] == p + 1 && ubatch.seq_id[q][0] == seq_id && ubatch.seq_id[q + 1][0] == seq_id) {
+                    res[i*n + j] = ubatch.token[q];
+                    continue;
+                }
             }
 
             res[i*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);

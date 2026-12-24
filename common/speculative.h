@@ -107,6 +107,10 @@ bool common_speculative_reads_prompt(common_speculative * spec);
 // for it (the ggml DFlash draft: it reads the target's features on the device behind an event; LLAMA_DFLASH_EARLY=0)
 bool common_speculative_process_early(common_speculative * spec);
 
+// the positions the draft reads: the target's last W only (every implementation a sliding window), 0 when it reads them all.
+// A prompt's batch followed by W prompt tokens or more does not need common_speculative_process()
+int32_t common_speculative_window(const common_speculative * spec);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
