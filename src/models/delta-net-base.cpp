@@ -498,7 +498,10 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
 
         const int64_t K = (int64_t) cparams.n_rs_seq + 1;
 
-        for (int64_t t = 1; t <= K; ++t) {
+        // a ubatch of T tokens can only be rolled back by up to T tokens, so do not write the slots after that
+        const int64_t n_slots = std::min<int64_t>(K, conv_input->ne[0] - conv_states->ne[0] + 1);
+
+        for (int64_t t = K - n_slots + 1; t <= K; ++t) {
             const int64_t s_idx  = std::max<int64_t>(0, conv_input->ne[0] - conv_states->ne[0] - K + t);
             const int64_t s_slot = K - t;
 
