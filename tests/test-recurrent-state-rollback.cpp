@@ -305,6 +305,79 @@ static test_status test_multi_seq_split_replay(const common_params & params, lla
     return test_status::PASS;
 }
 
+// Decode windows much shorter than n_rs_seq + 1 and roll back inside each one.
+// Compare with a context that only decodes the tokens that are kept.
+static test_status test_short_windows(const common_params & params, llama_model * model, uint8_t fill) {
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    const auto make = [&]() {
+        auto cparams = common_context_params_to_llama(params);
+        cparams.n_seq_max = 1;
+        cparams.n_rs_seq  = 16;
+        cparams.n_ctx     = 256;
+        cparams.n_batch   = 64;
+        cparams.n_ubatch  = 64;
+        return init_ctx(model, cparams, fill);
+    };
+    llama_context_ptr ctx_roll = make();
+    llama_context_ptr ctx_ref  = make();
+    if (!ctx_roll || !ctx_ref) {
+        LOG_ERR("%s: failed to init contexts\n", __func__);
+        return test_status::FAIL;
+    }
+    if (llama_n_rs_seq(ctx_roll.get()) < 16) {
+        LOG_INF("%s: skipping because n_rs_seq is too small\n", __func__);
+        return test_status::SKIP;
+    }
+
+    const auto tok = [&](llama_pos pos, bool wrong) {
+        return (llama_token) ((7*(uint32_t) pos + 1 + (wrong ? 5 : 0)) % (uint32_t) n_vocab);
+    };
+    // tokens from p_wrong on are the rejected drafts
+    const auto decode_range = [&](llama_context * ctx, llama_pos p0, llama_pos p1, llama_pos p_wrong) {
+        common_batch batch(ctx);
+        for (llama_pos pos = p0; pos < p1; ++pos) {
+            batch.add(tok(pos, pos >= p_wrong), pos, 0, true);
+        }
+        return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+    };
+
+    llama_pos pos = 24;
+    bool ok = decode_range(ctx_roll.get(), 0, pos, pos) && decode_range(ctx_ref.get(), 0, pos, pos);
+
+    // { tokens in the window, tokens rolled back }
+    const int steps[][2] = { {3, 2}, {1, 0}, {3, 1}, {2, 1}, {5, 4}, {9, 3}, {4, 0}, {3, 2}, {17, 16}, {2, 1}, {1, 0}, {4, 3} };
+    double worst = 0.0;
+    for (const auto & step : steps) {
+        const llama_pos n_keep = step[0] - step[1];
+        ok = ok && decode_range(ctx_roll.get(), pos, pos + step[0], pos + n_keep);
+        ok = ok && decode_range(ctx_ref.get(),  pos, pos + n_keep,  pos + n_keep);
+        if (!ok) {
+            LOG_ERR("%s: decode failed at position %d\n", __func__, pos);
+            return test_status::FAIL;
+        }
+        const float * l_roll = llama_get_logits_ith(ctx_roll.get(), n_keep - 1);
+        const float * l_ref  = llama_get_logits_ith(ctx_ref.get(),  n_keep - 1);
+        if (l_roll == nullptr || l_ref == nullptr) {
+            LOG_ERR("%s: missing logits at position %d\n", __func__, pos);
+            return test_status::FAIL;
+        }
+        const double err = nmse(l_ref, l_roll, n_vocab);
+        worst = std::max(worst, err);
+        if (err > 1e-4) {
+            LOG_ERR("%s: logits mismatch in the window of %d at position %d, nmse %g\n", __func__, step[0], pos, err);
+            return test_status::FAIL;
+        }
+        pos += n_keep;
+        if (step[1] > 0 && !llama_memory_seq_rm(llama_get_memory(ctx_roll.get()), 0, pos, -1)) {
+            LOG_ERR("%s: rollback of %d failed at position %d\n", __func__, step[1], pos);
+            return test_status::FAIL;
+        }
+    }
+    LOG_INF("%s: short windows matched (nmse %g)\n", __func__, worst);
+    return test_status::PASS;
+}
+
 // Save a rolled-back single-seq state, restore it into fresh and dirty
 // contexts, and verify exact logit matches on replay.
 static test_status test_rollback(const common_params & params, llama_model * model, uint8_t fill) {
@@ -494,7 +567,7 @@ static test_results run_tests(const common_params & params, llama_model * model)
     test_results res;
     for (uint8_t fill : { 0, 0x3e }) {
         LOG_INF("%s: testing with cache fill 0x%02x\n", __func__, fill);
-        const test_status rb = test_rollback(params, model, fill);
+        const test_status rb = merge_status(test_rollback(params, model, fill), test_short_windows(params, model, fill));
         const test_status rp = test_multi_seq_split_replay(params, model, fill);
         res.rollback = merge_status(res.rollback, rb);
         res.replay   = merge_status(res.replay,   rp);
