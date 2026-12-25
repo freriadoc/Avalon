@@ -9812,7 +9812,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                cgraph->nodes[i + 1]->op == GGML_OP_CPY && cgraph->nodes[i + 1]->type == GGML_TYPE_F16 &&
                                (node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_Q4_0)) {
                         kind = MK_GATHER;
-                    } else if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 64 && ggml_cuda_op_mul_mat_use_fwht(node)) {
+                    } else if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 64 && ggml_cuda_op_mul_mat_use_fwht(node) &&
+                               ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
                         kind = MK_FWHT_SR;
                     } else if (node->op == GGML_OP_RMS_NORM && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
                                cgraph->nodes[i + 2]->op == GGML_OP_ROPE) {

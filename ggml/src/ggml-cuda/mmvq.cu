@@ -2316,6 +2316,10 @@ static __device__ __forceinline__ void mmvq_grouped_half_body(
         const int bx, const int by, const int gy, unsigned * chunk_cnt) {
     constexpr int c_ncols = MOE_GROUP_COLS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+#if defined(GGML_USE_HIP) && (defined(__GFX9__) || defined(__GFX8__))
+    (void) warp_size;
+    __builtin_trap();   // wave64: el host gate (warp_size == 32) nunca lanza este body wave32-only
+#else
     static_assert(warp_size == 32, "a half-warp is 16 lanes");
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
@@ -2439,6 +2443,7 @@ static __device__ __forceinline__ void mmvq_grouped_half_body(
     if constexpr (!has_clamp) {
         GGML_UNUSED_VARS(up_min, up_max, gate_min, gate_max);
     }
+#endif
 }
 
 template <ggml_type type, bool split_gu, bool smem_grid, bool has_clamp, int lanes = 16>
@@ -2467,6 +2472,10 @@ static __device__ __forceinline__ void mmvq_grouped_sub_body(
         const int bx, const int by, const int gy, unsigned * chunk_cnt, const unsigned target_gu, const unsigned target_dn) {
     constexpr int c_ncols = MOE_GROUP_COLS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+#if defined(GGML_USE_HIP) && (defined(__GFX9__) || defined(__GFX8__))
+    (void) warp_size;
+    __builtin_trap();   // wave64: el host gate (warp_size == 32) nunca lanza este body wave32-only
+#else
     static_assert(warp_size == 32 && 32 % lanes == 0, "lanes divide a warp of 32");
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
@@ -2528,6 +2537,7 @@ static __device__ __forceinline__ void mmvq_grouped_sub_body(
         }
     }
     ggml_cuda_pdl_lc();
+#endif
 }
 
 // Citron's down shape (kazuho/citron, MIT, qwen4_ffn_down.comp): a block of 4 warps computes 8 output rows at 16 lanes a

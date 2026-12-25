@@ -959,6 +959,9 @@ static __device__ __forceinline__ void top_k_seg_select(const int n, int * warp_
     constexpr int n_warps = TOP_K_ROW_THREADS / warp_size;
     const int lane = threadIdx.x % warp_size, warp = threadIdx.x / warp_size;
     const uint64_t below = (1ull << lane) - 1;
+    // wave64: el ballot tiene 64 bits → 2 palabras por voto (wave32: 1); el layout de masks
+    // pasa de 2 palabras por warp a 2*words (mismos bits por input en ambos casos)
+    constexpr int words = warp_size / 32;
     const int seg = (((n + n_warps - 1) / n_warps) + warp_size - 1) / warp_size * warp_size;
     const int lo = min(n, warp * seg), hi = min(n, lo + seg);
     int ca = 0, cb = 0;
@@ -969,8 +972,9 @@ static __device__ __forceinline__ void top_k_seg_select(const int n, int * warp_
         ca += __popcll(ma);
         cb += __popcll(mb);
         if (masks && lane == 0) {
-            masks[2*(base / warp_size)]     = (uint32_t) ma;
-            masks[2*(base / warp_size) + 1] = (uint32_t) mb;
+            uint32_t * m = masks + 2*words*(base / warp_size);
+            m[0] = (uint32_t) ma; m[1] = (uint32_t) mb;
+            if (words == 2) { m[2] = (uint32_t) (ma >> 32); m[3] = (uint32_t) (mb >> 32); }
         }
     }
     if (lane == 0) {
@@ -989,7 +993,9 @@ static __device__ __forceinline__ void top_k_seg_select(const int n, int * warp_
     }
     for (int base = lo; masks && base < hi; base += warp_size) {
         const int i = base + lane;
-        const uint64_t ma = masks[2*(base / warp_size)], mb = masks[2*(base / warp_size) + 1];
+        const uint32_t * m = masks + 2*words*(base / warp_size);
+        const uint64_t ma = words == 2 ? ((uint64_t) m[2] << 32) | m[0] : m[0];
+        const uint64_t mb = words == 2 ? ((uint64_t) m[3] << 32) | m[1] : m[1];
         if ((ma >> lane) & 1) {
             write_a(pa + (int) __popcll(ma & below), i, key_of(i));
         }
@@ -1115,7 +1121,7 @@ static __global__ void top_k_radix_row(
                 [&](int pos, int i, uint32_t) { row_dst[pos] = i; },
                 [&](int pos, int i, uint32_t key) { c_key[pos] = key; c_col[pos] = i; },
                 // the histograms are free until the next pass clears them: the selection's masks go there
-                use_masks && 2*((live + warp_size - 1) / warp_size) <= SUB*NB ? (uint32_t *) &hist[0][0] : nullptr);
+                use_masks && 2*(warp_size/32)*((live + warp_size - 1) / warp_size) <= SUB*NB ? (uint32_t *) &hist[0][0] : nullptr);
             compact = true;
         }
     }
@@ -1166,6 +1172,10 @@ template <int K>
 __launch_bounds__(1024, 1)
 static __global__ void top_k_small(const float * __restrict__ src, int * __restrict__ dst, const int ncols, const int k) {
     constexpr int warp_size = 32;
+#if defined(GGML_USE_HIP) && (defined(__GFX9__) || defined(__GFX8__))
+    (void) warp_size; (void) src; (void) dst; (void) ncols; (void) k;
+    __builtin_trap();   // wave64: el host gate (top_k_small_cuda, warp_size != 32) nunca lanza este kernel
+#else
     static_assert(ggml_cuda_get_physical_warp_size() == warp_size, "wave32");
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid % warp_size, warp = tid / warp_size;
     const float * row_src = src + (size_t) row * ncols;
@@ -1247,6 +1257,7 @@ static __global__ void top_k_small(const float * __restrict__ src, int * __restr
     if (lane < k) {
         dst[(size_t) row * k + pos] = (int) col;
     }
+#endif
 }
 
 static bool top_k_small_cuda(const float * src, int * dst, int ncols, int nrows, int k, cudaStream_t stream, const int * n_live) {
