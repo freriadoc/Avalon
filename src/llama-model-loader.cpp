@@ -13,7 +13,11 @@
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <map>
+#include <mutex>
 #include <regex>
+#include <string>
+#include <tuple>
 #include <unordered_set>
 
 #if defined(__linux__)
@@ -583,6 +587,7 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
+        file_names.push_back(fname);
         contexts.emplace_back(ctx);
 
         // Save tensors data offset of the main file.
@@ -651,6 +656,7 @@ llama_model_loader::llama_model_loader(
                 }
 
                 files.emplace_back(new llama_file(fname_split, "rb", use_direct_io));
+                file_names.push_back(fname_split);
                 contexts.emplace_back(ctx);
 
                 // Save tensors data offset info of the shard.
@@ -702,6 +708,7 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
         files.emplace_back(new llama_file(file));
+        file_names.emplace_back();   // no name to know it by at a later load
         contexts.emplace_back(ctx);
 
         // Save tensors data offset info of the main file.
@@ -1073,6 +1080,40 @@ static bool q4g_buft_supported(ggml_backend_buffer_type_t buft) {
         LLAMA_LOG_WARN("%s: LLAMA_Q4K_AS_Q4G: %s does not run q4_g, its q4_K tensors stay q4_K\n", __func__, ggml_backend_buft_name(buft));
     }
     cache[buft] = ok;
+    return ok;
+}
+
+// LLAMA_Q4K_AS_Q4G: whether every block of a q4_K tensor of a file is a q4_g block, read in pieces up to the first piece
+// that has another one. The memory-fit pass (no_alloc) asks too, so that --fit counts 136 bytes a block: the answers are
+// kept by file and offset, hence each tensor is read once for the passes and the load. fname empty: not kept.
+static bool q4g_repackable(llama_file & file, const std::string & fname, size_t offs, int64_t nblocks) {
+    using key_t = std::tuple<std::string, size_t, size_t, int64_t>;   // file, its size, offset, blocks
+    static std::map<key_t, bool> known;
+    static std::mutex mutex;
+    const key_t key { fname, file.size(), offs, nblocks };
+    if (!fname.empty()) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto it = known.find(key);
+        if (it != known.end()) {
+            return it->second;
+        }
+    }
+
+    constexpr size_t  size_block = sizeof(llama_q4g::block_q4_K_raw);
+    constexpr int64_t piece      = 16384;   // blocks a read: 2.25 MiB
+    std::vector<uint8_t> raw(std::min(piece, nblocks) * size_block);
+    bool ok = true;
+    for (int64_t b0 = 0; ok && b0 < nblocks; b0 += piece) {
+        const int64_t n = std::min(piece, nblocks - b0);
+        file.seek(offs + b0 * size_block, SEEK_SET);
+        file.read_raw(raw.data(), n * size_block);
+        ok = llama_q4g::repackable(raw.data(), n);
+    }
+
+    if (!fname.empty()) {
+        std::lock_guard<std::mutex> lock(mutex);
+        known[key] = ok;
+    }
     return ok;
 }
 
@@ -1568,17 +1609,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     // LLAMA_Q4K_AS_Q4G=1: a q4_K tensor in a device buffer whose every block has its 8 sub-block scales 1 and its 8 mins
-    // equal (Meta's INT4 Muse Glimmer): loaded as q4_g, the same dequantized values in 136 bytes a block instead of 144
+    // equal (Meta's INT4 Muse Glimmer): loaded as q4_g, the same dequantized values in 136 bytes a block instead of 144.
+    // 2D only: the 3D tensors of the experts stay q4_K (MUL_MAT_ID and the MoE cache do not run q4_g). The decision must
+    // not depend on the load mode or on the memory-fit pass (no_alloc), or --fit would count other sizes than the load's
     static const bool q4g_on = getenv("LLAMA_Q4K_AS_Q4G") && atoi(getenv("LLAMA_Q4K_AS_Q4G")) != 0;
     if (q4g_on && cur->type == GGML_TYPE_Q4_K && !(flags & TENSOR_ALLOW_RESHAPE) && !(flags & TENSOR_DUPLICATED) && !is_lazy &&
-            !no_alloc && !use_direct_io && !ggml_backend_buft_is_host(buft) && ggml_is_contiguous(cur) && !packed_view &&
+            cur->ne[2] == 1 && cur->ne[3] == 1 && !ggml_backend_buft_is_host(buft) && ggml_is_contiguous(cur) && !packed_view &&
             q4g_buft_supported(buft)) {
         const llama_tensor_weight & w = require_weight(tn.str().c_str());
-        const int64_t nblocks = ggml_nelements(cur) / llama_q4g::QK;
-        std::vector<uint8_t> raw(ggml_nbytes(cur));
-        files.at(w.idx)->seek(w.offs, SEEK_SET);
-        files.at(w.idx)->read_raw(raw.data(), raw.size());
-        if (llama_q4g::repackable(raw.data(), nblocks)) {
+        if (q4g_repackable(*files.at(w.idx), file_names.at(w.idx), w.offs, ggml_nelements(cur) / llama_q4g::QK)) {
             t_meta.type  = GGML_TYPE_Q4_G;
             t_meta.nb[0] = ggml_type_size(GGML_TYPE_Q4_G);
             t_meta.nb[1] = ggml_row_size(GGML_TYPE_Q4_G, t_meta.ne[0]);
@@ -1992,6 +2031,9 @@ bool llama_model_loader::load_all_data(
                 files.at(weight->idx)->seek(weight->offs, SEEK_SET);
                 files.at(weight->idx)->read_raw(raw.data(), n_src);
                 src = (const uint8_t *) raw.data();
+            }
+            if (!llama_q4g::repackable(src, nblocks)) {   // checked at create_tensor: the file changed since
+                throw std::runtime_error(format("tensor '%s' is no longer repackable as q4_g, model file changed?", ggml_get_name(cur)));
             }
             std::vector<no_init<uint8_t>> packed(ggml_nbytes(cur));
             llama_q4g::repack(src, packed.data(), nblocks);
