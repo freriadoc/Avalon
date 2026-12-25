@@ -126,6 +126,7 @@ struct llama_model_loader {
     } lazy;
 
     llama_files files;
+    std::vector<std::string> file_names;   // of files, empty for one opened by the caller
     llama_ftype ftype;
     llama_fver  fver;
 

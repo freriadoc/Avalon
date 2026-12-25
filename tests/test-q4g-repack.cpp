@@ -12,6 +12,12 @@
 #include <cstring>
 #include <vector>
 
+#ifdef _WIN32
+#    define q4g_fseek _fseeki64
+#else
+#    define q4g_fseek fseeko
+#endif
+
 static int check_file(const char * path, int64_t & n_tensors, int64_t & n_blocks) {
     gguf_init_params params = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
     gguf_context * ctx = gguf_init_from_file(path, params);
@@ -57,7 +63,7 @@ static int check_file(const char * path, int64_t & n_tensors, int64_t & n_blocks
         int64_t first_bad = -1;
         for (int64_t b0 = 0; b0 < nb; b0 += chunk) {
             const int64_t m = std::min(chunk, nb - b0);
-            if (_fseeki64(f, (long long) (offs + b0 * sizeof(llama_q4g::block_q4_K_raw)), SEEK_SET) != 0 ||
+            if (q4g_fseek(f, (offs + b0 * sizeof(llama_q4g::block_q4_K_raw)), SEEK_SET) != 0 ||
                     fread(raw.data(), sizeof(llama_q4g::block_q4_K_raw), m, f) != (size_t) m) {
                 fprintf(stderr, "%s: read error\n", name);
                 return 1;
