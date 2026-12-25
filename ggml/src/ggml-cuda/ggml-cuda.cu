@@ -10182,6 +10182,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_moe_cache_watch(cuda_ctx->device, (void *) cuda_ctx->stream());
 
     // a graph with a gated delta net after the deferred commits made apart (ggml_cuda_gdn_commit_async): it waits for
     // them, outside any capture

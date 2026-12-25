@@ -2210,6 +2210,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const auto it = stage_graph_bufs.find(res);
         reuse = it != stage_graph_bufs.end() && it->second.first == cparams.stage_in && it->second.second == cparams.stage_out;
     }
+    // the MoE cache is resizing: the graph is allocated again, its borrowed compute buffers given back
+    if (reuse && ggml_backend_sched_moe_cache_release_wanted(sched.get())) {
+        reuse = false;
+    }
     if (reuse && gf_res_prev_active != res) {
         // the graph of another shape ran since: its kept split and allocation, if the buffers have not moved
         reuse = small && ggml_backend_sched_plan_use(sched.get(), gf);
