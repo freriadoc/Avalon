@@ -1390,6 +1390,7 @@ struct ggml_cuda_graph {
     uint64_t ao_sig = 0;       // g_ggml_cuda_ao_sig of the capture the instance was built from
     uint64_t uid = 0;
     int64_t last_used_time = 0;
+    bool no_memory = false;    // the card had no memory left for its executable: run kernel by kernel (graph-oom, #187)
     struct node_properties {
         ggml_tensor node;
         void *   node_src_data_ptrs[GGML_MAX_SRC];
@@ -1403,7 +1404,7 @@ struct ggml_cuda_graph {
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
-        return !(disable_due_to_gpu_arch || disable_cuda_graphs_due_to_env);
+        return !(disable_due_to_gpu_arch || no_memory || disable_cuda_graphs_due_to_env);
     }
 #endif
 };
@@ -1805,6 +1806,21 @@ struct ggml_backend_cuda_context {
         }
         it->second->last_used_time = ++graph_use_clock;   // a count of uses, not a time
         return it->second.get();
+    }
+
+    // The captured graph unused for the longest time, for its memory; nullptr when every one served recently: a graph
+    // destroyed and needed again a few steps later costs its capture (25 - 35 ms) each time, more than running without it
+    const void * cuda_graph_idle(const ggml_cuda_graph * keep) const {
+        const int64_t min_idle = 1024;   // uses of any graph since its last one (a few per graph computed)
+        const void * key = nullptr;
+        int64_t oldest = graph_use_clock - min_idle;
+        for (const auto & [k, g] : cuda_graphs) {
+            if (g.get() != keep && g->instance != nullptr && g->last_used_time <= oldest) {
+                oldest = g->last_used_time;
+                key = k;
+            }
+        }
+        return key;
     }
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know

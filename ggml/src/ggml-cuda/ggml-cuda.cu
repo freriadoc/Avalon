@@ -4478,7 +4478,38 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     return res;
 }
 
-static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
+// The executable of a captured graph. Out of memory: the graphs unused for long leave one by one, then false (the caller
+// runs the nodes kernel by kernel) instead of an abort. The expert cache leaves little free VRAM: a long generation with
+// drafts met new batch shapes until the driver had none left (freriadoc/Avalon#187)
+static bool ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph) {
+    int n_left = 0;
+    while (true) {
+        const cudaError_t err = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
+        if (err == cudaSuccess) {
+            if (n_left > 0) {
+                GGML_LOG_WARN("%s: no memory for a captured graph, %d unused ones freed\n", __func__, n_left);
+            }
+            return true;
+        }
+        if (err != cudaErrorMemoryAllocation) {
+            CUDA_CHECK(err);
+        }
+        (void) cudaGetLastError();
+        graph->instance = nullptr;
+        const void * idle = cuda_ctx->cuda_graph_idle(graph);
+        if (idle == nullptr) {
+            return false;
+        }
+        if (n_left == 0 && !ggml_cuda_moe_hosted_wait((void *) cuda_ctx->stream(), nullptr, cuda_ctx->device)) {
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));   // a graph still running keeps its memory
+        }
+        cuda_ctx->cuda_graphs.erase(idle);
+        n_left++;
+    }
+}
+
+// false: no memory for the executable
+static bool ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
 #if defined(GGML_USE_HIP)
@@ -4487,8 +4518,7 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
         graph->ao_sig = g_ggml_cuda_ao_sig;
         CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
         graph->instance = nullptr;
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
-        return;
+        return ggml_cuda_graph_instantiate(cuda_ctx, graph);
     }
 #endif // defined(GGML_USE_HIP)
 
@@ -4511,10 +4541,11 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
         (void)cudaGetLastError();
         CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
         graph->instance = nullptr;
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
+        return ggml_cuda_graph_instantiate(cuda_ctx, graph);
     } else {
         GGML_ASSERT(stat == cudaSuccess);
     }
+    return true;
 }
 #endif // USE_CUDA_GRAPH
 
@@ -9458,7 +9489,8 @@ return -1;
     return end;
 }
 
-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+// false: captured, but no memory for the executable (nothing ran)
+static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
 #if defined(GGML_USE_HIP)
     g_ggml_cuda_mm_ao = {};   // no mark from another graph
     g_ggml_cuda_ao_sig = 0;
@@ -10096,14 +10128,24 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     if (use_cuda_graph) {
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+        const auto no_memory = [](ggml_cuda_graph * graph) {
+            CUDA_CHECK(cudaGraphDestroy(graph->graph));
+            graph->graph = nullptr;
+            graph->no_memory = true;
+            return false;
+        };
         if (graph->instance == nullptr) { // Create executable graph from captured graph.
-            CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
+            if (!ggml_cuda_graph_instantiate(cuda_ctx, graph)) {
+                return no_memory(graph);
+            }
 #if defined(GGML_USE_HIP)
             graph->ao_sig = g_ggml_cuda_ao_sig;
 #endif // defined(GGML_USE_HIP)
         }
         if (cuda_graph_update_required) { // Update graph executable
-            ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
+            if (!ggml_cuda_graph_update_executable(cuda_ctx, graph_key)) {
+                return no_memory(graph);
+            }
         }
         // Launch graph (EXPERT SPLIT: the other cards' graphs recorded with it first)
         ggml_cuda_moe_split_graph_launch(cuda_ctx->device, graph);
@@ -10116,6 +10158,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         graph_evaluated_or_captured = true;
 #endif  // USE_CUDA_GRAPH
     }
+    return true;
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -10213,7 +10256,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         ggml_cuda_moe_hosted_capture_begin(cuda_ctx->cuda_graph(graph_key));
     }
 
-    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    if (!ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key)) {
+        GGML_LOG_WARN("%s: no memory for a captured graph (%d nodes), it runs kernel by kernel\n", __func__, cgraph->n_nodes);
+        ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, false, false, graph_key);
+    }
 
     return GGML_STATUS_SUCCESS;
 }
