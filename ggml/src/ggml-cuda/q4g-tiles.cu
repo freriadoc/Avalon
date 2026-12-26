@@ -482,12 +482,34 @@ static void q4g_residual_launch(const q4g_residual_args & a, const unsigned T, c
     }
 }
 static constexpr int Q4G_ACT_K = 16384, Q4G_LDT = 16;
+// q4g_act_buf: INT8 rows, their {scale, sum}, then the ring's counters (at 0 between two launches) and its partial sums
+static constexpr size_t Q4G_ACT_SIZE = Q4G_LDT * Q4G_ACT_K + (size_t) vt::scales_len(Q4G_ACT_K, Q4G_LDT) * sizeof(float), Q4G_RING_CTR = 4096, Q4G_RING_WS = 4u << 20;
+typedef vt::Ring<2, 2, 8, 1> q4g_ring;
+// gate and up at 9 to 16 tokens in one block an SM, which reads the activations once for 16 tiles (QEngine's k_prefill): 172 -> 168 us a layer
+// in the server, 166 with either kernel when nothing else has written to the L2 (3090, Glimmer). GGML_CUDA_Q4G_RING=0: vt_small
+static bool q4g_ring_on() {
+    static const bool on = !getenv("GGML_CUDA_Q4G_RING") || atoi(getenv("GGML_CUDA_Q4G_RING")) != 0;
+    return on;
+}
+static void q4g_ring_launch(const vt::Args & a, const int sms, char * mem, cudaStream_t stream) {
+    const vt::Plan plan = vt::vt_plan<q4g_ring>(2 * a.p[0].tiles, a.groups, a.T, sms, std::max(1, (int) ((3u << 20) / (q4g_ring::VT * 16 * a.K / 2))), Q4G_RING_WS);
+    vt::vt_ring<2, 2, 8, 1, true><<<sms, q4g_ring::TH, q4g_ring::SMEM, stream>>>(a, plan, (unsigned *) mem, (uint4 *) (mem + Q4G_RING_CTR));
+    CUDA_CHECK(cudaGetLastError());
+}
 void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context & ctx) {
     ctx.q4g_act = nullptr;
-    if (!ctx.q4g_act_buf && q4g_on() && ggml_cuda_q4g_tiles_epoch() > 0 &&
-            cudaMalloc(&ctx.q4g_act_buf, Q4G_LDT * Q4G_ACT_K + vt::scales_len(Q4G_ACT_K, Q4G_LDT) * sizeof(float)) != cudaSuccess) {
+    if (ctx.q4g_act_buf || !q4g_on() || ggml_cuda_q4g_tiles_epoch() == 0) {
+        return;
+    }
+    if (cudaMalloc(&ctx.q4g_act_buf, Q4G_ACT_SIZE + (q4g_ring_on() ? Q4G_RING_CTR + Q4G_RING_WS : 0)) != cudaSuccess) {
         (void) cudaGetLastError();
         ctx.q4g_act_buf = nullptr;
+        return;
+    }
+    if (q4g_ring_on()) {
+        CUDA_CHECK(cudaMemset((char *) ctx.q4g_act_buf + Q4G_ACT_SIZE, 0, Q4G_RING_CTR));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));   // our streams do not wait for the default one: a ring that starts on other counters loses units
+        CUDA_CHECK(cudaFuncSetAttribute(vt::vt_ring<2, 2, 8, 1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, q4g_ring::SMEM));
     }
 }
 bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_tensor * norm1, const ggml_tensor * mul1, ggml_tensor * res,
@@ -585,6 +607,11 @@ bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
     const int nw = glu ? nws[1] : n_tiles < 2 * sms ? 8 : n > 1 ? nws[0] : nws[2];
     a.p[0].bias = bias; a.p[0].ldb = ldb;
+    if (glu && T > 8 && !bias && q4g_ring_on() && ctx.q4g_act_buf && sms < 1024) {
+        a.p[1].dst = a.p[0].dst; a.p[1].ld = a.p[0].ld;
+        q4g_ring_launch(a, sms, (char *) ctx.q4g_act_buf + Q4G_ACT_SIZE, stream);
+        return true;
+    }
     if (nws[3]) { q4g_launch<true>(a, nw, glu, stream); } else { q4g_launch<false>(a, nw, glu, stream); }
     return true;
 }

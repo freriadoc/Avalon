@@ -142,6 +142,187 @@ template <int NT, int NW, bool GLU, bool SPAN, class O = float> __global__ void 
     }
 }
 
+// 9 to 32 tokens: a ring of stages of 64 columns in shared memory, filled by cp.async, a barrier a stage. RW warps of MR tiles by TW warps of NT x 8 tokens.
+// Units of work are taken from a counter; the last ones are cut along K so that the blocks end together. ctr: 1 + units uint32 at zero before the first launch, ws: partial sums
+VT_DI unsigned sma(const void * p) { return (unsigned) __cvta_generic_to_shared(p); }
+VT_DI void cp16(unsigned s, const void * g, bool ok = true) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(s), "l"(g), "r"(ok ? 16 : 0) : "memory"); }
+VT_DI uint4 lds4(unsigned s) { uint4 v; asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(s) : "memory"); return v; }
+struct Plan { int grid, full, parts, total, rgrp; };
+template <int MR, int NT, int RW, int TW> struct Ring {
+    static constexpr int VT = RW * MR, TOK = TW * NT * 8, TH = RW * TW * 32, W = RW * TW, WB = VT * 512, ST = WB + TOK * 64;      // a stage: 64 columns of the tiles and the tokens
+    static constexpr int HB = 64, HR = VT * HB, RB = HR + TOK * 64, TAIL = 4 * RB + 16 + 16 * 8;                      // a record: a group's heads and {d, sum}; 4 of them
+    static constexpr int S = (101376 - TAIL) / ST > 7 ? 7 : (101376 - TAIL) / ST, SMEM = S * ST + TAIL, PART = TH * MR * NT;
+    static_assert(S >= 4, "at least four stages");
+};
+template <int MR, int NT, int RW, int TW, bool GLU, class O = float> __global__ void __launch_bounds__(RW * TW * 32, 1) vt_ring(const __grid_constant__ Args a, const __grid_constant__ Plan pl, unsigned * __restrict__ ctr, uint4 * __restrict__ ws) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800           // as mma
+    __trap();
+#else
+    using R = Ring<MR, NT, RW, TW>;
+    static_assert(!GLU || MR % 2 == 0, "gate and up side by side");
+    extern __shared__ __align__(128) char sm[];
+    __shared__ int s_u, s_last;
+    constexpr int S = R::S, TH = R::TH, NX = (R::TOK * 4 + TH - 1) / TH, NW = (R::VT * 32 + TH - 1) / TH, NRW = R::HR / 16, NR = NRW + R::TOK * 4, H = 4;
+    const unsigned s0 = sma(sm), r0 = s0 + S * R::ST, q0 = r0 + 4 * R::RB, b0 = q0 + 16;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, rw = warp / TW, tw = warp % TW;
+    const int G = a.K / 256, nvt = GLU ? 2 * a.p[0].tiles : tiles_of(a), nrb = (nvt + R::VT - 1) / R::VT, ntb = (a.T + R::TOK - 1) / R::TOK;
+    auto loc = [&](int v, int & pi) { if (GLU) { pi = v & 1; return v >> 1; } pi = 0; while (pi + 1 < a.np && v >= a.p[pi].tiles) v -= a.p[pi++].tiles; return v; };
+    if (tid == 0) {
+        *reinterpret_cast<uint4 *>(sm + S * R::ST + 4 * R::RB) = magic4();
+        for (int i = 0; i < S; ++i) {
+            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(b0 + i * 8), "r"(TH) : "memory");
+            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(b0 + (S + i) * 8), "r"(R::W) : "memory");
+        }
+    }
+    auto wait = [&](unsigned bar, unsigned parity) {
+        uint32_t ok;
+        do { asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(ok) : "r"(bar), "r"(parity) : "memory"); } while (!ok);
+    };
+    const unsigned wl = s0 + (rw * MR * 32 + lane) * 16, xl = s0 + R::WB + ((tw * NT * 8 + g) * 4 + t) * 16, hl = r0 + rw * MR * R::HB + g * (R::HB / 8), dl = r0 + R::HR + (tw * NT * 8 + 2 * t) * 8;
+    const float2 * ds = reinterpret_cast<const float2 *>(a.xs);
+    int ii = 0, is = 0, ci = 0, cs = 0;
+    for (;;) {
+        if (tid == 0) s_u = (int) atomicInc(ctr, pl.total + pl.grid - 1);        // a launch takes total + grid tickets: back at 0 by itself
+        __syncthreads();
+        const int u = s_u;
+        if (u >= pl.total) break;
+        const bool whole = u < pl.full;
+        const int piece = whole ? 0 : (u - pl.full) % pl.parts, unit = whole ? u : pl.full + (u - pl.full) / pl.parts;
+        const int gb = whole ? 0 : piece * G / pl.parts, ge = whole ? G : (piece + 1) * G / pl.parts, NK = (ge - gb) * 4;
+        const int grp = unit / (pl.rgrp * ntb), gsz = min(pl.rgrp, nrb - grp * pl.rgrp), ix = unit - grp * pl.rgrp * ntb;
+        const int v0 = (grp * pl.rgrp + ix % gsz) * R::VT, tok0 = ix / gsz * R::TOK, nt = min(R::TOK, a.T - tok0), nv = min(R::VT, nvt - v0);
+        auto tileof = [&](int k) { int pi; const int tl = loc(v0 + (k < nv ? k : 0), pi); return a.p[pi].w + (int64_t) tl * G * 132; };
+        const uint4 * wg[NW]; const int8_t * xg[NX]; bool wok[NW], xok[NX];
+#pragma unroll
+        for (int i = 0; i < NW; ++i) { const int p = tid + i * TH; wok[i] = (p >> 5) < nv; wg[i] = tileof(p >> 5) + G * 4 + (int64_t) gb * 128 + (p & 31); }
+#pragma unroll
+        for (int i = 0; i < NX; ++i) { const int p = tid + i * TH; xok[i] = (p >> 2) < nt; xg[i] = a.q + (int64_t) (tok0 + (xok[i] ? p >> 2 : 0)) * a.K + gb * 256 + (p & 3) * 16; }
+        const uint4 * hg = tid < NRW ? tileof(tid / H) + tid % H : nullptr;      // (all the heads in the first pass of TH threads, or the rest below)
+        auto records = [&](int gr) {
+            const unsigned d = r0 + (gr & 3) * R::RB;
+#pragma unroll
+            for (int i0 = 0; i0 < NR; i0 += TH) {
+                const int i = i0 + tid;
+                if (i < NRW) cp16(d + i * 16, (i0 ? tileof(i / H) + i % H : hg) + (int64_t) gr * 4);
+                else if (i < NR) { const int j = i - NRW, k = j / (R::TOK / 2), p = j % (R::TOK / 2) * 2; cp16(d + i * 16, ds + (int64_t) (gr * 8 + k) * a.ldt + tok0 + (p < nt ? p : 0)); }
+            }
+        };
+        int kg = 0;                                          // the stage's place in its group: 4 stages of weights, then the next group's heads
+        auto issue = [&](int k) {
+            if (is) wait(b0 + (S + ii) * 8, (is - 1) & 1);
+            const unsigned d = s0 + ii * R::ST;
+#pragma unroll
+            for (int i = 0; i < NW; ++i) { if (NW * TH == R::VT * 32 || tid + i * TH < R::VT * 32) cp16(d + (tid + i * TH) * 16, wg[i], wok[i]); wg[i] += 32; }
+#pragma unroll
+            for (int i = 0; i < NX; ++i) { if (NX * TH == R::TOK * 4 || tid + i * TH < R::TOK * 4) cp16(d + R::WB + (tid + i * TH) * 16, xg[i], xok[i]); xg[i] += 64; }
+            if (k == 0) records(gb);
+            if (kg == 3 && k + 1 < NK) records(gb + (k >> 2) + 1);
+            kg = (kg + 1) & 3;
+            asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(b0 + ii * 8) : "memory");
+            if (++ii == S) ii = 0, ++is;
+        };
+#pragma unroll 1
+        for (int k = 0; k < S - 1 && k < NK; ++k) issue(k);
+        float f[MR][NT][4];
+#pragma unroll
+        for (int r = 0; r < MR; ++r)
+#pragma unroll
+            for (int n = 0; n < NT; ++n) f[r][n][0] = f[r][n][1] = f[r][n][2] = f[r][n][3] = 0.f;
+        const uint4 mq = lds4(q0);
+#pragma unroll 1
+        for (int gr = gb; gr < ge; ++gr) {
+            const unsigned ro = (gr & 3) * R::RB;
+            Head hd[MR][2];
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const int k = (gr - gb) * 4 + h;
+                wait(b0 + ci * 8, cs & 1);
+                if (h == 0)
+#pragma unroll
+                    for (int r = 0; r < MR; ++r) {
+                        uint2 x; asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(x.x), "=r"(x.y) : "r"(hl + ro + r * R::HB) : "memory");
+                        hd[r][0].set(x.x), hd[r][1].set(x.y);
+                    }
+                const unsigned so = ci * R::ST;
+                uint4 w[MR], v[NT];
+#pragma unroll
+                for (int r = 0; r < MR; ++r) w[r] = lds4(wl + so + r * 512);
+#pragma unroll
+                for (int n = 0; n < NT; ++n) v[n] = lds4(xl + so + n * 512);
+#pragma unroll
+                for (int b = 0; b < 2; ++b) {
+                    uint4 e[NT];
+#pragma unroll
+                    for (int n = 0; n < NT; ++n) e[n] = lds4(dl + ro + (2 * h + b) * R::TOK * 8 + n * 64);
+#pragma unroll
+                    for (int r = 0; r < MR; ++r) {
+                        const float2 x0 = hd[r][0].at(), x1 = hd[r][1].at();
+                        const uint32_t a0 = w[r].x >> 4 * b & NIB, a1 = w[r].y >> 4 * b & NIB, a2 = w[r].z >> 4 * b & NIB, a3 = w[r].w >> 4 * b & NIB;
+#pragma unroll
+                        for (int n = 0; n < NT; ++n) {
+                            uint32_t s[4]; mma(s, a0, a1, a2, a3, b ? v[n].z : v[n].x, b ? v[n].w : v[n].y, mq);
+                            add(f[r][n], s, x0, x1, make_float4(__uint_as_float(e[n].x), __uint_as_float(e[n].y), __uint_as_float(e[n].z), __uint_as_float(e[n].w)));
+                        }
+                    }
+                }
+                if (lane == 0) { unsigned long long z; asm volatile("mbarrier.arrive.shared.b64 %0, [%1];" : "=l"(z) : "r"(b0 + (S + ci) * 8) : "memory"); }
+                if (++ci == S) ci = 0, ++cs;
+                if (k + S - 1 < NK) issue(k + S - 1);
+            }
+        }
+        if (!whole && pl.parts > 1) {                        // a piece: its sums wait in ws, the last to come adds them in their order (the result does not depend on who is last)
+            const int j = unit - pl.full;
+            float4 * p = reinterpret_cast<float4 *>(ws) + ((int64_t) j * pl.parts + piece) * R::PART + tid * MR * NT;
+#pragma unroll
+            for (int r = 0; r < MR; ++r)
+#pragma unroll
+                for (int n = 0; n < NT; ++n) p[r * NT + n] = make_float4(f[r][n][0], f[r][n][1], f[r][n][2], f[r][n][3]);
+            __threadfence();
+            __syncthreads();
+            if (tid == 0) { s_last = (int) atomicInc(ctr + 1 + j, pl.parts - 1); __threadfence(); }
+            __syncthreads();
+            if (s_last != pl.parts - 1) continue;
+#pragma unroll
+            for (int r = 0; r < MR; ++r)
+#pragma unroll
+                for (int n = 0; n < NT; ++n) f[r][n][0] = f[r][n][1] = f[r][n][2] = f[r][n][3] = 0.f;
+#pragma unroll 1
+            for (int q = 0; q < pl.parts; ++q)
+#pragma unroll
+                for (int r = 0; r < MR; ++r)
+#pragma unroll
+                    for (int n = 0; n < NT; ++n) { const uint4 v = __ldcg(ws + ((int64_t) j * pl.parts + q) * R::PART + tid * MR * NT + r * NT + n); f[r][n][0] += __uint_as_float(v.x), f[r][n][1] += __uint_as_float(v.y), f[r][n][2] += __uint_as_float(v.z), f[r][n][3] += __uint_as_float(v.w); }
+        }
+#pragma unroll
+        for (int r = 0; r < MR; r += GLU ? 2 : 1) {
+            const int k = rw * MR + r;
+            if (k >= nv) continue;
+            int pi; const int tl = loc(v0 + k, pi);
+#pragma unroll
+            for (int n = 0; n < NT; ++n) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int tk = tok0 + (tw * NT + n) * 8 + 2 * t + (j & 1), row = tl * 16 + g + (j >> 1) * 8; const Part & p = a.p[pi];
+                    if (tk - tok0 < nt) put(static_cast<O *>(p.dst) + tk * p.ld + row, (GLU ? silu(f[r][n][j]) * f[GLU ? r + 1 : r][n][j] : f[r][n][j]) + (p.bias ? p.bias[tk * p.ldb + row] : 0.f));
+                }
+            }
+        }
+    }
+#endif
+}
+// units of work of a product and how the last round is cut: a piece costs its groups and about 12 more (QEngine's pf_plan); cut: the most pieces x units whose sums fit ws
+template <class R> inline Plan vt_plan(int vtiles, int G, int T, int grid, int rgrp, size_t ws_bytes) {
+    const int units = (vtiles + R::VT - 1) / R::VT * ((T + R::TOK - 1) / R::TOK), rem = units % grid;
+    Plan p{grid, units - rem, 1, 0, rgrp < 1 ? 1 : rgrp};
+    double best = 1e30;
+    for (int q = 1; rem && (q == 1 || (q <= 24 && q <= G / 2 && (size_t) rem * q * R::PART * 16 <= ws_bytes)); ++q) {
+        const double t = (rem * q + grid - 1) / grid * ((double) G / q + 12.);
+        if (t < 0.99 * best) best = t, p.parts = q;
+    }
+    p.total = p.full + rem * p.parts;
+    return p;
+}
+
 // ggml's rows of Q4_G (x = d q - m) <-> tiles with fp16 heads. grid N / 16, 32 threads; w: N / 16 x G x 132 uint4.
 // Muse Glimmer's checkpoint stores {scale, offset} in fp16; its GGUF (Q4_K, "losslessly") stores min = scale x offset rounded to dmin (fp16) x m0: ggml_min is that rounding,
 // m0 the best of 1 .. km: 63 for the model, 1 for its DFlash draft (one km for a whole tensor).
