@@ -5292,7 +5292,10 @@ static __device__ __forceinline__ void moe4_project(const char * gate, const cha
 }
 
 // grid (9 * 16, T), 512 threads: block (slot, 32-row chunk) of its owner token; 16 waves, 2 rows each, for every token of the mask
-template <ggml_type gtype, bool preload, bool spre = false>
+// nosh: the launch has no shared expert's slot (it is in the plan's launch, grid (8 * 16, T)): the instance without its
+// code. On NVIDIA the instance with it takes 81 - 103 registers whatever the routed experts' type, so one block of 512
+// threads a SM where 64 registers allow two; without it <= 64 (RTX 3090, sm_86, EIATTR_REGCOUNT). Same bits.
+template <ggml_type gtype, bool preload, bool spre = false, bool nosh = false>
 static __global__ void __launch_bounds__(512) k_moe4_gate(const block_q8_1 * __restrict__ xq, const uint64_t * __restrict__ addr,
         const uint32_t * __restrict__ masks, const char * __restrict__ sgate, const char * __restrict__ sup, block_q8_1 * __restrict__ mid,
         volatile unsigned long long * tl, const uint32_t * d_expect, const int tl_i) {
@@ -5308,12 +5311,17 @@ static __global__ void __launch_bounds__(512) k_moe4_gate(const block_q8_1 * __r
     const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     for (int j = wave; j < 32; j += 16) {
         const int row = 32*chunk + j;
-        if (slot == MOE4_USED) {
-            // the shared Q8_0 expert preloaded too (8 trips of the K loop; TEST 16 Dec., GGML_CUDA_MOE4_SPRE)
-            moe4_project<GGML_TYPE_Q8_0, spre>(sgate, sup, row, j, lane, mask, xq, act);
-        } else {
+        if constexpr (nosh) {
             const uint64_t * a = addr + 3*(owner*MOE4_USED + slot);
             moe4_project<gtype, preload>((const char *) a[0], (const char *) a[1], row, j, lane, mask, xq, act);
+        } else {
+            if (slot == MOE4_USED) {
+                // the shared Q8_0 expert preloaded too (8 trips of the K loop; TEST 16 Dec., GGML_CUDA_MOE4_SPRE)
+                moe4_project<GGML_TYPE_Q8_0, spre>(sgate, sup, row, j, lane, mask, xq, act);
+            } else {
+                const uint64_t * a = addr + 3*(owner*MOE4_USED + slot);
+                moe4_project<gtype, preload>((const char *) a[0], (const char *) a[1], row, j, lane, mask, xq, act);
+            }
         }
     }
     __syncthreads();
@@ -5815,7 +5823,19 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
     const bool act8_in_input = !act8_in_plan;
     static const bool moe4_preload = [] { const char * e = getenv("GGML_CUDA_MOE4_PRELOAD"); return e == nullptr || atoi(e) != 0; }();
     static const bool moe4_spre = [] { const char * e = getenv("GGML_CUDA_MOE4_SPRE"); return e == nullptr || atoi(e) != 0; }();
-    static const bool shared_plan_env = [] { const char * e = getenv("GGML_CUDA_MOE4_SHARED_PLAN"); return e == nullptr || atoi(e) != 0; }();
+    // GGML_CUDA_MOE4_SHARED_PLAN: 1 the shared expert in the plan's launch, 0 in the gate's; unset: HIP 1; NVIDIA 1 when
+    // the plan may wait for the host (expert cache: the shared expert's 16 blocks run during that wait), 0 when every
+    // expert is on the card: its 16 blocks beside a plan that waits for nothing are the step's tail there, bounded by
+    // their own latency (16 blocks of 256 threads on 82 SMs), where the gate's grid spreads them. RTX 3090, Qwen4
+    // UD-Q3_K_XL on the card, the same binary, ABBA, same texts (md5): DFlash2 6 rows a step 12.082 -> 11.630 ms (code),
+    // 12.165 -> 11.707 (prose); no draft 5.928 -> 5.817. With the cache (partial pool): nothing readable either way.
+    static const int shared_plan_env = [] { const char * e = getenv("GGML_CUDA_MOE4_SHARED_PLAN"); return e == nullptr ? -1 : atoi(e) != 0 ? 1 : 0; }();
+#if defined(GGML_USE_HIP)
+    const bool shared_plan_want = shared_plan_env != 0;
+#else
+    const bool host_plan = a.table || a.hplan || a.mail || a.h_ids || a.fp || a.defer_wait || a.h_act8;
+    const bool shared_plan_want = shared_plan_env < 0 ? host_plan : shared_plan_env != 0;
+#endif // defined(GGML_USE_HIP)
 #if !defined(GGML_USE_HIP)
     static const bool shared_stream_env = getenv("GGML_CUDA_MOE4_SHARED_STREAM") && atoi(getenv("GGML_CUDA_MOE4_SHARED_STREAM")) != 0;
 #else
@@ -5823,7 +5843,7 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
 #endif // !defined(GGML_USE_HIP)
     const bool shared_stream = shared_stream_env && moe4_spre && moe4_preload && !legacy;
     // the shared expert in the plan's launch (k_moe4_plan): its preloaded form only, the plan launched apart
-    const bool shared_plan = !shared_stream && shared_plan_env && !fuse_plan && moe4_spre && moe4_preload && !legacy;
+    const bool shared_plan = !shared_stream && shared_plan_want && !fuse_plan && moe4_spre && moe4_preload && !legacy;
     static cudaStream_t s_side[GGML_CUDA_MAX_DEVICES] = {};
     static cudaEvent_t s_fork[GGML_CUDA_MAX_DEVICES] = {}, s_join[GGML_CUDA_MAX_DEVICES] = {};
     if (shared_stream) {
@@ -5901,6 +5921,12 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
     }
     const bool shared_apart = shared_plan || (shared_stream && !fuse_plan);
     const dim3 g3((shared_apart ? MOE4_USED : MOE4_USED + 1)*(MOE4_FF/32), T);
+#if defined(GGML_USE_HIP)
+    constexpr bool nosh_gate = false;   // not measured on RDNA (the registers' thresholds differ)
+#else
+    // the gate's instance without the shared expert's code when its slot is not in this grid (k_moe4_gate's nosh)
+    const bool nosh_gate = shared_apart && moe4_spre && moe4_preload && !legacy;
+#endif // defined(GGML_USE_HIP)
     for (int pass = 0; pass < (a.split_flag ? 2 : 1); pass++) {
         const uint32_t * m = masks;
         if (pass == 1) {
@@ -5911,6 +5937,8 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
         static const bool moe4_iq1m_dec = !getenv("GGML_CUDA_MOE4_IQ1M_DEC") || atoi(getenv("GGML_CUDA_MOE4_IQ1M_DEC")) != 0;
         switch (a.gu_type) {
 #define MOE4_G(tt) case tt: if (legacy) k_moe4_gate<tt, false, true><<<g3, 512, 0, stream>>>(xq, addr, m, \
+            (const char *) a.sgate, (const char *) a.sup, mid, a.tl, a.d_expect, pass == 0 ? 11 : 13); \
+            else if (nosh_gate) k_moe4_gate<tt, true, true, true><<<g3, 512, 0, stream>>>(xq, addr, m, \
             (const char *) a.sgate, (const char *) a.sup, mid, a.tl, a.d_expect, pass == 0 ? 11 : 13); \
             else if (moe4_spre && moe4_preload) k_moe4_gate<tt, true, true><<<g3, 512, 0, stream>>>(xq, addr, m, \
             (const char *) a.sgate, (const char *) a.sup, mid, a.tl, a.d_expect, pass == 0 ? 11 : 13); \
