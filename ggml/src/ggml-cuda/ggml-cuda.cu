@@ -8933,6 +8933,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 3;
     }
 
+    if (node->op == GGML_OP_SCALE) {   // the logits' softcap and the greedy choice of every row
+        if (const int covered = ggml_cuda_softcap_argmax(*cuda_ctx, cgraph, i)) {
+            return covered;
+        }
+    }
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
         return 2;

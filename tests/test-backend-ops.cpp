@@ -3922,6 +3922,53 @@ struct test_softcap : public test_case {
     }
 };
 
+// the softcap of a batch's logits, then the best token of each row (greedy sampling on the backend)
+struct test_softcap_argmax : public test_case {
+    const int64_t n_vocab;
+    const int64_t n;
+    const bool    softcap_out;   // the capped logits read too
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SOFTCAP_ARGMAX";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_vocab, n, softcap_out);
+    }
+
+    test_softcap_argmax(int64_t n_vocab = 40960, int64_t n = 1, bool softcap_out = false) : n_vocab(n_vocab), n(n), softcap_out(softcap_out) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_vocab, n);
+        ggml_tensor * y = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, ggml_scale(ctx, a, 0.5f), 1.0f / 30.0f)), 30.0f);
+        ggml_tensor * out = nullptr;   // nested to the right: every ARGMAX before the first CONCAT
+        for (int64_t i = n - 1; i >= 0; i--) {
+            ggml_tensor * m = ggml_argmax(ctx, ggml_view_2d(ctx, y, n_vocab, 1, y->nb[1], i * y->nb[1]));
+            out = out ? ggml_concat(ctx, m, out, 0) : m;
+        }
+        out = ggml_cast(ctx, out, GGML_TYPE_F32);
+        return softcap_out ? ggml_add(ctx, ggml_repeat(ctx, ggml_scale(ctx, ggml_sum(ctx, out), 1e-6f), y), y) : out;
+    }
+
+    // one clear best token a row, at the edges and inside: between near ties the backends' tanh, or their order, decides
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->ne[0] != n_vocab) {   // not the sentinels
+                continue;
+            }
+            init_tensor_uniform(t, -20.0f, 20.0f);
+            for (int64_t i = 0; i < n; i++) {
+                const int64_t col  = i == 0 ? n_vocab - 1 : i == 1 ? 0 : (i * 7919 * 13 + 4097) % n_vocab;
+                const float   best = 24.0f;
+                ggml_backend_tensor_set(t, &best, i * t->nb[1] + col * sizeof(float), sizeof(float));
+            }
+        }
+    }
+};
+
 // GGML_OP_SILU_BACK
 struct test_silu_back : public test_case {
     const ggml_type type;
@@ -12974,6 +13021,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f, true, 1));  // view test, inplace
     test_cases.emplace_back(new test_scale(GGML_TYPE_BF16, {10, 10, 10, 10}, 2.0f, 1.0f, true, 1)); // view test, inplace
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {10, 10, 10, 10}, 50.0f));
+    for (int64_t n : { 1, 2, 5, 16, 17 }) {
+        test_cases.emplace_back(new test_softcap_argmax(40960, n, false));
+        test_cases.emplace_back(new test_softcap_argmax(202048, n, n == 5));
+    }
     test_cases.emplace_back(new test_silu_back());
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
