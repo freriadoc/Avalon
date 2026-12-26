@@ -116,27 +116,52 @@ static __device__ __forceinline__ float hct_sh_scale(const hct_kargs & a, const 
 
 // SH: a shared expert joins the block output; FT: the tokens, 0 when only a.T knows them. Both are settled at compile time: tested in
 // the loops, they keep the loads from being issued ahead of their use (3090: 22.5 us a boundary at any T instead of 16)
-// x = (R + y w) gamma without the norm; the partial sums only, no wait
+// x = (R + y w) gamma without the norm; the partial sums only, no wait.
+// A block is a pair of 128-column groups by HCT_TPB tiles, a warp a tile: its weights are asked for first, then the block builds
+// the pair's activations once in shared memory, where the tiles' warps read them (QEngine does so for its batched steps, hc.cuh).
+// With a block a tile's 4 pairs, every tile built the same activations again, 3 to 4 streams of loads each: RTX 3090, us a launch
+// at 2 / 4 / 6 / 8 tokens, 7.6 / 7.6 / 8.2 / 9.1 -> 6.0 / 6.1 / 6.6 / 7.2, with a shared expert 9.0 / 9.4 / 10.3 / 11.8 -> 6.1 /
+// 6.3 / 6.9 / 7.5 (standalone bench; QEngine's k_hcd_s on its own format: 6.9 / 7.1 / 7.3 / 7.6). The same values in the same
+// order as before for every sum.
+static constexpr int HCT_TPB = 9;
 template <typename D, bool SH, int FT>
-static __global__ void __launch_bounds__(128) hct_down(const hct_kargs a) {
+static __global__ void __launch_bounds__(HCT_TPB*32) hct_down(const hct_kargs a) {
     const int T = FT ? FT : a.T;
-    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int gi0 = (blockIdx.y*4 + warp)*2, br = gi0/D::GPS, pq = (gi0 % D::GPS)/2;   // the warp's two groups
-    const int g = lane >> 2, t4 = lane & 3;                                            // row pair (and token) g, k pair t4
-    if (gi0 >= D::NIN/128) {
-        return;
-    }
-    uint4 w[8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, r = blockIdx.x*HCT_TPB + warp;
+    const int gi0 = blockIdx.y*2, br = gi0/D::GPS, pq = (gi0 % D::GPS)/2;   // the block's two groups
+    const int g = lane >> 2, t4 = lane & 3;                                 // row pair (and token) g, k pair t4
+    __shared__ uint32_t xs[HCT_MAX_T][128];
+    const bool tile = r < D::NTD;
     const bool inj = r == D::NLO/16;
-    const uint4 * qp = (inj ? a.iq : a.dq + (size_t) r*(D::NIN/32)*32) + lane;
+    uint4 w[8];
+    if (tile) {
+        const uint4 * qp = (inj ? a.iq : a.dq + (size_t) r*(D::NIN/32)*32) + lane;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        w[i] = qp[(size_t) (gi0*4 + i)*32];
+        for (int i = 0; i < 8; ++i) {
+            w[i] = qp[(size_t) (gi0*4 + i)*32];
+        }
+    }
+    for (int idx = threadIdx.x; idx < T*128; idx += HCT_TPB*32) {
+        const int tok = idx >> 7, k = gi0*128 + (idx & 127)*2, e = k - br*D::NE;
+        const float f = hct_combine(a, tok, br), fe = hct_row_scale(a, tok);
+        float2 x = *(const float2 *) (a.R + (size_t) tok*D::NIN + k);
+        float2 y = *(const float2 *) (a.bo + (size_t) tok*D::NE + e);
+        const float2 gm = *(const float2 *) (a.gamma + k);
+        y.x *= fe; y.y *= fe;
+        if constexpr (SH) {
+            const float fs = hct_sh_scale(a, tok);
+            const float2 s = *(const float2 *) (a.sh + (size_t) tok*D::NE + e);
+            y.x += s.x*fs; y.y += s.y*fs;
+        }
+        xs[tok][idx & 127] = hct_h2((x.x + y.x*f)*gm.x, (x.y + y.y*f)*gm.y);
+    }
+    __syncthreads();
+    if (!tile) {
+        return;
     }
     const half * sp = inj ? a.is : a.ds + (size_t) r*(D::NIN/32)*16;
     const bool act = g < T;
     const int tok = act ? g : 0;
-    const float f = hct_combine(a, tok, br), fe = hct_row_scale(a, tok), fs = SH ? hct_sh_scale(a, tok) : 0.0f;
     float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -144,25 +169,11 @@ static __global__ void __launch_bounds__(128) hct_down(const hct_kargs a) {
         float c[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const int k0 = gi0*128 + (i*2 + h)*16 + 2*t4;
+            const int kk = (i*2 + h)*8 + t4;
             const uint32_t aa[4] = { hct_s8x2(ws[2*h], 0), hct_s8x2(ws[2*h], 1), hct_s8x2(ws[2*h + 1], 0), hct_s8x2(ws[2*h + 1], 1) };
-            uint32_t b[2];
-#pragma unroll
-            for (int u = 0; u < 2; ++u) {
-                const int k = k0 + 8*u, e = k - br*D::NE;
-                // token 0's values for the lanes without a token, dropped below: no branch around the loads
-                float2 x = *(const float2 *) (a.R + (size_t) tok*D::NIN + k);
-                float2 y = *(const float2 *) (a.bo + (size_t) tok*D::NE + e);
-                const float2 gm = *(const float2 *) (a.gamma + k);
-                y.x *= fe; y.y *= fe;
-                if constexpr (SH) {
-                    const float2 s = *(const float2 *) (a.sh + (size_t) tok*D::NE + e);
-                    y.x += s.x*fs; y.y += s.y*fs;
-                }
-                x.x = act ? (x.x + y.x*f)*gm.x : 0.0f; x.y = act ? (x.y + y.y*f)*gm.y : 0.0f;
-                b[u] = hct_h2(x.x, x.y);
-            }
-            hct_mma(c, aa, b[0], b[1]);
+            // token 0's values for the lanes without a token, dropped: no branch around the loads
+            const uint32_t b0 = act ? xs[tok][kk] : 0u, b1 = act ? xs[tok][kk + 4] : 0u;
+            hct_mma(c, aa, b0, b1);
         }
         const float s0 = __half2float(sp[(gi0*4 + i)*16 + g]), s1 = __half2float(sp[(gi0*4 + i)*16 + g + 8]);
         acc[0] += c[0]*s0; acc[1] += c[1]*s0; acc[2] += c[2]*s1; acc[3] += c[3]*s1;
@@ -826,7 +837,7 @@ static void hct_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_tiles
     const auto run = [&](auto sh, auto ft) {
         constexpr bool SH = decltype(sh)::value;
         constexpr int  FT = decltype(ft)::value;
-        hct_down<D, SH, FT><<<dim3(D::NTD, (D::NIN/256 + 3)/4), 128, 0, stream>>>(k);
+        hct_down<D, SH, FT><<<dim3((D::NTD + HCT_TPB - 1)/HCT_TPB, D::NIN/256), HCT_TPB*32, 0, stream>>>(k);
         CUDA_CHECK(cudaGetLastError());
         hct_mid<D, SH, 0><<<a.T, 512, 0, stream>>>(k);
         CUDA_CHECK(cudaGetLastError());
