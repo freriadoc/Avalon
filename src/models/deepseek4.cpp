@@ -631,6 +631,11 @@ ggml_tensor * llama_model_deepseek4::graph::build_lid_top_k(
     const int64_t n_stream = inp_lid.kq_mask->ne[3];
     GGML_ASSERT(n_stream > 0);
     GGML_ASSERT(n_stream <= indexer_k->ne[3]);
+    GGML_ASSERT(indexer_q->ne[2] % n_stream == 0);
+    GGML_ASSERT(indexer_q->nb[3] % (size_t) n_stream == 0);
+    GGML_ASSERT(indexer_weights->ne[1] % n_stream == 0);
+    GGML_ASSERT(indexer_weights->nb[2] % (size_t) n_stream == 0);
+    GGML_ASSERT(indexer_weights->nb[3] % (size_t) n_stream == 0);
 
     indexer_k = ggml_view_4d(ctx0, indexer_k,
             indexer_k->ne[0], indexer_k->ne[1], n_lid, n_stream,
