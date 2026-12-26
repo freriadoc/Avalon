@@ -3121,8 +3121,12 @@ private:
         // a checkpoint from a snapshot takes the draft's state after the whole batch: a restore removes the later
         // positions (seq_rm) after loading it
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        // stash the draft's speculative state with the checkpoint
-        common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        // An in-batch snapshot predates the MTP rows at the end of the batch.
+        // Unlike the draft KV, the pending hidden row cannot be rewound with seq_rm.
+        const auto & types = params_base.speculative.types;
+        if (!data_tgt || std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) == types.end()) {
+            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        }
 
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
@@ -3299,11 +3303,14 @@ private:
     }
 
     // returns the number of bytes consumed, 0 if there is no usable draft state
-    // the draft starts empty unless the file holds a draft state that fits the draft context
+    // the draft starts empty unless the file holds a draft state that fits the draft context; the speculative state
+    // (the MTP draft's deferred rows) starts empty unless the file holds one - the one left by the request served
+    // before is not this slot file's
     size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot) const {
         if (ctx_dft != nullptr) {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
         }
+        common_speculative_set_state(spec.get(), slot.id, {});
         std::ifstream ifs(std::filesystem::u8path(filepath), std::ios::binary | std::ios::ate);
         const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
         if (!ifs || file_size < offset || !ifs.seekg(offset)) {
@@ -3331,7 +3338,7 @@ private:
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
                 }
                 SLT_WRN(slot, "draft state in '%s' does not match the draft context - dropped\n", filepath.c_str());
-                return n_read;
+                return n_read;   // the speculative state goes with the draft context's: not restored either
             }
         }
         if (!data_spec.empty()) {
