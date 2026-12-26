@@ -3292,6 +3292,92 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         defer_pos[seq_id].resize(n_keep);
         defer_h[seq_id].resize(n_keep * n_embd);
     }
+
+    // The draft context's own state (llama_state_seq_*) ends before the rows of the last verification: they are
+    // deferred (defer_*) and decoded at the head of the next batch, paired with the target's rows of that
+    // verification; the row the next batch's first token pairs with is pending_h. A state saved and restored without
+    // them (a slot file: a session swap; a context checkpoint) left the draft a hole of up to n_max + 1 positions
+    // before the next batch (find_slot: "non-consecutive token position") and paired that batch's first token with
+    // the row of whichever request ran last. Both are the sequence's state, saved here:
+    //   magic, n_embd, pending_h[n_embd], n_defer, n_defer x (token, pos), defer_h[n_defer * n_embd]
+    static constexpr uint32_t STATE_MAGIC = 0x5350544d; // "MTPS"
+
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+        if (is_mem_shared || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return false;
+        }
+        const uint32_t n_defer = (uint32_t) defer_tok[seq_id].size();
+        const size_t   row     = (size_t) n_embd * sizeof(float);
+        data.resize(3 * sizeof(uint32_t) + row + n_defer * (sizeof(llama_token) + sizeof(llama_pos)) + n_defer * row);
+        uint8_t * p = data.data();
+        auto put = [&p](const void * src, size_t n) { std::memcpy(p, src, n); p += n; };
+        const uint32_t magic = STATE_MAGIC, ne = (uint32_t) n_embd;
+        put(&magic, sizeof(magic));
+        put(&ne, sizeof(ne));
+        put(pending_h[seq_id].data(), row);
+        put(&n_defer, sizeof(n_defer));
+        for (uint32_t r = 0; r < n_defer; ++r) {
+            put(&defer_tok[seq_id][r], sizeof(llama_token));
+            put(&defer_pos[seq_id][r], sizeof(llama_pos));
+        }
+        if (n_defer > 0) {
+            put(defer_h[seq_id].data(), n_defer * row);
+        }
+        return true;
+    }
+
+    // a state of another format or model leaves the sequence with no deferred rows: rows left by the request that ran
+    // before are not this sequence's
+    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+        if (is_mem_shared || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        defer_clear(seq_id);
+        std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+        const size_t row  = (size_t) n_embd * sizeof(float);
+        const size_t head = 3 * sizeof(uint32_t) + row;
+        if (data.size() < head) {
+            return;
+        }
+        const uint8_t * p = data.data();
+        auto get = [&p](void * dst, size_t n) { std::memcpy(dst, p, n); p += n; };
+        uint32_t magic = 0, ne = 0, n_defer = 0;
+        get(&magic, sizeof(magic));
+        get(&ne, sizeof(ne));
+        if (magic != STATE_MAGIC || ne != (uint32_t) n_embd) {
+            return;
+        }
+        const uint8_t * h = p;
+        p += row;
+        get(&n_defer, sizeof(n_defer));
+        if (n_defer > (uint32_t) (n_defer_max - n_deferred()) ||
+            data.size() != head + n_defer * (sizeof(llama_token) + sizeof(llama_pos) + row)) {
+            return;
+        }
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(params.ctx_dft)));
+        const uint8_t * rows = p;
+        for (uint32_t r = 0; r < n_defer; ++r) {
+            llama_token token;
+            llama_pos pos;
+            get(&token, sizeof(token));
+            get(&pos, sizeof(pos));
+            if (token < 0 || token >= n_vocab || pos < 0 || pos == INT32_MAX) {
+                return;
+            }
+        }
+        p = rows;
+        std::memcpy(pending_h[seq_id].data(), h, row);
+        defer_tok[seq_id].resize(n_defer);
+        defer_pos[seq_id].resize(n_defer);
+        for (uint32_t r = 0; r < n_defer; ++r) {
+            get(&defer_tok[seq_id][r], sizeof(llama_token));
+            get(&defer_pos[seq_id][r], sizeof(llama_pos));
+        }
+        defer_h[seq_id].resize((size_t) n_defer * n_embd);
+        if (n_defer > 0) {
+            get(defer_h[seq_id].data(), n_defer * row);
+        }
+    }
 };
 
 // state of self-speculation (simple implementation, not ngram-map)
