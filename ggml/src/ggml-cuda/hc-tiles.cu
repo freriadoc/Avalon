@@ -72,8 +72,13 @@ struct hct_kargs {
 };
 
 static __device__ __forceinline__ void hct_mma(float c[4], const uint32_t a[4], const uint32_t b0, const uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else   // the tiles are never placed before Ampere
+    GGML_UNUSED_VARS(c, a, b0, b1);
+    NO_DEVICE_CODE;
+#endif
 }
 // bytes 2i, 2i + 1 of v as two FP16, exact: the halves 1024 + (code ^ 128), minus 1152
 static __device__ __forceinline__ uint32_t hct_s8x2(const uint32_t v, const int i) {
@@ -458,7 +463,8 @@ static std::string hct_key(const void * buffer, std::string name, const char * p
 // whether the tiles take this matrix. Fills c's shape
 static bool hct_shape(const ggml_tensor * t, const int device, hct_copy & c) {
     if (ggml_cuda_hc_tiles_min() == 0 || device < 0 || device >= ggml_cuda_info().device_count ||
-            ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_AMPERE || !GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc)) {
+            ggml_cuda_highest_compiled_arch(ggml_cuda_info().devices[device].cc) < GGML_CUDA_CC_AMPERE ||
+            !GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc)) {
         return false;
     }
     if (t->type != GGML_TYPE_Q8_0 || t->view_src || !ggml_is_contiguous(t) || t->ne[2] != 1 || t->ne[3] != 1) {
