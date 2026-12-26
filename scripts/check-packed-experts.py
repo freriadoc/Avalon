@@ -32,7 +32,7 @@ for name, t in S.items():
     u = D.get(name)
     if u is None or u.tensor_type != t.tensor_type or list(u.shape) != list(t.shape) or \
        digest(u) != digest(t):
-        print('MISMATCH', name)
+        print('MISMATCH', name)  # noqa: NP100
         bad += 1
 rng = random.Random(1)
 for key, field in R[0].fields.items():
@@ -51,7 +51,7 @@ for key, field in R[0].fields.items():
         a = np.asarray(t.data).reshape(-1).view(np.uint8).reshape(n_expert, nb)
         for e in [0, n_expert - 1] + [rng.randrange(n_expert) for _ in range(n_check)]:
             if not np.array_equal(p[e, off:off + nb], a[e]):
-                print('EXPERT MISMATCH', layer, role, e)
+                print('EXPERT MISMATCH', layer, role, e)  # noqa: NP100
                 bad += 1
             nxt = off + nb
             pad_end = v[2 + 4 * (k + 1) + 3] if k < 2 else stride
@@ -59,6 +59,6 @@ for key, field in R[0].fields.items():
             if pad > 0:
                 ref = a[e + 1, :pad] if e + 1 < n_expert else a[e, :pad]
                 if not np.array_equal(p[e, nxt:nxt + pad], ref):
-                    print('PAD MISMATCH', layer, role, e)
+                    print('PAD MISMATCH', layer, role, e)  # noqa: NP100
                     bad += 1
-print(f'{len(S)} source tensors, {len(D)} packed tensors, {bad} mismatches')
+print(f'{len(S)} source tensors, {len(D)} packed tensors, {bad} mismatches')  # noqa: NP100

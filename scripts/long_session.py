@@ -44,7 +44,7 @@ while True:
     msgs.append({"role": "user", "content": text})
     try: dt, r = chat(msgs, 100)
     except Exception as e:   # a server that stops answering: keep what there is
-        print(f"turn {turn}: NO ANSWER within {a.timeout:.0f} s ({type(e).__name__}); stopped", flush=True)
+        print(f"turn {turn}: NO ANSWER within {a.timeout:.0f} s ({type(e).__name__}); stopped", flush=True)  # noqa: NP100
         json.dump({"turns": rows, "hung_at_turn": turn}, open(a.out, "w"), indent=1)
         raise SystemExit(2)
     m = r["choices"][0]["message"]
@@ -53,7 +53,7 @@ while True:
     msgs.append({"role": "assistant", "content": m.get("content") or ""})
     rows.append({"turn": turn, "total": u.get("total_tokens"), "read": tm.get("prompt_n"), "cached": tm.get("cache_n"), "prompt_tps": tm.get("prompt_per_second"),
                  "decode_tps": tm.get("predicted_per_second"), "wall": round(dt, 2), "answer": (m.get("content") or "")[:120]})
-    print(f"turn {turn:2d}  total {u.get('total_tokens'):6d}  read {tm.get('prompt_n')}  prompt {tm.get('prompt_per_second', 0):7.0f} t/s  decode {tm.get('predicted_per_second', 0):6.1f} t/s  wall {dt:5.1f}s", flush=True)
+    print(f"turn {turn:2d}  total {u.get('total_tokens'):6d}  read {tm.get('prompt_n')}  prompt {tm.get('prompt_per_second', 0):7.0f} t/s  decode {tm.get('predicted_per_second', 0):6.1f} t/s  wall {dt:5.1f}s", flush=True)  # noqa: NP100
     json.dump({"turns": rows, "partial": True}, open(a.out, "w"), indent=1)
     if (u.get("total_tokens") or 0) > a.limit or pos >= len(src): break
 q = "Now list, one per line as `name: value`, every item I asked you to note for later: " + "; ".join(k for k, _, _ in planted) + "."
@@ -64,8 +64,8 @@ tm = r.get("timings", {})
 found = [(k, v, t, v.lower() in ans.lower()) for k, v, t in planted]
 json.dump({"turns": rows, "facts": found, "final_answer": ans, "final_timings": tm}, open(a.out, "w"), indent=1)
 import statistics as st  # noqa: E402
-print("turns", len(rows), "final total", rows[-1]["total"], "tokens")
-print("tokens read per turn after the first: median", st.median(x["read"] for x in rows[1:]), "max", max(x["read"] for x in rows[1:]))
-print("decode t/s: first 5 turns", round(st.median(x["decode_tps"] for x in rows[:5]), 1), " last 5 turns", round(st.median(x["decode_tps"] for x in rows[-5:]), 1))
-for k, v, t, ok in found: print(("FOUND " if ok else "MISSED"), f"turn {t:2d}", k)
-print(f"facts recalled: {sum(f[3] for f in found)} of {len(found)}")
+print("turns", len(rows), "final total", rows[-1]["total"], "tokens")  # noqa: NP100
+print("tokens read per turn after the first: median", st.median(x["read"] for x in rows[1:]), "max", max(x["read"] for x in rows[1:]))  # noqa: NP100
+print("decode t/s: first 5 turns", round(st.median(x["decode_tps"] for x in rows[:5]), 1), " last 5 turns", round(st.median(x["decode_tps"] for x in rows[-5:]), 1))  # noqa: NP100
+for k, v, t, ok in found: print(("FOUND " if ok else "MISSED"), f"turn {t:2d}", k)  # noqa: NP100
+print(f"facts recalled: {sum(f[3] for f in found)} of {len(found)}")  # noqa: NP100
