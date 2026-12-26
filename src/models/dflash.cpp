@@ -153,6 +153,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab }, 0);
         dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab }, 0);
         dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
+        ml->get_arr(LLM_KV_DFLASH_HEAD_BASIS, dflash_head_basis_rows, false);
 
         LLAMA_LOG_INFO("%s: DFlash2 conv kernel = %u, group = %u, selector rank = %u, top-k = %u\n", __func__,
                 hparams.dflash_conv_kernel_size, hparams.dflash_conv_group_size,
@@ -849,6 +850,9 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     }
 
     cur = build_lora_mm(output, cur, output_s);
+    if (model.dflash_head_basis && model.dflash_selector_hidden && cur->op == GGML_OP_MUL_MAT) {
+        cur->src[2] = model.dflash_head_basis;   // for a backend that screens the head (ggml-cuda/dflash-screen.cuh); the product does not read it. DFlash2: the selector reads the best logits alone
+    }
 
     // DFlash2 feeds these logits to the selector, so they need the target's output
     // transforms; DFlash1 and DSpark read them through the sampler instead

@@ -43,6 +43,7 @@
 #include "ggml-cuda/qwen4-hc.cuh"
 #include "ggml-cuda/hc-tiles.cuh"
 #include "ggml-cuda/q4g-tiles.cuh"
+#include "ggml-cuda/dflash-screen.cuh"
 #include "ggml-cuda/mk.cuh"
 #include "ggml-cuda/gdn-wmma.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -1106,6 +1107,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (kx_slice != nullptr) {
         CUDA_CHECK(cudaFree(kx_slice));
     }
+    ggml_cuda_screen_free(screen);
     if (q4g_act_buf != nullptr) {
         CUDA_CHECK(cudaFree(q4g_act_buf));
     }
@@ -3167,6 +3169,10 @@ static void ggml_cuda_f16_image_written(ggml_backend_cuda_context & ctx, const g
 }
 
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (ctx.screen_mm != nullptr && ctx.screen_mm == dst) {   // ggml_cuda_screen_match
+        ggml_cuda_screen_mul(ctx, src1, dst);
+        return;
+    }
     // GGML_CUDA_HC_TILES: a hyper-connection matrix in tiles, read as it is by the products of up to 8 tokens without q8_1, by
     // MMQ and by cuBLAS's conversion; its rows back for the others
     if (ggml_cuda_hc_tiles_any(src0)) {
@@ -3554,7 +3560,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             return ggml_cuda_compute_forward(ctx, &d);
         }
         // GGML_CUDA_Q4G_TILES: the same for a Q4_G weight in tiles (its products take the tiles, or the rows themselves)
-        if ((k > 0 || dst->op != GGML_OP_MUL_MAT) && dst->src[k] != nullptr && dst->src[k]->type == GGML_TYPE_Q4_G &&
+        // src[2] of a product is the basis of its screen (dflash-screen.cuh), read in tiles or not at all
+        if ((k == 1 || dst->op != GGML_OP_MUL_MAT) && dst->src[k] != nullptr && dst->src[k]->type == GGML_TYPE_Q4_G &&
                 ggml_cuda_q4g_tiles_any(dst->src[k])) {
             const ggml_cuda_q4g_tiles_plain w(ctx, dst->src[k]);
             ggml_tensor d = *dst;
@@ -3872,6 +3879,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_ssm_scan(ctx, dst);
             break;
         case GGML_OP_TOP_K:
+            if (ctx.screen_mm != nullptr && ctx.screen_mm == dst->src[0]) {   // ggml_cuda_screen_match
+                ggml_cuda_screen_top_k(ctx, dst);
+                ctx.screen_mm = nullptr;
+                break;
+            }
             ggml_cuda_op_top_k(ctx, dst);
             break;
         case GGML_OP_ARGSORT:
@@ -7211,6 +7223,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     ggml_tensor * node = cgraph->nodes[i];
 
 #if !defined(GGML_USE_HIP)
+    if (node->op == GGML_OP_MUL_MAT && node->src[2] != nullptr && ggml_cuda_screen_match(*cuda_ctx, cgraph, i)) {
+        cuda_ctx->screen_mm = node;   // the drafts' head behind its screen (dflash-screen.cuh), launched by ggml_cuda_mul_mat
+        return 0;
+    }
     // GGML_CUDA_MOE_GLU_Q8 (NVIDIA, on by default; 0: off): a prompt's MoE SwiGLU read by the down MUL_MAT_ID alone: not
     // computed, the down's quantization (mmq.cu, ggml_cuda_mmq_set_glu) computes it from gate and up (the same bits)
     if (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU) {

@@ -3272,6 +3272,30 @@ bool llama_model::cut_mtp_head(const llama_model & target, const std::vector<int
     return true;
 }
 
+void llama_model::load_dflash_head_basis() {
+    const ggml_tensor * by = dflash_selector_hidden;
+    const std::vector<uint32_t> rows = std::move(dflash_head_basis_rows);
+    dflash_head_basis_rows.clear();
+    const size_t row = ggml_row_size(GGML_TYPE_Q4_G, hparams.n_embd), size = rows.size() * sizeof(uint32_t);
+    if (rows.empty() || params.no_alloc || by == nullptr || by->buffer == nullptr || ggml_backend_buffer_is_host(by->buffer) || size % row != 0) {
+        return;
+    }
+    ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx { ggml_init(params) };
+    ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_G, hparams.n_embd, size / row);
+    ggml_set_name(t, "head_basis.weight");
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_buffer_get_type(by->buffer)) };
+    if (!buf) {
+        LLAMA_LOG_WARN("%s: no memory for the basis of the draft head's screen: the whole head\n", __func__);
+        return;
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(t, rows.data(), 0, size);
+    dflash_head_basis = t;
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::vector<ggml_backend_buffer_ptr>{});
+    pimpl->ctxs_bufs.back().second.emplace_back(std::move(buf));
+}
+
 // GGML_CUDA_DRAFT_HEAD_SCREEN (ggml-cuda, head-screen.cuh): an MTP draft's cut LM head (with d2t) gets the 2-bit copy
 // that screens its rows, built once its weights are on the device: before a context sizes the MoE cache on the free
 // VRAM (the server loads the draft before the cache is sized). Nothing when the variable is off or another backend

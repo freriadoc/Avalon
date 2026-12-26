@@ -722,6 +722,10 @@ struct llama_model {
     struct ggml_tensor * dflash_selector_prev   = nullptr;
     struct ggml_tensor * dflash_selector_next   = nullptr;
     struct ggml_tensor * dflash_selector_hidden = nullptr;
+    // DFlash2, optional: directions of the draft's rows, for a backend that screens the head in them. Q4_G rows in an array of the
+    // metadata (%s.head_basis): a version that does not know it loads the file all the same, a tensor more would stop it
+    struct ggml_tensor * dflash_head_basis      = nullptr;
+    std::vector<uint32_t> dflash_head_basis_rows;
 
     // unified vector to store target-model extracted layer ids in eagle3, dflash, etc.
     std::vector<int32_t> target_layer_ids;
@@ -781,6 +785,8 @@ struct llama_model {
 
     // GGML_CUDA_DRAFT_HEAD_SCREEN: the 2-bit screening copy of a cut MTP head (output with d2t) on a CUDA / HIP device
     void prepare_head_screen() const;
+    // dflash_head_basis from its rows, beside the selector; nothing on a host buffer
+    void load_dflash_head_basis();
 
     // total number of parameters in the model
     uint64_t n_elements() const;

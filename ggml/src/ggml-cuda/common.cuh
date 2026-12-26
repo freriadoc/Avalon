@@ -1751,6 +1751,9 @@ struct ggml_backend_cuda_context {
     size_t rescue_pool_next = 0;
     // nodes another kernel computes (the shared expert's gate, in the hosted MoE block's merge): skipped
     std::unordered_set<const ggml_tensor *> absorbed;
+    // dflash-screen.cuh: the product of the drafts' head taken by the screen, and the screen; freed with the context
+    const ggml_tensor * screen_mm = nullptr;
+    void *              screen = nullptr;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
