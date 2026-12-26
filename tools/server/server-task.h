@@ -11,6 +11,7 @@
 #include <unordered_set>
 #include <list>
 #include <map>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -888,6 +889,7 @@ struct server_prompt_cache {
     // --cache-disk-all: a state worth a folder gets one as soon as it is saved, and keeps its RAM as well
     bool disk_all = false;
     bool async_save = true;  // states too big for RAM go through the spill worker (default); --cache-disk-sync-save turns it off
+    bool write_yield_on = false; // --cache-disk-write-yield: background disk-cache writes wait while a load reads a folder
 
     // --cache-media-throwaway N: 0 = off. A prompt containing media is saved as throwaway until the same media prefix
     // has been seen N distinct times. Returns true when this save is throwaway, and records the sighting either way
@@ -929,8 +931,10 @@ private:
         server_prompt_cache_state st;   // owns the state's RAM until the write ends
         size_t ram_bytes = 0;
         bool   ok        = false;
+        int64_t yield_us = 0;           // time this job has spent yielding to loads, bounded below
     };
     void   spill_write(spill_job & job);      // worker thread: touches only the job, never the cache's lists
+    void   spill_yield(spill_job & job);      // worker thread: wait while a load reads a folder
     void   spill_worker_main();
     void   commit_spills();                   // caller holds the cache lock: applies the finished spills
     void   drain_spills();                    // caller holds the cache lock: waits for all queued spills, then commits
@@ -939,6 +943,14 @@ private:
     std::mutex                 spill_mu;
     std::condition_variable    spill_cv;      // wakes the worker
     std::condition_variable    spill_done_cv; // wakes drain_spills
+
+    // write yield (--cache-disk-write-yield, off by default): a load reads its folder on the request path, a
+    // spill writes in the background, and the volume does about half the rate for each when both run at once.
+    // while a load runs (load_busy > 0, kept by load_disk for its whole body) the worker pauses between the
+    // writes it controls
+    std::mutex                   load_mtx;
+    std::condition_variable      load_cv;       // wakes the worker when the last load finishes
+    int32_t                      load_busy = 0; // loads in flight, guarded by load_mtx
     std::deque<std::unique_ptr<spill_job>> spill_queue;     // waiting for the worker
     std::deque<std::unique_ptr<spill_job>> spill_finished;  // written, waiting for commit_spills
     size_t spill_pending = 0;                 // queued or being written
