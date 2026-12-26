@@ -11679,6 +11679,33 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
     }
+    // gate and up of a SwiGLU computed by one kernel on Q4_G tiles, which writes the SwiGLU alone: not allocated (computed after
+    // all if the fusion is refused). For the time, not the memory: the lines the kernels before left dirty in the L2 slow this
+    // product, but not those it writes over (3090, 16 tokens: 166 us, 173 behind QKV and o written elsewhere; the more the outputs
+    // of a layer share their place, the less it loses). GGML_CUDA_Q4G_GLU_ELIDE=0: allocated
+    {
+        static const bool glu_elide = !getenv("GGML_CUDA_Q4G_GLU_ELIDE") || atoi(getenv("GGML_CUDA_Q4G_GLU_ELIDE")) != 0;
+        for (int i = 0; glu_elide && params->add_alloc_dep && !disable_fusion && i + 2 < cgraph->n_nodes; i++) {
+            ggml_tensor * m[2] = { cgraph->nodes[i], cgraph->nodes[i + 1] };
+            const ggml_tensor * glu = cgraph->nodes[i + 2];
+            if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || m[0]->op != GGML_OP_MUL_MAT || m[1]->op != GGML_OP_MUL_MAT ||
+                    m[0]->src[1] != m[1]->src[1] || !((glu->src[0] == m[0] && glu->src[1] == m[1]) || (glu->src[0] == m[1] && glu->src[1] == m[0]))) {
+                continue;
+            }
+            bool take = m[0]->ne[1] <= ggml_cuda_q4g_tiles_tmax() && ggml_nrows(m[0]) == m[0]->ne[1];
+            for (ggml_tensor * t : m) {
+                take = take && ggml_cuda_q4g_tiles_class(t->src[0]->type, ggml_cuda_info().devices[cuda_ctx->device].cc, t->src[0]->ne[0], t->src[0]->ne[1]) &&
+                    !ggml_cuda_q4g_tiles_refused(t->src[0]) && t->view_src == nullptr && !(t->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, t == m[0] ? i : i + 1) == 1;
+            }
+            for (ggml_tensor * t : m) {
+                if (take) { t->flags |= GGML_TENSOR_FLAG_ELIDED; }
+            }
+            if (take) {   // the kernel reads the rows while it writes the SwiGLU
+                ggml_tensor * x = m[0]->src[1];
+                params->add_alloc_dep(params->user_data, x->view_src ? x->view_src : x, cgraph->nodes[i + 2]);
+            }
+        }
+    }
     // the q and k norms of a prompt batch before attention (rms_norm * w, rope, rotation: ggml_cuda_norm_rope_match): the
     // kernel writes the rotation alone, or the Q8_0 rows of the cache alone, so the norm, its product and the rope (and
     // the rotation then) are not allocated; nor is the rotation of v its SET_ROWS takes (ggml_cuda_fwht_set_rows_planned).
