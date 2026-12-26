@@ -2460,6 +2460,28 @@ bool server_prompt_cache::has(const server_tokens & tokens) const {
     return false;
 }
 
+void server_prompt_cache::erase(const server_tokens & tokens) {
+    if (tokens.size() == 0) {
+        return;
+    }
+    finish_pending();
+    drain_spills();
+    bool removed = false;
+    for (auto it = states.begin(); it != states.end();) {
+        const size_t lcp = it->prompt.tokens.get_common_prefix(tokens);
+        if (lcp == it->prompt.tokens.size() || lcp == tokens.size()) {
+            SRV_TRC(" - erasing cached prompt of %d tokens\n", (int) it->prompt.tokens.size());
+            it = drop(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+    if (removed) {
+        update();
+    }
+}
+
 void server_prompt_cache::finish_pending() {
     if (!pending_on) {
         return;
