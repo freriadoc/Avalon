@@ -2821,7 +2821,9 @@ static void mul_mat_vec_q_moe_entries_launch(
         // up / gate / GLU and the q8_1 of the result for down: 2 rows per warp (flat_k), as below
         // flat_k deals the (row, chunk) pairs of the 2 rows to the lanes for any K; a K of a warp pass or more per row pair
         // (Qwen4-35B-A3B, K = 2048: 8 blocks of 256, 2 passes for the 4-VDR i-quants)
-        GGML_ASSERT(has_gate && nrows_x % QK8_1 == 0 && warp_size == QK8_1 && 2 * (int) (ncols_x / ggml_cuda_type_traits<type>::qk) >=
+        // wave64: the generic bodies guard their q8_1 pass to QK8_1 lanes (the wave32-only half body never launches
+        // there: its gate below requires warp_size == 32)
+        GGML_ASSERT(has_gate && nrows_x % QK8_1 == 0 && (warp_size == QK8_1 || warp_size == 64) && 2 * (int) (ncols_x / ggml_cuda_type_traits<type>::qk) >=
                     get_vdr_mmvq(type) * warp_size / ggml_cuda_type_traits<type>::qi);
         ggml_cuda_mm_fusion_args_device fa{};
         fa.q8_dst = q8_dst;
@@ -3920,6 +3922,19 @@ static bool ggml_cuda_mmid_grouped_type(const ggml_type t) {
     }
 }
 
+// wave64 (gfx906): the types whose grouped launches land on the generic bodies (mul_mat_vec_q_moe_grouped_body /
+// mul_mat_vec_q_moe), which use the physical warp size throughout and guard their q8_1 sub-reductions to QK8_1 lanes.
+// The i-quants' half/sub bodies are wave32-only (their host gates inside mul_mat_vec_q_moe_entries_launch stay).
+static bool ggml_cuda_mmid_grouped_wave64_type(const ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // the down tensor of the MoE block that reads these ids (the graph's other MUL_MAT_ID on them), set per graph by ggml-cuda.cu
 const ggml_tensor * ggml_cuda_mmid_down_of(const ggml_tensor * ids);
 
@@ -3945,6 +3960,11 @@ int ggml_cuda_mmid_mmvq_max(const ggml_type type, const int cc) {
     if (ggml_cuda_mmid_grouped_on() && ggml_cuda_mmid_grouped_type(type) && !GGML_CUDA_CC_IS_GCN(cc) && !GGML_CUDA_CC_IS_CDNA(cc)) {
         return MMVQ_MAX_BATCH_SIZE;
     }
+    // wave64: the k-quants through their generic grouped bodies, as the wave32 devices above
+    if (ggml_cuda_mmid_grouped_on() && ggml_cuda_mmid_grouped_wave64_type(type) &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size == 64) {
+        return MMVQ_MAX_BATCH_SIZE;
+    }
     return get_mmvq_mmid_max_batch(type, cc);
 }
 
@@ -3952,7 +3972,9 @@ int ggml_cuda_mmid_mmvq_max(const ggml_type type, const int cc) {
 static bool ggml_cuda_mmid_grouped(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion, const void * src1_q8_1,
         const int64_t ne10_padded) {
-    if (!ggml_cuda_mmid_grouped_on() || !ids || ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    if (!ggml_cuda_mmid_grouped_on() || !ids ||
+            (warp_size != 32 && !(warp_size == 64 && ggml_cuda_mmid_grouped_wave64_type(src0->type)))) {
         return false;
     }
     const int64_t n_used = dst->ne[1], n_tok = dst->ne[2], rows = n_used*n_tok;
@@ -3983,6 +4005,7 @@ static bool ggml_cuda_mmid_grouped(ggml_backend_cuda_context & ctx, const ggml_t
         // with the up / gate: the down's entries too, when the graph has its down (same ids, input n_ff, same type rules)
         const ggml_tensor * down = glu ? ggml_cuda_mmid_down_of(ids) : nullptr;
         if (down && (down->ne[0] != src0->ne[1] || !ggml_cuda_mmid_grouped_type(down->type) || down->ne[3] != 1 ||
+                (warp_size == 64 && !ggml_cuda_mmid_grouped_wave64_type(down->type)) ||
                 down->nb[1] != ggml_row_size(down->type, down->ne[0]))) {
             down = nullptr;
         }
