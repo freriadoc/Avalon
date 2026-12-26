@@ -8,20 +8,26 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cctype>
 #include <cfloat>
+#include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstring>
 #include <cstdlib>
 #include <forward_list>
 #include <limits>
+#include <list>
 #include <map>
+#include <mutex>
+#include <new>
 #include <queue>
 #include <set>
+#include <string_view>
 #include <thread>
-#include <atomic>
 #include <unordered_map>
 
 //
@@ -808,6 +814,244 @@ private:
     std::vector<llm_symbol> symbols;
     std::vector<llm_symbol> symbols_final;
     llm_bigram_bpe::queue work_queue;
+};
+
+// Memo of llm_tokenizer_bpe_session::tokenize per post-partition RAW_TEXT fragment.
+// Exact by construction for the plain BPE session only: it reads the fragment and the immutable vocab,
+// resets its scratch per call and only appends to `output` (never reads it), so a fragment's ids do not
+// depend on its neighbours. A hit also requires byte-equal text, so a hash collision only costs a miss.
+// Byte-bounded LRU; the mutex covers the O(1) index/LRU updates only, never hashing, comparing,
+// tokenizing or copying ids.
+struct llm_tokenizer_bpe_cache {
+    using hash_fn = uint64_t (*)(const std::string & text);
+
+    // nullptr (no cache, no lookups) when LLAMA_TOKENIZE_CACHE_MB disables it, see budget_from()
+    static std::unique_ptr<llm_tokenizer_bpe_cache> from_env() {
+        const size_t budget = budget_from(getenv("LLAMA_TOKENIZE_CACHE_MB"));
+        if (budget == 0) {
+            return nullptr;
+        }
+        const char * stats = getenv("LLAMA_TOKENIZE_CACHE_STATS");
+        return std::make_unique<llm_tokenizer_bpe_cache>(
+            budget, min_bytes_from(getenv("LLAMA_TOKENIZE_CACHE_MIN_BYTES")), stats && atoi(stats) != 0);
+    }
+
+    llm_tokenizer_bpe_cache(size_t budget_bytes, size_t min_bytes, bool log_stats)
+        : budget_bytes(budget_bytes), min_bytes(min_bytes), log_stats(log_stats),
+          next_stats_ns(now_ns() + stats_period_ns) {}
+
+    ~llm_tokenizer_bpe_cache() {
+        if (log_stats) {
+            log_stats_line();
+        }
+    }
+
+    // appends exactly what session.tokenize(text, output) would append
+    void tokenize(llm_tokenizer_bpe_session & session, const std::string & text, std::vector<llama_token> & output) {
+        if (log_stats) {
+            log_stats_if_due();
+        }
+        if (text.size() < min_bytes || text.size() + entry_overhead > max_entry_bytes()) {
+            n_bypass.fetch_add(1, std::memory_order_relaxed);
+            tokenize_uncached(session, text, output);
+            return;
+        }
+
+        const hash_fn  override_hash = hash_override.load(std::memory_order_relaxed);
+        const uint64_t hash          = override_hash ? override_hash(text) : std::hash<std::string>{}(text);
+
+        std::shared_ptr<const fragment> cached;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            const auto it = index.find(hash);
+            if (it != index.end()) {
+                lru.splice(lru.begin(), lru, it->second);
+                cached = it->second->frag;
+            }
+        }
+        if (cached && cached->text == text) {
+            n_hits.fetch_add(1, std::memory_order_relaxed);
+            output.insert(output.end(), cached->ids.begin(), cached->ids.end());
+            return;
+        }
+
+        const size_t n_before = output.size();
+        tokenize_uncached(session, text, output);
+        const size_t n_bytes = text.size() + (output.size() - n_before) * sizeof(llama_token) + entry_overhead;
+        if (n_bytes > max_entry_bytes()) {
+            n_bypass.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        n_misses.fetch_add(1, std::memory_order_relaxed);
+        insert(hash, n_bytes, text, output.begin() + n_before, output.end());
+    }
+
+    llama_tokenize_cache_stats stats() const {
+        llama_tokenize_cache_stats s;
+        s.hits          = n_hits.load(std::memory_order_relaxed);
+        s.misses        = n_misses.load(std::memory_order_relaxed);
+        s.bypass        = n_bypass.load(std::memory_order_relaxed);
+        s.evictions     = n_evictions.load(std::memory_order_relaxed);
+        s.session_calls = n_session_calls.load(std::memory_order_relaxed);
+        s.budget_bytes  = budget_bytes;
+        std::lock_guard<std::mutex> lock(mutex);
+        s.bytes   = bytes;
+        s.entries = lru.size();
+        return s;
+    }
+
+    void set_hash(hash_fn hash) {
+        hash_override.store(hash, std::memory_order_relaxed);
+    }
+
+    // LLAMA_TOKENIZE_CACHE_MB: decimal MB (C locale, exponent allowed, surrounding ASCII whitespace ignored),
+    // opt in with a positive budget (capped at 1024 MiB). Unset, zero and invalid values disable retention.
+    static size_t budget_from(const char * env) {
+        if (!env) {
+            return 0;
+        }
+        const std::string_view sv = trim_ascii(env);
+        double mb = 0.0;
+        const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), mb);
+        if (res.ec != std::errc() || res.ptr != sv.data() + sv.size() || !std::isfinite(mb) || mb <= 0.0) {
+            return 0;
+        }
+        return (size_t) (std::min(mb, 1024.0) * 1024.0 * 1024.0);
+    }
+
+    // LLAMA_TOKENIZE_CACHE_MIN_BYTES: fragments shorter than this bypass; default 64 when unset or invalid
+    static size_t min_bytes_from(const char * env) {
+        if (env) {
+            const std::string_view sv = trim_ascii(env);
+            size_t v = 0;
+            const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+            if (res.ec == std::errc() && res.ptr == sv.data() + sv.size()) {
+                return v;
+            }
+        }
+        return 64;
+    }
+
+private:
+    struct fragment {
+        std::string              text; // post-escape fragment text, compared in full on every hit
+        std::vector<llama_token> ids;
+    };
+
+    struct entry {
+        uint64_t                        hash;
+        size_t                          bytes; // accounted: text + ids + entry_overhead
+        std::shared_ptr<const fragment> frag;
+    };
+
+    // fixed per-entry heap cost charged to the budget: make_shared block (control + fragment), list node,
+    // index node and bucket slot, string/vector headers and malloc headers, measured at about 230-250 bytes
+    static constexpr size_t entry_overhead = 256;
+
+    // at most one periodic stats line per minute while tokenizing (LLAMA_TOKENIZE_CACHE_STATS=1)
+    static constexpr int64_t stats_period_ns = 60LL * 1000 * 1000 * 1000;
+
+    static int64_t now_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    static std::string_view trim_ascii(std::string_view sv) {
+        const auto is_space = [](char c) {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+        };
+        while (!sv.empty() && is_space(sv.front())) {
+            sv.remove_prefix(1);
+        }
+        while (!sv.empty() && is_space(sv.back())) {
+            sv.remove_suffix(1);
+        }
+        return sv;
+    }
+
+    size_t max_entry_bytes() const {
+        return budget_bytes / 4;
+    }
+
+    // one thread wins the due slot, so concurrent tokenizers print one line per period
+    void log_stats_if_due() {
+        const int64_t now = now_ns();
+        int64_t due = next_stats_ns.load(std::memory_order_relaxed);
+        if (now >= due &&
+                next_stats_ns.compare_exchange_strong(due, now + stats_period_ns, std::memory_order_relaxed)) {
+            log_stats_line();
+        }
+    }
+
+    // counts and sizes only: no fragment text, hash or id ever reaches a log line. WARN, not INFO: llama-server's
+    // common_log maps libllama INFO to TRACE and drops it, and this line only exists when the operator opted in
+    void log_stats_line() const {
+        const llama_tokenize_cache_stats s = stats();
+        LLAMA_LOG_WARN("tokenize_cache: hits=%llu misses=%llu bypass=%llu evictions=%llu bytes=%zu/%zu entries=%zu\n",
+            (unsigned long long) s.hits, (unsigned long long) s.misses, (unsigned long long) s.bypass,
+            (unsigned long long) s.evictions, s.bytes, s.budget_bytes, s.entries);
+    }
+
+    void tokenize_uncached(llm_tokenizer_bpe_session & session, const std::string & text,
+            std::vector<llama_token> & output) {
+        n_session_calls.fetch_add(1, std::memory_order_relaxed);
+        session.tokenize(text, output);
+    }
+
+    // a failed insert (allocation) only skips caching; the caller already holds the uncached result
+    void insert(uint64_t hash, size_t n_bytes, const std::string & text,
+            std::vector<llama_token>::const_iterator ids_begin, std::vector<llama_token>::const_iterator ids_end) {
+        try {
+            std::list<entry> node; // built outside the lock, spliced in under it
+            auto frag = std::make_shared<const fragment>(fragment{ text, { ids_begin, ids_end } });
+            node.push_back({ hash, n_bytes, std::move(frag) });
+
+            std::lock_guard<std::mutex> lock(mutex);
+            // one entry per hash: a concurrent duplicate miss or a collision replaces the resident entry
+            const auto resident = index.find(hash);
+            if (resident != index.end()) {
+                erase(resident->second);
+            }
+            while (!lru.empty() && bytes + n_bytes > budget_bytes) {
+                erase(std::prev(lru.end()));
+                n_evictions.fetch_add(1, std::memory_order_relaxed);
+            }
+            const auto slot = index.emplace(hash, lru.end()).first;
+            lru.splice(lru.begin(), node);
+            slot->second = lru.begin();
+            bytes += n_bytes;
+        } catch (const std::bad_alloc &) {
+            if (!warned_oom.exchange(true)) {
+                LLAMA_LOG_WARN("%s: out of memory, fragment tokenization not cached (warned once)\n", __func__);
+            }
+        }
+    }
+
+    // requires the mutex
+    void erase(std::list<entry>::iterator it) {
+        bytes -= it->bytes;
+        index.erase(it->hash);
+        lru.erase(it);
+    }
+
+    const size_t budget_bytes;
+    const size_t min_bytes;
+    const bool   log_stats;
+
+    std::atomic<hash_fn> hash_override{ nullptr };
+    std::atomic<int64_t> next_stats_ns;
+
+    mutable std::mutex mutex;
+    std::list<entry> lru; // most recently used first
+    std::unordered_map<uint64_t, std::list<entry>::iterator> index;
+    size_t bytes = 0;
+
+    std::atomic<uint64_t> n_hits{ 0 };
+    std::atomic<uint64_t> n_misses{ 0 };
+    std::atomic<uint64_t> n_bypass{ 0 };
+    std::atomic<uint64_t> n_evictions{ 0 };
+    std::atomic<uint64_t> n_session_calls{ 0 };
+    std::atomic<bool>     warned_oom{ false };
 };
 
 //
@@ -2112,6 +2356,9 @@ struct llama_vocab::impl {
 
     std::unique_ptr<llm_tokenizer> tokenizer;
 
+    // plain BPE sessions only (not hybriddna/whitespace); created at the end of load, null when disabled
+    std::unique_ptr<llm_tokenizer_bpe_cache> fragment_cache;
+
     std::vector<char> precompiled_charsmap;
 
     impl(const llama_vocab & vocab) : vocab(vocab) {
@@ -2221,6 +2468,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 id_to_token.resize(n_tokens);
             }
 
+            fragment_cache.reset(); // no tokenizer, no cache (the end of load is not reached)
             return;
         }
 
@@ -3443,6 +3691,12 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             }
         }
     }
+
+    // assigned last and on every load, so the tokenizations above never enter it and no earlier cache survives;
+    // plain BPE sessions only: hybriddna/whitespace sessions are not verified neighbour-free
+    const bool plain_bpe = type == LLAMA_VOCAB_TYPE_BPE &&
+        tokenizer_model != "hybriddna" && tokenizer_model != "whitespace";
+    fragment_cache = plain_bpe ? llm_tokenizer_bpe_cache::from_env() : nullptr;
 }
 
 enum llama_vocab_type llama_vocab::impl::get_type() const {
@@ -3781,7 +4035,12 @@ bool llama_vocab::impl::tokenize_par(const std::forward_list<fragment_buffer_var
         llm_tokenizer_bpe_session session(vocab, tok_bpe);   // vocab: the impl's owner
         for (size_t k; (k = next.fetch_add(1)) < items.size(); ) {
             if (items[k].text) {
-                session.tokenize(items[k].text->substr(items[k].off, items[k].len), outs[k]);
+                const auto text = items[k].text->substr(items[k].off, items[k].len);
+                if (fragment_cache) {
+                    fragment_cache->tokenize(session, text, outs[k]);
+                } else {
+                    session.tokenize(text, outs[k]);
+                }
             }
         }
     };
@@ -3880,10 +4139,13 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                 // here just cast it to bpe tokenizer object
                 const llm_tokenizer_bpe * tok_bpe = static_cast<const llm_tokenizer_bpe *>(tokenizer.get());
 
+                // the fragment cache memoizes the plain session only (load leaves it null for the variants)
                 std::unique_ptr<llm_tokenizer_bpe_session> session;
                 if (vocab.get_tokenizer_model() == "hybriddna") {
+                    GGML_ASSERT(!fragment_cache);
                     session = std::make_unique<llm_tokenizer_hybriddna_session>(vocab, *tok_bpe);
                 } else if (vocab.get_tokenizer_model() == "whitespace") {
+                    GGML_ASSERT(!fragment_cache);
                     session = std::make_unique<llm_tokenizer_whitespace_session>(vocab, *tok_bpe);
                 } else {
                     session = std::make_unique<llm_tokenizer_bpe_session>(vocab, *tok_bpe);
@@ -3915,7 +4177,11 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 #ifdef PRETOKENIZERDEBUG
                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
 #endif
-                        session->tokenize(text, output);
+                        if (fragment_cache) {
+                            fragment_cache->tokenize(*session, text, output);
+                        } else {
+                            session->tokenize(text, output);
+                        }
                     } else { // if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_TOKEN)
                         session->append(fragment.token, output);
                     }
@@ -4667,6 +4933,18 @@ std::vector<llama_token> llama_vocab::tokenize(
         bool add_special,
         bool parse_special) const {
     return pimpl->tokenize(raw_text, add_special, parse_special);
+}
+
+llama_tokenize_cache_stats llama_vocab::get_tokenize_cache_stats() const {
+    return pimpl->fragment_cache ? pimpl->fragment_cache->stats() : llama_tokenize_cache_stats{};
+}
+
+bool llama_vocab::set_tokenize_cache_hash(uint64_t (*hash)(const std::string & text)) const {
+    if (!pimpl->fragment_cache) {
+        return false;
+    }
+    pimpl->fragment_cache->set_hash(hash);
+    return true;
 }
 
 const std::string & llama_vocab::token_to_piece(llama_token token) const {
