@@ -1788,11 +1788,19 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
     std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
 
+    llama_pos pos_max = -1;
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
         const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
         seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+        pos_max             = std::max(pos_max, ubatch->pos[i]);
     }
+
+    // a causal mask with a standard window: between two rows of the ubatch only the cells from its first position on, and
+    // those that leave the window before its last, can differ (a verification of 16 tokens over a window of 2,048 looked at
+    // every cell for every row while the GPU waited). LLAMA_KQ_MASK_EDGES=0: every cell within a window of the first position
+    static const bool mask_edges = !getenv("LLAMA_KQ_MASK_EDGES") || atoi(getenv("LLAMA_KQ_MASK_EDGES")) != 0;
+    const bool edges = mask_edges && causal && !is_2d && (!swa || swa_type == LLAMA_SWA_TYPE_STANDARD);
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
@@ -1870,7 +1878,7 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
                 if (!alibi) {
                     if (!prev) {
                         // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        if (edges ? p0 >= seq_pos_min[seq_id] || (swa && p0 <= pos_max - (int32_t) n_swa) : p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
                             idxs.push_back(j);
                         }
                     }
