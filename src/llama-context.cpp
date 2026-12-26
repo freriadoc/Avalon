@@ -6478,6 +6478,14 @@ void llama_memory_seq_cp(
     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
+bool llama_memory_can_tree(llama_memory_t mem) {
+    return mem && mem->can_tree();
+}
+
+bool llama_memory_seq_keep_rows(llama_memory_t mem, llama_seq_id seq_id, const int32_t * rows, int32_t n_rows) {
+    return mem && mem->seq_keep_rows(seq_id, rows, n_rows);
+}
+
 void llama_memory_seq_keep(
         llama_memory_t mem,
           llama_seq_id seq_id) {

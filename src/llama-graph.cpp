@@ -1505,6 +1505,17 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
 
         auto & sampler = samplers[seq_id];
 
+        if (ubatch->parent) {   // a tree: one sequence (llama_batch_allocr)
+            std::vector<int32_t> depth(ubatch->n_tokens), out;
+            for (uint32_t i = 0; i < ubatch->n_tokens; i++) {
+                depth[i] = ubatch->parent[i] < 0 ? 0 : depth[ubatch->parent[i]] + 1;
+                if (ubatch->output[i]) {
+                    out.push_back(depth[i]);
+                }
+            }
+            llama_sampler_backend_depths(sampler, out);
+        }
+
         if (sampler->iface->backend_set_input) {
             sampler->iface->backend_set_input(sampler);
         }

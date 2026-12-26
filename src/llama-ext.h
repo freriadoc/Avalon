@@ -210,6 +210,17 @@ enum llama_decision_order {
 // The embeddings output has one value per entry: row i is the score of option i
 LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch, int32_t idx, enum llama_decision_order order);
 
+// A batch whose entries form a tree (several continuations of one sequence verified at once): entry idx follows the entry
+// `parent` (an index in the batch, smaller than idx; -1: it follows the memory) at the position after it, and sees the
+// memory, its ancestors and itself. One sequence, and the whole batch in one ubatch.
+// After the decode, llama_memory_seq_keep_rows() keeps one path: the memory then holds one token a position again.
+LLAMA_API bool llama_batch_ext_set_parent(struct llama_batch_ext * batch, int32_t idx, int32_t parent);
+// whether the memory can hold a tree's branches (not a recurrent one: its states follow one another)
+LLAMA_API bool llama_memory_can_tree(llama_memory_t mem);
+// removes from the sequence the entries of the last batch, a tree, except those in rows (batch indices); no data moves
+// returns false if the last batch was no tree
+LLAMA_API bool llama_memory_seq_keep_rows(llama_memory_t mem, llama_seq_id seq_id, const int32_t * rows, int32_t n_rows);
+
 // mirrors:
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
 LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);

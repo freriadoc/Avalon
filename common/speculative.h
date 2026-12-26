@@ -89,6 +89,10 @@ struct common_speculative_draft_params {
     // the server's warm-up at load: n_max drafts exactly (no length rule, no threshold), and the length rules learn
     // nothing from the step (its graphs are built and captured for the first time)
     bool fixed = false;
+
+    // set where the target can verify a tree (llama_batch_ext_set_parent): the drafter may then return one, the parent of
+    // each token of result (its index there, a parent before its children, -1: id_last). Left empty: result is a chain
+    std::vector<int32_t> * result_parent = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

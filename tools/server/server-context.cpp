@@ -119,6 +119,43 @@ static std::vector<llama_token> server_accept_replay(
     return result;
 }
 
+// the samples' path through a tree of drafts: every token is the target's, drawn at the row of the path so far; a draft
+// that follows this row with this token leads to the next row. rows: the batch rows of the path, the sampled token's first
+static std::vector<llama_token> server_accept_tree(
+        common_sampler * smpl,
+        llama_context * ctx,
+        const std::vector<int32_t> & idxs,
+        const llama_tokens & draft,
+        const std::vector<int32_t> & parent,
+        std::vector<int32_t> & rows) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1);
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    std::vector<llama_token> result;
+    int32_t cur = -1; // draft index, -1: the sampled token
+
+    while (true) {
+        rows.push_back(idxs[cur + 1]);
+
+        const llama_token id = common_sampler_sample(smpl, ctx, idxs[cur + 1]);
+        common_sampler_accept(smpl, id, true);
+        result.push_back(id);
+
+        // as for a chain: no draft is kept after an EOG
+        int32_t next = -1;
+        for (int32_t i = cur + 1; i < (int32_t) draft.size() && next < 0 && !llama_vocab_is_eog(vocab, id); ++i) {
+            if (parent[i] == cur && draft[i] == id) {
+                next = i;
+            }
+        }
+        if (next < 0) {
+            return result;
+        }
+        cur = next;
+    }
+}
+
 // synthetic draft verification for benchmarking - accept draft tokens at random instead of by match with the target
 // on replay the draft was already accepted before a context checkpoint restore, so repeat the same decisions
 static std::vector<llama_token> server_sample_and_accept_synth(
@@ -185,6 +222,7 @@ struct server_batch {
         bool output;
         bool is_prompt; // for stats tracking
         int32_t decision_order = 0;
+        int32_t parent = -1; // row of the entry it follows in a tree of drafts, see llama_batch_ext_set_parent()
         int32_t i_embd = -1; // row in embd, -1 if this is a token
     };
     std::vector<token> tokens;
@@ -279,6 +317,7 @@ struct server_batch {
                 view.add(t.token, t.pos[0], t.id_slot, t.output);
             }
             view.tokens.back().decision_order = t.decision_order;
+            view.tokens.back().parent = t.parent >= off ? t.parent - off : -1;
         }
     }
 };
@@ -308,6 +347,9 @@ struct server_slot {
     int32_t n_ckpt_tail = -1;
 
     llama_tokens spec_draft;
+
+    // spec_draft is a tree: the parent of each token (index in spec_draft, -1: the sampled token); empty for a chain
+    std::vector<int32_t> spec_parent;
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
@@ -578,6 +620,7 @@ struct server_slot {
 
         if (can_speculate()) {
             spec_draft.clear();
+            spec_parent.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -763,8 +806,17 @@ struct server_slot {
             auto pos0 = prompt.tokens.pos_next();
 
             add_ok &= batch.add(id, sampled, pos0++, true, false);
-            for (auto token : spec_draft) {
-                add_ok &= batch.add(this->id, token, pos0++, true, false);
+            if (spec_parent.empty()) {
+                for (auto token : spec_draft) {
+                    add_ok &= batch.add(this->id, token, pos0++, true, false);
+                }
+            } else {
+                const int32_t root = spec_i_batch[0];
+                for (size_t i = 0; i < spec_draft.size() && add_ok; i++) {
+                    const int32_t up = root + 1 + spec_parent[i];
+                    add_ok &= batch.add(this->id, spec_draft[i], batch.tokens[up].pos[0] + 1, true, false);
+                    batch.tokens.back().parent = up;
+                }
             }
         }
 
@@ -4034,6 +4086,9 @@ private:
 
                     // stale candidates: a replay never reads them, a new draft refills them
                     slot.spec_draft_q.clear();
+                    if (slot.spec_draft.empty()) {
+                        slot.spec_parent.clear();
+                    }
 
                     if (!slot.spec_draft.empty()) {
                         // we have a previous (partial) draft to reuse
@@ -4074,6 +4129,14 @@ private:
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
                         common_speculative_get_draft_params(spec.get(), slot.id).fixed = slot.warm_k >= 0;
+                        // one slot, memories that hold branches and whose rows go without a checkpoint
+                        if (slots.size() == 1 && slot.warm_k < 0 && !use_ckpt_tgt && !use_ckpt_dft &&
+                                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                                common_speculative_get_synth_probs(spec.get()).empty() &&
+                                llama_memory_can_tree(llama_get_memory(ctx_tgt)) &&
+                                (!ctx_dft || llama_memory_can_tree(llama_get_memory(ctx_dft)))) {
+                            common_speculative_get_draft_params(spec.get(), slot.id).result_parent = &slot.spec_parent;
+                        }
 
                         drafting.push_back(&slot);
                     }
@@ -5291,7 +5354,20 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
-                if (slot.warm_k >= 0) {
+                if (!slot.spec_parent.empty()) {
+                    // the path the samples take through the tree; its rows stay in the memories, the others go
+                    GGML_ASSERT(slot.spec_parent.size() == n_draft);
+                    const int64_t sa0 = ggml_time_us();
+                    std::vector<int32_t> rows;
+                    accepted = server_accept_tree(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, slot.spec_parent, rows);
+                    bool kept = llama_memory_seq_keep_rows(llama_get_memory(slot.ctx_tgt), slot.id, rows.data(), rows.size());
+                    if (slot.ctx_dft) {
+                        kept = llama_memory_seq_keep_rows(llama_get_memory(slot.ctx_dft), slot.id, rows.data(), rows.size()) && kept;
+                    }
+                    GGML_ASSERT(kept && "the last batch was not the tree");
+                    slot.spec_parent.clear();
+                    if (g_spec_timing.on) g_spec_timing.add_x(4, sa0);
+                } else if (slot.warm_k >= 0) {
                     // the warm-up: every draft accepted, so that the injection of k + 1 tokens follows the verification
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,

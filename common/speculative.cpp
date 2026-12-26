@@ -1,5 +1,7 @@
 #include "speculative.h"
 
+#include "draft-tree.h"
+
 #include "common.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -1548,6 +1550,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool           adapt_on = false;
     draft_len_rule adapt;
     bool           citron_on = false;   // TEST LLAMA_DFLASH_RULE=citron
+    // LLAMA_DFLASH_TREE=n: n drafts as a tree over the block's places, where the target can verify one (common/draft-tree.h)
+    int            tree_n = getenv("LLAMA_DFLASH_TREE") ? atoi(getenv("LLAMA_DFLASH_TREE")) : 0;
     std::vector<char> fixed_last;      // the sequence's last draft was a fixed one (the server's warm-up)
     citron_window  cw;
     double         conf = 0.0;   // LLAMA_DFLASH_CONF: Strata's rule alone (our rule off)
@@ -2148,6 +2152,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ placeholder ? llama_embd_placeholder() : features_buf.data() + (size_t) i * n_embd_enc,
                             1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+                    // the rows of a tree keep their parents: the draft's memory then drops the same rows as the target's
+                    const int32_t up = batch_in.tokens[i_batch_beg[seq_id] + offset + i].parent - i_batch_beg[seq_id] - offset;
+                    if (batch_in.tokens[i_batch_beg[seq_id] + offset + i].parent >= 0) {
+                        GGML_ASSERT(up >= 0 && "a tree is injected whole");
+                        batch_inject.tokens.back().parent = up;
+                    }
                 }
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                 if (rc != 0) {
@@ -2319,6 +2329,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 fixed_last[seq_id] = fixed;
                 if (adapt_on && !fixed) {
                     adapt.begin(seq_id);
+                }
+                // a tree of tree_n drafts over all the places of the lattice (common/draft-tree.h) instead of the chain
+                if (tree_n > 0 && dp.result_parent && !fixed) {
+                    common_draft_tree::build(lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec, selector_top_k,
+                            n_block_tokens - 1, tree_n, 24, result, *dp.result_parent);
+                    nat.stat_p.clear();
+                    if (adapt_on) {
+                        adapt.no_draft(seq_id);
+                    }
+                    continue;
                 }
                 const bool want_p = !fixed && (citron_on || getenv("LLAMA_DFLASH_STATS") != nullptr);
                 nat.stat_p.clear();
@@ -4701,6 +4721,9 @@ void common_speculative_draft(common_speculative * spec) {
                     if (!result.empty() && (int) result.size() > dp.n_max) {
                         SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
                         result.resize(dp.n_max);
+                        if (dp.result_parent && !dp.result_parent->empty()) {
+                            dp.result_parent->resize(dp.n_max);   // parents come first: what is left is a tree
+                        }
 
                         // trim the candidates only if the drafter produced them (n-gram drafters do not)
                         if (dp.result_q && !dp.result_q->empty()) {

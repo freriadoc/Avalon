@@ -619,6 +619,28 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     //}
 }
 
+bool llama_kv_cache::seq_keep_rows(llama_seq_id seq_id, const int32_t * rows, int32_t n_rows) {
+    if (tree_cells.empty() || tree_seq != seq_id) {
+        return false;
+    }
+
+    auto & cells = v_cells[seq_to_stream[seq_id]];
+    auto & head  = v_heads[seq_to_stream[seq_id]];
+
+    for (int32_t i = 0; i < (int32_t) tree_cells.size(); ++i) {
+        const uint32_t idx = tree_cells[i];
+        if (std::find(rows, rows + n_rows, i) != rows + n_rows || cells.is_empty(idx) || !cells.seq_has(idx, seq_id)) {
+            continue;
+        }
+        if (cells.seq_rm(idx, seq_id)) {
+            head = std::min(head, idx);
+        }
+    }
+    tree_cells.clear();
+
+    return true;
+}
+
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -1191,6 +1213,13 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 
     assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
+
+    // the cells of a tree's rows, see seq_keep_rows()
+    tree_cells.clear();
+    if (ubatch.parent) {
+        tree_seq = ubatch.seq_id[0][0];
+        tree_cells.assign(sinfo.idxs[0].begin(), sinfo.idxs[0].end());
+    }
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
@@ -1916,6 +1945,32 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
         set_input_kq_mask_impl<T, true> (args, data);
     } else {
         set_input_kq_mask_impl<T, false>(args, data);
+    }
+}
+
+void llama_kv_cache::set_input_kq_mask_tree(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer) && sinfo.n_stream() == 1);
+
+    const int64_t n_kv = dst->ne[0];
+    const int32_t n    = (int32_t) ubatch->n_tokens;
+
+    std::vector<uint8_t> sees(n);
+    for (int32_t i = 0; i < n; ++i) {
+        std::fill(sees.begin(), sees.end(), 0);
+        for (int32_t p = i; p >= 0; p = ubatch->parent[p]) {
+            sees[p] = 1;
+        }
+        for (int32_t j = 0; j < n; ++j) {
+            if (sees[j]) {
+                continue;
+            }
+            const int64_t k = n_kv*i + sinfo.idxs[0][j];
+            if (dst->type == GGML_TYPE_F16) {
+                ((ggml_fp16_t *) dst->data)[k] = llama_cast<ggml_fp16_t>(-INFINITY);
+            } else {
+                ((float *) dst->data)[k] = -INFINITY;
+            }
+        }
     }
 }
 
@@ -3165,6 +3220,9 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
     kv->set_input_kq_mask(dst, ubatch, causal_attn);
+    if (ubatch->parent) {
+        kv->set_input_kq_mask_tree(dst, ubatch, sinfos[i_cur]);
+    }
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

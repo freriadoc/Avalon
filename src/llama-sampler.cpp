@@ -1215,6 +1215,8 @@ struct llama_sampler_dist : public llama_sampler_backend {
     uint32_t      n_uniforms;
     uint32_t      n_applied;
 
+    std::vector<int32_t> depths = {}; // llama_sampler_backend_depths(), for the next inputs only
+
     void copy_state(const llama_sampler_dist & src) {
         // note: backend_transactional and the inputs are this sampler's
         seed_cur                  = src.seed_cur;
@@ -1441,6 +1443,14 @@ static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
             ++sctx->n_backend_draws_generated;
         }
     }
+    if (!sctx->depths.empty()) {
+        GGML_ASSERT(sctx->depths.size() <= rnd.size());
+        const std::vector<float> draw = rnd;
+        for (size_t i = 0; i < sctx->depths.size(); ++i) {
+            rnd[i] = draw[sctx->depths[i]];
+        }
+        sctx->depths.clear();
+    }
     ggml_backend_tensor_set(sctx->inp_uniform, rnd.data(), 0, ggml_nbytes(sctx->inp_uniform));
 }
 
@@ -1517,6 +1527,19 @@ void llama_sampler_backend_begin(llama_sampler * sampler) {
             ctx->n_backend_draws_generated = 0;
             ctx->n_backend_draws_committed = 0;
         }
+    }
+}
+
+void llama_sampler_backend_depths(llama_sampler * sampler, const std::vector<int32_t> & depths) {
+    if (sampler->iface == &llama_sampler_chain_i) {
+        for (auto & entry : ((llama_sampler_chain *) sampler->ctx)->samplers) {
+            if (!entry.is_backend) {
+                break;
+            }
+            llama_sampler_backend_depths(entry.ptr, depths);
+        }
+    } else if (sampler->iface == &llama_sampler_dist_i) {
+        ((llama_sampler_dist *) sampler->ctx)->depths = depths;
     }
 }
 
