@@ -472,7 +472,7 @@ A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
   built from.
 - [Qwen](https://huggingface.co/Qwen): the model.
 - [QEngine](https://github.com/bpx03/QEngine) (bpx03, Krzysztof Jagus, MIT, `licenses/LICENSE-qengine`): the kernels of
-  Qwen4's hyper-connections on NVIDIA with their weights in tiles.
+  Qwen4's hyper-connections on NVIDIA with their weights in tiles, and the selection of a draft's best tokens in ranges.
 - [HRX](https://github.com/ROCm/hrx-system) (AMD, Apache 2.0 with LLVM exceptions, `licenses/LICENSE-hrx`): the optional HIP
   runtime the installer downloads with `AVALON_HRX=1`, built from our branch of it.
 

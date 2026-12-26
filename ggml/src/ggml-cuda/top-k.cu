@@ -1249,11 +1249,38 @@ static __global__ void top_k_small(const float * __restrict__ src, int * __restr
     }
 }
 
-static bool top_k_small_cuda(const float * src, int * dst, int ncols, int nrows, int k, cudaStream_t stream, const int * n_live) {
+#include "top-k-split.cuh"
+
+// whether top-k-split.cuh takes these rows: from the first size at which it is the faster one in a cold bench of 4,096 to
+// 248,320 columns, 1 to 16 rows, k 8 and 16. RTX 3090: 12,288 (14 against 14 us for k 8, 22 against 25 for k 16; 202,048: 21
+// against 108 and 29 against 225). RX 7900 XT: 49,152 up to 8 rows (24 against 28 us, 30 against 37), with 16 rows only the
+// sizes of a vocabulary (202,048: 83 to 108 against 102 to 189). GGML_CUDA_TOPK_SPLIT=N: from N columns on, 0: never
+static bool top_k_split_takes(const int ncols, const int nrows) {
+    static const int env = [] { const char * e = getenv("GGML_CUDA_TOPK_SPLIT"); return e ? atoi(e) : -1; }();
+    if (ncols > top_k_split_max_cols || env == 0) {
+        return false;
+    }
+    if (env > 0) {
+        return ncols >= env;
+    }
+#if defined(GGML_USE_HIP)
+    return ncols >= (nrows <= 8 ? 49152 : 200000);
+#else
+    GGML_UNUSED(nrows);
+    return ncols >= 12288;
+#endif
+}
+
+static bool top_k_small_cuda(ggml_cuda_pool & pool, const float * src, int * dst, int ncols, int nrows, int k, cudaStream_t stream, const int * n_live) {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_TOPK_SMALL"); return !e || atoi(e) != 0; }();
     if (!on || n_live || k > 16 || k > ncols || nrows > top_k_radix_fused_max_rows ||
             ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
         return false;
+    }
+    if (top_k_split_takes(ncols, nrows)) {
+        ggml_cuda_pool_alloc<uint64_t> tmp(pool, top_k_split_entries(nrows, k));
+        top_k_split_launch(src, dst, tmp.get(), ncols, nrows, k, stream);
+        return true;
     }
     if (k <= 8) {
         top_k_small<8><<<nrows, 1024, 0, stream>>>(src, dst, ncols, k);
@@ -1285,7 +1312,7 @@ static void top_k_radix_cuda(
         return;
     }
 
-    if (top_k_small_cuda(src, dst, ncols, nrows, k, stream, n_live)) {
+    if (top_k_small_cuda(pool, src, dst, ncols, nrows, k, stream, n_live)) {
         return;
     }
 
