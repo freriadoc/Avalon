@@ -7214,6 +7214,33 @@ static bool ggml_cuda_gdn_v_only_reader(const ggml_cgraph * cgraph, const ggml_t
     return true;
 }
 #endif
+// every reader of node i (rows of a norm) is a product by a Q4_G weight in tiles that comes before the next norm: they all take its
+// INT8 rows (ggml_cuda_q4g_tiles_residual), and the FP32 rows need not be written (3090, Glimmer: 416 KiB a product left dirty in
+// the L2 right before it). GGML_CUDA_Q4G_ROWS_ONLY=0: written
+static bool ggml_cuda_q4g_rows_only(const ggml_cgraph * cgraph, const int i) {
+    static const bool on = (!getenv("GGML_CUDA_Q4G_ROWS_ONLY") || atoi(getenv("GGML_CUDA_Q4G_ROWS_ONLY")) != 0) && !ggml_cuda_q4g_tiles_check();
+    const ggml_tensor * h = cgraph->nodes[i];
+    if (!on || (h->flags & GGML_TENSOR_FLAG_OUTPUT) || h->view_src != nullptr) {
+        return false;
+    }
+    int readers = 0;
+    for (int j = i + 1; j < cgraph->n_nodes && cgraph->nodes[j]->op != GGML_OP_RMS_NORM; j++) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            if (n->src[s] == h) {
+                if (n->op != GGML_OP_MUL_MAT || s != 1 || !ggml_cuda_q4g_tiles_is(n->src[0])) {
+                    return false;
+                }
+                readers++;
+            }
+        }
+        if (n->view_src == h) {
+            return false;
+        }
+    }
+    return readers > 0 && readers == ggml_node_get_use_count(cgraph, i);
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
@@ -8640,7 +8667,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (norm->op == GGML_OP_RMS_NORM && norm->src[0] == cgraph->nodes[i + 2] && mul->op == GGML_OP_MUL && mm->op == GGML_OP_MUL_MAT && mm->src[1] == mul &&
                     mm->src[0]->type == GGML_TYPE_Q4_G && !((mul->flags | cgraph->nodes[i + 2]->flags) & (GGML_TENSOR_FLAG_HALF | GGML_TENSOR_FLAG_ELIDED)) &&
                     ggml_can_fuse_subgraph_ext(cgraph, nodes, 2, ops, &k[1], 1) &&
-                    ggml_cuda_q4g_tiles_residual(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], norm, mul, mm->src[0])) {
+                    ggml_cuda_q4g_tiles_residual(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], norm, mul, mm->src[0],
+                            ggml_cuda_q4g_rows_only(cgraph, k[1]))) {
                 return k[1] - i;
             }
         }

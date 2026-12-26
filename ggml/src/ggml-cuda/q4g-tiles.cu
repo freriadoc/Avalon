@@ -431,7 +431,9 @@ template <int BS, int VPT> static __global__ void __launch_bounds__(BS) q4g_resi
         const int i = tid + k*BS;
         if (i < n4) {
             v[k] = make_float4(s2*v[k].x*w[k].x, s2*v[k].y*w[k].y, s2*v[k].z*w[k].z, s2*v[k].w*w[k].w);
-            ((float4 *) (a.h + (int64_t) row*a.K))[i] = v[k];
+            if (a.h) {
+                ((float4 *) (a.h + (int64_t) row*a.K))[i] = v[k];
+            }
         }
     }
     // the INT8 rows as vt::words writes them: in a group of 64 columns, the word [k % 4][k / 4] at k
@@ -489,7 +491,7 @@ void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context & ctx) {
     }
 }
 bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_tensor * norm1, const ggml_tensor * mul1, ggml_tensor * res,
-        const ggml_tensor * norm2, ggml_tensor * h, const ggml_tensor * next) {
+        const ggml_tensor * norm2, ggml_tensor * h, const ggml_tensor * next, bool rows_only) {
     static const bool on = !getenv("GGML_CUDA_Q4G_RESIDUAL") || atoi(getenv("GGML_CUDA_Q4G_RESIDUAL")) > 0;
     const ggml_tensor * y = norm1->src[0];
     const ggml_tensor * wpost = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
@@ -524,7 +526,7 @@ bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_te
     }
     q4g_residual_args a{};
     a.y = (const float *) y->data; a.wpost = (const float *) wpost->data; a.add = (const float *) add->data; a.wpre = (const float *) wpre->data;
-    a.res = (float *) res->data; a.h = (float *) h->data; a.q = (int8_t *) ctx.q4g_act_buf;
+    a.res = (float *) res->data; a.h = rows_only ? nullptr : (float *) h->data; a.q = (int8_t *) ctx.q4g_act_buf;
     a.xs = (float *) (a.q + Q4G_LDT * Q4G_ACT_K);
     a.ldy = a.lda = K; a.K = (int) K; a.ldt = T > 8 ? Q4G_LDT : 8;
     memcpy(&a.eps1, norm1->op_params, sizeof(float));
@@ -600,7 +602,7 @@ ggml_cuda_q4g_tiles_plain::~ggml_cuda_q4g_tiles_plain() {}
 bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context &, const ggml_tensor * const *, float * const *, const int64_t *, int, const ggml_tensor *, bool, const float *, int64_t) { return false; }
 bool ggml_cuda_q4g_tiles_check() { return false; }
 void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context &) {}
-bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *) { return false; }
+bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, bool) { return false; }
 bool ggml_cuda_q4g_tiles_any(const ggml_tensor *) { return false; }
 void ggml_cuda_q4g_tiles_read(const ggml_tensor *, void *, size_t, size_t, size_t, size_t, size_t) {}
 ggml_cuda_q4g_tiles_write::ggml_cuda_q4g_tiles_write(const ggml_tensor *) : b(nullptr) {}

@@ -58,7 +58,7 @@ bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor 
 bool ggml_cuda_q4g_tiles_check();
 // In one launch for 1 to 16 tokens: res = rms_norm(y) * wpost + add, h = rms_norm(res) * wpre, and h's INT8 rows, kept in the
 // context for the products of h that come next (ggml_cuda_q4g_tiles_mul), the values and their order those of the launches it
-// replaces. next: the first weight h is multiplied by. false: not this shape (nothing done). GGML_CUDA_Q4G_RESIDUAL=0: never
+// replaces. next: the first weight h is multiplied by. rows_only: h itself is not written (its readers take the INT8 rows). false: not this shape (nothing done). GGML_CUDA_Q4G_RESIDUAL=0: never
 bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_tensor * norm1, const ggml_tensor * mul1, ggml_tensor * res,
-        const ggml_tensor * norm2, ggml_tensor * h, const ggml_tensor * next);
+        const ggml_tensor * norm2, ggml_tensor * h, const ggml_tensor * next, bool rows_only);
 void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context & ctx);   // before each graph
