@@ -6,6 +6,7 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-schema.h"
+#include "server-spec-replay.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -94,7 +95,7 @@ static common_speculative_output_limits server_output_limits(const common_params
     return result;
 }
 
-// a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
+// a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again, at any temperature
 static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
         llama_context * ctx,
@@ -5275,9 +5276,10 @@ private:
             const int64_t at0 = ggml_time_us();
             {
                 // the sampler is restored only with the target's checkpoint, which a draft no longer than the recurrent
-                // states the context keeps does not take; the clone copies the candidates of the whole vocabulary
-                const bool may_restore = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                // states the context keeps does not take, nor a replay, accepted whole; the clone copies the candidates
+                // of the whole vocabulary
+                const bool may_restore = !slot.spec_is_replay && (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt)));
                 common_sampler_ptr smpl_save(may_restore ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
@@ -5294,19 +5296,30 @@ private:
                             slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
                             std::vector<double>(slot.spec_draft.size(), 1.0), slot.spec_synth_rng, slot.spec_is_replay);
                     slot.warm_k--;
-                } else if (!synth_probs.empty()) {
-                    // synthetic acceptance replaces verification entirely, so it comes first
-                    accepted = server_sample_and_accept_synth(
-                            slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
-                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-                } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
-                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
-                } else if (use_rejection) {
-                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
-                    const int64_t sa0 = ggml_time_us();
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
-                    if (g_spec_timing.on) g_spec_timing.add_x(4, sa0);
+                    switch (spec_verify_mode(!synth_probs.empty(), slot.spec_is_replay, use_rejection)) {
+                        case SPEC_VERIFY_SYNTH:
+                            {
+                                // synthetic acceptance replaces verification entirely
+                                accepted = server_sample_and_accept_synth(
+                                        slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
+                                        synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
+                            } break;
+                        case SPEC_VERIFY_REPLAY:
+                            {
+                                accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                            } break;
+                        case SPEC_VERIFY_REJECTION:
+                            {
+                                accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                            } break;
+                        case SPEC_VERIFY_MATCH:
+                            {
+                                const int64_t sa0 = ggml_time_us();
+                                accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                                if (g_spec_timing.on) g_spec_timing.add_x(4, sa0);
+                            } break;
+                    }
                 }
                 slot.spec_i_batch.clear();
 
@@ -5326,7 +5339,8 @@ private:
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }
 
-                        // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                        // partial acceptance is not supported by the context -> truncate the draft and restore the state,
+                        // the replay accepts the truncated draft whole (spec_verify_mode), so it does not restore again
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
 
