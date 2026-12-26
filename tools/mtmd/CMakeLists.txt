@@ -27,6 +27,7 @@ add_library(mtmd
             clip-impl.h
             clip-model.h
             clip-graph.h
+            clip-moe-guest.h
             models/models.h
             models/cogvlm.cpp
             models/conformer.cpp

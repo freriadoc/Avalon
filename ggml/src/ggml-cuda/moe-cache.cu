@@ -7929,7 +7929,11 @@ static void * moe_cache_borrow(void * opaque, void * backend, size_t bytes) {
         return nullptr;
     }
     std::unique_lock<std::mutex> lock(session->mu);
-    if (device->dead.load() || !device->budget_ready) {
+    if (device->dead.load()) {
+        return nullptr;
+    }
+    if (!device->budget_ready) {
+        MOE_CACHE_LOG("[moe-cache] CUDA%d borrow: budget not ready, %zu MiB not lent\n", device->physical, bytes >> 20);
         return nullptr;
     }
 

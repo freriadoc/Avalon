@@ -337,6 +337,13 @@ llama_build_and_test(test-mtmd-c-api.c LINK mtmd)
 
 llama_build_and_test(test-mtmd-impl.cpp LINK mtmd)
 
+if (UNIX AND NOT GGML_BACKEND_DL AND GGML_CPU AND NOT (GGML_CUDA OR GGML_HIP OR GGML_MUSA OR GGML_VULKAN OR GGML_METAL OR GGML_SYCL OR GGML_OPENCL OR GGML_CANN))
+    # the clip encoder's compute buffer and the MoE cache: the scheduler and a tiny encoder on a fake GPU and
+    # cache. CPU-only builds: a GPU backend would register the real cache provider over the fake one and open the device
+    llama_build_and_test(test-mtmd-moe-guest.cpp LINK mtmd ggml)
+    target_include_directories(test-mtmd-moe-guest PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/tools/mtmd)
+endif()
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)

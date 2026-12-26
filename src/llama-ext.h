@@ -144,6 +144,13 @@ LLAMA_API void llama_reserve_pending(struct llama_context * ctx);
 // outlive ctx. Returns false if owner has no cache.
 LLAMA_API bool llama_share_moe_cache(struct llama_context * ctx, struct llama_context * owner);
 
+// The MoE expert cache session of ctx (NULL without one), for a scheduler outside libllama that borrows its compute
+// buffers from it as a guest (mtmd's clip encoder, ggml_backend_sched_share_moe_cache). ctx must outlive that guest.
+LLAMA_API void * llama_moe_cache_session(struct llama_context * ctx);
+// ctx's queued work done and the cache entries its last prefill read in place released, so that the cache can lend to
+// a guest; call between decodes. A no-op without a cache.
+LLAMA_API void   llama_moe_cache_quiesce(struct llama_context * ctx);
+
 // Select which appended NextN block the DECODER_MTP graph runs (offset past
 // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
 // chain multiple trained NextN heads. Default 0 (first head).
