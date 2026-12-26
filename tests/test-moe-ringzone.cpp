@@ -32,7 +32,7 @@ static int kfd_compute_queues(void) {
         if (e->d_name[0] == '.') {
             continue;
         }
-        char type[128];
+        char type[512];
         snprintf(type, sizeof(type), "%s/%s/type", dir, e->d_name);
         int fd = open(type, O_RDONLY);
         if (fd < 0) {
