@@ -194,6 +194,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     llama_build(test-gbnf-validator.cpp LINK llama)
 
+    llama_build_and_test(test-tokenizer-cache.cpp ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-2.gguf ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
+
     # build test-tokenizer-1-bpe target once and add many tests
     llama_build(test-tokenizer-1-bpe.cpp)
 
