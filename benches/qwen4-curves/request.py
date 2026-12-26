@@ -21,5 +21,5 @@ else:
 r = urllib.request.Request(f'http://127.0.0.1:{port}{url}', json.dumps(req).encode(), {'Content-Type': 'application/json'})
 j = json.load(urllib.request.urlopen(r, timeout=1800))
 t = j.get('timings', {})
-print(f"{path}: prompt {t.get('prompt_n')} tokens, {t.get('prompt_per_second', 0):.1f} t/s | generated {t.get('predicted_n')} "
+print(  # noqa: NP100
       f"tokens, {t.get('predicted_per_second', 0):.2f} t/s | drafts accepted {t.get('draft_n_accepted', '-')}")
