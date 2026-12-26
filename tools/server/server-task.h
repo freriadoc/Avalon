@@ -706,7 +706,7 @@ struct server_prompt_cache_state {
     // the layout a folder save would write for this RAM state (llama_state_dir_capture), so that eviction can spill
     // it to disk without a context: [0] = target, [1] = draft. Set when the state was saved while --cache-disk-dir
     // was on; empty when there is no disk tier, when the state has no draft, or when the capture failed
-    std::vector<uint8_t> dir_cap[2]{};
+    std::array<std::vector<uint8_t>, 2> dir_cap{};
 
     bool on_disk() const {
         return !disk_dir.empty();
