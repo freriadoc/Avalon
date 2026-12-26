@@ -14826,11 +14826,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_Q8_0, 2560, 3, {1024, 48, 48, 512}));
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_Q4_K, 512, 2, {64, 40, 0, 0}));
     // q4_g: Muse Glimmer's Q / K / V / gate products (rows scaled down) at 1 - 8 columns
-    for (int n : {1, 2, 3, 5, 8}) {
+    for (int n : {1, 2, 3, 5, 8, 9, 13, 16, 17, 25, 32}) {
         test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_Q4_G, 1536, n, {512, 64, 64, 512}));
     }
-    // q4_g at Glimmer's shapes (K 6656 / 19968): mmvq 1 - 8 columns (k32 / kdec at 2 - 8), mmq above
-    for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 64}) {
+    // q4_g at Glimmer's shapes (K 6656 / 19968): mmvq 1 - 8 columns (k32 / kdec at 2 - 8), 16 on tiles, mmq above
+    for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 16, 17, 25, 32, 33, 64}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_G, GGML_TYPE_F32, 256, n, 6656, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_G, GGML_TYPE_F32, 128, n, 19968, {1, 1}, {1, 1}));
     }
@@ -14840,26 +14840,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1664, n, 6656, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 48, n, 1056, {1, 1}, {1, 1}));
     }
-    for (int n : {1, 2, 5, 8, 9, 40}) {
+    for (int n : {1, 2, 5, 8, 9, 16, 17, 32, 40}) {
         test_cases.emplace_back(new test_mul_mat_ffn(GGML_TYPE_Q4_G, 1024, n, 1536));
     }
     // q4_g on the concatenation of equal parts (the layers a DFlash draft reads: a scale a part under GGML_CUDA_Q4G_TILES)
-    for (int n : {1, 4, 8, 12}) {
+    for (int n : {1, 4, 8, 12, 16, 24, 32}) {
         test_cases.emplace_back(new test_mul_mat_parts(GGML_TYPE_Q4_G, 1024, 5, n, 64));
     }
-    // q4_g read whole, through a view, and under a LoRA (GGML_CUDA_Q4G_TILES: tiles up to 8 columns, MMQ's loader above)
-    for (int n : {1, 3, 8, 9, 40}) {
+    // q4_g read whole, through a view, and under a LoRA (GGML_CUDA_Q4G_TILES: tiles up to 16 columns, MMQ's loader above)
+    for (int n : {1, 3, 8, 9, 16, 21, 40}) {
         test_cases.emplace_back(new test_mul_mat_view_lora(GGML_TYPE_Q4_G, 1024, n, 64, 16, 32, 8));
         test_cases.emplace_back(new test_mul_mat_view_lora(GGML_TYPE_Q4_G, 6656, n, 256, 0, 48, 4));
     }
     // an LM head: rewritten in more than one part, read from the middle of a tile
-    for (int n : {1, 5, 8, 9}) {
+    for (int n : {1, 5, 8, 9, 16, 32}) {
         test_cases.emplace_back(new test_mul_mat_view_lora(GGML_TYPE_Q4_G, 1024, n, 202048, 100005, 700, 4));
         test_cases.emplace_back(new test_mul_mat_get_rows(GGML_TYPE_Q4_G, 1024, n, 202048));
         test_cases.emplace_back(new test_mul_mat_get_rows(GGML_TYPE_Q4_G, 512, n, 64));
     }
     for (int k : {1024, 2048, 2560, 6656, 8704}) {
-        for (int n : {1, 3, 8, 9}) {
+        for (int n : {1, 3, 8, 9, 16, 17, 32}) {
             test_cases.emplace_back(new test_norm_residual_mul_mat(GGML_TYPE_Q4_G, k, n));
         }
     }

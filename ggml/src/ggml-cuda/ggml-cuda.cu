@@ -2684,6 +2684,11 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     return use_mul_mat_vec_f;
 }
 
+// the most columns of a product by w that go to mmvq's entry: 8, or those of the kernels on tiles (GGML_CUDA_Q4G_TILES)
+static int64_t ggml_cuda_mmvq_max_cols(const ggml_tensor * w) {
+    return w->type == GGML_TYPE_Q4_G && ggml_cuda_q4g_tiles_class(w->type, ggml_cuda_info().devices[ggml_cuda_get_device()].cc, w->ne[0], w->ne[1]) &&
+        !ggml_cuda_q4g_tiles_refused(w) ? std::max(MMVQ_MAX_BATCH_SIZE, ggml_cuda_q4g_tiles_tmax()) : MMVQ_MAX_BATCH_SIZE;
+}
 static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
@@ -2694,7 +2699,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                                    src0->view_src;
 
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear && src1->type == GGML_TYPE_F32 &&
-                             dst->type == GGML_TYPE_F32 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
+                             dst->type == GGML_TYPE_F32 && src1->ne[1] <= ggml_cuda_mmvq_max_cols(src0);
 
     // fusion is not universally faster on Pascal
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -2707,14 +2712,14 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     }
     // no fusion for a product that MMQ takes (Ampere's threshold for q4_K, GGML_CUDA_MMVQ_MAX); the other cards as before
     static const bool mmvq_max_set = getenv("GGML_CUDA_MMVQ_MAX") != nullptr;
-    if (tensor->op == GGML_OP_MUL_MAT && ggml_is_quantized(src0->type) && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
+    if (tensor->op == GGML_OP_MUL_MAT && ggml_is_quantized(src0->type) && src1->ne[1] <= ggml_cuda_mmvq_max_cols(src0) &&
             (mmvq_max_set || (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_ADA_LOVELACE)) &&
             !ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1], src0->ne[1], src0)) {
         return false;
     }
     // up to MMVQ_MAX_BATCH_SIZE columns (the kernel fuses the gate and the GLU for each), as many as one matrix of
     // a few tokens; not batched products
-    if (tensor->op == GGML_OP_MUL_MAT && (dst->ne[1] > MMVQ_MAX_BATCH_SIZE || dst->ne[2] != 1 || dst->ne[3] != 1)) {
+    if (tensor->op == GGML_OP_MUL_MAT && (dst->ne[1] > ggml_cuda_mmvq_max_cols(src0) || dst->ne[2] != 1 || dst->ne[3] != 1)) {
         return false;
     }
 

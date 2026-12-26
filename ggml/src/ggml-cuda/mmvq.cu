@@ -345,9 +345,9 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11, int64_
     if (!ggml_is_quantized(type)) {
         return false;
     }
-    // GGML_CUDA_Q4G_TILES: the weights in tiles keep mmvq's entries and fusions up to 8 tokens (their own kernels there)
+    // GGML_CUDA_Q4G_TILES: the weights in tiles keep mmvq's entries and fusions up to 16 tokens (their own kernels there)
     if (w && ggml_cuda_q4g_tiles_class(type, cc, w->ne[0], w->ne[1]) && !ggml_cuda_q4g_tiles_refused(w)) {
-        return ne11 <= MMVQ_MAX_BATCH_SIZE;
+        return ne11 <= ggml_cuda_q4g_tiles_tmax();
     }
     // GGML_CUDA_MMVQ_MAX=N: MMQ from N + 1 columns on, whatever the card and the type (8: the former thresholds of Ampere)
     static const int mmvq_max = getenv("GGML_CUDA_MMVQ_MAX") ? atoi(getenv("GGML_CUDA_MMVQ_MAX")) : -1;
@@ -4132,6 +4132,34 @@ void ggml_cuda_mul_mat_vec_q(
         return;
     }
 
+    // more columns than the kernels below take: only a weight of the tiles' class that is read by its rows (GGML_CUDA_Q4G_TILES)
+    if (!ids && ne11 > MMVQ_MAX_BATCH_SIZE) {
+        for (int64_t c0 = 0; c0 < ne11; c0 += MMVQ_MAX_BATCH_SIZE) {
+            const auto part = [&](const ggml_tensor * t) {
+                ggml_tensor v = *t;
+                v.ne[1] = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, ne11 - c0);
+                v.data  = (char *) t->data + c0 * t->nb[1];
+                return v;
+            };
+            const ggml_tensor x = part(src1);
+            ggml_tensor       y = part(dst), b[2];
+            ggml_cuda_mm_fusion_args_host f{};
+            if (fusion) {
+                f = *fusion;
+                f.q8_dst = nullptr;
+                const ggml_tensor ** bias[2] = { &f.x_bias, &f.gate_bias };
+                for (int i = 0; i < 2; ++i) {
+                    if (*bias[i] && (*bias[i])->ne[1] > 1) {
+                        b[i] = part(*bias[i]);
+                        *bias[i] = &b[i];
+                    }
+                }
+            }
+            ggml_cuda_mul_mat_vec_q(ctx, src0, &x, ids, &y, fusion ? &f : nullptr);
+        }
+        return;
+    }
+
     const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
@@ -4381,6 +4409,12 @@ void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, const ggml_t
             rows();
             return;
         }
+    }
+    if (src1->ne[1] > MMVQ_MAX_BATCH_SIZE) {   // as in ggml_cuda_mul_mat_vec_q
+        for (int m = 0; m < n; m++) {
+            ggml_cuda_mul_mat_vec_q(ctx, src0[m], src1, nullptr, dst[m], nullptr);
+        }
+        return;
     }
     const int64_t ne00 = src0[0]->ne[0];
     const int64_t ne10 = src1->ne[0];

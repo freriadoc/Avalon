@@ -5,10 +5,10 @@
 // checkpoints of a model trained with a scale a token are made of, gives the place of its rows to its tiles of 16 rows with
 // that pair as heads (2112 bytes for 16 rows and 256 columns instead of 2176; the rows come back bit for bit), at its first
 // product, never under a graph capture (then it keeps its rows). Any other Q4_G weight keeps its rows and today's products.
-// Readers: the products of 1 to 8 tokens by vtiles.cuh's kernels (Q, K, V and the gate in one launch, gate and up with the
+// Readers: the products of 1 to 16 tokens by vtiles.cuh's kernels (Q, K, V and the gate in one launch, gate and up with the
 // GLU in one launch, a bias or residual added); MMQ by a loader of tiles (mmq-load-tiles.cuh). Both with INT8 activations
-// at one scale a block of 32 columns, llama.cpp's q8_1 (GGML_CUDA_Q4G_TILES_TOK = false; true: one scale a token, as these
-// models were trained and as QEngine does: steps 0.07 to 0.35 ms shorter, prefill 1 % slower, perplexity +2.2 % on code).
+// at one scale a block of 32 columns, llama.cpp's q8_1 (one scale a token, as these models were
+// trained and as QEngine does: steps 0.07 to 0.35 ms shorter, prefill 1 % slower, perplexity +2.2 % on code).
 // Any other shape of product, a view, and any other operation that reads the weight (get_rows of a tied head: all its rows
 // at each call): through the rows written back in pool memory. get_tensor, set_tensor (synchronous or not) and copies go through the rows.
 // The order of the tiles is the one of QEngine's k_verify_t (MIT, Copyright (c) 2026 Krzysztof Jagus), see vtiles.cuh.
@@ -56,17 +56,9 @@ private:
 bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * const * w, float * const * dst, const int64_t * ld,
         int n, const ggml_tensor * src1, bool glu, const float * bias, int64_t ldb);
 bool ggml_cuda_q4g_tiles_check();
-// The scale of the INT8 activations: one a token (true: what these models were trained with, QEngine's) or one a block of 32
-// columns (false: llama.cpp's q8_1). The kernels, the residual and the MMQ loader have both
-constexpr bool GGML_CUDA_Q4G_TILES_TOK = false;
-static inline bool ggml_cuda_q4g_tiles_tok() { return GGML_CUDA_Q4G_TILES_TOK; }
-// In one launch for 1 to 8 tokens: res = rms_norm(y) * wpost + add, h = rms_norm(res) * wpre, and h's INT8 rows, kept in the
+// In one launch for 1 to 16 tokens: res = rms_norm(y) * wpost + add, h = rms_norm(res) * wpre, and h's INT8 rows, kept in the
 // context for the products of h that come next (ggml_cuda_q4g_tiles_mul), the values and their order those of the launches it
 // replaces. next: the first weight h is multiplied by. false: not this shape (nothing done). GGML_CUDA_Q4G_RESIDUAL=0: never
 bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_tensor * norm1, const ggml_tensor * mul1, ggml_tensor * res,
         const ggml_tensor * norm2, ggml_tensor * h, const ggml_tensor * next);
 void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context & ctx);   // before each graph
-// the parts of src1 that each take a scale of their own (the equal tensors concatenated into it), 1: the whole row
-int  ggml_cuda_q4g_tiles_parts(const ggml_tensor * src1);
-// the largest magnitude of each part of each of the T rows of x (ldx floats apart, K columns): peak [row * parts + part]
-void ggml_cuda_q4g_tiles_peaks(const float * x, int64_t ldx, int64_t K, int64_t T, int parts, float * peak, cudaStream_t stream);

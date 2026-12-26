@@ -21,12 +21,10 @@ void quantize_row_q8_1_cuda(
         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
-// peak (GGML_CUDA_Q4G_TILES, DS4 only): the largest magnitude of each part of peak_cols columns of each row
-// ([row * parts + part]), for one scale a token and a part
 void quantize_mmq_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy,
         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
-        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream, const float * peak = nullptr, int peak_cols = 0);
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
 void quantize_mmq_fp4_cuda(const float *   x,
                              const int32_t * ids,
