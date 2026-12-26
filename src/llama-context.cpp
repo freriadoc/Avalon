@@ -2548,6 +2548,29 @@ static void copy_tensor_async_rows(
 
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, tensor);
         T * row_ptr = dst.data + (size_t) row * stride;
+
+        // the tokens of a drafted batch, 4 bytes each, which the allocator set at even distances: one copy (16 of them, 40 us on a 3090)
+        if (stride == 1 && n_elements == 1 && !counts) {
+            size_t n = 1;
+            const ptrdiff_t dist = i + 1 < tensors.size() && tensors[i + 1] ? (char *) tensors[i + 1]->data - (char *) tensor->data : 0;
+            while (dist >= (ptrdiff_t) sizeof(T) && i + n < tensors.size() && tensors[i + n] && tensors[i + n]->buffer == tensor->buffer &&
+                    tensors[i + n]->type == tensor->type && ggml_nelements(tensors[i + n]) == 1 &&
+                    (char *) tensors[i + n]->data - (char *) tensor->data == (ptrdiff_t) n * dist) {
+                n++;
+            }
+            if (n >= 8) {
+                GGML_ASSERT((size_t) row + n <= dst.size);
+                ggml_tensor span = *tensor;   // over all of them
+                span.type = GGML_TYPE_I8;
+                span.ne[0] = (int64_t) ((n - 1) * dist + sizeof(T));
+                span.ne[1] = span.ne[2] = span.ne[3] = 1;
+                span.nb[0] = 1;
+                span.nb[1] = span.nb[2] = span.nb[3] = span.ne[0];
+                ggml_backend_tensor_get_2d_async(backend, &span, row_ptr, 0, sizeof(T), n, dist, sizeof(T));
+                i += n - 1;
+                continue;
+            }
+        }
         ggml_backend_tensor_get_async(backend, tensor, row_ptr, 0, ggml_nbytes(tensor));
 
         if (counts) {
@@ -3550,7 +3573,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                // DFlash2: the selector's lattice, its candidates and their scores at the head of each row, alone
+                const size_t k_sel = hparams.dflash_selector_top_k;
+                const size_t n_head = k_sel > 0 && !masked && ggml_is_contiguous(t_h_nextn) && strcmp(t_h_nextn->name, "dflash2_lattice") == 0 ? std::min<size_t>(n_embd, k_sel*(k_sel + 1)) : n_embd;
+                if (n_head < n_embd && n_rows > 1) {
+                    ggml_backend_tensor_get_2d_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_head*sizeof(float), n_rows, n_embd*sizeof(float), n_embd*sizeof(float));
+                } else {
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                }
                 extract_all_idxs = extract_all_idxs || !masked;
                 // the whole batch in one ubatch, its rows in batch order
                 bool whole = !masked && n_tokens_prev == 0 && (int64_t) ubatch.n_tokens == n_tokens_all &&
