@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "head-tiles.cuh"
 #include "ggml-backend-impl.h"
 #include "quantize.cuh"
 #include "unary.cuh"
@@ -4037,6 +4038,7 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+    ggml_cuda_head_tiles_guard(src0, "mul_mat_vec_q");   // GGML_CUDA_HEAD_TILES: a product that did not go through the tiles
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 

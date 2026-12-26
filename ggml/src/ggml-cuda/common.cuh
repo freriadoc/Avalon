@@ -1755,6 +1755,7 @@ struct ggml_backend_cuda_context {
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
     std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    uint64_t head_tiles_epoch = 0;   // GGML_CUDA_HEAD_TILES: ggml_cuda_head_tiles_epoch() the captured graphs were made under
 
     int64_t last_graph_eviction_sweep = 0;
     int64_t graph_use_clock = 0;

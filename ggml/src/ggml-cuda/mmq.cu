@@ -50,6 +50,7 @@ static __global__ void k_mmq_tile_prefix_groups(const int32_t * __restrict__ bou
 #include <string>
 #include <cstring>
 #include "dense-kx.cuh"
+#include "head-tiles.cuh"
 #include "hc-tiles.cuh"
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
@@ -464,6 +465,7 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+    ggml_cuda_head_tiles_guard(src0, "mul_mat_q");   // GGML_CUDA_HEAD_TILES: a product that did not go through the tiles
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 

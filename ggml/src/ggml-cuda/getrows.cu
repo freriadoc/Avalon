@@ -1,4 +1,5 @@
 #include "getrows.cuh"
+#include "head-tiles.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
 #include "mk.cuh"
@@ -568,7 +569,8 @@ void get_rows_cuda(
 }
 
 void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * src0 = dst->src[0];
+    const ggml_cuda_head_tiles_plain head_rows(ctx, dst->src[0]);   // GGML_CUDA_HEAD_TILES: the rows of a weight held in tiles
+    const ggml_tensor * src0 = head_rows.w;
     const ggml_tensor * src1 = dst->src[1];
 
     cudaStream_t stream = ctx.stream();

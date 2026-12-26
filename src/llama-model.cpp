@@ -3293,6 +3293,11 @@ void llama_model::prepare_head_screen() const {
         if (prepare != nullptr) {
             prepare(w);
         }
+        // GGML_CUDA_HEAD_TILES (ggml-cuda, head-tiles.cuh; NVIDIA, =0 off): the q6_K LM head as tiles of 16 rows
+        auto * tiles = reg ? (bool (*)(const ggml_tensor *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head_tiles_prepare") : nullptr;
+        if (tiles != nullptr) {
+            tiles(w);
+        }
         return;
     }
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
