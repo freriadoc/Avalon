@@ -1347,9 +1347,17 @@ void llama_kv_cache::zero_stale_v_tail(uint32_t strm) {
         return;
     }
 
+    // NVIDIA's attention adds nothing for a cell of zero weight: a memset a layer saved whenever drafts were rejected
+    // (LLAMA_KV_ZERO_TAIL=1: zeroed there too)
+    static const bool everywhere = getenv("LLAMA_KV_ZERO_TAIL") && atoi(getenv("LLAMA_KV_ZERO_TAIL")) != 0;
+
     for (const auto & layer : layers) {
         ggml_tensor * v = layer.v_stream[strm];
         if (v == nullptr) {
+            continue;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(v->buffer));
+        if (!everywhere && dev && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0) {
             continue;
         }
         ggml_backend_tensor_memset(v, 0, size_t(first)*v->nb[1], size_t(top - first)*v->nb[1]);
