@@ -61,4 +61,8 @@ bool ggml_cuda_q4g_tiles_check();
 // replaces. next: the first weight h is multiplied by. rows_only: h itself is not written (its readers take the INT8 rows). false: not this shape (nothing done). GGML_CUDA_Q4G_RESIDUAL=0: never
 bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_tensor * norm1, const ggml_tensor * mul1, ggml_tensor * res,
         const ggml_tensor * norm2, ggml_tensor * h, const ggml_tensor * next, bool rows_only);
+// The same after a DFlash2 convolution (GGML_OP_DFLASH_CONV): res = conv + add, h = rms_norm(res) * wpre and h's INT8 rows; res and norm nullptr:
+// h is conv itself, with its INT8 rows. GGML_CUDA_Q4G_CONV=0: never
+bool ggml_cuda_q4g_tiles_conv(ggml_backend_cuda_context & ctx, const ggml_tensor * conv, ggml_tensor * res, const ggml_tensor * norm, ggml_tensor * h,
+        const ggml_tensor * next, bool rows_only);
 void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context & ctx);   // before each graph

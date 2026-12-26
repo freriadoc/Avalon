@@ -3873,6 +3873,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_ple_mix(ctx, dst);
             break;
         case GGML_OP_DFLASH_CONV:
+            if (ctx.q4g_act == dst) {   // done with its INT8 rows (ggml_cuda_q4g_tiles_conv)
+                break;
+            }
             ggml_cuda_op_dflash_conv(ctx, dst);
             break;
         case GGML_OP_SSM_SCAN:
@@ -8651,6 +8654,35 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 2;
     }
 
+    if (node->op == GGML_OP_DFLASH_CONV) {
+        // a DFlash2 convolution with the INT8 rows of the product it feeds, or with the residual, the norm and its INT8 rows (GGML_CUDA_Q4G_TILES)
+        int k[4], n = i + 1;
+        for (int & v : k) {
+            while (n < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[n])) {
+                n++;
+            }
+            v = n++;
+        }
+        const auto tiles_read = [&](const int m, const ggml_tensor * x) {
+            const ggml_tensor * mm = m < cgraph->n_nodes ? cgraph->nodes[m] : nullptr;
+            return mm && mm->op == GGML_OP_MUL_MAT && mm->src[1] == x && mm->src[0]->type == GGML_TYPE_Q4_G && !(x->flags & (GGML_TENSOR_FLAG_HALF | GGML_TENSOR_FLAG_ELIDED));
+        };
+        if (tiles_read(k[0], node) && ggml_cuda_q4g_tiles_conv(*cuda_ctx, node, nullptr, nullptr, node, cgraph->nodes[k[0]]->src[0], ggml_cuda_q4g_rows_only(cgraph, i))) {
+            return 0;   // no other node taken: ggml_cuda_compute_forward sees it done (q4g_act)
+        }
+        if (k[3] < cgraph->n_nodes) {
+            ggml_tensor * add = cgraph->nodes[k[0]], * norm = cgraph->nodes[k[1]], * mul = cgraph->nodes[k[2]];
+            const int out[2] = { k[0], k[2] }, nodes[4] = { i, k[0], k[1], k[2] };
+            const enum ggml_op ops[4] = { GGML_OP_DFLASH_CONV, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+            if (add->op == GGML_OP_ADD && (add->src[0] == node) != (add->src[1] == node) && norm->op == GGML_OP_RMS_NORM && norm->src[0] == add && mul->op == GGML_OP_MUL &&
+                    (mul->src[0] == norm) != (mul->src[1] == norm) && !(add->flags & (GGML_TENSOR_FLAG_HALF | GGML_TENSOR_FLAG_ELIDED)) && tiles_read(k[3], mul) &&
+                    ggml_can_fuse_subgraph_ext(cgraph, nodes, 4, ops, out, 2) &&
+                    ggml_cuda_q4g_tiles_conv(*cuda_ctx, node, add, norm, mul, cgraph->nodes[k[3]]->src[0], ggml_cuda_q4g_rows_only(cgraph, k[2]))) {
+                return k[2] - i;
+            }
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         // the residual, then the norm of the next product and its INT8 rows (GGML_CUDA_Q4G_TILES): one launch
         int k[3], n = i + 3;
@@ -11249,6 +11281,26 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 params->add_alloc_dep(params->user_data, t, until);
             }
         };
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // a DFlash2 convolution fused with the residual, the norm and the INT8 rows that follow (ggml_cuda_q4g_tiles_conv): a block
+        // reads the rows before its own, so what it reads lives until the last output
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_tensor * conv = cgraph->nodes[i];
+            if (conv->op != GGML_OP_DFLASH_CONV) {
+                continue;
+            }
+            const enum ggml_op ops[3] = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+            int k = i;
+            for (int j = 0; j < 3 && k >= 0; ++j) {
+                do { ++k; } while (k < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[k]));
+                k = k < cgraph->n_nodes && cgraph->nodes[k]->op == ops[j] ? k : -1;
+            }
+            if (k > 0) {
+                keep(conv->src[0], cgraph->nodes[k]);
+                keep(conv->src[1], cgraph->nodes[k]);
+            }
+        }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         // GGML_CUDA_MOE_SHEXP_STREAM=1: the nodes between a hosted MoE block and the first reader of its output
         // (the shared expert) run on a second stream from the block's publication (moe-cache.cu): what the block's kernels
         // read or write meanwhile (glu, the activations, the ids and the routing they come from) is kept alive until that
