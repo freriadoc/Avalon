@@ -24,7 +24,7 @@ static bool mmq_hct_launch(ggml_backend_cuda_context & ctx, const mmq_args & arg
 
 void ggml_cuda_mul_mat_q_hct(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const int hct) {
     const bool fallback = ggml_cuda_mmq_needs_fallback(args.nrows_x);
-    GGML_ASSERT(args.type_x == GGML_TYPE_Q8_0 && args.nsamples_x == 1 && args.nchannels_x == 1 && !args.ids_dst && !args.x_experts && !args.pair);
+    GGML_ASSERT(args.type_x == GGML_TYPE_Q8_0 && args.nsamples_x == 1 && (hct == 1 || args.nchannels_x == 1) && !args.ids_dst && !args.x_experts && !args.pair);
     // down: 16 rows a tile, whole MMQ tiles of columns; up: whole MMQ tiles of rows in each of the 4 streams (2048 or 2560 channels)
     GGML_ASSERT(hct == 1 ? args.nrows_x % 16 == 0 && args.ncols_x % 256 == 0 : args.nrows_x % (4*128) == 0);
     const bool ok = hct == 2 ? mmq_hct_launch<2, false>(ctx, args, stream) :

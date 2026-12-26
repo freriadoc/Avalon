@@ -1043,10 +1043,12 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 #endif
     // two copies of the loop: the full tile's with its bounds known at compile time (the code of before: a run-time bound
     // in every tile cost 9 % of a 16k prompt, 24 Dec.), the last tile's with the bounds of its rows
+    // hct: the first block of the slice of K (a channel: mmq.cu's GGML_CUDA_MMQ_KSPLIT), 0 for a whole product
+    [[maybe_unused]] const int hct_kb = hct != 0 ? offset_x - (hct_rows - 1 - tile_x_max_i)*stride_row_x : 0;
 #define MMQ_TILE_K_LOOP(J_MAX, L_OK)                                                              \
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {                           \
         if constexpr (hct != 0) {                                                                 \
-            ggml_cuda_mmq_load_tiles_hct<type, J, fallback, hct>(x, tile_x, hct_rows - 1 - tile_x_max_i, kb0, tile_x_max_i, stride_row_x, hct_rows); \
+            ggml_cuda_mmq_load_tiles_hct<type, J, fallback, hct>(x, tile_x, hct_rows - 1 - tile_x_max_i, hct_kb + kb0, tile_x_max_i, stride_row_x, hct_rows); \
         } else {                                                                                  \
             load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);                    \
         }                                                                                         \
