@@ -49,6 +49,7 @@ env:
 jobs:
   build-cmake-pkg:
     uses: ./.github/workflows/build-cmake-pkg.yml
+    secrets: inherit
 
   ubuntu:
     strategy:
