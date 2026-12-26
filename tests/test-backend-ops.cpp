@@ -6067,6 +6067,41 @@ struct test_mul_mat_get_rows : public test_case {
     }
 };
 
+// the end of a half layer and the head of the next one: rms_norm(y) * w + residual, rms_norm * w, a product (one launch and the
+// activation's INT8 rows with the CUDA backend's tiles)
+struct test_norm_residual_mul_mat : public test_case {
+    const ggml_type type;
+    const int64_t k;
+    const int64_t n;
+
+    std::string vars() override {
+        return VARS_TO_STR3(type, k, n);
+    }
+
+    test_norm_residual_mul_mat(ggml_type type = GGML_TYPE_Q4_G, int64_t k = 1024, int64_t n = 1) : type(type), k(k), n(n) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NORM_RESIDUAL_MUL_MAT";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 2e-2; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, k, k);
+        for (int i = 0; i < 3; i++) {   // the weight is in tiles from its first product on
+            ggml_tensor * y = ggml_mul_mat(ctx, w, h);
+            y = ggml_mul(ctx, ggml_rms_norm(ctx, y, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k));
+            ggml_tensor * r = ggml_add(ctx, y, h);
+            h = ggml_mul(ctx, ggml_rms_norm(ctx, r, 1e-5f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k));
+        }
+        return ggml_mul_mat(ctx, w, h);
+    }
+};
+
 // a feed-forward block on quantized weights: gate and up, SwiGLU, down, the residual added (the CUDA backend's fused launches)
 struct test_mul_mat_ffn : public test_case {
     const ggml_type type;
@@ -14822,6 +14857,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_view_lora(GGML_TYPE_Q4_G, 1024, n, 202048, 100005, 700, 4));
         test_cases.emplace_back(new test_mul_mat_get_rows(GGML_TYPE_Q4_G, 1024, n, 202048));
         test_cases.emplace_back(new test_mul_mat_get_rows(GGML_TYPE_Q4_G, 512, n, 64));
+    }
+    for (int k : {1024, 2048, 2560, 6656, 8704}) {
+        for (int n : {1, 3, 8, 9}) {
+            test_cases.emplace_back(new test_norm_residual_mul_mat(GGML_TYPE_Q4_G, k, n));
+        }
     }
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_IQ4_NL, 256, 1, {24, 16, 7, 0}));
     // mmvf: float matrices (qwen4exp's indexer key and query projections: 128 and 512 rows of 2560)

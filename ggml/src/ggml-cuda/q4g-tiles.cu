@@ -440,6 +440,204 @@ template <bool SPAN> static void q4g_launch(const vt::Args & a, const int nw, co
     CUDA_CHECK(cudaGetLastError());
 }
 
+
+// ggml_cuda_q4g_tiles_residual: a block a token, 4 columns a thread and a pass (VPT passes), the sums in the order of rms_norm_f32
+struct q4g_residual_args {
+    const float * y, * wpost, * add, * wpre;
+    float * res, * h;
+    int8_t * q;
+    float * xs, * peak;
+    int64_t ldy, lda;
+    float eps1, eps2;
+    int K, ldt;
+};
+static __device__ __forceinline__ float q4g_dot(const float4 v) { return v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w; }
+// TOK: a scale a token, else one a 32 columns, 8 neighbouring threads (vt::vt_put's codes, scales and sums, bit for bit)
+template <int BS, int VPT, bool TOK> static __global__ void __launch_bounds__(BS) q4g_residual(const q4g_residual_args a) {
+    __shared__ float sm[32];
+    __shared__ int   sums[VPT][BS / 32];
+    const int row = blockIdx.x, tid = threadIdx.x, n4 = a.K / 4;
+    float4 v[VPT], p[VPT], r[VPT], w[VPT];
+    float  s = 0.0f;
+#pragma unroll
+    for (int k = 0; k < VPT; k++) {
+        const int i = tid + k*BS;
+        v[k] = p[k] = r[k] = w[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (i < n4) {
+            v[k] = ((const float4 *) (a.y + row*a.ldy))[i];
+            p[k] = ((const float4 *) a.wpost)[i];
+            r[k] = ((const float4 *) (a.add + row*a.lda))[i];
+            w[k] = ((const float4 *) a.wpre)[i];
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < VPT; k++) {
+        if (tid + k*BS < n4) {
+            s += q4g_dot(v[k]);
+        }
+    }
+    s = block_reduce<block_reduce_method::SUM, BS>(s, sm);
+    const float s1 = rsqrtf(s / a.K + a.eps1);
+    s = 0.0f;
+#pragma unroll
+    for (int k = 0; k < VPT; k++) {
+        const int i = tid + k*BS;
+        if (i < n4) {
+            v[k] = make_float4(s1*v[k].x*p[k].x + r[k].x, s1*v[k].y*p[k].y + r[k].y, s1*v[k].z*p[k].z + r[k].z, s1*v[k].w*p[k].w + r[k].w);
+            ((float4 *) (a.res + (int64_t) row*a.K))[i] = v[k];
+            s += q4g_dot(v[k]);
+        }
+    }
+    __syncthreads();
+    s = block_reduce<block_reduce_method::SUM, BS>(s, sm);
+    const float s2 = rsqrtf(s / a.K + a.eps2);
+    float m = 0.0f;
+#pragma unroll
+    for (int k = 0; k < VPT; k++) {
+        const int i = tid + k*BS;
+        if (i < n4) {
+            v[k] = make_float4(s2*v[k].x*w[k].x, s2*v[k].y*w[k].y, s2*v[k].z*w[k].z, s2*v[k].w*w[k].w);
+            ((float4 *) (a.h + (int64_t) row*a.K))[i] = v[k];
+            m = fmaxf(fmaxf(m, fmaxf(fabsf(v[k].x), fabsf(v[k].y))), fmaxf(fabsf(v[k].z), fabsf(v[k].w)));
+        }
+    }
+    if constexpr (TOK) {
+        __syncthreads();
+        m = block_reduce<block_reduce_method::MAX, BS>(m, sm);
+        if (tid == 0) {
+            a.peak[row] = m;
+        }
+    }
+    // the INT8 rows as vt_quant_row writes them: in a group of 64 columns, the word [k % 4][k / 4] at k
+    float inv = TOK ? 1.0f / vt::tok_scale(m) : 0.0f;
+#pragma unroll
+    for (int k = 0; k < VPT; k++) {
+        const int i = tid + k*BS;
+        int   sum = 0;
+        float d   = 0.0f;
+        if constexpr (!TOK) {
+            d = fmaxf(fmaxf(fabsf(v[k].x), fabsf(v[k].y)), fmaxf(fabsf(v[k].z), fabsf(v[k].w)));   // zeros past the row
+#pragma unroll
+            for (int o = 4; o; o >>= 1) {
+                d = fmaxf(d, __shfl_xor_sync(0xffffffffu, d, o));
+            }
+            d   = d * (1.0f / 127.0f);
+            inv = d > 0.0f ? 1.0f / d : 0.0f;
+        }
+        if (i < n4) {
+            const float  x[4] = { v[k].x, v[k].y, v[k].z, v[k].w };
+            uint32_t c4 = 0;
+#pragma unroll
+            for (int b = 0; b < 4; b++) {
+                const int c = max(-127, min(127, __float2int_rn(x[b] * inv)));
+                sum += c;
+                c4  |= (uint32_t) (c & 255) << 8*b;
+            }
+            ((uint32_t *) (a.q + (int64_t) row*a.K))[(i & ~15) + (i & 3)*4 + ((i >> 2) & 3)] = c4;
+        }
+        if constexpr (TOK) {
+            sum = warp_reduce_sum(sum);
+            if ((tid & 31) == 0) {
+                sums[k][tid >> 5] = sum;
+            }
+        } else {
+#pragma unroll
+            for (int o = 4; o; o >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            }
+            if ((tid & 7) == 0 && i < n4) {
+                ((float2 *) a.xs)[(int64_t) (i >> 3)*a.ldt + row] = make_float2(d, (float) sum);
+            }
+        }
+    }
+    if constexpr (!TOK) {
+        return;
+    }
+    __syncthreads();
+    if (tid < BS / 64) {
+#pragma unroll
+        for (int k = 0; k < VPT; k++) {
+            const int g = tid + k*(BS / 64);
+            if (g < a.K / 256) {
+                a.xs[(int64_t) g*a.ldt + row] = (float) (sums[k][2*tid] + sums[k][2*tid + 1]);
+            }
+        }
+    }
+}
+template <bool TOK> static void q4g_residual_launch(const q4g_residual_args & a, const unsigned T, cudaStream_t stream) {
+    if (a.K <= 256 * 4) {
+        q4g_residual<256, 1, TOK><<<T, 256, 0, stream>>>(a);
+    } else if (a.K <= 512 * 4) {
+        q4g_residual<512, 1, TOK><<<T, 512, 0, stream>>>(a);
+    } else if (a.K <= 1024 * 4) {
+        q4g_residual<1024, 1, TOK><<<T, 1024, 0, stream>>>(a);
+    } else if (a.K <= 2048 * 4) {
+        q4g_residual<1024, 2, TOK><<<T, 1024, 0, stream>>>(a);
+    } else {
+        q4g_residual<1024, 4, TOK><<<T, 1024, 0, stream>>>(a);
+    }
+}
+static constexpr int Q4G_ACT_K = 16384, Q4G_LDT = 8;
+void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context & ctx) {
+    ctx.q4g_act = nullptr;
+    if (!ctx.q4g_act_buf && q4g_on() && ggml_cuda_q4g_tiles_epoch() > 0 &&
+            cudaMalloc(&ctx.q4g_act_buf, Q4G_LDT * (Q4G_ACT_K + sizeof(float)) + vt::scales_len(Q4G_ACT_K, Q4G_LDT, ggml_cuda_q4g_tiles_tok()) * sizeof(float)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        ctx.q4g_act_buf = nullptr;
+    }
+}
+bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_tensor * norm1, const ggml_tensor * mul1, ggml_tensor * res,
+        const ggml_tensor * norm2, ggml_tensor * h, const ggml_tensor * next) {
+    static const bool on = !getenv("GGML_CUDA_Q4G_RESIDUAL") || atoi(getenv("GGML_CUDA_Q4G_RESIDUAL")) > 0;
+    const ggml_tensor * y = norm1->src[0];
+    const ggml_tensor * wpost = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+    const ggml_tensor * add   = res->src[0] == mul1 ? res->src[1] : res->src[0];
+    const ggml_tensor * wpre  = h->src[0] == norm2 ? h->src[1] : h->src[0];
+    const int64_t K = y->ne[0], T = y->ne[1];
+    if (!on || !ctx.q4g_act_buf || T < 1 || T > Q4G_LDT || K % 512 != 0 || K <= 512 || K > Q4G_ACT_K || !q4g_row_threads(K) || next->ne[0] != K || !ggml_cuda_q4g_tiles_is(next)) {
+        return false;
+    }
+    for (const ggml_tensor * t : { y, add, (const ggml_tensor *) res, (const ggml_tensor *) h }) {
+        if (t->type != GGML_TYPE_F32 || t->ne[0] != K || t->ne[1] != T || t->ne[2] != 1 || t->ne[3] != 1 || !ggml_is_contiguous(t) || (uintptr_t) t->data % 16 != 0) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * t : { wpost, wpre }) {
+        if (t->type != GGML_TYPE_F32 || ggml_nelements(t) != K || !ggml_is_contiguous(t) || (uintptr_t) t->data % 16 != 0) {
+            return false;
+        }
+    }
+    // a row is read whole before its outputs are written: an output may lie on an input exactly, on nothing else
+    const auto apart = [](const ggml_tensor * p, const ggml_tensor * q) {
+        const char * p0 = (const char *) p->data, * q0 = (const char *) q->data;
+        return p0 + ggml_nbytes(p) <= q0 || q0 + ggml_nbytes(q) <= p0;
+    };
+    for (const ggml_tensor * o : { (const ggml_tensor *) res, (const ggml_tensor *) h }) {
+        if (!apart(o, wpost) || !apart(o, wpre) || (o->data != y->data && !apart(o, y)) || (o->data != add->data && !apart(o, add))) {
+            return false;
+        }
+    }
+    if (!apart(res, h)) {
+        return false;
+    }
+    q4g_residual_args a{};
+    a.y = (const float *) y->data; a.wpost = (const float *) wpost->data; a.add = (const float *) add->data; a.wpre = (const float *) wpre->data;
+    a.res = (float *) res->data; a.h = (float *) h->data; a.q = (int8_t *) ctx.q4g_act_buf;
+    a.xs = (float *) (a.q + Q4G_LDT * Q4G_ACT_K); a.peak = a.xs + vt::scales_len(Q4G_ACT_K, Q4G_LDT, ggml_cuda_q4g_tiles_tok());
+    a.ldy = a.lda = K; a.K = (int) K; a.ldt = Q4G_LDT;
+    memcpy(&a.eps1, norm1->op_params, sizeof(float));
+    memcpy(&a.eps2, norm2->op_params, sizeof(float));
+    // rms_norm_f32_dispatch's blocks, so its sums
+    if (ggml_cuda_q4g_tiles_tok()) {
+        q4g_residual_launch<true>(a, (unsigned) T, ctx.stream());
+    } else {
+        q4g_residual_launch<false>(a, (unsigned) T, ctx.stream());
+    }
+    CUDA_CHECK(cudaGetLastError());
+    ctx.q4g_act = h;
+    return true;
+}
+
 bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * const * w, float * const * dst, const int64_t * ld,
         const int n, const ggml_tensor * src1, const bool glu, const float * bias, const int64_t ldb) {
     const int64_t K = src1->ne[0], T = src1->ne[1];
@@ -469,11 +667,15 @@ bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor 
     for (int m = 0; m < n; m++) {
         a.p[m].w = (const uint4 *) w[m]->data; a.p[m].dst = dst[glu ? 0 : m]; a.p[m].ld = ld[glu ? 0 : m]; a.p[m].tiles = (int) (w[m]->ne[1] / 16);
     }
-    if (!tok) {
+    const bool ready = parts == 1 && ctx.q4g_act == src1;   // ggml_cuda_q4g_tiles_residual wrote them with src1
+    if (ready) {
+        a.q = (const int8_t *) ctx.q4g_act_buf; a.xs = (const float *) (a.q + Q4G_LDT * Q4G_ACT_K); peak = (float *) a.xs + vt::scales_len(Q4G_ACT_K, Q4G_LDT, tok);
+    }
+    if (!tok && !ready) {
         vt::vt_quantize<false>((const float *) src1->data, ldx, (int) K, (int) T, q.get(), sc.get(), nullptr, ldt, false, stream);
         CUDA_CHECK(cudaGetLastError());
     }
-    for (int p = 0; p < parts && tok; p++) {
+    for (int p = 0; p < parts && tok && !ready; p++) {
         vt::vt_quant_row<<<(unsigned) T, threads, 0, stream>>>((const float *) src1->data + p * Kp, ldx, (int) Kp, q.get() + p * Kp, K,
                 sc.get() + p * (Kp / 256) * ldt, peak + p * ldt, ldt);
         CUDA_CHECK(cudaGetLastError());
@@ -509,6 +711,8 @@ ggml_cuda_q4g_tiles_plain::ggml_cuda_q4g_tiles_plain(ggml_backend_cuda_context &
 ggml_cuda_q4g_tiles_plain::~ggml_cuda_q4g_tiles_plain() {}
 bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context &, const ggml_tensor * const *, float * const *, const int64_t *, int, const ggml_tensor *, bool, const float *, int64_t) { return false; }
 bool ggml_cuda_q4g_tiles_check() { return false; }
+void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context &) {}
+bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *) { return false; }
 bool ggml_cuda_q4g_tiles_any(const ggml_tensor *) { return false; }
 void ggml_cuda_q4g_tiles_read(const ggml_tensor *, void *, size_t, size_t, size_t, size_t, size_t) {}
 int  ggml_cuda_q4g_tiles_parts(const ggml_tensor *) { return 1; }

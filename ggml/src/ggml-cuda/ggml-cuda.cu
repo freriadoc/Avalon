@@ -1106,6 +1106,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (kx_slice != nullptr) {
         CUDA_CHECK(cudaFree(kx_slice));
     }
+    if (q4g_act_buf != nullptr) {
+        CUDA_CHECK(cudaFree(q4g_act_buf));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -8601,6 +8604,25 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
+        // the residual, then the norm of the next product and its INT8 rows (GGML_CUDA_Q4G_TILES): one launch
+        int k[3], n = i + 3;
+        for (int & v : k) {
+            while (n < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[n])) {
+                n++;
+            }
+            v = n++;
+        }
+        if (k[2] < cgraph->n_nodes) {
+            ggml_tensor * norm = cgraph->nodes[k[0]], * mul = cgraph->nodes[k[1]], * mm = cgraph->nodes[k[2]];
+            const int nodes[2] = { k[0], k[1] };
+            const enum ggml_op ops[2] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
+            if (norm->op == GGML_OP_RMS_NORM && norm->src[0] == cgraph->nodes[i + 2] && mul->op == GGML_OP_MUL && mm->op == GGML_OP_MUL_MAT && mm->src[1] == mul &&
+                    mm->src[0]->type == GGML_TYPE_Q4_G && !((mul->flags | cgraph->nodes[i + 2]->flags) & (GGML_TENSOR_FLAG_HALF | GGML_TENSOR_FLAG_ELIDED)) &&
+                    ggml_can_fuse_subgraph_ext(cgraph, nodes, 2, ops, &k[1], 1) &&
+                    ggml_cuda_q4g_tiles_residual(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], norm, mul, mm->src[0])) {
+                return k[1] - i;
+            }
+        }
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
     }
@@ -10342,6 +10364,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             cuda_ctx->q8_1_reuse.buf = nullptr;
         }
     }
+
+    ggml_cuda_q4g_tiles_residual_prepare(*cuda_ctx);   // its buffer, never inside a graph capture
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

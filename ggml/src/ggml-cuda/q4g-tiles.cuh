@@ -1,7 +1,7 @@
 #pragma once
 #include "common.cuh"
 // GGML_CUDA_Q4G_TILES (default 1; 0: off; NVIDIA from Ampere on, one card; Muse Glimmer INT4 as Q4_G): a dense Q4_G weight of 16
-// to 32768 rows (a multiple of 16; K a multiple of 512) whose blocks all hold an fp16 pair {scale, offset}, what the INT4
+// to 262,144 rows (an LM head included; a multiple of 16; K a multiple of 512) whose blocks all hold an fp16 pair {scale, offset}, what the INT4
 // checkpoints of a model trained with a scale a token are made of, gives the place of its rows to its tiles of 16 rows with
 // that pair as heads (2112 bytes for 16 rows and 256 columns instead of 2176; the rows come back bit for bit), at its first
 // product, never under a graph capture (then it keeps its rows). Any other Q4_G weight keeps its rows and today's products.
@@ -60,6 +60,12 @@ bool ggml_cuda_q4g_tiles_check();
 // columns (false: llama.cpp's q8_1). The kernels, the residual and the MMQ loader have both
 constexpr bool GGML_CUDA_Q4G_TILES_TOK = false;
 static inline bool ggml_cuda_q4g_tiles_tok() { return GGML_CUDA_Q4G_TILES_TOK; }
+// In one launch for 1 to 8 tokens: res = rms_norm(y) * wpost + add, h = rms_norm(res) * wpre, and h's INT8 rows, kept in the
+// context for the products of h that come next (ggml_cuda_q4g_tiles_mul), the values and their order those of the launches it
+// replaces. next: the first weight h is multiplied by. false: not this shape (nothing done). GGML_CUDA_Q4G_RESIDUAL=0: never
+bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_tensor * norm1, const ggml_tensor * mul1, ggml_tensor * res,
+        const ggml_tensor * norm2, ggml_tensor * h, const ggml_tensor * next);
+void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context & ctx);   // before each graph
 // the parts of src1 that each take a scale of their own (the equal tensors concatenated into it), 1: the whole row
 int  ggml_cuda_q4g_tiles_parts(const ggml_tensor * src1);
 // the largest magnitude of each part of each of the T rows of x (ldx floats apart, K columns): peak [row * parts + part]
