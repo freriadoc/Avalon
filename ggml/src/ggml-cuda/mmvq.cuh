@@ -18,6 +18,7 @@ void ggml_cuda_head_screen_release(const void * base, size_t size);
 bool ggml_cuda_head_prune_prepare(const ggml_tensor * w, int device);
 void ggml_cuda_head_prune_release(const void * base, size_t size);
 bool ggml_cuda_head_prune_planar(const ggml_tensor * src0);
+bool ggml_cuda_head_prune_planar_ptr(const void * data);
 void ggml_cuda_head_prune_fix_get(const ggml_tensor * t, void * data, size_t offset, size_t size);
 void ggml_cuda_head_prune_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         ggml_tensor * dst);

@@ -24,6 +24,8 @@
 #endif
 #include "dflash2.cuh"
 
+bool ggml_cuda_head_prune_planar_ptr(const void * data);
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -60,6 +62,35 @@ __global__ void df2_gather_rows_kernel(const uint8_t * __restrict__ src, int64_t
     uint8_t * d = dst + r * row_bytes;
     for (int64_t i = threadIdx.x; i < row_bytes; i += blockDim.x) {
         d[i] = s[i];
+    }
+}
+
+// inverse of hp_to_planes (head-prune.cuh): gather selected rows of a planar LM head back into Q8_0 blocks
+__global__ void df2_gather_planar_rows_kernel(const uint8_t * __restrict__ src, int64_t row_bytes, int ng,
+                                              const int32_t * __restrict__ ids, int64_t n, uint8_t * __restrict__ dst) {
+    const int64_t r = blockIdx.x;
+    if (r >= n) {
+        return;
+    }
+    const uint8_t * rp = src + (int64_t) ids[r] * row_bytes;
+    uint8_t * dq = dst + r * row_bytes;
+    for (int g = threadIdx.x; g < ng; g += blockDim.x) {
+        const uint8_t * h  = rp + (size_t) g * 16;
+        const uint8_t * l  = rp + (size_t) (ng + g) * 16;
+        const uint8_t * sc = rp + (size_t) ng * 32 + (size_t) g * 2;
+        uint8_t * b = dq + (size_t) g * 34;
+        b[0] = sc[0];
+        b[1] = sc[1];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+#pragma unroll
+            for (int bb = 0; bb < 4; ++bb) {
+                const int uh = h[4 * c + bb];
+                const int ul = l[4 * c + bb];
+                b[2 + 8 * c + bb]     = (uint8_t) (int8_t) (16 * ((uh & 15) - 8) + (ul & 15));
+                b[2 + 8 * c + 4 + bb] = (uint8_t) (int8_t) (16 * ((uh >> 4) - 8) + (ul >> 4));
+            }
+        }
     }
 }
 
@@ -355,7 +386,11 @@ struct ggml_cuda_dflash2 {
             return false;
         }
         cudaMemcpy(dvocab, ids, (size_t) n * 4, cudaMemcpyHostToDevice);
-        df2_gather_rows_kernel<<<(unsigned) n, 256>>>((const uint8_t *) head_w, row_bytes, dvocab, n, rows);
+        if (ggml_cuda_head_prune_planar_ptr(head_w)) {
+            df2_gather_planar_rows_kernel<<<(unsigned) n, 256>>>((const uint8_t *) head_w, row_bytes, N / 32, dvocab, n, rows);
+        } else {
+            df2_gather_rows_kernel<<<(unsigned) n, 256>>>((const uint8_t *) head_w, row_bytes, dvocab, n, rows);
+        }
         df2_q8_tile(rows, dhead, dhead + (uint64_t) n * N, N, n * N / 32, nullptr);
         const bool ok = cudaDeviceSynchronize() == cudaSuccess;
         cudaFree(rows);
