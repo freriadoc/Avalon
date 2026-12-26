@@ -697,13 +697,34 @@ static __device__ __forceinline__ void mmvf_split(const float a, const float b, 
     hi = ha >> 16 | hb;
     lo = la >> 16 | (lb & 0xffff0000u);
 }
+// the matrices of a launch (one, or those of ggml_cuda_mul_mat_vec_f_multi: same columns, same y, 16 rows a block in each)
+struct mmvf_mma_mats {
+    const char * x[GGML_CUDA_MMVQ_MULTI_MAX];
+    float      * dst[GGML_CUDA_MMVQ_MULTI_MAX];
+    uint32_t     row_end[GGML_CUDA_MMVQ_MULTI_MAX];   // cumulated rows
+    uint32_t     dst_s1[GGML_CUDA_MMVQ_MULTI_MAX];    // floats between two columns of dst
+    int          n;
+};
 // lane: the rows g and g + 8 of the block and the column g of y (lane >> 2); 8 neighbouring columns of 32 (lane & 3)
 static __global__ void __launch_bounds__(MMVF_MMA_WARPS*32) mul_mat_vec_bf16_mma(
-        const char * GGML_CUDA_RESTRICT x, const float * GGML_CUDA_RESTRICT y, float * GGML_CUDA_RESTRICT dst,
-        const int ncols, const int ncols_dst, const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst) {
+        const mmvf_mma_mats mats, const float * GGML_CUDA_RESTRICT y,
+        const int ncols, const int ncols_dst, const int64_t stride_row, const int64_t stride_col_y) {
     __shared__ float4 part[MMVF_MMA_WARPS][32];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-    const int64_t row = (int64_t) blockIdx.x*16 + g;
+    const uint32_t row0 = blockIdx.x*16;
+    int m = 0;
+    uint32_t start = 0;
+#pragma unroll
+    for (int i = 0; i + 1 < GGML_CUDA_MMVQ_MULTI_MAX; ++i) {
+        if (i + 1 < mats.n && row0 >= mats.row_end[i]) {
+            m = i + 1;
+            start = mats.row_end[i];
+        }
+    }
+    const char * x   = mats.x[m];
+    float      * dst = mats.dst[m];
+    const int64_t stride_col_dst = mats.dst_s1[m];
+    const int64_t row = (int64_t) (row0 - start) + g;
     const uint4  * x0 = (const uint4 *) (x + row*stride_row) + t;             // stride_row in bytes
     const uint4  * x1 = (const uint4 *) (x + (row + 8)*stride_row) + t;
     const float4 * y0 = (const float4 *) (y + (g < ncols_dst ? g : 0)*stride_col_y) + 2*t;
@@ -761,16 +782,35 @@ static __global__ void __launch_bounds__(MMVF_MMA_WARPS*32) mul_mat_vec_bf16_mma
     }
 }
 
-// GGML_CUDA_MMVF_MMA: the fewest columns that take the kernel above (default 5, 0: never)
-static bool mul_mat_vec_bf16_mma_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const int cc, cudaStream_t stream) {
+// GGML_CUDA_MMVF_MMA: the fewest columns that take the kernel above (default 5, 0: never); GGML_CUDA_MMVF_MMA_MULTI=0: not
+// for the several matrices of one launch (RTX 3090, Qwen4, 6 rows: the QSA indexer's two projections, 512 + 128 rows of
+// 2 048, 11.4 us a layer in mul_mat_vec_f)
+static bool mul_mat_vec_bf16_mma_cuda(const ggml_tensor * const * src0, ggml_tensor * const * dst, const int n, const ggml_tensor * src1, const int cc, cudaStream_t stream) {
     static const int min_cols = getenv("GGML_CUDA_MMVF_MMA") ? atoi(getenv("GGML_CUDA_MMVF_MMA")) : 5;
-    if (min_cols <= 0 || src1->ne[1] < min_cols || src1->ne[1] > 8 || !GGML_CUDA_CC_IS_NVIDIA(cc) || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE || src0->type != GGML_TYPE_BF16 ||
-            src0->ne[0] % 32 != 0 || src0->ne[0] < 32*MMVF_MMA_WARPS || src0->ne[1] % 16 != 0 || src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
-            (uintptr_t) src0->data % 16 != 0 || src0->nb[1] % 16 != 0 || (uintptr_t) src1->data % 16 != 0 || src1->nb[1] % 16 != 0) {
+    static const bool multi = getenv("GGML_CUDA_MMVF_MMA_MULTI") == nullptr || atoi(getenv("GGML_CUDA_MMVF_MMA_MULTI")) != 0;
+    if (min_cols <= 0 || (n > 1 && !multi) || src1->ne[1] < min_cols || src1->ne[1] > 8 || !GGML_CUDA_CC_IS_NVIDIA(cc) ||
+            ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE ||
+            src1->ne[2] != 1 || src1->ne[3] != 1 || (uintptr_t) src1->data % 16 != 0 || src1->nb[1] % 16 != 0) {
         return false;
     }
-    mul_mat_vec_bf16_mma<<<(unsigned) (src0->ne[1]/16), MMVF_MMA_WARPS*32, 0, stream>>>((const char *) src0->data, (const float *) src1->data, (float *) dst->data,
-        (int) src0->ne[0], (int) src1->ne[1], (int64_t) src0->nb[1], (int64_t) (src1->nb[1]/sizeof(float)), (int64_t) (dst->nb[1]/sizeof(float)));
+    mmvf_mma_mats mats{};
+    mats.n = n;
+    uint32_t rows = 0;
+    for (int m = 0; m < n; ++m) {
+        const ggml_tensor * w = src0[m];
+        if (w->type != GGML_TYPE_BF16 || w->ne[0] != src0[0]->ne[0] || w->nb[1] != src0[0]->nb[1] || w->ne[0] % 32 != 0 || w->ne[0] < 32*MMVF_MMA_WARPS ||
+                w->ne[1] % 16 != 0 || w->ne[2] != 1 || w->ne[3] != 1 || (uintptr_t) w->data % 16 != 0 || w->nb[1] % 16 != 0 ||
+                dst[m]->nb[1] % sizeof(float) != 0) {
+            return false;
+        }
+        rows += (uint32_t) w->ne[1];
+        mats.x[m]       = (const char *) w->data;
+        mats.dst[m]     = (float *) dst[m]->data;
+        mats.row_end[m] = rows;
+        mats.dst_s1[m]  = (uint32_t) (dst[m]->nb[1]/sizeof(float));
+    }
+    mul_mat_vec_bf16_mma<<<rows/16, MMVF_MMA_WARPS*32, 0, stream>>>(mats, (const float *) src1->data,
+        (int) src0[0]->ne[0], (int) src1->ne[1], (int64_t) src0[0]->nb[1], (int64_t) (src1->nb[1]/sizeof(float)));
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -804,7 +844,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     float         *  dst_d =       (float         *)  dst->data;
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (!ids && !fusion && mul_mat_vec_bf16_mma_cuda(src0, src1, dst, cc, ctx.stream())) {
+    if (!ids && !fusion && mul_mat_vec_bf16_mma_cuda(&src0, &dst, 1, src1, cc, ctx.stream())) {
         return;
     }
 #endif
@@ -1055,6 +1095,11 @@ void ggml_cuda_mul_mat_vec_f_multi(ggml_backend_cuda_context & ctx, const ggml_t
     GGML_ASSERT(src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float));
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const enum ggml_prec prec = fast_fp16_available(cc) ? ggml_prec(dst[0]->op_params[0]) : GGML_PREC_F32;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (mul_mat_vec_bf16_mma_cuda(src0, dst, n, src1, cc, ctx.stream())) {
+        return;
+    }
+#endif
     ggml_cuda_mm_fusion_args_device fusion{};
     fusion.multi_n = n;
     uint32_t rows = 0;
