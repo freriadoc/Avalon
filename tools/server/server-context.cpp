@@ -1903,6 +1903,7 @@ private:
                     prompt_cache->disk_min_bytes = 1024ull*1024ull*params_base.cache_disk_min_mib;
                     prompt_cache->disk_all       = params_base.cache_disk_all;
                     prompt_cache->async_save     = !params_base.cache_disk_sync_save;
+                    prompt_cache->write_yield_on = params_base.cache_disk_write_yield;
                     SRV_INF("prompt states of %d MiB or more are kept on disk in %s (%s, incremental)\n",
                             params_base.cache_disk_min_mib, prompt_cache->disk_dir.c_str(),
                             prompt_cache->disk_all ? "written when saved" : "written when evicted from RAM");

@@ -2911,7 +2911,21 @@ static bool read_bin(const std::string & path, size_t size, std::vector<uint8_t>
         return false;
     }
     b.resize(size);
-    bool ok = std::fread(b.data(), 1, size, f) == size;
+    bool ok = true;
+    for (size_t off = 0; ok && off < size; ) {
+        const size_t n = std::min<size_t>(size - off, 32 * 1024 * 1024);
+        ok = std::fread(b.data() + off, 1, n, f) == n;
+#if defined(__linux__)
+        // a buffered read leaves the bytes it read in the page cache; parking GiB of read-once
+        // checkpoint state there makes the kernel reclaim other data to make room, so the load
+        // spends its time evicting instead of reading. dropping each chunk's pages as soon as
+        // they are read keeps the cache footprint at one chunk plus the readahead window.
+        // fadvise only ever drops clean pages (these just are), cannot fail a read and cannot
+        // change a byte
+        posix_fadvise(fileno(f), (off_t) off, (off_t) n, POSIX_FADV_DONTNEED);
+#endif
+        off += n;
+    }
     // the file must hold exactly size bytes
     ok = ok && std::fgetc(f) == EOF;
     std::fclose(f);
@@ -3440,6 +3454,19 @@ void server_prompt_cache::spill_worker_main() {
     }
 }
 
+// the worker's pause points. a single wait is capped so a wedged load cannot hold up spills (or shutdown)
+// forever; the loads it yields to finish in seconds. the job yields up to a fixed total before writing
+// regardless: on a server with several slots and a constant stream of loads, each spill's delay stays bounded
+void server_prompt_cache::spill_yield(spill_job & job) {
+    std::unique_lock<std::mutex> lk(load_mtx);
+    if (!write_yield_on || load_busy == 0 || job.yield_us >= 60 * 1000 * 1000) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    load_cv.wait_for(lk, std::chrono::seconds(30), [this] { return load_busy == 0; });
+    job.yield_us += ggml_time_us() - t0;
+}
+
 // the folder write itself: runs on the worker, owns the job's state, reads the cache's settings and nothing else
 void server_prompt_cache::spill_write(spill_job & job) {
     const int64_t t_start = ggml_time_us();
@@ -3488,9 +3515,12 @@ void server_prompt_cache::spill_write(spill_job & job) {
     memset(&s_tgt, 0, sizeof(s_tgt));
     memset(&s_dft, 0, sizeof(s_dft));
 
+    spill_yield(job);
+
     bool ok = llama_state_dir_spill_append((st.disk_dir + "/tgt").c_str(), toks.data(), st.prompt.tokens.size(),
             st.data.main.data(), st.data.main.size(), st.dir_cap[0].data(), st.dir_cap[0].size(), &s_tgt) > 0;
     if (ok && !st.data.drft.empty()) {
+        spill_yield(job);
         ok = llama_state_dir_spill_append((st.disk_dir + "/dft").c_str(), toks.data(), st.prompt.tokens.size(),
                 st.data.drft.data(), st.data.drft.size(), st.dir_cap[1].data(), st.dir_cap[1].size(), &s_dft) > 0;
     }
@@ -3534,6 +3564,7 @@ void server_prompt_cache::spill_write(spill_job & job) {
                 here = !ec && (size_t) have == bufs[k]->size();
             }
             if (!here) {
+                spill_yield(job);
                 ok = write_bin(path, *bufs[k]);
             }
         }
@@ -3669,6 +3700,23 @@ server_prompt_cache_state * server_prompt_cache::keep_ram(const server_disk_ref 
 
 bool server_prompt_cache::load_disk(server_prompt_cache_state & st, server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
     const int64_t t_start = ggml_time_us();
+
+    // the load owns the volume while it runs: the spill worker waits between its writes for the last load to
+    // finish. held for the whole body, every path out of load_disk releases it
+    struct load_guard {
+        server_prompt_cache * pc;
+        load_guard(server_prompt_cache * p) : pc(p) {
+            const std::lock_guard<std::mutex> lk(pc->load_mtx);
+            pc->load_busy++;
+        }
+        ~load_guard() {
+            {
+                const std::lock_guard<std::mutex> lk(pc->load_mtx);
+                pc->load_busy--;
+            }
+            pc->load_cv.notify_all();
+        }
+    } guard(this);
 
     // checkpoints first: nothing in the context is touched if one is missing
     std::list<common_prompt_checkpoint> ckpts;

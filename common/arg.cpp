@@ -1741,6 +1741,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-disk-write-yield"},
+        "with --cache-disk-dir: background disk-cache writes (the spill worker's folder writes) pause while a conversation's "
+        "folder is being read back into the context, which happens in the request that reuses the conversation. on a volume "
+        "that is slow to write, a background write racing such a read halves the speed of both; the pause gives the read the "
+        "volume and delays the write, which is background work. synchronous saves (--cache-disk-all, --cache-disk-sync-save) "
+        "run in the request itself and are not affected. on a fast volume the overlap costs little, so this is off by default "
+        "(default: disabled)",
+        [](common_params & params) {
+            params.cache_disk_write_yield = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-disk-persist"},
         "with --cache-disk-dir: keep the prompt folders across restarts; a folder is reused only if the model, build and context settings are the same (default: disabled, the folders are deleted at startup)",
         [](common_params & params) {
