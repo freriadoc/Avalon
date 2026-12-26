@@ -10492,13 +10492,23 @@ static bool ggml_cuda_hc_mix_planned(const ggml_backend_cuda_context * cuda_ctx,
     return mixed;
 }
 
+// On Linux HIP, reserve full streams by default. Placement can invalidate a predicted fusion,
+// forcing an F32 write and a second allocation in ggml_cuda_elided_rescue while the half-sized
+// reservation is still live. The fused producer can use the same prefix of the full allocation.
+#if defined(GGML_USE_HIP) && defined(__linux__)
+static constexpr bool ggml_cuda_hc_half_default = false;
+#else
+static constexpr bool ggml_cuda_hc_half_default = true;
+#endif
+
 // The normalized streams of a hyper-connection read (the RMS_NORM at i and the MUL in its place, 1 280 MiB at 32 768
 // tokens) that their producer will leave unwritten: the norm's scales and the FP16 image of the down product are all
 // their memory holds (ggml_cuda_hc_down16), half of it and the scales are reserved (GGML_TENSOR_FLAG_HALF on both).
 // GGML_CUDA_HC_XN_HALF=0: all of it
 static bool ggml_cuda_hc_xn_planned(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i,
         const bool with_scratch = true) {
-    static const bool on = (!getenv("GGML_CUDA_HC_XN_HALF") || atoi(getenv("GGML_CUDA_HC_XN_HALF")) != 0) &&
+    // Small Q8_0 down scratch requires the HALF flag at execution. Both queries must agree.
+    static const bool on = (getenv("GGML_CUDA_HC_XN_HALF") ? atoi(getenv("GGML_CUDA_HC_XN_HALF")) != 0 : ggml_cuda_hc_half_default) &&
                            (!getenv("GGML_CUDA_HC_XN_LAZY") || atoi(getenv("GGML_CUDA_HC_XN_LAZY")) != 0);
     if (!on || ggml_cuda_fusion_disabled() || i + 3 >= cgraph->n_nodes) {
         return false;
@@ -10575,7 +10585,7 @@ static size_t ggml_cuda_hc_down16_planned_scratch(const ggml_backend_cuda_contex
 // kernel will write as FP16 in the first half of their memory (ggml_cuda_hc_res16_ok, as far as the plan can tell): that
 // half only is reserved (GGML_TENSOR_FLAG_HALF). GGML_CUDA_HC_RES_HALF=0: all of it
 static bool ggml_cuda_hc_res16_planned(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
-    static const bool on = (!getenv("GGML_CUDA_HC_RES_HALF") || atoi(getenv("GGML_CUDA_HC_RES_HALF")) != 0) &&
+    static const bool on = (getenv("GGML_CUDA_HC_RES_HALF") ? atoi(getenv("GGML_CUDA_HC_RES_HALF")) != 0 : ggml_cuda_hc_half_default) &&
                            (!getenv("GGML_CUDA_HC_RES16") || atoi(getenv("GGML_CUDA_HC_RES16")) != 0) &&
                            (!getenv("GGML_CUDA_HC_XN_LAZY") || atoi(getenv("GGML_CUDA_HC_XN_LAZY")) != 0);
     int k = -1;
