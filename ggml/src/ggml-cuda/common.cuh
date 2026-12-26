@@ -857,6 +857,24 @@ static __device__ __forceinline__ void ggml_cuda_mad(half2 & acc, const half2 v,
 #endif // FAST_FP16_AVAILABLE
 }
 
+#if defined(GGML_USE_HIP) && defined(RDNA2)
+// v_dot2c_f32_f16: half the code size of ggml_cuda_mad's v_dot2_f32_f16, and the compiler can schedule it
+static __device__ __forceinline__ void ggml_cuda_mad_dot2c(float & acc, const half2 v, const half2 u) {
+    typedef _Float16 half2_vec __attribute__((ext_vector_type(2)));
+    acc = __builtin_amdgcn_fdot2(__builtin_bit_cast(half2_vec, v), __builtin_bit_cast(half2_vec, u), acc, false);
+}
+
+// acc += v * s[hi]: the scalar is broadcast by the instruction, without a multiplication to duplicate it in a register
+template <bool hi>
+static __device__ __forceinline__ void ggml_cuda_mad_lane(half2 & acc, const half2 v, const half2 s) {
+    if constexpr (hi) {
+        asm("v_pk_fma_f16 %0, %1, %2, %0 op_sel:[0,1,0] op_sel_hi:[1,1,1]" : "+v"(acc) : "v"(v), "v"(s));
+    } else {
+        asm("v_pk_fma_f16 %0, %1, %2, %0 op_sel:[0,0,0] op_sel_hi:[1,0,1]" : "+v"(acc) : "v"(v), "v"(s));
+    }
+}
+#endif // defined(GGML_USE_HIP) && defined(RDNA2)
+
 // Aligned memory transfers of 8/16 bytes can be faster than 2 transfers with 4 bytes, especially on AMD.
 // Important: do not use this function if dst and src both point at registers.
 //     Due to the strict aliasing rule the compiler can do incorrect optimizations if src and dst have different types.
