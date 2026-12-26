@@ -1669,7 +1669,10 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
         const struct ggml_tensor * up   = glu->src[1];
         const struct ggml_tensor * ids  = down->src[2];
         sched->moe_prompt_graph |= ids && ids->ne[1] >= 128;
-        const bool in_limits = ids && ids->ne[0] * ids->ne[1] <= max_rows && ids->ne[1] <= 1024;   // the hosted path's
+        // the hosted path writes only the rows of the experts on the GPU into glu: when another node reads it (a LoRA on
+        // the down), the block goes through the ring, which writes them all, or is not hosted
+        const bool in_limits = ids && ids->ne[0] * ids->ne[1] <= max_rows && ids->ne[1] <= 1024 &&   // the hosted path's
+            ggml_node_has_n_uses(graph, i + 2, 1);
         if (!((gate == graph->nodes[i] && up == graph->nodes[i + 1]) || (gate == graph->nodes[i + 1] && up == graph->nodes[i])) ||
             !host_weights(gate) || !host_weights(up) || !host_weights(down) ||
             gate->src[2] != ids || up->src[2] != ids || gate->src[1] != up->src[1] ||
