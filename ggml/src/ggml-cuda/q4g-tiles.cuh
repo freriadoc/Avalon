@@ -9,8 +9,8 @@
 // GLU in one launch, a bias or residual added); MMQ by a loader of tiles (mmq-load-tiles.cuh). Both with INT8 activations
 // at one scale a block of 32 columns, llama.cpp's q8_1 (GGML_CUDA_Q4G_TILES_TOK = false; true: one scale a token, as these
 // models were trained and as QEngine does: steps 0.07 to 0.35 ms shorter, prefill 1 % slower, perplexity +2.2 % on code).
-// Any other shape of product, a view, and any other operation that reads the weight: through the rows written back in pool
-// memory. get_tensor, set_tensor (synchronous or not) and copies go through the rows.
+// Any other shape of product, a view, and any other operation that reads the weight (get_rows of a tied head: all its rows
+// at each call): through the rows written back in pool memory. get_tensor, set_tensor (synchronous or not) and copies go through the rows.
 // The order of the tiles is the one of QEngine's k_verify_t (MIT, Copyright (c) 2026 Krzysztof Jagus), see vtiles.cuh.
 // GGML_CUDA_Q4G_TILES_NW="multi,glu,one,span": warps a tile. GGML_CUDA_Q4G_TILES_CHECK=1 (diagnostic, synchronizes): each product
 // again on the rows, the readers of the buffer on the first weights.

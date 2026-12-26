@@ -6019,6 +6019,54 @@ struct test_mul_mat_parts : public test_case {
     }
 };
 
+// a weight read by a product, then by get_rows (tied embeddings): the CUDA backend may have it in another order by then
+struct test_mul_mat_get_rows : public test_case {
+    const ggml_type type;
+    const int64_t k;
+    const int64_t n;
+    const int64_t rows;
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, k, n, rows);
+    }
+
+    test_mul_mat_get_rows(ggml_type type = GGML_TYPE_Q4_G, int64_t k = 1024, int64_t n = 1, int64_t rows = 64)
+        : type(type), k(k), n(n), rows(rows) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_GET_ROWS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 2e-2; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, type, k, rows);
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 5);
+        ggml_tensor * y   = ggml_mul_mat(ctx, w, x);
+        ggml_build_forward_expand(gf, y);
+        return ggml_concat(ctx, ggml_reshape_1d(ctx, y, rows * n), ggml_reshape_1d(ctx, ggml_get_rows(ctx, w, ids), 5 * k), 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                const int32_t r = (int32_t) rows;
+                const int32_t data[5] = { r - 1, 0, 17 % r, r / 2 + 3, r / 3 };
+                ggml_backend_tensor_set(t, data, 0, sizeof(data));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // a feed-forward block on quantized weights: gate and up, SwiGLU, down, the residual added (the CUDA backend's fused launches)
 struct test_mul_mat_ffn : public test_case {
     const ggml_type type;
@@ -14768,6 +14816,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int n : {1, 3, 8, 9, 40}) {
         test_cases.emplace_back(new test_mul_mat_view_lora(GGML_TYPE_Q4_G, 1024, n, 64, 16, 32, 8));
         test_cases.emplace_back(new test_mul_mat_view_lora(GGML_TYPE_Q4_G, 6656, n, 256, 0, 48, 4));
+    }
+    // an LM head: rewritten in more than one part, read from the middle of a tile
+    for (int n : {1, 5, 8, 9}) {
+        test_cases.emplace_back(new test_mul_mat_view_lora(GGML_TYPE_Q4_G, 1024, n, 202048, 100005, 700, 4));
+        test_cases.emplace_back(new test_mul_mat_get_rows(GGML_TYPE_Q4_G, 1024, n, 202048));
+        test_cases.emplace_back(new test_mul_mat_get_rows(GGML_TYPE_Q4_G, 512, n, 64));
     }
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_IQ4_NL, 256, 1, {24, 16, 7, 0}));
     // mmvf: float matrices (qwen4exp's indexer key and query projections: 128 and 512 rows of 2560)

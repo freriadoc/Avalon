@@ -12,27 +12,61 @@
 #include "vtiles.cuh"
 
 static_assert(sizeof(block_q4_g) == sizeof(vt::BlkG), "q4_g block");
-// The tiles of a q4_g weight in tmp (as many bytes as its rows, plus 16): 16 rows and 256 columns in 2112 bytes instead of 2176,
-// the heads in fp16 pairs {scale, offset}. Gives how the file
-// rounded its mins (vt::ggml_min), 63 or 1; 0: a block's d and m are not such a pair (the weight keeps its rows)
-static int q4g_pack(const ggml_tensor * b, const void * rows, char * tmp, cudaStream_t stream, const int km = 63, uint32_t * n_bad = nullptr) {
-    uint32_t * bad = (uint32_t *) (tmp + ggml_nbytes(b)), nbad = 0;
-    CUDA_CHECK(cudaMemsetAsync(bad, 0, sizeof(uint32_t), stream));
-    vt::vt_pack16<<<(unsigned) (b->ne[1] / 16), 32, 0, stream>>>((const vt::BlkG *) rows, b->ne[0] / 256, (uint4 *) tmp, bad, km);
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaMemcpyAsync(&nbad, bad, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    if (n_bad) {
-        *n_bad = nbad;
-    }
-    return nbad == 0 ? km : km == 63 ? q4g_pack(b, rows, tmp, stream, 1) : 0;
+// Tiles of 16 rows: G = K / 256 groups in 2112 bytes each instead of 2176, the heads in fp16 pairs {scale, offset}. A weight is
+// rewritten in place part by part, through a buffer of at most Q4G_PART bytes (an LM head of 202,048 x 6,656 is 681 MiB): the
+// tiles, packed from the start of the weight, never reach rows that are still to be read, and the way back goes from the end
+static constexpr size_t Q4G_PART = 64u << 20;
+static size_t q4g_rows_size(const ggml_tensor * w) { return 16 * w->nb[1]; }                                   // a tile's rows
+static size_t q4g_tile_size(const ggml_tensor * w) { return (size_t) (w->ne[0] / 256) * 132 * sizeof(uint4); }
+static int64_t q4g_part_tiles(const ggml_tensor * w) {
+    return std::min<int64_t>(std::max<int64_t>(Q4G_PART / q4g_rows_size(w), 1), w->ne[1] / 16);
 }
-static size_t q4g_tile_bytes(const ggml_tensor * b) { return (size_t) (b->ne[1] / 16) * (b->ne[0] / 256) * 132 * sizeof(uint4); }
+static size_t q4g_part_size(const ggml_tensor * w) { return (size_t) q4g_part_tiles(w) * q4g_rows_size(w) + 16; }   // the buffer: rows or tiles, and a count
 static int q4g_km(const ggml_tensor * w);
-// the inverse: the rows again, bit for bit
-static void q4g_unpack(const ggml_tensor * b, char * rows, cudaStream_t stream) {
-    vt::vt_unpack16<<<(unsigned) (b->ne[1] / 16), 32, 0, stream>>>((const uint4 *) b->data, b->ne[0] / 256, (vt::BlkG *) rows, q4g_km(b));
+// the rows of n tiles of w from the tile t on, in dst
+static void q4g_rows(const ggml_tensor * w, const int64_t t, const int64_t n, char * dst, cudaStream_t stream) {
+    vt::vt_unpack16<<<(unsigned) n, 32, 0, stream>>>((const uint4 *) ((const char *) w->data + t * q4g_tile_size(w)), w->ne[0] / 256, (vt::BlkG *) dst, q4g_km(w));
     CUDA_CHECK(cudaGetLastError());
+}
+// rows -> tiles in place through tmp (q4g_part_size bytes). 0, and nothing written: a block's d and m are not an fp16 pair,
+// else how the file rounded its mins (vt::ggml_min), 63 or 1
+static int q4g_to_tiles(const ggml_tensor * w, char * tmp, cudaStream_t stream, const int km = 63, uint32_t * n_bad = nullptr) {
+    const int64_t nt = w->ne[1] / 16, part = q4g_part_tiles(w);
+    uint32_t * bad = (uint32_t *) (tmp + part * q4g_rows_size(w)), nbad = 0;
+    CUDA_CHECK(cudaMemsetAsync(bad, 0, sizeof(uint32_t), stream));
+    for (int pass = 0; pass < 2; ++pass) {        // all the blocks looked at before the first is replaced
+        for (int64_t t = 0; t < nt; t += part) {
+            const int64_t n = std::min(part, nt - t);
+            if (pass == 0 || part < nt) {         // one part: its tiles are in tmp already
+                vt::vt_pack16<<<(unsigned) n, 32, 0, stream>>>((const vt::BlkG *) ((const char *) w->data + t * q4g_rows_size(w)), w->ne[0] / 256, (uint4 *) tmp, bad, km);
+                CUDA_CHECK(cudaGetLastError());
+            }
+            if (pass == 1) {
+                CUDA_CHECK(cudaMemcpyAsync((char *) w->data + t * q4g_tile_size(w), tmp, n * q4g_tile_size(w), cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+        if (pass == 0) {
+            CUDA_CHECK(cudaMemcpyAsync(&nbad, bad, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (n_bad) {
+                *n_bad = nbad;
+            }
+            if (nbad) {
+                return km == 63 ? q4g_to_tiles(w, tmp, stream, 1) : 0;
+            }
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return km;
+}
+static void q4g_to_rows(const ggml_tensor * w, char * tmp, cudaStream_t stream) {
+    const int64_t nt = w->ne[1] / 16, part = q4g_part_tiles(w);
+    for (int64_t t = (nt - 1) / part * part; t >= 0; t -= part) {
+        const int64_t n = std::min(part, nt - t);
+        q4g_rows(w, t, n, tmp, stream);
+        CUDA_CHECK(cudaMemcpyAsync((char *) w->data + t * q4g_rows_size(w), tmp, n * q4g_rows_size(w), cudaMemcpyDeviceToDevice, stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 // the threads of vt_quant_row for K columns: a multiple of 32 that divides K / 16, 512 at most (0: none)
 static int q4g_row_threads(const int64_t K) {
@@ -80,7 +114,7 @@ bool ggml_cuda_q4g_tiles_check() {
 int ggml_cuda_q4g_tiles_tmax() { return 8; }   // more tokens: MMQ with the loader of tiles
 
 bool ggml_cuda_q4g_tiles_class(const ggml_type type, const int cc, const int64_t ne00, const int64_t ne01) {
-    return q4g_on() && type == GGML_TYPE_Q4_G && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && ne01 >= 16 && ne01 <= 32768 &&
+    return q4g_on() && type == GGML_TYPE_Q4_G && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && ne01 >= 16 && ne01 <= 262144 &&
         ne01 % 16 == 0 && ne00 > 0 && ne00 % 512 == 0 && q4g_row_threads(ne00) > 0 && ggml_cuda_info().device_count == 1;
 }
 
@@ -156,24 +190,24 @@ static bool q4g_get(ggml_backend_cuda_context & ctx, const ggml_tensor * w, bool
         s.refused.insert(w->data);
         return false;
     }
-    // once a matrix: a buffer of its size, freed at once (the first evaluation of a graph, which is never captured)
+    // once a matrix, in the first evaluation of a graph, which is never captured
     const size_t nb = ggml_nbytes(w);
     cudaStream_t stream = ctx.stream();
     char * tmp = nullptr;
-    if (cudaMalloc((void **) &tmp, nb + 16) != cudaSuccess) {
+    if (cudaMalloc((void **) &tmp, q4g_part_size(w)) != cudaSuccess) {
         (void) cudaGetLastError();
         size_t mfree = 0, mtotal = 0;
         (void) cudaMemGetInfo(&mfree, &mtotal);
         static int said = 0;
         if (said++ < 8) {
-            GGML_LOG_WARN("%s: no %zu bytes to rewrite %s (%lld x %lld) as tiles (%zu MiB free of %zu): it keeps its rows\n", __func__, nb, w->name,
+            GGML_LOG_WARN("%s: no %zu bytes to rewrite %s (%lld x %lld) as tiles (%zu MiB free of %zu): it keeps its rows\n", __func__, q4g_part_size(w), w->name,
                     (long long) w->ne[0], (long long) w->ne[1], mfree >> 20, mtotal >> 20);
         }
         s.refused.insert(w->data);
         return false;
     }
     uint32_t nbad = 0;
-    const int km = q4g_pack(w, w->data, tmp, stream, 63, &nbad);
+    const int km = q4g_to_tiles(w, tmp, stream, 63, &nbad);
     if (km == 0) {
         // not the fp16 pairs of a model trained with them: no tiles, the rows and their path stay
         static int said = 0;
@@ -185,8 +219,6 @@ static bool q4g_get(ggml_backend_cuda_context & ctx, const ggml_tensor * w, bool
         s.refused.insert(w->data);
         return false;
     }
-    CUDA_CHECK(cudaMemcpyAsync(w->data, tmp, q4g_tile_bytes(w), cudaMemcpyDeviceToDevice, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
     CUDA_CHECK(cudaFree(tmp));
     s.placed[(const char *) w->data] = nb;
     if (km == 1) {
@@ -227,7 +259,7 @@ void ggml_cuda_q4g_tiles_release(const void * base, const size_t size) {
     }
 }
 
-// the readers and writers of the buffer (get_tensor, set_tensor, a copy): rare, each through a buffer of the weight's size
+// the readers and writers of the buffer (get_tensor, set_tensor, a copy): rare, each through a buffer of a part of the weight
 static const ggml_tensor * q4g_placed_base(const ggml_tensor * t) {
     if (!q4g_on() || !t) {
         return nullptr;
@@ -241,32 +273,38 @@ static const ggml_tensor * q4g_placed_base(const ggml_tensor * t) {
     const auto it = s.placed.find((const char *) b->data);
     return it != s.placed.end() && ggml_nbytes(b) == it->second ? b : nullptr;
 }
-// the rows of b in a new buffer
-static char * q4g_rows_of(const ggml_tensor * b) {
-    char * tmp = nullptr;
-    CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMalloc((void **) &tmp, ggml_nbytes(b)));
-    q4g_unpack(b, tmp, 0);
-    return tmp;
-}
 bool ggml_cuda_q4g_tiles_any(const ggml_tensor * t) { return q4g_placed_base(t) != nullptr; }
 void ggml_cuda_q4g_tiles_read(const ggml_tensor * t, void * data, const size_t offset, const size_t size, const size_t n_copies,
         const size_t stride_tensor, const size_t stride_data) {
     const ggml_tensor * b = q4g_placed_base(t);
     GGML_ASSERT(b);
-    char * tmp = q4g_rows_of(b);
-    const char * src = tmp + ((const char *) t->data - (const char *) b->data) + offset;
-    if (n_copies > 1) {
-        CUDA_CHECK(cudaMemcpy2D(data, stride_data, src, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost));
-    } else {
-        CUDA_CHECK(cudaMemcpy(data, src, size, cudaMemcpyDeviceToHost));
+    const size_t rows = q4g_rows_size(b), nb = ggml_nbytes(b), at = (size_t) ((const char *) t->data - (const char *) b->data) + offset;
+    char * tmp = nullptr;
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMalloc((void **) &tmp, q4g_part_size(b)));
+    size_t lo = 0, hi = 0;   // the bytes of b's rows that tmp holds
+    for (size_t c = 0; c < std::max(n_copies, (size_t) 1); ++c) {
+        for (size_t done = 0; done < size;) {
+            const size_t o = at + (n_copies > 1 ? c * stride_tensor : 0) + done;
+            if (o < lo || o >= hi) {
+                const int64_t first = (int64_t) (o / rows), n = std::min(q4g_part_tiles(b), b->ne[1] / 16 - first);
+                lo = first * rows;
+                hi = std::min(lo + n * rows, nb);
+                q4g_rows(b, first, n, tmp, nullptr);
+            }
+            const size_t n = std::min(size - done, hi - o);
+            CUDA_CHECK(cudaMemcpy((char *) data + (n_copies > 1 ? c * stride_data : 0) + done, tmp + (o - lo), n, cudaMemcpyDeviceToHost));
+            done += n;
+        }
     }
     CUDA_CHECK(cudaFree(tmp));
 }
 ggml_cuda_q4g_tiles_write::ggml_cuda_q4g_tiles_write(const ggml_tensor * t) : b(q4g_placed_base(t)) {
     if (b) {
-        char * tmp = q4g_rows_of(b);
-        CUDA_CHECK(cudaMemcpy(b->data, tmp, ggml_nbytes(b), cudaMemcpyDeviceToDevice));
+        char * tmp = nullptr;
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMalloc((void **) &tmp, q4g_part_size(b)));
+        q4g_to_rows(b, tmp, nullptr);
         CUDA_CHECK(cudaFree(tmp));
     }
 }
@@ -274,10 +312,9 @@ ggml_cuda_q4g_tiles_write::~ggml_cuda_q4g_tiles_write() {
     if (b) {
         char * tmp = nullptr;
         CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaMalloc((void **) &tmp, ggml_nbytes(b) + 16));
-        const int km = q4g_pack(b, b->data, tmp, 0);
+        CUDA_CHECK(cudaMalloc((void **) &tmp, q4g_part_size(b)));
+        const int km = q4g_to_tiles(b, tmp, nullptr);
         if (km != 0) {
-            CUDA_CHECK(cudaMemcpy(b->data, tmp, q4g_tile_bytes(b), cudaMemcpyDeviceToDevice));
             auto & s = q4g();
             std::lock_guard<std::mutex> lock(s.mutex);
             if (km == 1) {
@@ -303,11 +340,13 @@ ggml_cuda_q4g_tiles_plain::ggml_cuda_q4g_tiles_plain(ggml_backend_cuda_context &
         GGML_ABORT("%s: %s reads a part of a weight in tiles without being its view (GGML_CUDA_Q4G_TILES=0 avoids it)", __func__, w->name);
     }
     if (w && (part || ggml_cuda_q4g_tiles_is(w))) {
-        const ggml_tensor * b = part ? w->view_src : w;   // the rows of the whole, w's at its offset
-        char * r = mem.alloc(ggml_nbytes(b));
-        q4g_unpack(b, r, ctx.stream());
+        const ggml_tensor * b = part ? w->view_src : w;
+        const size_t rows = q4g_rows_size(b), at = (size_t) ((const char *) w->data - (const char *) b->data);
+        const int64_t lo = (int64_t) (at / rows), hi = std::min<int64_t>((at + ggml_nbytes(w) + rows - 1) / rows, b->ne[1] / 16);   // the tiles w lies in
+        char * r = mem.alloc((hi - lo) * rows);
+        q4g_rows(b, lo, hi - lo, r, ctx.stream());
         t = *w;
-        t.data = r + ((const char *) w->data - (const char *) b->data);
+        t.data = r + (at - lo * rows);
         t.view_src = nullptr; t.view_offs = 0;
         this->w = &t;
         auto & s = q4g();
