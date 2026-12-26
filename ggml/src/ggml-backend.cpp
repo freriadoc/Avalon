@@ -2424,8 +2424,6 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 }
 
-static void ggml_backend_sched_prefill_unpin(ggml_backend_sched_t sched);
-
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     bool backend_ids_changed = false;
     for (int i = 0; i < sched->graph.n_nodes; i++) {
@@ -2472,13 +2470,9 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             }
         }
 
-        // the re-allocation may cause the split inputs to be moved to a different address
-        // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
-        for (int i = 0; i < sched->n_backends; i++) {
-            ggml_backend_synchronize(sched->backends[i]);
-        }
-        // compute buffers may be borrowed from the cache: no entry may still be pinned
-        ggml_backend_sched_prefill_unpin(sched);
+        // the re-allocation may cause the split inputs to be moved to a different address, and compute buffers may be
+        // borrowed from the cache: no entry may still be pinned
+        ggml_backend_sched_moe_quiesce(sched);
 
         // this graph runs next: a buffer borrowed from the cache may shrink to what it needs
         ggml_gallocr_set_shrink(sched->galloc, true);
@@ -2541,6 +2535,15 @@ static void ggml_backend_sched_prefill_unpin(ggml_backend_sched_t sched) {
     }
     ggml_moe_cache.prefill_unpin(sched->moe_cache_session);
     sched->prefill_pinned = false;
+}
+
+void ggml_backend_sched_moe_quiesce(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    // without ggml_backend_sched_synchronize, which may change cur_copy
+    for (int i = 0; i < sched->n_backends; i++) {
+        ggml_backend_synchronize(sched->backends[i]);
+    }
+    ggml_backend_sched_prefill_unpin(sched);
 }
 
 static void ggml_backend_sched_prefetch_restore(ggml_backend_sched_t sched) {
@@ -4238,11 +4241,8 @@ void ggml_backend_sched_release_borrowed(ggml_backend_sched_t sched) {
     if (!ggml_gallocr_borrowed(sched->galloc_main)) {
         return;
     }
-    for (int i = 0; i < sched->n_backends; i++) {
-        ggml_backend_synchronize(sched->backends[i]);
-    }
     // no cache entry may still be pinned by the graph that used the buffers
-    ggml_backend_sched_prefill_unpin(sched);
+    ggml_backend_sched_moe_quiesce(sched);
     ggml_backend_sched_reset(sched);
     ggml_gallocr_release_borrowed(sched->galloc_main);
 }
@@ -4646,10 +4646,7 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
     // longer sees that graph, and they stayed lent until the next prompt (4 GiB after a 19k prompt: the generation's
     // steps 1.8 - 2.4 ms longer, 21 Nov.)
     if (sched->galloc == sched->galloc_small && ggml_gallocr_borrowed(sched->galloc_main)) {
-        for (int i = 0; i < sched->n_backends; i++) {
-            ggml_backend_synchronize(sched->backends[i]);
-        }
-        ggml_backend_sched_prefill_unpin(sched);
+        ggml_backend_sched_moe_quiesce(sched);
         ggml_gallocr_release_borrowed(sched->galloc_main);
     }
 

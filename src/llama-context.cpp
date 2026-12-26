@@ -6255,6 +6255,28 @@ bool llama_share_moe_cache(llama_context * ctx, llama_context * owner) {
     return ctx && owner && ctx->share_moe_cache(*owner);
 }
 
+void * llama_context::moe_cache_session() const {
+    return ggml_backend_sched_get_moe_cache(sched.get());
+}
+
+void llama_context::moe_cache_quiesce() {
+    if (!moe_cache_session()) {
+        return;
+    }
+    synchronize();
+    ggml_backend_sched_moe_quiesce(sched.get());
+}
+
+void * llama_moe_cache_session(llama_context * ctx) {
+    return ctx ? ctx->moe_cache_session() : nullptr;
+}
+
+void llama_moe_cache_quiesce(llama_context * ctx) {
+    if (ctx) {
+        ctx->moe_cache_quiesce();
+    }
+}
+
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
 }
