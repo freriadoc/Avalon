@@ -122,6 +122,8 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+          cache: pip
+          cache-dependency-path: tools/server/tests/requirements.txt
           pip-install: -r tools/server/tests/requirements.txt
 
       - name: Tests
@@ -176,9 +178,20 @@ jobs:
           save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       # the runner's MSVC STL (14.52) requires Clang 22, the image ships 20.1.8 (upstream #32548)
+      - name: Cache LLVM
+        id: cache_llvm
+        uses: actions/cache@v5
+        with:
+          path: C:\Program Files\LLVM
+          key: llvm-22.1.8-win64
+
       - name: Install LLVM
+        if: steps.cache_llvm.outputs.cache-hit != 'true'
         run: |
           choco install llvm --version=22.1.8 -y
+
+      - name: Add LLVM to PATH
+        run: |
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
 
       - name: Build
@@ -198,6 +211,8 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+          cache: pip
+          cache-dependency-path: tools/server/tests/requirements.txt
           pip-install: -r tools/server/tests/requirements.txt
 
       - name: Tests

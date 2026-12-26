@@ -199,9 +199,20 @@ jobs:
         run: |
           choco install ninja
 
+      - name: Cache LLVM
+        id: cache_llvm
+        uses: actions/cache@v5
+        with:
+          path: C:\Program Files\LLVM
+          key: llvm-22.1.8-win64
+
       - name: Install LLVM
+        if: steps.cache_llvm.outputs.cache-hit != 'true'
         run: |
-          choco install llvm --version=22.1.8
+          choco install llvm --version=22.1.8 -y
+
+      - name: Add LLVM to PATH
+        run: |
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
 
       - name: Build
