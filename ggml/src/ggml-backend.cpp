@@ -1309,6 +1309,7 @@ struct ggml_backend_sched {
     int debug_realloc;
     int debug_graph_size;
     int debug_prev_graph_size;
+    bool debug_prev_alloc_ok;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2508,13 +2509,14 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         }
         if (!reserved) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
+            sched->debug_prev_alloc_ok = false;
             return false;
         }
 
         if (sched->debug_realloc > 0) {
             // we are interested only in situations where the graph was reallocated even though its size remained the same [GGML_SCHED_DEBUG_REALLOC]
             // example: https://github.com/ggml-org/llama.cpp/pull/17143
-            const bool unexpected = !backend_ids_changed && sched->debug_prev_graph_size == sched->debug_graph_size;
+            const bool unexpected = sched->debug_prev_alloc_ok && !backend_ids_changed && sched->debug_prev_graph_size == sched->debug_graph_size;
 
             if (unexpected || sched->debug_realloc > 1) {
                 GGML_ABORT("%s: unexpected graph reallocation (graph size = %d, nodes = %d, leafs = %d), debug_realloc = %d\n", __func__,
@@ -2523,9 +2525,13 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         }
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+            sched->debug_prev_alloc_ok = false;
             return false;
         }
     }
+
+    sched->debug_prev_alloc_ok = true;
+
 
     return true;
 }
@@ -3763,6 +3769,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->debug_graph_size = 0;
     sched->debug_prev_graph_size = 0;
+    sched->debug_prev_alloc_ok = false;
 
     sched->context_buffer_size = 0;
     sched->context_buffer = nullptr;
