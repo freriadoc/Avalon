@@ -552,6 +552,85 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+// ggml_cuda_mmq_load_tiles_q8_0 for a hyper-connection matrix in tiles (hc-tiles.cuh: hct 1 a down matrix, 2 an up): the same
+// bytes of the same rows at the same places. The rows are taken by pairs, lines j and j + 8 of a tile, which share their
+// uint4s: a thread reads two of them (sixteen codes of each row) and writes four ints of each row; no 16-bit load of codes.
+// row0: the MMQ tile's first row (a multiple of I); nb: the blocks of a row; x_rows: the rows of the matrix
+template <ggml_type type, int J, bool fallback, int hct> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_hct(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int row0, const int kb0, const int i_max, const int nb, const int x_rows) {
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    static_assert(type == GGML_TYPE_Q8_0 && (hct == 1 || hct == 2), "Q8_0 down or up matrix");
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int NT          = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    constexpr int NB          = 2*MMQ_TILE_NE_K / QI8_0;   // blocks of a row in the MMQ tile
+    constexpr int R           = hct == 1 ? 16 : 4;         // its rows in one tile of the matrix
+    constexpr int NP          = I*NB;                      // pairs of rows x blocks x halves of a block
+    static_assert(I % 16 == 0 && NP % NT == 0 && 2*I % NT == 0, "bad tile");
+    int   * x_qs = x_tile;
+    float * x_df = (float *) (x_tile + 2*MMQ_TILE_NE_K);
+
+    const uint4 * q = (const uint4 *) x;
+    const half  * s = (const half *) (x + (size_t) x_rows*nb*QK8_0);
+    // an up matrix: its rows are 4 streams of x_rows / 4 channels (a multiple of I), an MMQ tile is in one
+    const int c  = hct == 1 ? 0 : row0 / (x_rows / 4);
+    const int r0 = hct == 1 ? row0 / 16 : (row0 - c*(x_rows / 4)) / 4;
+    const int tid = threadIdx.y*warp_size + threadIdx.x;
+
+    uint4 v[NP/NT][2];
+#pragma unroll
+    for (int it = 0; it < NP/NT; ++it) {
+        const int p  = tid + it*NT;
+        const int m  = p & 1;                                          // the half of the block
+        const int j  = hct == 1 ? (p >> 1) & 7 : ((p >> 1) & 1)*4 + c; // the lines j and j + 8
+        const int b  = hct == 1 ? (p >> 4) & 7 : (p >> 2) & 7;
+        const int rr = hct == 1 ? p >> 7 : p >> 5;
+        const int r  = r0 + (fallback ? min(rr, i_max >> (hct == 1 ? 4 : 2)) : rr);
+        // past the row (a rank of 320: 10 blocks of 16) the activation is zero: any block of the row will do
+        const int kb = hct == 1 ? kb0 + b : min(kb0 + b, nb - 1);
+        const uint4 * qi = q + ((size_t) r*nb + kb)*32 + j*4 + 2*m;
+        v[it][0] = qi[0];
+        v[it][1] = qi[1];
+    }
+#pragma unroll
+    for (int it = 0; it < NP/NT; ++it) {
+        const int p  = tid + it*NT;
+        const int m  = p & 1;
+        const int l  = hct == 1 ? (p >> 1) & 7 : (p >> 1) & 1;
+        const int b  = hct == 1 ? (p >> 4) & 7 : (p >> 2) & 7;
+        const int rr = hct == 1 ? p >> 7 : p >> 5;
+        int * lo = x_qs + (rr*R + l)*sram_stride + b*QI8_0 + m;
+        int * hi = lo + (R/2)*sram_stride;
+        const uint32_t a[4] = { v[it][0].x, v[it][0].y, v[it][0].z, v[it][0].w };
+        const uint32_t d[4] = { v[it][1].x, v[it][1].y, v[it][1].z, v[it][1].w };
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            lo[2*w] = (int) ((a[w] & 0x0000ffffu) | (d[w] << 16));
+            hi[2*w] = (int) ((a[w] >> 16) | (d[w] & 0xffff0000u));
+        }
+    }
+
+    // the scales: a thread four rows of a block
+#pragma unroll
+    for (int it = 0; it < 2*I/NT; ++it) {
+        const int p  = tid + it*NT;
+        const int b  = p & 7;
+        const int i4 = p >> 3;                                         // rows 4*i4 .. 4*i4 + 3 of the MMQ tile
+        const int rr = hct == 1 ? i4 >> 2 : i4;
+        const int r  = r0 + (fallback ? min(rr, i_max >> (hct == 1 ? 4 : 2)) : rr);
+        const int kb = hct == 1 ? kb0 + b : min(kb0 + b, nb - 1);
+        const half * si = s + ((size_t) r*nb + kb)*16 + (hct == 1 ? (i4 & 3)*4 : c);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            x_df[(4*i4 + k)*sram_stride + b] = __half2float(si[hct == 1 ? k : 4*k]);
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+}
+
 // ---------------------------------------------------------------------------------------------
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q2_K(

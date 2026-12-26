@@ -471,6 +471,8 @@ A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
   [drluoto / Vitronia](https://huggingface.co/drluoto): the quantizations and the FR-Spec token list our GGUF files are
   built from.
 - [Qwen](https://huggingface.co/Qwen): the model.
+- [QEngine](https://github.com/bpx03/QEngine) (bpx03, Krzysztof Jagus, MIT, `licenses/LICENSE-qengine`): the kernels of
+  Qwen4's hyper-connections on NVIDIA with their weights in tiles.
 - [HRX](https://github.com/ROCm/hrx-system) (AMD, Apache 2.0 with LLVM exceptions, `licenses/LICENSE-hrx`): the optional HIP
   runtime the installer downloads with `AVALON_HRX=1`, built from our branch of it.
 

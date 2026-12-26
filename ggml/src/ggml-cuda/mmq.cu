@@ -50,6 +50,7 @@ static __global__ void k_mmq_tile_prefix_groups(const int32_t * __restrict__ bou
 #include <string>
 #include <cstring>
 #include "dense-kx.cuh"
+#include "hc-tiles.cuh"
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
@@ -548,7 +549,8 @@ void ggml_cuda_mul_mat_q(
     // place of the quantized activation, which a next product of the group would then quantize again. Not when the
     // quantized activation is already there: it costs nothing more, and its producer may have written nothing else
     // (the normalized streams of the hyper-connections, ggml_cuda_hc_xn_lazy_ok)
-    if (!ids && !scratch_reuse && ggml_cuda_dense_f16_applies(cc, src0, src1, dst)) {
+    const int hct = ids ? 0 : ggml_cuda_hc_tiles_kind(src0);   // GGML_CUDA_HC_TILES: a matrix in tiles (0 out of NVIDIA)
+    if (!ids && !scratch_reuse && !hct && ggml_cuda_dense_f16_applies(cc, src0, src1, dst)) {
         const size_t w16_min = ggml_cuda_dense_f16_min_bytes(src0);
         const bool   in_scratch = scratch && ggml_nbytes(scratch_t) >= w16_min && (uintptr_t) scratch % 16 == 0;
         ggml_cuda_pool_alloc<char> w16_pool(ctx.pool());
@@ -589,7 +591,12 @@ void ggml_cuda_mul_mat_q(
                 ggml_cuda_dense_kx_quantize(src1_d, src1->nb[1] / ts_src1, src1_q8_1, ne00, ne11, stream);
             }
             ctx.kx_planes = scratch ? scratch_t : nullptr;
-            ggml_cuda_dense_kx(ctx, src0_d, s01, src1_q8_1, dst_d, ne00, ne01, ne11, s1, stream);
+            if (hct == 2) {   // an up matrix, whose mix was not fused (ggml_cuda_hc_upmix): its rows back
+                const ggml_cuda_hc_tiles_plain w0(ctx, src0);
+                ggml_cuda_dense_kx(ctx, (const char *) w0.w->data, s01, src1_q8_1, dst_d, ne00, ne01, ne11, s1, stream);
+                return;
+            }
+            ggml_cuda_dense_kx(ctx, src0_d, s01, src1_q8_1, dst_d, ne00, ne01, ne11, s1, stream, hct == 1);
             return;
         }
         const bool q_reuse = scratch_reuse && !planes_there;   // the q8_1 blocks are there
@@ -653,6 +660,10 @@ void ggml_cuda_mul_mat_q(
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
             ne1, J_best};
+        if (hct) {
+            ggml_cuda_mul_mat_q_hct(ctx, args, stream, hct);
+            return;
+        }
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }

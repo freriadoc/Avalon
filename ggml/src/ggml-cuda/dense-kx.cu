@@ -168,6 +168,39 @@ __global__ void kx_w_planes(const char * __restrict__ x, const int64_t row_block
     d[1] = make_uint4(o[4], o[5], o[6], o[7]);
 }
 
+// the same planes from a hyper-connection down matrix in tiles (hc-tiles.cuh; q, s: the slice's first tile, a multiple of 16 rows):
+// a thread a block of the rows j and j + 8 of a tile, whose codes share their words
+__global__ void kx_w_planes_tiles(const uint4 * __restrict__ q, const half * __restrict__ s, const int rows, const int nkb,
+        int8_t * __restrict__ w, const int64_t K, half * __restrict__ ws, const int w_sc_ld) {
+    const int idx = (int) (blockIdx.x * 256 + threadIdx.x);
+    const int kb = idx % nkb, p = idx / nkb, r = p >> 3, j = p & 7;   // neighbouring threads: neighbouring blocks
+    if (16*r >= rows) {
+        return;
+    }
+    const size_t b = (size_t) r*nkb + kb;
+    uint32_t v[4][4];
+#pragma unroll
+    for (int t = 0; t < 4; t++) {
+        const uint4 x = q[b*32 + 4*j + t];
+        v[t][0] = x.x; v[t][1] = x.y; v[t][2] = x.z; v[t][3] = x.w;
+    }
+    const int row = 16*r + j;
+    ws[(int64_t) kb * w_sc_ld + row]     = s[b*16 + j];
+    ws[(int64_t) kb * w_sc_ld + row + 8] = s[b*16 + j + 8];
+#pragma unroll
+    for (int h = 0; h < 2; h++) {   // the block's halves: codes 16h .. 16h + 15
+        uint32_t lo[4], hi[4];
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const uint32_t a = v[2*(k & 1)][2*h + (k >> 1)], d = v[2*(k & 1) + 1][2*h + (k >> 1)];
+            lo[k] = (a & 0x0000ffffu) | (d << 16);
+            hi[k] = (a >> 16) | (d & 0xffff0000u);
+        }
+        ((uint4 *) (w + row * K + kb * 32))[h]       = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+        ((uint4 *) (w + (row + 8) * K + kb * 32))[h] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+    }
+}
+
 // the activation's planes straight from its floats: quantize_mmq_q8_1's arithmetic (D4: a scale per 32 values), the same codes and
 // scales; codes [T][K], scales [K / 32][ld]
 __global__ void kx_a_quant(const float * __restrict__ x, const int64_t s01, const int64_t K, int8_t * __restrict__ act,
@@ -237,13 +270,17 @@ void ggml_cuda_dense_kx_quantize(const float * x, int64_t s01, char * planes, in
 }
 
 void ggml_cuda_dense_kx(ggml_backend_cuda_context & ctx, const char * x, int64_t row_blocks, const char * planes, float * dst,
-        int64_t K, int64_t rows, int64_t T, int64_t dst_ld, cudaStream_t stream) {
+        int64_t K, int64_t rows, int64_t T, int64_t dst_ld, cudaStream_t stream, const bool tiles) {
     const int nkb = (int) (K / 32);
     const int64_t rs = kx_slice_rows(K);
     char * w_pl = (char *) ctx.kx_slice;
     half * w_sc = (half *) (w_pl + rs * K);
     for (int64_t r0 = 0; r0 < rows; r0 += rs) {
         const int64_t nr = std::min(rs, rows - r0);
+        if (tiles) {
+            kx_w_planes_tiles<<<(unsigned) ((nr/2 * nkb + 255) / 256), 256, 0, stream>>>((const uint4 *) (x + r0 * K), (const half *) (x + rows * K) + r0 * nkb,
+                (int) nr, nkb, (int8_t *) w_pl, K, w_sc, (int) rs);
+        } else
         kx_w_planes<<<(unsigned) ((nr * nkb + 255) / 256), 256, 0, stream>>>(x + r0 * row_blocks * (int64_t) sizeof(block_q8_0), row_blocks, (int) nr, nkb,
             (int8_t *) w_pl, K, w_sc, (int) rs);
         Args p{};

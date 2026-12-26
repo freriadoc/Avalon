@@ -40,6 +40,7 @@
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/qwen4-hc.cuh"
+#include "ggml-cuda/hc-tiles.cuh"
 #include "ggml-cuda/mk.cuh"
 #include "ggml-cuda/gdn-wmma.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -1152,6 +1153,7 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     // GGML_CUDA_DRAFT_HEAD_SCREEN: the screening copy of a head in this buffer (mmvq.cu)
     ggml_cuda_head_screen_release(ctx->dev_ptr, buffer->size);
     ggml_cuda_head_prune_release(ctx->dev_ptr, buffer->size);
+    ggml_cuda_hc_tiles_release(buffer);   // GGML_CUDA_HC_TILES: the copies of the hc weights in this buffer
     delete ctx;
 }
 
@@ -1206,6 +1208,10 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
         return GGML_STATUS_SUCCESS;
     }
 
+    if (ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        ggml_cuda_hc_tiles_note(tensor, buffer, ctx->device);   // GGML_CUDA_HC_TILES
+    }
+
     if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         // initialize padding to 0 to avoid possible NaN values
         const size_t original_size = ggml_nbytes(tensor);
@@ -1221,6 +1227,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    const ggml_cuda_hc_tiles_write rows(tensor);
     ggml_cuda_memset_by_kernel((char *) tensor->data + offset, value, size, ctx->device);
 }
 
@@ -1272,6 +1279,7 @@ static cudaError_t ggml_cuda_h2d_staged(void * dst, const void * src, size_t siz
 
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    const ggml_cuda_hc_tiles_write rows(tensor);
 
     cudaStream_t st = ggml_cuda_once_stream(ctx->device);
     cudaError_t err = cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, st);
@@ -1291,6 +1299,10 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (ggml_cuda_hc_tiles_any(tensor)) {
+        ggml_cuda_hc_tiles_read(tensor, data, offset, size, 1, 0, 0);
+        return;
+    }
 
     cudaStream_t st = ggml_cuda_once_stream(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, st));
@@ -1304,6 +1316,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    const ggml_cuda_hc_tiles_write rows(tensor);
 
     cudaStream_t st = ggml_cuda_once_stream(ctx->device);
     CUDA_CHECK(ggml_cuda_memcpy_2d_h2d_async(
@@ -1314,6 +1327,10 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    if (ggml_cuda_hc_tiles_any(tensor)) {
+        ggml_cuda_hc_tiles_read(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+        return;
+    }
 
     cudaStream_t st = ggml_cuda_once_stream(ctx->device);
     CUDA_CHECK(cudaMemcpy2DAsync(
@@ -1325,6 +1342,9 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 static bool ggml_cuda_host_copy_by_kernel(void * dst, const void * src, size_t size, bool to_host, cudaStream_t stream);
 #endif
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    if (ggml_cuda_hc_tiles_any(src) || ggml_cuda_hc_tiles_tracks(dst)) {
+        return false;   // through the host: get_tensor, set_tensor
+    }
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
@@ -2221,7 +2241,17 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         if (ggml_is_contiguously_allocated(src0)) {
             const auto convert_func = traits::convert(src0->type);
             GGML_ASSERT(convert_func != nullptr);
-            convert_func(src0->data, src0_conv, ggml_nelements(src0), main_stream);
+            bool from_tiles = false;
+            if constexpr (compute_type == GGML_TYPE_F16) {
+                from_tiles = ggml_cuda_hc_tiles_kind(src0) != 0;
+                if (from_tiles) {
+                    ggml_cuda_hc_tiles_to_f16(src0, src0_conv, main_stream);
+                }
+            }
+            if (!from_tiles) {
+                const ggml_cuda_hc_tiles_plain w0(ctx, src0);
+                convert_func(w0.w->data, src0_conv, ggml_nelements(src0), main_stream);
+            }
             const size_t src0_bs = ggml_blck_size(src0->type);
             s01 *= src0_bs;
             s02 *= src0_bs;
@@ -2638,7 +2668,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
         return false;
     }
     // GGML_CUDA_HEAD_PRUNE: the head in planes is read by its own kernels only
-    if (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_head_prune_planar(src0)) {
+    if (src0->type == GGML_TYPE_Q8_0 && (ggml_cuda_head_prune_planar(src0) || ggml_cuda_hc_tiles_any(src0))) {
         return false;
     }
     // up to MMVQ_MAX_BATCH_SIZE columns (the kernel fuses the gate and the GLU for each), as many as one matrix of
@@ -3091,6 +3121,16 @@ static void ggml_cuda_f16_image_written(ggml_backend_cuda_context & ctx, const g
 }
 
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    // GGML_CUDA_HC_TILES: a hyper-connection matrix in tiles, read as it is by the products of up to 8 tokens without q8_1, by
+    // MMQ and by cuBLAS's conversion; its rows back for the others
+    if (ggml_cuda_hc_tiles_any(src0)) {
+        const ggml_cuda_mul_mat_path p = ggml_cuda_mul_mat_get_path(src0, src1, dst, ctx.device);
+        if (src0->view_src || (p != GGML_CUDA_MM_Q8_0_F16 && p != GGML_CUDA_MM_Q8_0_F32 && p != GGML_CUDA_MM_CUBLAS && p != GGML_CUDA_MM_MMQ)) {
+            const ggml_cuda_hc_tiles_plain w0(ctx, src0);
+            ggml_cuda_mul_mat(ctx, w0.w, src1, dst);
+            return;
+        }
+    }
     GGML_TENSOR_BINARY_OP_LOCALS
 
     if (ctx.x16_mm == dst) {
@@ -3441,6 +3481,15 @@ static void ggml_cuda_mul_mat_id_sum(ggml_backend_cuda_context & ctx, ggml_tenso
 }
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+    // GGML_CUDA_HC_TILES: a matrix in tiles read by another op than a product (none in our graphs): its rows back first
+    for (int k = 0; k < GGML_MAX_SRC; k++) {
+        if ((k > 0 || dst->op != GGML_OP_MUL_MAT) && ggml_cuda_hc_tiles_any(dst->src[k])) {
+            const ggml_cuda_hc_tiles_plain w(ctx, dst->src[k]);
+            ggml_tensor d = *dst;
+            d.src[k] = const_cast<ggml_tensor *>(w.w);
+            return ggml_cuda_compute_forward(ctx, &d);
+        }
+    }
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
@@ -4120,6 +4169,11 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    if (ggml_cuda_hc_tiles_tracks(tensor)) {
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        ggml_backend_cuda_buffer_set_tensor(buf, tensor, data, offset, size);
+        return;
+    }
 
 #if defined(GGML_USE_HIP)
     // a pinned source by a kernel only while a hosted MoE block is queued (a DMA would wait behind its kernels on the
@@ -4140,6 +4194,11 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    if (ggml_cuda_hc_tiles_any(tensor)) {
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        ggml_backend_cuda_buffer_get_tensor(buf, tensor, data, offset, size);
+        return;
+    }
 
 #if defined(GGML_USE_HIP)
     if (cuda_ctx->split_wait_queued &&
@@ -4156,6 +4215,11 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    if (ggml_cuda_hc_tiles_tracks(tensor)) {
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        ggml_backend_cuda_buffer_set_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+        return;
+    }
 
 #if defined(GGML_USE_HIP)
     // as ggml_backend_cuda_set_tensor_async: a pinned source by a kernel only while a hosted MoE block is queued (the
@@ -4180,6 +4244,11 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    if (ggml_cuda_hc_tiles_any(tensor)) {
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        ggml_backend_cuda_buffer_get_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+        return;
+    }
 
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
@@ -4188,6 +4257,9 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    if (ggml_cuda_hc_tiles_any(src) || ggml_cuda_hc_tiles_tracks(dst)) {
+        return false;
+    }
 
     // pinned host -> device: queue the DMA on the destination stream instead of a synchronous
     // set_tensor. The scheduler only lets a host backend write into its buffer again after it
@@ -10187,6 +10259,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // them, outside any capture
     ggml_cuda_gdn_commit_join(cuda_ctx->device, cuda_ctx->stream(), cgraph);
 
+    ggml_cuda_hc_tiles_prepare(cuda_ctx->device, cuda_ctx->stream());   // GGML_CUDA_HC_TILES: the copies, once
+
     // the q8_1 reuse buffer (ggml_cuda_q8_1_reuse): allocated here, never inside a graph capture;
     // 1 MiB holds the activations of up to 64 rows of 10240 (larger ones are not reused)
     if (!cuda_ctx->q8_1_reuse.buf) {
@@ -12985,8 +13059,20 @@ static void ggml_backend_cuda_set_weights_read_once(ggml_backend_t backend, bool
     }
 }
 
+// the device memory a weight takes beside its buffer, for --fit (llama_model::memory_breakdown): the tiles of an hc
+// matrix (GGML_CUDA_HC_TILES)
+static size_t ggml_backend_cuda_dev_weight_extra_bytes(ggml_backend_dev_t dev, const ggml_tensor * t) {
+    if (!dev || !t || ggml_backend_dev_backend_reg(dev) != ggml_backend_cuda_reg()) {
+        return 0;
+    }
+    return ggml_cuda_hc_tiles_weight_bytes(t, ((ggml_backend_cuda_device_context *) dev->context)->device);
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_dev_weight_extra_bytes") == 0) {
+        return (void *)ggml_backend_cuda_dev_weight_extra_bytes;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

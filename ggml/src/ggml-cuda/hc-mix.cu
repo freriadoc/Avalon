@@ -14,9 +14,11 @@
 // read). GGML_CUDA_HC_UPMIX_NT=256: the kernel above.
 
 #include "common.cuh"
+#include "hc-tiles.cuh"
 #include "ggml-backend-impl.h"
 
 #include <cstdlib>
+#include <type_traits>
 
 #if defined(GGML_USE_HIP)
 #define HC_MIX_HIP 1
@@ -367,8 +369,9 @@ static __device__ __forceinline__ void hc_mma(float (& c)[4], const uint32_t (& 
 
 // MODE: 0 the normalized streams read, 1 lazy from F32 streams, 2 lazy from FP16 streams
 // K: lo's width, 320 (Qwen3.8) or 256 (Qwen4-35B-A3B); BF16: W_up BF16 (Qwen4-35B-A3B's hc_ffn_up), its values made FP16
-// as they are staged (saturated), else Q8_0
-template <int MODE, int K, bool BF16>
+// as they are staged (saturated), else Q8_0; TILES: Q8_0 in tiles (hc-tiles.cuh), channel d of stream c on line 4 (d % 4) + c of
+// tile d / 4
+template <int MODE, int K, bool BF16, bool TILES = false>
 __global__ void __launch_bounds__(NV_NT) k_hc_upmix_nv(const mix_args_nv a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int ULD = K + 8;   // halves per shared row of W_up
@@ -391,6 +394,23 @@ __global__ void __launch_bounds__(NV_NT) k_hc_upmix_nv(const mix_args_nv a) {
                 h[k] = *(const uint32_t *) &hh;
             }
             *(uint4 *) &sW[rr][8*q] = make_uint4(h[0], h[1], h[2], h[3]);
+        }
+    } else if constexpr (TILES) {   // two rows at once, as k_hc_upmix_i8_nv
+        for (int i = tid; i < 32*(K/32); i += NV_NT) {
+            const int e = i/(K/32), q = i%(K/32), c = e/8, dd = (e & 1) | ((e & 6) << 1), rr = c*16 + dd;
+            const ggml_cuda_hc_tile_line l(a.W, 4*NE, K/32, (d0 + dd) >> 2, 4*(dd & 1) + c);
+            uint32_t u[2][8];
+            l.block2(q, u[0], u[1]);
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const float d = __half2float(l.s[(size_t) q*16 + 8*h]);
+                half2 * dst = (half2 *) &sW[rr + 2*h][32*q];
+#pragma unroll
+                for (int k = 0; k < 16; k++) {
+                    const uint32_t v = u[h][k >> 1] >> ((k & 1)*16);
+                    dst[k] = __floats2half2_rn(d*(float) (int8_t) v, d*(float) (int8_t) (v >> 8));
+                }
+            }
         }
     } else
     for (int i = tid; i < 64*(K/32); i += NV_NT) {
@@ -485,7 +505,7 @@ static __device__ __forceinline__ void hc_mma_i8(int (& c)[4], const uint32_t (&
 }
 #endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
-template <int MODE, int K>
+template <int MODE, int K, bool TILES>
 __global__ void __launch_bounds__(NV_NT) k_hc_upmix_i8_nv(const mix_args_nv a, const int8_t * __restrict__ lo8, const float * __restrict__ dlo) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int KB = K/32, ULD = K + 16;   // bytes per shared row of W_up (the B fragments' rows on distinct banks)
@@ -494,15 +514,32 @@ __global__ void __launch_bounds__(NV_NT) k_hc_upmix_i8_nv(const mix_args_nv a, c
     __shared__ float sD[64][KB];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
     const int t0 = blockIdx.y*(NV_NT/2) + 16*warp, d0 = blockIdx.x*16;
+    if constexpr (TILES) {   // two rows at once: channels dd and dd + 2, lines j and j + 8 of a tile, in the same words
+        for (int i = tid; i < 32*KB; i += NV_NT) {
+            const int e = i/KB, q = i%KB, c = e/8, dd = (e & 1) | ((e & 6) << 1), rr = c*16 + dd;
+            const ggml_cuda_hc_tile_line l(a.W, 4*NE, KB, (d0 + dd) >> 2, 4*(dd & 1) + c);
+            uint32_t u[2][8];
+            l.block2(q, u[0], u[1]);
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                sD[rr + 2*h][q] = __half2float(l.s[(size_t) q*16 + 8*h]);
+                uint4 * dst = (uint4 *) &sW[rr + 2*h][32*q];
+                dst[0] = make_uint4(u[h][0], u[h][1], u[h][2], u[h][3]);
+                dst[1] = make_uint4(u[h][4], u[h][5], u[h][6], u[h][7]);
+            }
+        }
+    } else
     for (int i = tid; i < 64*KB; i += NV_NT) {
         const int rr = i/KB, q = i%KB, c = rr/16, dd = rr%16;
-        const uint8_t * bp = a.W + (int64_t) (c*NE + d0 + dd)*a.row_bytes + q*34;
-        sD[rr][q] = __half2float(*(const half *) bp);
-        const uint16_t * qs = (const uint16_t *) (bp + 2);
         uint32_t u[8];
+        {
+            const uint8_t * bp = a.W + (int64_t) (c*NE + d0 + dd)*a.row_bytes + q*34;
+            sD[rr][q] = __half2float(*(const half *) bp);
+            const uint16_t * qs = (const uint16_t *) (bp + 2);
 #pragma unroll
-        for (int j = 0; j < 8; j++) {
-            u[j] = (uint32_t) qs[2*j] | ((uint32_t) qs[2*j + 1] << 16);
+            for (int j = 0; j < 8; j++) {
+                u[j] = (uint32_t) qs[2*j] | ((uint32_t) qs[2*j + 1] << 16);
+            }
         }
         uint4 * dst = (uint4 *) &sW[rr][32*q];
         dst[0] = make_uint4(u[0], u[1], u[2], u[3]);
@@ -693,6 +730,7 @@ void ggml_cuda_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
     const int64_t K = w->ne[0], T = lo->ne[1], n_embd = xn->ne[0];
     cudaStream_t stream = ctx.stream();
     mix_args_nv a;
+    const bool tiles = ggml_cuda_hc_tiles_kind(w) == 2;
     a.W = (const uint8_t *) w->data; a.row_bytes = (int64_t) w->nb[1];
     a.xn = (const float *) xn->data; a.xn_tok = (int64_t) (xn->nb[2]/sizeof(float));
     a.res = res ? res->data : nullptr;
@@ -725,18 +763,24 @@ void ggml_cuda_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
         int8_t * lo8 = (int8_t *) lo16;
         float * dlo = (float *) (lo8 + (size_t) T*K);
         k_hc_lo_q8_nv<<<(unsigned) T, (unsigned) K, 0, stream>>>((const float *) lo->data, (int64_t) (lo->nb[1]/sizeof(float)), lo8, dlo, (int) K);
-        if (!res) { k_hc_upmix_i8_nv<0, 256><<<grid, NV_NT, 0, stream>>>(a, lo8, dlo); }
-        else if (!res16) { k_hc_upmix_i8_nv<1, 256><<<grid, NV_NT, 0, stream>>>(a, lo8, dlo); }
-        else { k_hc_upmix_i8_nv<2, 256><<<grid, NV_NT, 0, stream>>>(a, lo8, dlo); }
+        const auto run = [&](auto tl) {
+            constexpr bool TL = decltype(tl)::value;
+            if (!res) { k_hc_upmix_i8_nv<0, 256, TL><<<grid, NV_NT, 0, stream>>>(a, lo8, dlo); }
+            else if (!res16) { k_hc_upmix_i8_nv<1, 256, TL><<<grid, NV_NT, 0, stream>>>(a, lo8, dlo); }
+            else { k_hc_upmix_i8_nv<2, 256, TL><<<grid, NV_NT, 0, stream>>>(a, lo8, dlo); }
+        };
+        if (tiles) { run(std::true_type()); } else { run(std::false_type()); }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
     k_hc_lo_f16_nv<<<(unsigned) T, 160, 0, stream>>>((const float *) lo->data, (int64_t) (lo->nb[1]/sizeof(float)), lo16, (int) K);
-#define HC_UPMIX_NV(KK, BF) \
-    do { if (!res) { k_hc_upmix_nv<0, KK, BF><<<grid, NV_NT, 0, stream>>>(a); } \
-         else if (!res16) { k_hc_upmix_nv<1, KK, BF><<<grid, NV_NT, 0, stream>>>(a); } \
-         else { k_hc_upmix_nv<2, KK, BF><<<grid, NV_NT, 0, stream>>>(a); } } while (0)
-    if (K == 256) {
+#define HC_UPMIX_NV(KK, ...) \
+    do { if (!res) { k_hc_upmix_nv<0, KK, __VA_ARGS__><<<grid, NV_NT, 0, stream>>>(a); } \
+         else if (!res16) { k_hc_upmix_nv<1, KK, __VA_ARGS__><<<grid, NV_NT, 0, stream>>>(a); } \
+         else { k_hc_upmix_nv<2, KK, __VA_ARGS__><<<grid, NV_NT, 0, stream>>>(a); } } while (0)
+    if (tiles) {
+        if (K == 256) { HC_UPMIX_NV(256, false, true); } else { HC_UPMIX_NV(320, false, true); }
+    } else if (K == 256) {
         if (bf16) { HC_UPMIX_NV(256, true); } else { HC_UPMIX_NV(256, false); }
     } else {
         if (bf16) { HC_UPMIX_NV(320, true); } else { HC_UPMIX_NV(320, false); }

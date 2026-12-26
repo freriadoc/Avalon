@@ -2,6 +2,7 @@
 // RFC ggml-org/llama.cpp#24528); soft-mode partial-eviction fit by giveen
 // (TheTom/llama-cpp-turboquant#284). MIT.
 
+#include "hc-tiles.cuh"
 #include "moe-cache.cuh"
 
 #if defined(_MSC_VER) && !defined(__clang__) && !defined(GGML_USE_HIP)
@@ -2674,6 +2675,7 @@ static bool moe_cache_prepare_budget(
         }
     }
 #endif
+    ggml_cuda_hc_tiles_reserve(device.logical);   // GGML_CUDA_HC_TILES: its VRAM taken before the free memory is read
     size_t free_memory = 0;
     size_t total_memory = 0;
     cudaError_t error = cudaMemGetInfo(&free_memory, &total_memory);
