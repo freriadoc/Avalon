@@ -4357,10 +4357,14 @@ private:
                                 n_past = 0;
                             }
 
-                            llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
-
-                            // number of cached tokens shared with the new prompt, before any checkpoint is restored
+                            // Keep the shared prefix bounds fixed even if restoring a checkpoint moves the replay position.
                             const int n_prefix = n_past;
+                            const llama_pos pos_prefix_end = slot.prompt.tokens.pos_next(n_prefix);
+                            llama_pos       pos_next       = pos_prefix_end;
+
+                            const auto fits_prefix = [n_prefix, pos_prefix_end](const common_prompt_checkpoint & cur) {
+                                return cur.n_tokens <= n_prefix && cur.pos_max < pos_prefix_end;
+                            };
 
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
@@ -4428,13 +4432,9 @@ private:
                                         slot.prompt.checkpoints.rbegin(),
                                         slot.prompt.checkpoints.rend(),
                                         [&](const auto & cur) {
-                                            // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
                                             SLT_TRC(slot, "checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
-                                            // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
-                                            if (cur.pos_max > pos_next) {
-                                                return false;
-                                            }
-                                            return cur.pos_min < pos_min_thold || cur.pos_min == 0;
+                                            return fits_prefix(cur) &&
+                                                   (cur.pos_min < pos_min_thold || cur.pos_min == 0);
                                         }
                                     );
 
@@ -4472,10 +4472,10 @@ private:
                             }
 
                             {
-                                // erase any checkpoints with pos_max > pos_next, or that cover tokens not shared with the new prompt
+                                // Erase checkpoints outside the shared prefix or beyond the replay position.
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
                                     const auto & cur = *it;
-                                    if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
+                                    if (!fits_prefix(cur) || cur.pos_max > pos_next) {
                                         SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
                                         ckpt_spare.recycle(it->data_tgt);
                                         it = slot.prompt.checkpoints.erase(it);
