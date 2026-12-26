@@ -6,6 +6,7 @@ import random
 import re
 import socket
 import tempfile
+import time
 
 from utils import *
 
@@ -90,8 +91,14 @@ def n_saves(s):
     return read_log(s).count("disk state save")
 
 
-# one slot saves a prompt when the slot moves on to another one, so every test runs a filler conversation (conv "X")
-# between the turns it cares about - the same shape the mtmd disk tests use
+def wait_saves(s, n):
+    for _ in range(200):
+        if n_saves(s) >= n:
+            break
+        time.sleep(0.01)
+
+# one slot holds one conversation at a time, so tests switch to a filler conversation between turns
+
 
 # a first sighting is cached in RAM - so the next turn of that conversation hits - but it is never written:
 # --cache-disk-all writes a folder for every state it saves, and a throwaway state is the one it must not write
@@ -106,23 +113,24 @@ def test_photo_containing_a_text_entry_stays_throwaway(tmp_path):
     s = make_server(tmp_path, cache_disk_dir=disk, cache_disk_min_mib=1, cache_disk_all=True, cache_media_throwaway=2)
     s.start()
     r1 = chat(s, turn1)
-    # a slot only saves its prompt when it moves on to ANOTHER conversation, and a continuation does not
-    # move it on - so fillers force the two saves this test needs: turn1's text entry into the cache, and
-    # turn2's media prompt onto disk (or not)
-    chat(s, [{"role": "user", "content": text(2, 300)}])  # filler X: saves turn1's text entry
+    # prompts are saved to the prompt cache as soon as the slot goes idle, so turn1 and filler X
+    # each write a folder as soon as their request completes
+    chat(s, [{"role": "user", "content": text(2, 300)}])  # filler X
+    wait_saves(s, 2)
     log = read_log(s)
-    assert len(folders(disk)) == 1, log                   # anchor: exactly the text conversation's folder exists
+    assert len(folders(disk)) == 2, log                   # turn1 and filler X saved when idle
     turn2 = turn1 + [answer(r1), image_msg("and here is a photo", "")]
     chat(s, turn2)                                        # back to conv1 with a photo: loads the text entry, slot holds the media prompt
-    chat(s, [{"role": "user", "content": text(3, 300)}])  # filler Y: saves turn2's prompt - throwaway after the fix, normal before
+    chat(s, [{"role": "user", "content": text(3, 300)}])  # filler Y: writes its own folder
+    wait_saves(s, 3)
     log = read_log(s)
     s.stop()
     # the promoted case is invisible to a plain folder count: the promoted media save APPENDS to the text
     # entry's folder (same id). the saves betray themselves by token length: the text prompts are ~316 tokens,
     # the media prompt ~598
     saved = [int(n) for n in re.findall(r"disk state save: e\d+ [a-z+]+, wrote [0-9.]+ MiB of [0-9.]+ MiB, \d+ ms \((\d+) tokens", log)]
-    assert len(folders(disk)) == 2, "turn1's and filler X's folders, nothing more: " + log[-3000:]
-    assert len(saved) == 2 and all(n < 400 for n in saved), ("only the two text prompts may be saved, the photo is a first sighting: " + str(saved) + "\n" + log[-3000:])
+    assert len(folders(disk)) == 3, "turn1's, filler X's and filler Y's folders, nothing else: " + log[-3000:]
+    assert len(saved) == 3 and all(n < 400 for n in saved), ("only the three text prompts may be saved, the photo is a first sighting: " + str(saved) + "\n" + log[-3000:])
 
 
 def test_first_sighting_is_cached_but_gets_no_folder(tmp_path):

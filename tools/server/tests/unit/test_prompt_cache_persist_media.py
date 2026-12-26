@@ -98,6 +98,15 @@ def read_log(s):
         return f.read()
 
 
+def wait_disk_saves(s, n, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if read_log(s).count("disk state save") >= n:
+            return
+        time.sleep(0.01)
+    raise AssertionError("timed out waiting for %d disk saves\n%s" % (n, read_log(s)[-2000:]))
+
+
 # the tests that need the shutdown flush stop the server with terminate(): SIGTERM on POSIX, TerminateProcess on
 # Windows, which kills the process before any flush (the server catches only Ctrl+C there)
 needs_shutdown_flush = pytest.mark.skipif(os.name == "nt", reason="terminate() gives the server no shutdown flush on Windows")
@@ -149,6 +158,7 @@ def test_media_folder_is_adopted_and_reused_after_restart(tmp_path):
     a.start()
     chat(a, conv)
     chat(a, other)
+    wait_disk_saves(a, 2)
     a.stop()
     folders_before = meta_files(disk_folder)
     assert len(folders_before) >= 1, os.listdir(disk_folder)

@@ -819,6 +819,9 @@ struct server_prompt_cache {
     // tokens is a prefix of an entry, the pending one included (the save would be skipped: make_room)
     bool has(const server_tokens & tokens) const;
 
+    // drop entries that match the tokens or contain them as a prefix (erased slot)
+    void erase(const server_tokens & tokens);
+
     // when a slot is released: the staging grown to its state's size (an eighth more) by a thread of its own, its pages
     // touched while the server answers or idles, so that the next save does not zero them before its prompt (19k:
     // 278 MiB, ~190 ms on an RTX 3090 host); taken by the next save_begin (finish_grow). Nothing when the staging is

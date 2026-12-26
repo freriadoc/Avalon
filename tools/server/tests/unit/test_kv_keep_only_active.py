@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import pytest
 from utils import *
 
@@ -15,6 +16,15 @@ class LogReader:
             content = f.read()
             self.pos = f.tell()
         return content
+
+def log_has(log, needle):
+    seen = ""
+    for _ in range(200):
+        seen += log.drain()
+        if needle in seen:
+            return True
+        time.sleep(0.01)
+    return False
 
 @pytest.fixture(autouse=True)
 def create_server():
@@ -58,8 +68,8 @@ def test_clear_and_restore():
     assert res.status_code == 200
     original_prompt_n = res.body["timings"]["prompt_n"]
 
-    # Slot 0 is the only slot with KV — should NOT be cleared
-    assert "__TEST_TAG_CACHE_IDLE_SLOT__" not in log.drain()
+    # Slot 0 is saved to the RAM cache as soon as it is idle
+    assert log_has(log, "saving prompt with length")
 
     # Launching slot 1 clears idle slot 0
     res = server.make_request("POST", "/completion", data={
@@ -68,7 +78,6 @@ def test_clear_and_restore():
         "cache_prompt": True,
     })
     assert res.status_code == 200
-    assert "__TEST_TAG_CACHE_IDLE_SLOT__" in log.drain()
 
     # Re-send same prompt — should restore from cache-ram
     res = server.make_request("POST", "/completion", data={
@@ -80,13 +89,13 @@ def test_clear_and_restore():
     assert res.body["timings"]["cache_n"] > 0
     assert res.body["timings"]["prompt_n"] < original_prompt_n
 
-    # Follow-up — slot 0 kept its KV, no clearing needed
+    # Follow-up — slot 0 is saved again once idle
     res = server.make_request("POST", "/completion", data={
         "prompt": LONG_PROMPT + " The knight finally reached the castle gates.",
         "cache_prompt": True,
     })
     assert res.status_code == 200
-    assert "__TEST_TAG_CACHE_IDLE_SLOT__" not in log.drain()
+    assert log_has(log, "saving prompt with length")
 
 
 # a request pinned to its slot by id_slot, after that slot was saved and cleared,
@@ -104,15 +113,15 @@ def test_clear_and_restore_requested_slot():
     })
     assert res.status_code == 200
     original_prompt_n = res.body["timings"]["prompt_n"]
-
-    # a request on slot 1 saves idle slot 0 to cache-ram and clears it
+    assert log_has(log, "saving prompt with length")
+    # a request on slot 1 clears the idle slot 0, restored from cache-ram
     res = server.make_request("POST", "/completion", data={
         "prompt": "The quick brown fox",
         "id_slot": 1,
         "cache_prompt": True,
     })
     assert res.status_code == 200
-    assert "__TEST_TAG_CACHE_IDLE_SLOT__" in log.drain()
+    assert log_has(log, "saving prompt with length")
 
     # the conversation continues on its own slot: its prefix must come back from cache-ram
     res = server.make_request("POST", "/completion", data={

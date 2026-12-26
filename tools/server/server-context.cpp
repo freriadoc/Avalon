@@ -3664,6 +3664,9 @@ private:
 
                     // Erase token cache
                     const size_t n_erased = slot->prompt.tokens.size();
+                    if (prompt_cache) {
+                        prompt_cache->erase(slot->prompt.tokens);
+                    }
 
                     slot->prompt_clear();
 
