@@ -4978,6 +4978,15 @@ private:
     const std::vector<ggml_backend_ptr> & backends;
 };
 
+// a copy out of pinned host memory in pieces: one memcpy of a whole state (112.6 MiB, Qwen3.8-Flash-Next) read it at
+// 5.5 GB/s (glibc's path for very large copies; ROCm 10.2, Ryzen 7 7800X3D), pieces of 16 MiB at ~29 GB/s
+static void llama_copy_from_pinned(uint8_t * dst, const uint8_t * src, size_t size) {
+    constexpr size_t piece = (size_t) 16 << 20;
+    for (size_t off = 0; off < size; off += piece) {
+        memcpy(dst + off, src + off, std::min(piece, size - off));
+    }
+}
+
 void llama_context::set_seq_snapshots(llama_seq_id seq_id, const llama_pos * pos, int32_t n_pos, llama_state_seq_flags flags) {
     // the pinned buffers seq_snapshots_capture outgrew, freed here between two decodes, after a synchronize: the server
     // does not synchronize a batch without outputs, and freeing a pinned buffer waits for every stream (#106)
@@ -5108,7 +5117,7 @@ size_t llama_context::state_seq_capture_data(uint8_t * dst, size_t size) {
         return 0;
     }
     synchronize();
-    memcpy(dst, ggml_backend_buffer_get_base(capture_buf.get()), capture_size);
+    llama_copy_from_pinned(dst, (const uint8_t *) ggml_backend_buffer_get_base(capture_buf.get()), capture_size);
     return capture_size;
 }
 
@@ -5125,7 +5134,7 @@ size_t llama_context::get_seq_snapshot(llama_seq_id seq_id, llama_pos pos, uint8
             if (size < sn.size) {
                 return 0;
             }
-            memcpy(dst, ggml_backend_buffer_get_base(sn.buf.get()), sn.size);
+            llama_copy_from_pinned(dst, (const uint8_t *) ggml_backend_buffer_get_base(sn.buf.get()), sn.size);
         }
         return sn.size;
     }
