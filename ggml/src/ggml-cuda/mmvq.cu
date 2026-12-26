@@ -3960,10 +3960,15 @@ int ggml_cuda_mmid_mmvq_max(const ggml_type type, const int cc) {
     if (ggml_cuda_mmid_grouped_on() && ggml_cuda_mmid_grouped_type(type) && !GGML_CUDA_CC_IS_GCN(cc) && !GGML_CUDA_CC_IS_CDNA(cc)) {
         return MMVQ_MAX_BATCH_SIZE;
     }
-    // wave64: the k-quants through their generic grouped bodies, as the wave32 devices above
+    // wave64: the k-quants through their generic grouped bodies, as the wave32 devices above.
+    // Cap at the device table: the legacy fallback kernel mul_mat_vec_q_moe carries
+    // __launch_bounds__ from get_mmvq_mmid_max_batch_for_device, and a grouped-gate miss
+    // (e.g. glu fusion mismatch) with ne2 above the table would launch more threads
+    // than the bound allows. MTP verification batches (n_tok <= draft_n_max + 1) stay
+    // under the cap, so the grouped path keeps serving them.
     if (ggml_cuda_mmid_grouped_on() && ggml_cuda_mmid_grouped_wave64_type(type) &&
             ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size == 64) {
-        return MMVQ_MAX_BATCH_SIZE;
+        return std::min(MMVQ_MAX_BATCH_SIZE, get_mmvq_mmid_max_batch(type, cc));
     }
     return get_mmvq_mmid_max_batch(type, cc);
 }
