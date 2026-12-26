@@ -479,6 +479,14 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
     ggml_cuda_unroll<5>{}(load);
 }
 
+#if defined(GGML_USE_HIP) && defined(RDNA2)
+// The shapes whose products are reordered below. The others keep their code: without grouped heads, or with heads of 80,
+// 96 or 112, the reordered one spills registers to memory; with heads of 64 or 72 fewer waves fit
+static constexpr __device__ bool flash_attn_tile_rdna2_sched(const int DKQ, const int ncols2) {
+    return ncols2 > 1 && (DKQ == 128 || DKQ == 256);
+}
+#endif // defined(GGML_USE_HIP) && defined(RDNA2)
+
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, typename T_vec_dot>
@@ -537,6 +545,22 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
 #endif // FAST_FP16_AVAILABLE
         }
 
+#if defined(GGML_USE_HIP) && defined(RDNA2)
+        // consecutive products on different accumulators: none waits for the previous one's result
+        if constexpr (flash_attn_tile_rdna2_sched(DKQ, ncols2)) {
+#pragma unroll
+            for (int k = 0; k < cpy_ne; ++k) {
+#pragma unroll
+                for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
+#pragma unroll
+                    for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                        ggml_cuda_mad_dot2c(KQ_acc[i_KQ_0/(np*warp_size)*cpw + jc0], K_k[i_KQ_0/(np*warp_size)][k], Q_k[jc0][k]);
+                    }
+                }
+            }
+            continue;
+        }
+#endif // defined(GGML_USE_HIP) && defined(RDNA2)
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
 #pragma unroll
@@ -733,6 +757,26 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size*cpy_ne_D) {
                 ggml_cuda_memcpy_1<cpy_ne_D*4>(&V_k[i0/warp_size], &KV_tmp[(k1 + threadIdx.y % np)*(DV/2) + i0 + threadIdx.x*cpy_ne_D]);
             }
+#if defined(GGML_USE_HIP) && defined(RDNA2)
+            if constexpr (flash_attn_tile_rdna2_sched(DKQ, ncols2) && KQ_cs % 2 == 0) {
+                __align__(16) half2 KQ_p[cpw/2]; // two columns per register
+#pragma unroll
+                for (int jc_VKQ_0 = 0; jc_VKQ_0 < cpw; jc_VKQ_0 += KQ_cs) {
+                    const int jc_KQ = jc_VKQ_0/KQ_cs + (threadIdx.y / np)*(cpw/KQ_cs);
+                    ggml_cuda_memcpy_1<KQ_cs*sizeof(half)>(
+                        &KQ_p[jc_VKQ_0/2], KQ + jc_KQ*(nbatch_fa*KQ_cs) + (k0 + k1 + threadIdx.y % np)*KQ_cs);
+                }
+#pragma unroll
+                for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
+#pragma unroll
+                    for (int jc = 0; jc < cpw; jc += 2) {
+                        ggml_cuda_mad_lane<false>(VKQ[(jc + 0)*((DVp/2)/warp_size) + i0/warp_size], V_k[i0/warp_size], KQ_p[jc/2]);
+                        ggml_cuda_mad_lane<true> (VKQ[(jc + 1)*((DVp/2)/warp_size) + i0/warp_size], V_k[i0/warp_size], KQ_p[jc/2]);
+                    }
+                }
+                continue;
+            }
+#endif // defined(GGML_USE_HIP) && defined(RDNA2)
 #pragma unroll
             for (int jc_VKQ_0 = 0; jc_VKQ_0 < cpw; jc_VKQ_0 += KQ_cs) {
                 const int jc_KQ = jc_VKQ_0/KQ_cs + (threadIdx.y / np)*(cpw/KQ_cs);
@@ -844,7 +888,13 @@ static __global__ void flash_attn_tile(
     constexpr int warp_size = 32;
     constexpr int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, ncols1*ncols2) / warp_size;
     constexpr int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, ncols1*ncols2);
+#if defined(GGML_USE_HIP) && defined(RDNA2)
+    // K in one read per batch rather than two; the config table is shared with RDNA3 and RDNA4 (only the kernel reads nbatch_K)
+    constexpr int nbatch_K  = flash_attn_tile_rdna2_sched(DKQ, ncols2) && DKQ == 128 && ncols1*ncols2 == 64 ?
+        128 : ggml_cuda_fattn_tile_get_nbatch_K(DKQ, DV, ncols1*ncols2);
+#else
     constexpr int nbatch_K  = ggml_cuda_fattn_tile_get_nbatch_K (DKQ, DV, ncols1*ncols2);
+#endif // defined(GGML_USE_HIP) && defined(RDNA2)
 
     // In this kernel Q, K, V are matrices while i, j, k are matrix indices.
 
