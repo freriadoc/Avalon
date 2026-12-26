@@ -3684,6 +3684,11 @@ bool ggml_cuda_head_prune_planar(const ggml_tensor * src0) {
     return src0->type == GGML_TYPE_Q8_0 && ggml_cuda_head_prune_find(src0->data, s);
 }
 
+bool ggml_cuda_head_prune_planar_ptr(const void * data) {
+    ggml_cuda_head_prune_state s;
+    return data != nullptr && ggml_cuda_head_prune_find(data, s);
+}
+
 // A read of the head's bytes: the Q8_0 rows rebuilt from the planes of the rows it covers
 void ggml_cuda_head_prune_fix_get(const ggml_tensor * t, void * data, const size_t offset, const size_t size) {
     ggml_cuda_head_prune_state s;
