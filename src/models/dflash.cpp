@@ -630,7 +630,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
                 ggml_tensor * f = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, fsrc->src[k]->ne[0], n_tokens);
                 if (direct) {
                     ggml_backend_tensor_alloc(fsrc->src[k]->buffer, f,
-                            (void *) llm_graph_dflash_feat_direct(fsrc, k, n_tokens));
+                            llm_graph_dflash_feat_direct(fsrc, k, n_tokens));
                 } else {
                     ggml_set_input(f);
                 }

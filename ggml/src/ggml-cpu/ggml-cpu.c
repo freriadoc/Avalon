@@ -4752,7 +4752,7 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
         }
     }
     // the activations quantized by the GPU, else here
-    uint8_t * a8 = act_q8 ? (uint8_t *) act_q8 : buf;
+    const uint8_t * a8 = act_q8 ? (const uint8_t *) act_q8 : buf;
     uint8_t * h8 = buf + (size_t) n * a_row;
     float   * g  = (float *) GGML_PAD((uintptr_t) (h8 + (size_t) n * h_row), 64);
     float   * u  = g + (size_t) n * n_ff;
@@ -4799,11 +4799,6 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
     double ph_t[6];
     static double ph_sum[5]; static long ph_n = 0;
     ph_t[0] = phases ? omp_get_wtime() : 0;
-    // DIAGNOSTIC GGML_CPU_MOE_CALL_STATS=N: the parallel region's time per call by distinct experts (1, 2, 3, 4+) and by
-    // whether their rows are even (every expert the same number of rows) or not, printed every N calls
-    static int call_stats = -1;
-    if (call_stats < 0) call_stats = getenv("GGML_CPU_MOE_CALL_STATS") ? atoi(getenv("GGML_CPU_MOE_CALL_STATS")) : 0;
-    const int64_t cs_t0 = call_stats > 0 ? ggml_time_us() : 0;
     #pragma omp parallel num_threads(n_threads)
     {
         if (phases && omp_get_thread_num() == 0) ph_t[1] = omp_get_wtime();
@@ -4820,7 +4815,7 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
             #pragma omp for
             for (int it = 0; it < n * nb_a; it++) {
                 const int j = it / nb_a, b = it % nb_a;
-                quantize_row_q8_0_gpu(act + (size_t) j * n_embd + (size_t) b * QK8_0, a8 + (size_t) j * a_row + (size_t) b * sizeof(block_q8_0), QK8_0);
+                quantize_row_q8_0_gpu(act + (size_t) j * n_embd + (size_t) b * QK8_0, buf + (size_t) j * a_row + (size_t) b * sizeof(block_q8_0), QK8_0);
                 if (multi_kf) {
                     ggml_cpu_moe_block_stats((const block_q8_0 *) (a8 + (size_t) j * a_row) + b, ad + it, as + it);
                 }
@@ -4936,9 +4931,9 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
             fprintf(stderr, "moe cpu phases (us/call, n=%d last): start %.1f quant %.1f gate/up %.1f swiglu %.1f down %.1f\n", n,
                     ph_sum[0] / ph_n * 1e6, ph_sum[1] / ph_n * 1e6, ph_sum[2] / ph_n * 1e6, ph_sum[3] / ph_n * 1e6, ph_sum[4] / ph_n * 1e6);
             memset(ph_sum, 0, sizeof(ph_sum)); ph_n = 0;
-            for (int a = 0; a < 2; a++) for (int u = 1; u < 5; u++) if (pt_n[a][u])
-                fprintf(stderr, "moe cpu by type: %s experts=%d calls=%ld gate/up %.1f down %.1f us\n", a ? "iq2_s" : "other", u,
-                        pt_n[a][u], pt_gu[a][u] / pt_n[a][u] * 1e6, pt_d[a][u] / pt_n[a][u] * 1e6);
+            for (int ty = 0; ty < 2; ty++) for (int nu = 1; nu < 5; nu++) if (pt_n[ty][nu])
+                fprintf(stderr, "moe cpu by type: %s experts=%d calls=%ld gate/up %.1f down %.1f us\n", ty ? "iq2_s" : "other", nu,
+                        pt_n[ty][nu], pt_gu[ty][nu] / pt_n[ty][nu] * 1e6, pt_d[ty][nu] / pt_n[ty][nu] * 1e6);
         }
     }
     return true;
@@ -5042,10 +5037,13 @@ static void ggml_cpu_moe_experts(const struct ggml_tensor * gate_w, const struct
     }
     memcpy(ids->data, experts, (size_t) n * sizeof(int32_t));
 
+    #pragma GCC diagnostic push
+    #pragma GCC diagnostic ignored "-Wcast-qual"
     struct ggml_tensor * g = ggml_mul_mat_id(ctx, (struct ggml_tensor *) gate_w, a, ids);
     struct ggml_tensor * u = ggml_mul_mat_id(ctx, (struct ggml_tensor *) up_w,   a, ids);
     struct ggml_tensor * h = ggml_swiglu_split(ctx, g, u);
     struct ggml_tensor * d = ggml_mul_mat_id(ctx, (struct ggml_tensor *) down_w, h, ids);
+    #pragma GCC diagnostic pop
 
     struct ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16, false);
     ggml_build_forward_expand(gf, d);
@@ -5074,8 +5072,8 @@ static void ggml_cpu_moe_experts(const struct ggml_tensor * gate_w, const struct
         for (int j = 0; j < n; j++) {
             double d2 = 0.0, n2 = 0.0;
             for (int64_t i = 0; i < n_embd; i++) {
-                const double a = out[(size_t) j * n_embd + i], b = chk[(size_t) j * n_embd + i];
-                d2 += (a - b) * (a - b); n2 += a * a;
+                const double va = out[(size_t) j * n_embd + i], vb = chk[(size_t) j * n_embd + i];
+                d2 += (va - vb) * (va - vb); n2 += va * va;
             }
             const double rel = sqrt(d2 / (n2 > 1e-30 ? n2 : 1e-30));
             c_rows++; c_sum += rel; c_max = rel > c_max ? rel : c_max; c_bad += rel > 1e-3;

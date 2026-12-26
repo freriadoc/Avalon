@@ -234,7 +234,7 @@ struct common_sampler {
     // greedy chain whose only change to the logits is a sparse bias (user biases, ignore_eos, suppressed tokens):
     // sampling is the argmax of the biased logits, scanned once (buun, 3a6c97465); biases sorted by token, summed
     bool greedy_argmax = false;
-    std::vector<llama_logit_bias> greedy_bias;
+    std::vector<llama_logit_bias> greedy_bias{};
 
     // the chain the backend runs (backend sampling), when it differs from chain: greedy alone where greedy_argmax holds
     // without biases (the chain's top-k of 40 then ran on the GPU before its argmax: a radix top-k of the 248k logits,
@@ -243,7 +243,7 @@ struct common_sampler {
     bool chain_backend_owned = false;
 
     // the settings the chain was made from, and the pool it goes back to when freed (common_sampler_init_pooled)
-    std::string           chain_key;
+    std::string           chain_key{};
     common_sampler_pool * pool = nullptr;
 };
 

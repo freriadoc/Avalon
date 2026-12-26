@@ -100,7 +100,7 @@ def main(src, dst):
         w.write_kv_data_to_file()
         w.write_tensors_to_file(progress=False)
         w.close()
-        print(f'{os.path.basename(out)}: {len(r.tensors)} tensors read', flush=True)
+        print(f'{os.path.basename(out)}: {len(r.tensors)} tensors read', flush=True)  # noqa: NP100
 
 
 if __name__ == '__main__':

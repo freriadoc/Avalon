@@ -186,7 +186,7 @@ bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
-const char * llm_graph_dflash_feat_direct(const llama_dflash_feat_src * src, int k, int64_t n_tokens) {
+char * llm_graph_dflash_feat_direct(const llama_dflash_feat_src * src, int k, int64_t n_tokens) {
     static const bool on = !getenv("LLAMA_DFLASH_FEAT_DIRECT") || atoi(getenv("LLAMA_DFLASH_FEAT_DIRECT")) != 0;
     if (!on || !src || k >= src->n_src || !src->src[k]) {
         return nullptr;
@@ -198,7 +198,7 @@ const char * llm_graph_dflash_feat_direct(const llama_dflash_feat_src * src, int
             !ggml_backend_supports_buft(src->backend_dst, ggml_backend_buffer_get_type(s->buffer))) {
         return nullptr;
     }
-    return (const char *) s->data + r0*s->nb[1];
+    return (char *) s->data + r0*s->nb[1];
 }
 
 void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
