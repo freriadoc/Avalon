@@ -1710,7 +1710,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 char arch[32] = {};
                 const llama_model * mt = this->params.ctx_tgt ? llama_get_model(this->params.ctx_tgt) : nullptr;
                 const bool qwen4 = mt && llama_model_meta_val_str(mt, "general.architecture", arch, sizeof(arch)) > 0 &&
-                                   strcmp(arch, "qwen4exp") == 0;
+                                   strcmp(arch, "qwen4exp") == 0 && llama_model_n_layer(mt) == 40;
                 adapt.init(n_seq, qwen4);
                 LOG_INF("%s: - variable draft length (the MTP's rule), up to %d drafts\n", __func__, this->params.n_max);
             }
