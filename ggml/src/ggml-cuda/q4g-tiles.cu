@@ -572,7 +572,16 @@ bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor 
             sscanf(e, "%d,%d,%d,%d", &nws[0], &nws[1], &nws[2], &nws[3]);
         }
     }
-    const int nw = glu ? nws[1] : n > 1 ? nws[0] : nws[2];
+    // few tiles leave most of the card idle: 8 warps a tile below 2 tiles an SM (104 tiles of 6,656 columns, 16 tokens, a 3090: 26.4 -> 15.0 us; 384 tiles: 32.0 -> 38.4)
+    static int sms = 0;   // one device only (ggml_cuda_q4g_tiles_class)
+    if (sms == 0) {
+        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ctx.device));
+    }
+    int n_tiles = 0;
+    for (int m = 0; m < n; m++) {
+        n_tiles += a.p[m].tiles;
+    }
+    const int nw = glu ? nws[1] : n_tiles < 2 * sms ? 8 : n > 1 ? nws[0] : nws[2];
     a.p[0].bias = bias; a.p[0].ldb = ldb;
     if (nws[3]) { q4g_launch<true>(a, nw, glu, stream); } else { q4g_launch<false>(a, nw, glu, stream); }
     return true;
