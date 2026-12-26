@@ -1569,7 +1569,8 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
                 cvec.data.size(),
                 cvec.n_embd,
                 params.control_vector_layer_start,
-                params.control_vector_layer_end);
+                params.control_vector_layer_end,
+                params.control_vector_mode);
         if (err) {
             return res;
         }
