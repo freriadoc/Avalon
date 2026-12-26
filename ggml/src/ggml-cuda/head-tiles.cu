@@ -280,7 +280,7 @@ ht_state * ht_find(const void * p) {
 }
 
 bool ht_weight_fits(const ggml_tensor * w, const int cc) {
-    return w->type == GGML_TYPE_Q6_K && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && w->ne[2] == 1 && w->ne[3] == 1 &&
+    return w->type == GGML_TYPE_Q6_K && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && w->ne[2] == 1 && w->ne[3] == 1 &&
         w->ne[0] % 256 == 0 && w->ne[0] <= 4096 && w->ne[1] % 16 == 0 && w->ne[1] >= 32768 && !w->view_src && w->buffer != nullptr &&
         ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && (uintptr_t) w->data % 16 == 0 &&
         w->nb[1] == ggml_row_size(GGML_TYPE_Q6_K, w->ne[0]) && !ggml_is_transposed(w);
