@@ -10456,11 +10456,21 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 // else: properties changed or first call - execute directly (use_cuda_graph stays false)
             } else {
                 // Post-warmup: normal CUDA graph operation
-                if (properties_changed) {
+                // GGML_CUDA_GRAPH_RECAPTURE=0: a graph whose properties changed runs kernel by kernel, then is captured at its next call:
+                // two slow steps every 256 cells of the KV (the views' length). By default it is captured at once; a second change in
+                // a row goes back to the warm-up
+                static const bool recapture = !getenv("GGML_CUDA_GRAPH_RECAPTURE") || atoi(getenv("GGML_CUDA_GRAPH_RECAPTURE")) != 0;
+                if (properties_changed && recapture && !graph->changed_last) {
+                    graph->changed_last = true;
+                    use_cuda_graph = true;
+                    cuda_graph_update_required = true;
+                } else if (properties_changed) {
                     // Properties changed - reset warmup, execute directly until stable again
+                    graph->changed_last = false;
                     graph->warmup_complete = false;
                     GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
                 } else {
+                    graph->changed_last = false;
                     use_cuda_graph = true;
                     // a weight placed in tiles since the capture (GGML_CUDA_Q4G_TILES): the graph may read its rows
                     cuda_graph_update_required = graph->instance == nullptr || graph->q4g_epoch != ggml_cuda_q4g_tiles_epoch();

@@ -1394,6 +1394,7 @@ struct ggml_cuda_graph {
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
+    bool changed_last    = false;   // captured again at once at its last call
     bool split_wait = false;   // captured with a k_moe_split_wait (ggml_backend_cuda_context::split_wait_queued)
     uint64_t ao_sig = 0;       // g_ggml_cuda_ao_sig of the capture the instance was built from
     uint64_t q4g_epoch = 0;    // ggml_cuda_q4g_tiles_epoch() at the capture: a weight placed in tiles since asks for a new one
