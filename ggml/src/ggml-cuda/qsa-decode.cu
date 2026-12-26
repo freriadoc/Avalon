@@ -1107,19 +1107,29 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         // HIP: in place (3, k_qsa_dec_attn3) by default where it applies, K q8_0 and V q4_0 / q8_0 (Fred, 17 Dec.; Qwen4 G = 8
         // in service 31.5 against 61.1 us a layer, Qwen3.8 G = 12 replay 19k ahead 4 pairs out of 4); elsewhere the gather and
         // the flash attention as before. GGML_CUDA_QSA_ATTN=0 turns it off
+        // CUDA (26 Dec., RTX 3090, Qwen4 UD-Q3_K_XL, 6 rows, traces of one binary): in place too for G = 8, with a split of 128
+        // entries: the merge's time follows the bytes of the parts (71 chunks of the cell list a row and a head, 7 MB, more
+        // than the L2: 13.0 us; 18 parts: 6.4), the attention 19.5 -> 19.0 us a layer; the main pass 8 723 -> 8 639 us. A split
+        // of 64: 20.6 + 7.6; of 256: 29.3 + 4.9. G = 12 not measured there: the cell list. GGML_CUDA_QSA_ATTN=1: the cell list
+        static const bool in_place_default = getenv("GGML_CUDA_QSA_ATTN") == nullptr;   // in place where nothing is asked
 #if defined(GGML_USE_HIP)
-        static const bool hip_default = getenv("GGML_CUDA_QSA_ATTN") == nullptr;
+        static const int a2_spl_default = 64;
 #else
-        static const bool hip_default = false;
+        static const int a2_spl_default = 128;
 #endif // defined(GGML_USE_HIP)
-        static const int attn_mode = [] { const char * e = getenv("GGML_CUDA_QSA_ATTN"); return e ? atoi(e) : (hip_default ? 3 : 0); }();
-        static const int a2_spl = [] { const char * e = getenv("GGML_CUDA_QSA_A2_SPLIT"); return e ? atoi(e) : 64; }();
+        static const int attn_mode = [] { const char * e = getenv("GGML_CUDA_QSA_ATTN"); return e ? atoi(e) : (in_place_default ? 3 : 0); }();
+        static const int a2_spl = [] { const char * e = getenv("GGML_CUDA_QSA_A2_SPLIT"); return e ? atoi(e) : a2_spl_default; }();
         GGML_ASSERT(a2_spl >= QSA_A3_P && a2_spl <= QSA_A3_MAX && a2_spl % QSA_A3_P == 0);
-        const bool a2 = attn_mode == 3 && k->type == GGML_TYPE_Q8_0 && (v->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q8_0);
+#if defined(GGML_USE_HIP)
+        const bool a2_here = true;
+#else
+        const bool a2_here = !in_place_default || G == 8;
+#endif // defined(GGML_USE_HIP)
+        const bool a2 = attn_mode == 3 && a2_here && k->type == GGML_TYPE_Q8_0 && (v->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q8_0);
         const int n_chunks = a2 ? (n_e + a2_spl - 1) / a2_spl : (n_e + QSA_ATTN_C - 1) / QSA_ATTN_C;
         const size_t ml_bytes = GGML_PAD((size_t) a.n_t*n_head*n_chunks*sizeof(float2), 256);
         const size_t part_bytes = ml_bytes + (size_t) a.n_t*n_head*n_chunks*QSA_ATTN_D*sizeof(float);
-        if ((attn_list || (hip_default && a2)) && a.D == QSA_ATTN_D && (G == 8 || G == 12) &&
+        if ((attn_list || (in_place_default && a2)) && a.D == QSA_ATTN_D && (G == 8 || G == 12) &&
                 part_bytes <= (size_t) a.n_sel*a.n_t*a.n_kvh*a.D*sizeof(half) &&
                 dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) && q->nb[0] == sizeof(float)) {
             static bool logged[2] = { false, false };   // once per G
