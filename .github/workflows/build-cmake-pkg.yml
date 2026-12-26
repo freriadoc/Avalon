@@ -28,13 +28,13 @@ jobs:
             echo "available=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          repo_runners=$(gh api "repos/$REPO/actions/runners?per_page=100" --jq '.runners // []' 2>/dev/null || echo '[]')
-          org_runners=$(gh api "orgs/$ORG/actions/runners?per_page=100" --jq '.runners // []' 2>/dev/null || echo '[]')
-          available=$(jq -n --argjson repo "$repo_runners" --argjson org "$org_runners" '
+          repo_runners=$(gh api --paginate "repos/$REPO/actions/runners?per_page=100" 2>/dev/null | jq -s '[.[].runners // []] | add // []' 2>/dev/null)
+          org_runners=$(gh api --paginate "orgs/$ORG/actions/runners?per_page=100" 2>/dev/null | jq -s '[.[].runners // []] | add // []' 2>/dev/null)
+          available=$(jq -n --argjson repo "${repo_runners:-[]}" --argjson org "${org_runners:-[]}" '
             ($repo + $org)
             | map(select(.status == "online"))
-            | map(.labels | map(.name))
-            | any(contains(["self-hosted", "Linux", "fast"]))
+            | map(.labels | map(.name | ascii_downcase))
+            | any(contains(["self-hosted", "linux", "fast"]))
           ')
           echo "available=$available" >> "$GITHUB_OUTPUT"
 
