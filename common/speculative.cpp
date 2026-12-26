@@ -1036,12 +1036,148 @@ struct draft_len_rule {
     };
     std::vector<state> st;
 
+    // The shape of the step measured once, then frozen (Muse Glimmer; Fred, 25 Dec.): it depends on the card (RDNA3: the mmvq
+    // kernels up to 8 rows, then the MMQ tile of 16; Ampere: MMQ from 3 rows, flat up to 8). The first drafting steps of the
+    // server take imposed lengths (a length learned on the steps a rule chooses is biased: 21 Nov.): 1, 2, 4, 7, 8 drafts then
+    // 8, 7, 4, 2, 1, two steps kept at the first visit of a length and three at the second; the median of the five, a line
+    // between two measured lengths, flat or rising beyond the last; nothing is measured afterwards. 39 steps. What the order
+    // answers (RTX 3090, a log of every step):
+    // - a new shape runs directly once, then captures its graph (5 to 230 ms more): its first two steps are dropped; the
+    //   same two slow steps (+4 ms) come back for each shape when the context passes a multiple of 256 tokens (the graph's
+    //   properties change) and a request's first step holds its prompt: at most two samples of a length, the median drops them;
+    // - a step costs 1 to 2 ms less after a longer one (1 draft: 27.2 ms after 8, 29.3 after 1) and the service repeats its
+    //   lengths: a length is measured after itself, the first step of a visit is dropped; the lengths in turn (1, 2, 4, 7, 8,
+    //   1, ...) froze 1 draft 6.5 % under its cost in service, code -7 %;
+    // - a server can run 5 to 9 % faster for its first seconds (one start in ten on a rented card): ended in the middle of
+    //   one grouped pass, it bent the shape (1 draft -9 %, the others -1 to -3 %: prose -6 % for the server's life); the
+    //   second visit, in the opposite order and with the majority of the samples, is the one that counts then.
+    // The texts are unchanged: only the drafts' number is imposed. LLAMA_DFLASH_CALIB=0: off (the table); LLAMA_DFLASH_G: an
+    // imposed shape, no measure; LLAMA_DFLASH_CALIB_LOG=1: the steps of the measure
+    static constexpr int CAL_S = 5;       // samples a length: 2 at its first visit, 3 at its second
+    bool   cal_on = false, cal_redo = false;
+    int    cal_len[8] = {};
+    int    cal_n = 0, cal_pos = 0, cal_forced = 0, cal_steps = 0;
+    int    cal_cnt[8] = {};
+    double cal_dt[8][CAL_S] = {};
+    std::vector<std::pair<int, bool>> cal_sched;   // (index of the length, kept)
+    std::string cal_log;
+    void calib_init(int n_max) {
+        static const int want[] = { 1, 2, 4, 7, 8 };
+        cal_n = 0;
+        for (int w : want) {
+            if (w <= n_max && w <= KMAX) {
+                cal_len[cal_n++] = w;
+            }
+        }
+        if (cal_n > 0 && cal_len[cal_n - 1] < std::min(n_max, 8)) {
+            cal_len[cal_n++] = std::min(n_max, 8);
+        }
+        cal_on = cal_n >= 2;
+        cal_pos = cal_forced = cal_steps = 0;
+        cal_redo = false;
+        cal_sched.clear();
+        for (int i = 0; i < cal_n; ++i) {
+            cal_cnt[i] = 0;
+            cal_sched.insert(cal_sched.end(), { { i, false }, { i, false }, { i, true }, { i, true } });
+        }
+        cal_sched.insert(cal_sched.end(), { { cal_n - 1, true }, { cal_n - 1, true }, { cal_n - 1, true } });
+        for (int i = cal_n - 2; i >= 0; --i) {
+            cal_sched.insert(cal_sched.end(), { { i, false }, { i, true }, { i, true }, { i, true } });
+        }
+    }
+    // the length imposed on this step (0: none), of a block of n drafts of probabilities p
+    int calib_len(int seq, const std::vector<float> & p, int n) {
+        cal_forced = 0;
+        if (!cal_on) {
+            return 0;
+        }
+        const int f = std::min(cal_len[cal_sched[cal_pos].first], n);
+        auto & a = st[seq];
+        a.ch.clear();
+        for (int j = 0; j < f && j < (int) p.size(); ++j) {
+            a.ch.push_back(chance(p[j], j));
+        }
+        a.ch.resize(f, 1.0f);
+        a.c = 1.0;
+        cal_forced = f;
+        return f;
+    }
+    // a step of the measure: its duration (0: unknown)
+    void calib_step(int k, double dt, int n_accepted) {
+        static const bool log_steps = getenv("LLAMA_DFLASH_CALIB_LOG") != nullptr;
+        if (log_steps) {
+            char b[48];
+            snprintf(b, sizeof(b), " %d:%.2f/%d%s", k, dt, n_accepted, k != cal_len[cal_sched[cal_pos].first] || k != cal_forced || dt <= 0.0 ? "x" : "");
+            cal_log += b;
+        }
+        const int ci = cal_sched[cal_pos].first;
+        if (k != cal_len[ci] || k != cal_forced || dt <= 0.0) {
+            cal_redo = true;    // a block shorter than the length wanted, or a request's first step: the next one follows another shape
+            return;
+        }
+        if (cal_redo) {
+            cal_redo = false;
+            return;
+        }
+        ++cal_steps;
+        if (cal_sched[cal_pos].second) {
+            cal_dt[ci][cal_cnt[ci]++] = dt;
+        }
+        if (++cal_pos < (int) cal_sched.size()) {
+            return;
+        }
+        double med[8];
+        for (int i = 0; i < cal_n; ++i) {
+            std::sort(cal_dt[i], cal_dt[i] + CAL_S);
+            med[i] = cal_dt[i][CAL_S / 2];
+        }
+        for (int k2 = 0; k2 <= KMAX; ++k2) {
+            int i = 0;
+            while (i + 2 < cal_n && k2 > cal_len[i + 1]) {
+                ++i;
+            }
+            const double slope = (med[i + 1] - med[i]) / (cal_len[i + 1] - cal_len[i]);
+            T[k2] = k2 > cal_len[cal_n - 1] ? med[cal_n - 1] + std::max(0.0, slope)*(k2 - cal_len[cal_n - 1])
+                                            : std::max(0.5*med[0], med[i] + slope*(k2 - cal_len[i]));
+        }
+        scale = 1.0;
+        P[0][0] = 5e-5; P[0][1] = P[1][0] = 0.0; P[1][1] = 5e-7;
+        cal_on = false;
+        std::string sh;
+        for (int i = 0; i < cal_n; ++i) {
+            char b[48];
+            snprintf(b, sizeof(b), "%s%d: %.2f", i ? ", " : "", cal_len[i], med[i]);
+            sh += b;
+        }
+        LOG_INF("draft_len_rule: the step's shape measured over %d steps and frozen (drafts: ms) %s\n", cal_steps, sh.c_str());
+        if (log_steps) {
+            LOG_INF("draft_len_rule: steps of the measure (drafts:ms/accepted)%s\n", cal_log.c_str());
+        }
+    }
+
     // qwen4: the target is Qwen4-35B-A3B (qwen4exp), whose calibration is the default; otherwise the 24 Nov. one
     static bool & qwen4_cal() { static bool q = false; return q; }
-    void init(int n_seq, bool qwen4) {
+    // look: the length chosen over the whole block (choose) instead of draft by draft (keep): for a step that is not
+    // convex in the number of drafts (Muse Glimmer on RDNA3: +5 ms a draft from 5 to 7, then flat from 8 to 15, the tile of
+    // 16 columns), where stopping at the first draft that does not pay misses the long windows
+    bool look = false;
+    void init(int n_seq, bool qwen4, bool glimmer = false, int n_max = 0) {
         qwen4_cal() = qwen4;
-        LOG_INF("draft_len_rule: %s calibration\n", qwen4 ? "Qwen4-35B-A3B's (18 Dec.)" : "the 24 Nov.");
+        // Muse Glimmer's rule: the choice over the whole block, on the shape of the step measured on the card (calib_init;
+        // RTX 3090, imposed texts, same binary: code 97.8 -> 107.7 t/s, prose 64.9 -> 69.0, 8 mixed prompts 78.7 -> 85.2).
+        // LLAMA_GLIMMER_RULE=0: the generic rule (the 24 Nov. shape, draft by draft)
+        static const bool glimmer_rule = !getenv("LLAMA_GLIMMER_RULE") || atoi(getenv("LLAMA_GLIMMER_RULE")) != 0;
+        glimmer = glimmer && glimmer_rule;
+        LOG_INF("draft_len_rule: %s calibration\n", qwen4 ? "Qwen4-35B-A3B's (18 Dec.)" : glimmer ? "Muse Glimmer's (25 Dec.)" : "the 24 Nov.");
         st.assign(n_seq, state{});
+        // LLAMA_DFLASH_LOOK=1 / 0: the choice over the whole block for any target / for none (default: Muse Glimmer only)
+        look = getenv("LLAMA_DFLASH_LOOK") ? atoi(getenv("LLAMA_DFLASH_LOOK")) != 0 : glimmer;
+        if (glimmer) {
+            // no expert on the CPU: no CPU lines a draft from the first step (the backend's counts bring m to 0 after it)
+            for (auto & a : st) {
+                a.m = 0.0;
+            }
+        }
         // the step (ms) for 0 to 7 drafts at a fixed length, Qwen4-35B-A3B: ISTA's IQ3_XXS all on an RX 7900 XT under
         // HRX, the ggml drafter Q8_0 (18 Dec.; +12 % of the bare step a draft, the 24 Nov. shape counted +16 %). Only its
         // shape matters: s and c are fitted to the served step. Beyond 7 drafts, its last difference
@@ -1053,6 +1189,14 @@ struct draft_len_rule {
         }
         // LLAMA_DFLASH_G=<T0,T1,...>: another shape (ms for 0, 1, ... drafts, measured at a fixed length on the served
         // machine and model); beyond the last given, its last difference
+        // Muse Glimmer 1.5 30B (INT4 as Q4_K, all on an RX 7900 XT, the ggml DFlash2 drafter, 25 Dec.): the step for 0 to 16
+        // drafts at a fixed length; up to 7 drafts the mmvq kernels (8 columns), beyond the MMQ tile of 16 columns
+        if (glimmer) {
+            static const double G0_GL[] = { 31.7, 32.0, 33.3, 35.2, 38.5, 43.8, 47.9, 53.2, 53.3, 53.6, 53.9, 54.3, 54.4, 54.5, 54.6, 54.6, 54.6 };
+            for (int k = 0; k <= KMAX; ++k) {
+                T[k] = G0_GL[k];
+            }
+        }
         if (const char * g = getenv("LLAMA_DFLASH_G")) {
             int n = 0;
             for (const char * c = g; *c && n <= KMAX; ++n) {
@@ -1065,6 +1209,12 @@ struct draft_len_rule {
                 T[k] = T[k - 1] + (n >= 2 ? T[n - 1] - T[n - 2] : 2.5);
             }
             LOG_INF("draft_len_rule: G from LLAMA_DFLASH_G: %d values, T[1] %.2f, T[7] %.2f ms\n", n, T[1], T[7]);
+        } else if (glimmer && look && n_seq == 1 && (!getenv("LLAMA_DFLASH_CALIB") || atoi(getenv("LLAMA_DFLASH_CALIB")) != 0)) {
+            calib_init(n_max);
+            if (cal_on) {
+                LOG_INF("draft_len_rule: the step's shape is measured on the first %d drafting steps (%d lengths imposed)\n",
+                        cal_n * (CAL_S + 1), cal_n);
+            }
         }
     }
     // acceptance by bin of the selector's probability, per draft position (1, 2, 3 and on): DFlash2's own, measured on
@@ -1132,6 +1282,29 @@ struct draft_len_rule {
         a.ch.push_back(q);
         return true;
     }
+    // look: the number of drafts kept of a block of probabilities p (at least 1): the length L that maximises the expected
+    // tokens minus the rate of the last steps times the step of L drafts (begin() first, as for keep)
+    int choose(int seq, const std::vector<float> & p) {
+        auto & a = st[seq];
+        double c = 1.0, e = 1.0, best = -1e30;
+        int    n = 0;
+        std::vector<float> ch;
+        for (int j = 0; j < (int) p.size() && j < KMAX; ++j) {
+            const float q = chance(p[j], j);
+            c *= std::min(1.0, a.s*q);
+            e += c;
+            ch.push_back(q);
+            const double v = e - a.R*(scale*T[j + 1] + cexp*a.m*(j + 1));
+            if (v > best) {
+                best = v;
+                n    = j + 1;
+            }
+        }
+        ch.resize(n);
+        a.ch = ch;
+        a.c  = 1.0;
+        return n;
+    }
     void no_draft(int seq) {
         st[seq].ch.clear();
         st[seq].t_prev = 0;
@@ -1156,7 +1329,13 @@ struct draft_len_rule {
         const double l = has_cpu ? (double) (cl - cl0) : 0.0;
         ce0 = cev; cl0 = cl;
         double w_tok = 0.0, w_ms = 0.0, w_l = 0.0, w_k = 0.0;
-        if (dt > 0.0) {
+        if (cal_on) {
+            // the measure: no fit of the scale on a shape that is not there yet; the rate from the real durations
+            if (dt > 0.0) {
+                w_tok = n_accepted + 1; w_ms = dt;
+            }
+            calib_step(k, dt, n_accepted);
+        } else if (dt > 0.0) {
             const int    kk   = std::min(k, KMAX);
             const double x[2] = { T[kk], e_cpu };
             const double pred = scale*x[0] + cexp*x[1];
@@ -1714,7 +1893,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const llama_model * mt = this->params.ctx_tgt ? llama_get_model(this->params.ctx_tgt) : nullptr;
                 const bool qwen4 = mt && llama_model_meta_val_str(mt, "general.architecture", arch, sizeof(arch)) > 0 &&
                                    strcmp(arch, "qwen4exp") == 0 && llama_model_n_layer(mt) == 40;
-                adapt.init(n_seq, qwen4);
+                adapt.init(n_seq, qwen4, strcmp(arch, "muse-glimmer") == 0, this->params.n_max);
                 LOG_INF("%s: - variable draft length (the MTP's rule), up to %d drafts\n", __func__, this->params.n_max);
             }
         }
@@ -2159,12 +2338,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         if (1.0f / sum < params.p_min) {
                             break;
                         }
-                        if (adapt_on && !adapt.keep(seq_id, (int) result.size(), 1.0f / sum)) {
+                        if (adapt_on && !adapt.look && !adapt.keep(seq_id, (int) result.size(), 1.0f / sum)) {
                             break;
                         }
                         nat.stat_p.push_back(1.0f / sum);   // LLAMA_DFLASH_STATS (the ggml drafter too)
                     }
                     result.push_back((llama_token) row[predecessor]);
+                }
+                if (adapt_on && adapt.look && !fixed && !result.empty()) {
+                    const int imposed = adapt.calib_len(seq_id, nat.stat_p, (int) result.size());
+                    result.resize(imposed > 0 ? imposed : adapt.choose(seq_id, nat.stat_p));
+                    nat.stat_p.resize(result.size());
                 }
                 if (citron_on && !fixed) {
                     result.resize(cw.choose(nat.stat_p));

@@ -2671,6 +2671,13 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (src0->type == GGML_TYPE_Q8_0 && (ggml_cuda_head_prune_planar(src0) || ggml_cuda_hc_tiles_any(src0))) {
         return false;
     }
+    // no fusion for a product that MMQ takes (Ampere's threshold for q4_K, GGML_CUDA_MMVQ_MAX); the other cards as before
+    static const bool mmvq_max_set = getenv("GGML_CUDA_MMVQ_MAX") != nullptr;
+    if (tensor->op == GGML_OP_MUL_MAT && ggml_is_quantized(src0->type) && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
+            (mmvq_max_set || (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_ADA_LOVELACE)) &&
+            !ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1], src0->ne[1])) {
+        return false;
+    }
     // up to MMVQ_MAX_BATCH_SIZE columns (the kernel fuses the gate and the GLU for each), as many as one matrix of
     // a few tokens; not batched products
     if (tensor->op == GGML_OP_MUL_MAT && (dst->ne[1] > MMVQ_MAX_BATCH_SIZE || dst->ne[2] != 1 || dst->ne[3] != 1)) {
@@ -2810,7 +2817,7 @@ static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_get_path(const ggml_tensor * src
     if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         return GGML_CUDA_MM_MMF;
     }
-    if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11, ne01)) {
         return GGML_CUDA_MM_MMVQ;
     }
     // the dense Q8_0 products of at least 512 columns (the prefill's) by cuBLAS on NVIDIA, the weights converted to F16
@@ -8963,7 +8970,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                    mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) &&
                    !ggml_cuda_op_mul_mat_use_fwht(mm) &&
                    !ggml_cuda_should_use_mmvf(w->type, cc, ggml_cuda_info().devices[cuda_ctx->device].warp_size, w->ne, w->nb, a->ne[1]) &&
-                   ggml_cuda_should_use_mmvq(w->type, cc, a->ne[1]);
+                   ggml_cuda_should_use_mmvq(w->type, cc, a->ne[1], w->ne[1]);
         };
         // a member whose result an existing fusion takes next (bias add, glu) is left alone
         const auto taken_by_fusion = [&](int idx) {

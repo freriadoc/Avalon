@@ -337,9 +337,23 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     return MMVQ_MAX_BATCH_SIZE;
 }
 
-bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11, int64_t ne01) {
     if (!ggml_is_quantized(type)) {
         return false;
+    }
+    // GGML_CUDA_MMVQ_MAX=N: MMQ from N + 1 columns on, whatever the card and the type (8: the former thresholds of Ampere)
+    static const int mmvq_max = getenv("GGML_CUDA_MMVQ_MAX") ? atoi(getenv("GGML_CUDA_MMVQ_MAX")) : -1;
+    if (mmvq_max >= 0) {
+        return ne11 <= mmvq_max;
+    }
+    // Ampere (RTX 3090, Muse Glimmer 30B, verification steps on an imposed text): mul_mat_vec_q costs 6.5 ms more a column
+    // (it redoes the product for each), MMQ is flat from 3 to 8 columns: 2 columns 28.1 against 34.1 ms a step, 3 columns
+    // 34.5 against 33.4, 6 columns 48.2 against 35.7, 8 columns 60.6 against 35.9. Large matrices only (test-backend-ops
+    // perf, MUL_MAT_COLD, 3 columns, us a graph, mul_mat_vec_q / MMQ): 19968 x 6656: 959 / 785; 6656 x 19968: 905 / 864;
+    // 6656 x 4096: 1044 / 982; 4096 x 6656: 975 / 972; 256 x 6656 (K, V): 240 / 573, MMQ loses there up to 8 columns
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_ADA_LOVELACE &&
+            (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_G) && ne01 >= 4096) {
+        return ne11 <= 2;
     }
     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
