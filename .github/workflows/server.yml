@@ -78,13 +78,13 @@ jobs:
 
       - name: Clone
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ github.event.inputs.sha || github.event.pull_request.head.sha || github.sha || github.head_ref || github.ref_name }}
 
       - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
+        uses: ggml-org/ccache-action@v1.2.28
         with:
           restore: false
           save: false
@@ -119,12 +119,13 @@ jobs:
 
       - name: Python setup
         id: setup_python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: pip
           cache-dependency-path: tools/server/tests/requirements.txt
-          pip-install: -r tools/server/tests/requirements.txt
+      - name: Install Python dependencies
+        run: pip install -r tools/server/tests/requirements.txt
 
       - name: Tests
         id: server_integration_tests
@@ -165,13 +166,13 @@ jobs:
     steps:
       - name: Clone
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ github.event.inputs.sha || github.event.pull_request.head.sha || github.sha || github.head_ref || github.ref_name }}
 
       - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
+        uses: ggml-org/ccache-action@v1.2.28
         with:
           key: server-windows-2025-x64
           evict-old-files: 1d
@@ -180,7 +181,7 @@ jobs:
       # the runner's MSVC STL (14.52) requires Clang 22, the image ships 20.1.8 (upstream #32548)
       - name: Cache LLVM
         id: cache_llvm
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: C:\Program Files\LLVM
           key: llvm-22.1.8-win64
@@ -208,12 +209,13 @@ jobs:
 
       - name: Python setup
         id: setup_python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: pip
           cache-dependency-path: tools/server/tests/requirements.txt
-          pip-install: -r tools/server/tests/requirements.txt
+      - name: Install Python dependencies
+        run: pip install -r tools/server/tests/requirements.txt
 
       - name: Tests
         id: server_integration_tests
