@@ -6,6 +6,9 @@
 #include "vecdotq.cuh"
 #include "head-screen.cuh"
 #include "head-prune.cuh"
+#include "q4g-tiles.cuh"
+#include <memory>
+#include <string>
 
 #include <atomic>
 #include <climits>
@@ -338,9 +341,13 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     return MMVQ_MAX_BATCH_SIZE;
 }
 
-bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11, int64_t ne01) {
+bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11, int64_t ne01, const ggml_tensor * w) {
     if (!ggml_is_quantized(type)) {
         return false;
+    }
+    // GGML_CUDA_Q4G_TILES: the weights in tiles keep mmvq's entries and fusions up to 8 tokens (their own kernels there)
+    if (w && ggml_cuda_q4g_tiles_class(type, cc, w->ne[0], w->ne[1]) && !ggml_cuda_q4g_tiles_refused(w)) {
+        return ne11 <= MMVQ_MAX_BATCH_SIZE;
     }
     // GGML_CUDA_MMVQ_MAX=N: MMQ from N + 1 columns on, whatever the card and the type (8: the former thresholds of Ampere)
     static const int mmvq_max = getenv("GGML_CUDA_MMVQ_MAX") ? atoi(getenv("GGML_CUDA_MMVQ_MAX")) : -1;
@@ -4055,6 +4062,76 @@ void ggml_cuda_mul_mat_vec_q(
 
     GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
 
+    // GGML_CUDA_Q4G_TILES (q4g-tiles.cuh): a Q4_G weight in tiles (and the gate of its GLU): the kernels on tiles, a bias
+    // or a residual added; any other shape on the rows written back in pool memory
+    if (!ids && ((int) ggml_cuda_q4g_tiles_get(ctx, src0) | (int) (fusion && fusion->gate && ggml_cuda_q4g_tiles_get(ctx, fusion->gate)) |
+                (int) ggml_cuda_q4g_tiles_part(src0) | (int) (fusion && fusion->gate && ggml_cuda_q4g_tiles_part(fusion->gate)))) {
+        const bool glu    = fusion && fusion->gate;
+        const bool glu_ok = glu && fusion->glu_op == GGML_GLU_OP_SWIGLU && !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale &&
+            !fusion->gate_scale && !fusion->shared_up;
+        const ggml_tensor * xb = fusion && !glu ? fusion->x_bias : nullptr;
+        const bool plain_ok = !glu && (!fusion || (!fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale && !fusion->shared_up && !fusion->q8_dst)) &&
+            (!xb || (xb->type == GGML_TYPE_F32 && xb->ne[0] == ne0 && xb->nb[0] == sizeof(float) && (xb->ne[1] == 1 || xb->ne[1] == ne1) &&
+                     xb->ne[2] == 1 && xb->ne[3] == 1));
+        const ggml_tensor * ws[2] = { glu ? fusion->gate : src0, src0 };
+        float * ds[1] = { (float *) dst->data };
+        const int64_t lds[1] = { (int64_t) (nb1 / ts_dst) };
+        const auto rows = [&]() {
+            ggml_cuda_q4g_tiles_plain p0(ctx, src0), pg(ctx, fusion ? fusion->gate : nullptr);
+            ggml_cuda_mm_fusion_args_host f2{};
+            if (fusion) {
+                f2 = *fusion;
+                f2.gate = pg.w;
+            }
+            ggml_cuda_mul_mat_vec_q(ctx, p0.w, src1, ids, dst, fusion ? &f2 : nullptr);
+        };
+        if (ne2 == 1 && ne3 == 1 && ne12 == 1 && ne13 == 1 && (glu ? glu_ok : plain_ok)) {
+            const bool check = ggml_cuda_q4g_tiles_check();
+            const size_t n = (size_t) ((ne1 - 1) * lds[0] + ne0);
+            std::vector<float> va, vb, vbias;
+            if (check && xb) {   // the residual may be the output's memory
+                vbias.resize((size_t) ggml_nelements(xb));
+                CUDA_CHECK(cudaMemcpyAsync(vbias.data(), xb->data, vbias.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            if (ggml_cuda_q4g_tiles_mul(ctx, ws, ds, lds, glu ? 2 : 1, src1, glu, xb ? (const float *) xb->data : nullptr,
+                        xb && xb->ne[1] > 1 ? (int64_t) (xb->nb[1] / sizeof(float)) : 0)) {
+                if (fusion && fusion->q8_dst) {
+                    ctx.q8_1_out.valid = false;   // the kernel on tiles does not write the q8_1 of its output
+                }
+                if (check) {
+                    va.resize(n); vb.resize(n);
+                    CUDA_CHECK(cudaMemcpyAsync(va.data(), dst->data, n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    if (xb) {
+                        CUDA_CHECK(cudaMemcpyAsync(xb->data, vbias.data(), vbias.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    rows();
+                    CUDA_CHECK(cudaMemcpyAsync(vb.data(), dst->data, n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    double mx = 0, mref = 0, se = 0, sr = 0; int64_t nan = 0;
+                    std::string per;
+                    for (int64_t t = 0; t < ne1; t++) {
+                        double se1 = 0, sr1 = 0;
+                        for (int64_t r = 0; r < ne0; r++) {
+                            const float u = va[t * lds[0] + r], v = vb[t * lds[0] + r];
+                            nan += u != u; mx = std::max(mx, (double) fabsf(u - v)); mref = std::max(mref, (double) fabsf(v));
+                            se1 += (double) (u - v) * (u - v); sr1 += (double) v * v;
+                        }
+                        se += se1; sr += sr1;
+                        char buf[32]; snprintf(buf, sizeof(buf), " %.3g", sr1 > 0 ? sqrt(se1 / sr1) : 0.0); per += buf;
+                    }
+                    fprintf(stderr, "Q4G_CHECK %s%s %s K %lld rows %lld tokens %lld: max |diff| %.3g, max |ref| %.3g, rel rms %.3g, nan %lld per token%s\n",
+                            glu ? "glu" : "one", xb ? "+bias" : "", dst->name, (long long) ne00, (long long) ne01, (long long) ne11, mx, mref,
+                            sr > 0 ? sqrt(se / sr) : 0.0, (long long) nan, per.c_str());
+                }
+                return;
+            }
+        }
+        rows();
+        return;
+    }
+
     const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
@@ -4245,6 +4322,66 @@ void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, const ggml_t
         int n, const ggml_tensor * src1) {
     GGML_ASSERT(n >= 2 && n <= GGML_CUDA_MMVQ_MULTI_MAX);
     cudaStream_t stream = ctx.stream();
+    // GGML_CUDA_Q4G_TILES: Q, K, V and the gate in tiles in one launch; else on their rows written back
+    {
+        bool any = false;
+        for (int m = 0; m < n; m++) {
+            any |= ggml_cuda_q4g_tiles_get(ctx, src0[m]) || ggml_cuda_q4g_tiles_part(src0[m]);
+        }
+        if (any) {
+            float * ds[GGML_CUDA_MMVQ_MULTI_MAX];
+            int64_t lds[GGML_CUDA_MMVQ_MULTI_MAX];
+            for (int m = 0; m < n; m++) {
+                ds[m] = (float *) dst[m]->data; lds[m] = (int64_t) (dst[m]->nb[1] / sizeof(float));
+            }
+            std::vector<std::unique_ptr<ggml_cuda_q4g_tiles_plain>> ps;
+            const ggml_tensor * s0[GGML_CUDA_MMVQ_MULTI_MAX];
+            const auto rows = [&]() {
+                for (int m = 0; m < n; m++) {
+                    ps.emplace_back(new ggml_cuda_q4g_tiles_plain(ctx, src0[m]));
+                    s0[m] = ps.back()->w;
+                }
+                ggml_cuda_mul_mat_vec_q_multi(ctx, s0, dst, n, src1);
+                while (!ps.empty()) {   // the pool frees in the inverse order
+                    ps.pop_back();
+                }
+            };
+            if (ggml_cuda_q4g_tiles_mul(ctx, src0, ds, lds, n, src1, false, nullptr, 0)) {
+                if (ggml_cuda_q4g_tiles_check()) {
+                    std::vector<std::vector<float>> va(n), vb(n);
+                    for (int m = 0; m < n; m++) {
+                        va[m].resize((size_t) ((dst[m]->ne[1] - 1) * lds[m] + dst[m]->ne[0])); vb[m].resize(va[m].size());
+                        CUDA_CHECK(cudaMemcpyAsync(va[m].data(), ds[m], va[m].size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    rows();
+                    for (int m = 0; m < n; m++) {
+                        CUDA_CHECK(cudaMemcpyAsync(vb[m].data(), ds[m], vb[m].size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    for (int m = 0; m < n; m++) {
+                        double mx = 0, mref = 0, se = 0, sr = 0; int64_t nan = 0;
+                        std::string per;
+                        for (int64_t t = 0; t < dst[m]->ne[1]; t++) {
+                            double se1 = 0, sr1 = 0;
+                            for (int64_t r = 0; r < dst[m]->ne[0]; r++) {
+                                const float u = va[m][t * lds[m] + r], v = vb[m][t * lds[m] + r];
+                                nan += u != u; mx = std::max(mx, (double) fabsf(u - v)); mref = std::max(mref, (double) fabsf(v));
+                                se1 += (double) (u - v) * (u - v); sr1 += (double) v * v;
+                            }
+                            se += se1; sr += sr1;
+                            char buf[32]; snprintf(buf, sizeof(buf), " %.3g", sr1 > 0 ? sqrt(se1 / sr1) : 0.0); per += buf;
+                        }
+                        fprintf(stderr, "Q4G_CHECK multi %d/%d %s rows %lld tokens %lld: max |diff| %.3g, max |ref| %.3g, rel rms %.3g, nan %lld per token%s\n", m, n,
+                                dst[m]->name, (long long) dst[m]->ne[0], (long long) dst[m]->ne[1], mx, mref, sr > 0 ? sqrt(se / sr) : 0.0, (long long) nan, per.c_str());
+                    }
+                }
+                return;
+            }
+            rows();
+            return;
+        }
+    }
     const int64_t ne00 = src0[0]->ne[0];
     const int64_t ne10 = src1->ne[0];
     const int64_t ne11 = src1->ne[1];

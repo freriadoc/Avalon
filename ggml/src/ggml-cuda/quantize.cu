@@ -1,5 +1,8 @@
 #include "quantize.cuh"
 #include "mmvq.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "vtiles.cuh"   // vt::tok_scale (GGML_CUDA_Q4G_TILES)
+#endif
 #include <cstdint>
 #include <cstring>
 
@@ -460,7 +463,7 @@ static __global__ void quantize_mmq_q8_1(
         const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int ne1, const int ne2, const int n_expert_used, const int row0 = 0, const int ne1_stride = -1,
-        const float * __restrict__ x_up = nullptr, const int64_t s_up = 0) {
+        const float * __restrict__ x_up = nullptr, const int64_t s_up = 0, const float * __restrict__ peak = nullptr, const int peak_cols = 0) {
 
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
@@ -524,13 +527,33 @@ static __global__ void quantize_mmq_q8_1(
         }
     }
 
-    const float d_inv = 127.0f / amax;
+    float d_inv = 127.0f / amax;
     char4 q;
+    float d;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (!scatter && peak) {
+        // GGML_CUDA_Q4G_TILES, one scale a token and a part of peak_cols columns (peak: their largest magnitudes; Muse
+        // Glimmer's training): the codes of vt_quant_row (round to even, +-127), the sum the one of the codes at this scale
+        d = vt::tok_scale(peak[(row0 + blockIdx.x) * (ne00 / peak_cols) + min(i0, ne00 - 4) / peak_cols]);
+        d_inv = 1.0f / d;
+        const int cx = max(-127, min(127, __float2int_rn(xi.x*d_inv))), cy = max(-127, min(127, __float2int_rn(xi.y*d_inv)));
+        const int cz = max(-127, min(127, __float2int_rn(xi.z*d_inv))), cw = max(-127, min(127, __float2int_rn(xi.w*d_inv)));
+        q.x = cx; q.y = cy; q.z = cz; q.w = cw;
+        int isum = cx + cy + cz + cw;
+#pragma unroll
+        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
+            isum += __shfl_xor_sync(0xFFFFFFFF, isum, offset, WARP_SIZE);
+        }
+        sum = d * (float) isum;
+    } else
+#endif
+    {
     q.x = roundf(xi.x*d_inv);
     q.y = roundf(xi.y*d_inv);
     q.z = roundf(xi.z*d_inv);
     q.w = roundf(xi.w*d_inv);
-    const float d = 1.0f / d_inv;
+    d = 1.0f / d_inv;
+    }
 
     // write the block once (normal) or to each of the token's compact rows (scatter)
     const int nwrite = scatter ? n_expert_used : 1;
@@ -589,7 +612,7 @@ void quantize_row_q8_1_cuda(
 void quantize_mmq_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream, const float * peak, const int peak_cols) {
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
 
@@ -597,6 +620,7 @@ void quantize_mmq_q8_1_cuda(
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    GGML_ASSERT(!peak || (mmq_get_q8_1_ds_layout(type_src0) == MMQ_Q8_1_DS_LAYOUT_DS4 && !ids && ne2*ne3 == 1));
     switch (mmq_get_q8_1_ds_layout(type_src0)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, false>
@@ -604,7 +628,7 @@ void quantize_mmq_q8_1_cuda(
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, false>
-                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0, 0, -1, nullptr, 0, peak, peak ? peak_cols : 0);
             break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6, false>

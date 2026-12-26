@@ -51,6 +51,7 @@ static __global__ void k_mmq_tile_prefix_groups(const int32_t * __restrict__ bou
 #include <cstring>
 #include "dense-kx.cuh"
 #include "head-tiles.cuh"
+#include "q4g-tiles.cuh"
 #include "hc-tiles.cuh"
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
@@ -576,6 +577,27 @@ void ggml_cuda_mul_mat_q(
     }
     GGML_ASSERT(J_best > 0);
 
+    // GGML_CUDA_Q4G_TILES (q4g-tiles.cuh): a Q4_G weight in tiles, the activations at a scale a block of 32 columns. Up to 8 tokens: the kernel on
+    // tiles (those of 1 to 8 tokens come through mmvq's entries, where the fusions are); more: MMQ's kernel with a loader of tiles
+    bool q4g_tiles = false;
+    const ggml_cuda_q4g_tiles_plain q4g_rows(ctx, !ids && !ggml_cuda_q4g_tiles_get(ctx, src0) ? src0 : nullptr);   // a view of tiles: its rows
+    if (q4g_rows.w && q4g_rows.w != src0) {
+        ggml_cuda_mul_mat_q(ctx, q4g_rows.w, src1, ids, dst);
+        return;
+    }
+    if (!ids && ggml_cuda_q4g_tiles_get(ctx, src0)) {
+        const int64_t ld = dst->nb[1] / ts_dst;
+        float * d = (float *) dst->data;
+        if (ne11 <= ggml_cuda_q4g_tiles_tmax() && ne12 == 1 && ne13 == 1 && ggml_cuda_q4g_tiles_mul(ctx, &src0, &d, &ld, 1, src1, false, nullptr, 0)) {
+            ggml_cuda_f16_image_lost(dst, src1);
+            ctx.mmq_scratch_last = nullptr;
+            ctx.kx_planes = nullptr;
+            return;
+        }
+        GGML_ASSERT(ne02 == 1 && ne03 == 1);
+        q4g_tiles = true;
+    }
+
     // RDNA3, a prompt batch against a 2D Q8_0 weight: the FP16 product (dense-f16.cu), its FP16 weight in the scratch in
     // place of the quantized activation, which a next product of the group would then quantize again. Not when the
     // quantized activation is already there: it costs nothing more, and its producer may have written nothing else
@@ -630,13 +652,22 @@ void ggml_cuda_mul_mat_q(
             ggml_cuda_dense_kx(ctx, src0_d, s01, src1_q8_1, dst_d, ne00, ne01, ne11, s1, stream, hct == 1);
             return;
         }
-        const bool q_reuse = scratch_reuse && !planes_there;   // the q8_1 blocks are there
-        if (!q_reuse) {
+        const bool q_reuse0 = scratch_reuse && !planes_there;   // the q8_1 blocks are there
+        if (!q_reuse0) {
             ctx.kx_planes = nullptr;
         }
 #else
-        const bool q_reuse = scratch_reuse;
+        const bool q_reuse0 = scratch_reuse;
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // GGML_CUDA_Q4G_TILES_TOK (off): the activations of a weight in tiles at one scale a token (and a concatenated part), those
+        // of the others at one a block; a scratch is reused by a product of the same kind only
+        static const ggml_tensor * q4g_tok_last = nullptr;   // the scratch whose blocks are at their token's scale
+        const bool q4g_tok = q4g_tiles && ggml_cuda_q4g_tiles_tok() && !use_native_fp4 && ne12 == 1 && ne13 == 1 && (uintptr_t) src1_d % 16 == 0 && src1->nb[1] % 16 == 0;
+        const bool q_reuse = q_reuse0 && (scratch && q4g_tok_last == scratch_t) == q4g_tok;
+        if (!q_reuse) {
+            q4g_tok_last = q4g_tok && scratch ? scratch_t : q4g_tok_last == scratch_t ? nullptr : q4g_tok_last;
+        }
+        ggml_cuda_pool_alloc<float> q4g_peak(ctx.pool());
         if (!q_reuse) {
             ggml_cuda_f16_image_lost(dst, src1);
             const int64_t s11 = src1->nb[1] / ts_src1;
@@ -650,8 +681,12 @@ void ggml_cuda_mul_mat_q(
                                         ne11, ne12, ne13, stream);
 
             } else {
+                const int parts = q4g_tok ? ggml_cuda_q4g_tiles_parts(src1) : 1;
+                if (q4g_tok) {
+                    ggml_cuda_q4g_tiles_peaks(src1_d, s11, ne10, ne11, parts, q4g_peak.alloc((size_t) ne11 * parts), stream);
+                }
                 quantize_mmq_q8_1_cuda(src1_d, nullptr, src1_q8_1, src0->type, ne10, s11, s12, s13, ne10_padded,
-                                       ne11, ne12, ne13, stream);
+                                       ne11, ne12, ne13, stream, q4g_tok ? q4g_peak.get() : nullptr, (int) (ne10 / parts));
             }
             CUDA_CHECK(cudaGetLastError());
         }
@@ -715,6 +750,10 @@ void ggml_cuda_mul_mat_q(
             return;
         }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (q4g_tiles) {
+            ggml_cuda_mul_mat_q_q4g_tiles(ctx, args, stream);
+            return;
+        }
         if (hct) {
             ggml_cuda_mul_mat_q_hct(ctx, args, stream, hct);
             return;

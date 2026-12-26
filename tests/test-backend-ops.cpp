@@ -134,6 +134,36 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
                 }
             }
         }
+        if (tensor->type == GGML_TYPE_Q4_G && tensor->ne[0] % 512 == 0) {
+            // the heads of an INT4 checkpoint trained with fp16 {scale, offset} pairs (Muse Glimmer), as its GGUF holds them: d the
+            // scale, m = -scale x offset rounded to fp16 x (1 .. 63), or to fp16 x 1 as in its draft (here: K a multiple of 1024). The CUDA backend keeps such weights in tiles (GGML_CUDA_Q4G_TILES)
+            struct blk { float d, m; uint8_t qs[128]; };
+            auto f16 = [](float x) { return ggml_fp16_to_fp32(ggml_fp32_to_fp16(x)); };
+            const int km = tensor->ne[0] % 1024 == 0 ? 1 : 63;
+            auto gmin = [&](float sc, float o) {
+                const volatile float y = -(sc * o);
+                const float a = fabsf(y);
+                float best = INFINITY, m = 0.0f;
+                for (int k = 1; k <= km; ++k) {
+                    const volatile float q = a / (float) k;
+                    const volatile float v = f16(q) * (float) k;
+                    const float e = fabsf(v - a);
+                    if (e < best) { best = e; m = v; }
+                }
+                return copysignf(m, y);
+            };
+            blk * b = (blk *) dataq.data();
+            for (size_t i = 0; i < dataq.size() / sizeof(blk); i++) {
+                b[i].d = f16(b[i].d);
+                float m = b[i].m;
+                for (int it = 0; it < 8; it++) {
+                    const float m1 = b[i].d != 0.0f ? gmin(b[i].d, f16(-m / b[i].d)) : gmin(b[i].d, 0.0f);
+                    if (memcmp(&m1, &m, sizeof(float)) == 0) { break; }
+                    m = it < 7 ? m1 : gmin(b[i].d, 0.0f);
+                }
+                b[i].m = m;
+            }
+        }
         ggml_backend_tensor_set(tensor, dataq.data(), 0, dataq.size());
     } else if (tensor->type == GGML_TYPE_I8 || tensor->type == GGML_TYPE_I16) {
         // This is going to create some weird integers though.
@@ -5910,6 +5940,115 @@ struct test_mul_mat_multi : public test_case {
             out = ggml_concat(ctx, out, outs[i], 0);
         }
         return out;
+    }
+};
+
+// a weight read whole, then through a view of some of its rows, then with a LoRA on top (base product + B (A x)): the
+// readers of a weight the CUDA backend keeps in another order (GGML_CUDA_Q4G_TILES)
+struct test_mul_mat_view_lora : public test_case {
+    const ggml_type type;
+    const int64_t k;
+    const int64_t n;
+    const int64_t rows;
+    const int64_t row0, nrows;   // the view
+    const int64_t rank;
+
+    std::string vars() override {
+        return VARS_TO_STR7(type, k, n, rows, row0, nrows, rank);
+    }
+
+    test_mul_mat_view_lora(ggml_type type = GGML_TYPE_Q4_G, int64_t k = 1024, int64_t n = 1, int64_t rows = 64, int64_t row0 = 16, int64_t nrows = 32,
+            int64_t rank = 8)
+        : type(type), k(k), n(n), rows(rows), row0(row0), nrows(nrows), rank(rank) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_VIEW_LORA";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 2e-2; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * w  = ggml_new_tensor_2d(ctx, type, k, rows);
+        ggml_tensor * la = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rank);
+        ggml_tensor * lb = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, rows);
+        ggml_tensor * y  = ggml_mul_mat(ctx, w, x);
+        ggml_build_forward_expand(gf, y);
+        ggml_tensor * wv = ggml_view_2d(ctx, w, k, nrows, ggml_row_size(type, k), row0 * ggml_row_size(type, k));
+        ggml_tensor * yv = ggml_mul_mat(ctx, wv, x);
+        ggml_tensor * yl = ggml_add(ctx, ggml_mul_mat(ctx, w, x), ggml_mul_mat(ctx, lb, ggml_mul_mat(ctx, la, x)));
+        return ggml_concat(ctx, ggml_concat(ctx, y, yv, 0), yl, 0);
+    }
+};
+
+// a quantized weight on the concatenation of `parts` tensors of k values, of unequal magnitudes
+struct test_mul_mat_parts : public test_case {
+    const ggml_type type;
+    const int64_t k;
+    const int64_t parts;
+    const int64_t n;
+    const int64_t rows;
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, k, parts, n, rows);
+    }
+
+    test_mul_mat_parts(ggml_type type = GGML_TYPE_Q4_G, int64_t k = 1024, int64_t parts = 5, int64_t n = 1, int64_t rows = 64)
+        : type(type), k(k), parts(parts), n(n), rows(rows) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_PARTS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 2e-2; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, type, k * parts, rows);
+        ggml_tensor * cat = nullptr;
+        for (int64_t i = 0; i < parts; i++) {
+            ggml_tensor * x = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n), 1.0f / (float) (1 << (2 * i)));
+            cat = cat ? ggml_concat(ctx, cat, x, 0) : x;
+        }
+        return ggml_mul_mat(ctx, w, cat);
+    }
+};
+
+// a feed-forward block on quantized weights: gate and up, SwiGLU, down, the residual added (the CUDA backend's fused launches)
+struct test_mul_mat_ffn : public test_case {
+    const ggml_type type;
+    const int64_t k;
+    const int64_t n;
+    const int64_t ff;
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, k, n, ff);
+    }
+
+    test_mul_mat_ffn(ggml_type type = GGML_TYPE_Q4_G, int64_t k = 1024, int64_t n = 1, int64_t ff = 1536)
+        : type(type), k(k), n(n), ff(ff) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_FFN";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 2e-2; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * wg = ggml_new_tensor_2d(ctx, type, k, ff);
+        ggml_tensor * wu = ggml_new_tensor_2d(ctx, type, k, ff);
+        ggml_tensor * wd = ggml_new_tensor_2d(ctx, type, ff, k);
+        ggml_tensor * h  = ggml_glu_split(ctx, ggml_mul_mat(ctx, wg, x), ggml_mul_mat(ctx, wu, x), GGML_GLU_OP_SWIGLU);
+        return ggml_add(ctx, ggml_mul_mat(ctx, wd, h), x);
     }
 };
 
@@ -14617,6 +14756,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 16, n, 256, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1664, n, 6656, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 48, n, 1056, {1, 1}, {1, 1}));
+    }
+    for (int n : {1, 2, 5, 8, 9, 40}) {
+        test_cases.emplace_back(new test_mul_mat_ffn(GGML_TYPE_Q4_G, 1024, n, 1536));
+    }
+    // q4_g on the concatenation of equal parts (the layers a DFlash draft reads: a scale a part under GGML_CUDA_Q4G_TILES)
+    for (int n : {1, 4, 8, 12}) {
+        test_cases.emplace_back(new test_mul_mat_parts(GGML_TYPE_Q4_G, 1024, 5, n, 64));
+    }
+    // q4_g read whole, through a view, and under a LoRA (GGML_CUDA_Q4G_TILES: tiles up to 8 columns, MMQ's loader above)
+    for (int n : {1, 3, 8, 9, 40}) {
+        test_cases.emplace_back(new test_mul_mat_view_lora(GGML_TYPE_Q4_G, 1024, n, 64, 16, 32, 8));
+        test_cases.emplace_back(new test_mul_mat_view_lora(GGML_TYPE_Q4_G, 6656, n, 256, 0, 48, 4));
     }
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_IQ4_NL, 256, 1, {24, 16, 7, 0}));
     // mmvf: float matrices (qwen4exp's indexer key and query projections: 128 and 512 rows of 2560)

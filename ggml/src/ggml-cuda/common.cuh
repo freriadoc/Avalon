@@ -1396,6 +1396,7 @@ struct ggml_cuda_graph {
     bool warmup_complete = false;
     bool split_wait = false;   // captured with a k_moe_split_wait (ggml_backend_cuda_context::split_wait_queued)
     uint64_t ao_sig = 0;       // g_ggml_cuda_ao_sig of the capture the instance was built from
+    uint64_t q4g_epoch = 0;    // ggml_cuda_q4g_tiles_epoch() at the capture: a weight placed in tiles since asks for a new one
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     bool no_memory = false;    // the card had no memory left for its executable: run kernel by kernel (graph-oom, #187)

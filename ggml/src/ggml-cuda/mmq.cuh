@@ -1047,7 +1047,9 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     [[maybe_unused]] const int hct_kb = hct != 0 ? offset_x - (hct_rows - 1 - tile_x_max_i)*stride_row_x : 0;
 #define MMQ_TILE_K_LOOP(J_MAX, L_OK)                                                              \
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {                           \
-        if constexpr (hct != 0) {                                                                 \
+        if constexpr (hct == 3) {   /* a Q4_G weight in tiles of 16 rows (q4g-tiles.cuh) */       \
+            ggml_cuda_mmq_load_tiles_kt<type, J, fallback>(x, tile_x, hct_rows - 1 - tile_x_max_i, hct_kb + kb0, tile_x_max_i, stride_row_x); \
+        } else if constexpr (hct != 0) {                                                          \
             ggml_cuda_mmq_load_tiles_hct<type, J, fallback, hct>(x, tile_x, hct_rows - 1 - tile_x_max_i, hct_kb + kb0, tile_x_max_i, stride_row_x, hct_rows); \
         } else {                                                                                  \
             load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);                    \
@@ -1899,6 +1901,8 @@ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
 // args.x: a Q8_0 matrix in tiles (hct: ggml_cuda_hc_tiles_kind), a 2D product; the same tiles, sums and bits as its rows
 // (mmq-hct.cu, GGML_CUDA_HC_TILES, NVIDIA)
 void ggml_cuda_mul_mat_q_hct(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, int hct);
+// args.x: a Q4_G matrix in tiles of 16 rows with fp16 heads (q4g-tiles.cuh, mmq-q4g-tiles.cu), a 2D product
+void ggml_cuda_mul_mat_q_q4g_tiles(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);
 
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);

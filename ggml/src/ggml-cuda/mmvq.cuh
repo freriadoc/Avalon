@@ -3,7 +3,8 @@
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
 
 // ne01: the weight's rows when the caller knows them (Ampere's threshold for q4_K is measured on large matrices only)
-bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11, int64_t ne01 = 0);
+// w: the weight, when the caller has it (GGML_CUDA_Q4G_TILES)
+bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11, int64_t ne01 = 0, const ggml_tensor * w = nullptr);
 
 // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
 // based on the quantization type and GPU architecture (compute capability).
