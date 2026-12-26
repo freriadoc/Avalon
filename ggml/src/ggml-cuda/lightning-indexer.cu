@@ -1804,6 +1804,14 @@ bool ggml_cuda_lightning_indexer_topk_available() {
 #if defined(GGML_USE_HIP)
     static const bool on = !getenv("GGML_CUDA_INDEXER_TOPK") || atoi(getenv("GGML_CUDA_INDEXER_TOPK")) != 0;
     const ggml_cuda_device_info & info = ggml_cuda_info();
+#if defined(__linux__)
+    // On a single 96-CU gfx1100 the separate scores and top-k were faster on long Qwen4 prompts.
+    // Reservation and graph construction both consult this hook. Keep explicit choices and other devices unchanged.
+    if (info.device_count == 1 && info.devices[0].cc == GGML_CUDA_CC_RDNA3 && info.devices[0].nsm == 96 &&
+            !getenv("LLAMA_LI_TOPK") && !getenv("GGML_CUDA_INDEXER_TOPK")) {
+        return false;
+    }
+#endif
     for (int i = 0; on && i < info.device_count; i++) {
         if (!lightning_indexer_topk_device(info.devices[i].cc)) {
             return false;
