@@ -1327,6 +1327,15 @@ static int32_t qsa_tile_cols(int64_t n_kv) {
     return qsa_tile_cols_forced() ? qsa_tile_cols_forced() : n_kv > qsa_query_min_kv() ? 1 : 16;
 }
 
+// with LLAMA_QWEN4_INDEXED_Q8=1 (off by default): whether a slice's flash attention of a tile mask
+// (tiles_slice) also reads a q8_0 K and a q8_0 V as stored, with no f16 copy of the whole cache: for a list per query
+// (cols 1) where every device's list kernel reads a q8_0 V (ggml_moe_cache.qsa_q8v: ggml-cuda's k_qattn_f16, RDNA3)
+static bool qsa_kv_direct(const ggml_tensor * k, const ggml_tensor * v, int32_t cols, int64_t n_head, int64_t n_head_kv) {
+    static const bool indexed_q8 = [] { const char * e = getenv("LLAMA_QWEN4_INDEXED_Q8"); return e && strcmp(e, "1") == 0; }();
+    return indexed_q8 && cols == 1 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && ggml_moe_cache.qsa_q8v &&
+        ggml_moe_cache.qsa_q8v(k->type, v->type, (int) k->ne[0], (int) n_head, (int) n_head_kv);
+}
+
 // the blocks this ubatch completes or regroups, re-pooled into the cache
 void llama_model_qwen4exp::graph::add_new_pool_inputs(llm_graph_input_kpool * inp, const llama_memory_hybrid_idx_context * mctx_hyb,
                                                       uint32_t kpool) {
@@ -1688,6 +1697,7 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
         // slices of equal size (multiples of 16, the tiles): 9536 queries by 4096 -> 3 x 3184 rather than 4096, 4096, 1344
         const int64_t n_sl = (n_tokens + att_slice - 1) / att_slice;
         res_d.n_att_slice = GGML_PAD((n_tokens + n_sl - 1) / n_sl, 16);
+        res_d.cols        = qsa_cols;
         return res_d;
     }
     if (qsa_tiles && (n_slice < n_tokens || qsa_tiles_all) && pos_mode && cparams.flash_attn && n_tokens > 8) {
@@ -2042,7 +2052,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_qsa_sliced(
 
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
-    const bool kv_direct = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0;
+    const bool kv_direct = (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0) || qsa_kv_direct(k, v, sel.cols, n_head, n_head_kv);
     if (ggml_is_quantized(k->type) && !kv_direct) {
         k = ggml_cast(ctx0, k, GGML_TYPE_F16);
     }
