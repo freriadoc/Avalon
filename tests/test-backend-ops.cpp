@@ -14612,6 +14612,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_G, GGML_TYPE_F32, 256, n, 6656, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_G, GGML_TYPE_F32, 128, n, 19968, {1, 1}, {1, 1}));
     }
+    // mmvf: BF16 matrices by 1 to 9 columns (a kernel of its own from 5 columns on, NVIDIA)
+    for (int n : {1, 3, 4, 5, 6, 7, 8, 9}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 16, n, 256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1664, n, 6656, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 48, n, 1056, {1, 1}, {1, 1}));
+    }
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_IQ4_NL, 256, 1, {24, 16, 7, 0}));
     // mmvf: float matrices (qwen4exp's indexer key and query projections: 128 and 512 rows of 2560)
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_F32, 2560, 3, {128, 512, 0, 0}));

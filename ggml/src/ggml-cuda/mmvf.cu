@@ -667,6 +667,115 @@ static void mul_mat_vec_f_cuda(
         stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// A BF16 matrix by 5 to 8 columns on NVIDIA from Ampere on. mul_mat_vec_f takes a row a block and every thread loads y for
+// each column: those loads, not the matrix, set its time from 5 columns on. Here the columns are those of a BF16 MMA
+// (m16n8k16, sums in fp32): a block takes 16 rows, a warp MMVF_MMA_WARPS-th of the matrix's columns, and y is read 16
+// times less. y is cut in two BF16, the nearest one and the rest (16 bits of mantissa), a product each: 3e-6 of relative
+// difference with a product in double precision.
+static constexpr int MMVF_MMA_WARPS = 8, MMVF_MMA_AHEAD = 1;
+
+static __device__ __forceinline__ void mmvf_mma(float (&c)[4], const uint32_t a0, const uint32_t a1, const uint32_t a2, const uint32_t a3, const uint32_t b0, const uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    __trap();   // never launched there
+#endif // __CUDA_ARCH__ >= 800
+}
+static __device__ __forceinline__ uint4 mmvf_load(const uint4 * p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+// a and b as two BF16 in hi, what is left of them in lo
+static __device__ __forceinline__ void mmvf_split(const float a, const float b, uint32_t & hi, uint32_t & lo) {
+    const uint32_t ha = (__float_as_uint(a) + 0x8000u) & 0xffff0000u;
+    const uint32_t hb = (__float_as_uint(b) + 0x8000u) & 0xffff0000u;
+    const uint32_t la = __float_as_uint(a - __uint_as_float(ha)) + 0x8000u;
+    const uint32_t lb = __float_as_uint(b - __uint_as_float(hb)) + 0x8000u;
+    hi = ha >> 16 | hb;
+    lo = la >> 16 | (lb & 0xffff0000u);
+}
+// lane: the rows g and g + 8 of the block and the column g of y (lane >> 2); 8 neighbouring columns of 32 (lane & 3)
+static __global__ void __launch_bounds__(MMVF_MMA_WARPS*32) mul_mat_vec_bf16_mma(
+        const char * GGML_CUDA_RESTRICT x, const float * GGML_CUDA_RESTRICT y, float * GGML_CUDA_RESTRICT dst,
+        const int ncols, const int ncols_dst, const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst) {
+    __shared__ float4 part[MMVF_MMA_WARPS][32];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int64_t row = (int64_t) blockIdx.x*16 + g;
+    const uint4  * x0 = (const uint4 *) (x + row*stride_row) + t;             // stride_row in bytes
+    const uint4  * x1 = (const uint4 *) (x + (row + 8)*stride_row) + t;
+    const float4 * y0 = (const float4 *) (y + (g < ncols_dst ? g : 0)*stride_col_y) + 2*t;
+    const int nk = ncols/32, k1 = (warp + 1)*nk/MMVF_MMA_WARPS;
+    int k = warp*nk/MMVF_MMA_WARPS;
+
+    uint4 a[MMVF_MMA_AHEAD], b[MMVF_MMA_AHEAD];                               // the matrix is asked for ahead
+#pragma unroll
+    for (int i = 0; i < MMVF_MMA_AHEAD; ++i) {
+        if (k + i < k1) {
+            a[i] = mmvf_load(x0 + (k + i)*4);
+            b[i] = mmvf_load(x1 + (k + i)*4);
+        }
+    }
+    float c[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (; k < k1; ++k) {
+        const uint4 u = a[0], v = b[0];
+#pragma unroll
+        for (int i = 0; i + 1 < MMVF_MMA_AHEAD; ++i) {
+            a[i] = a[i + 1];
+            b[i] = b[i + 1];
+        }
+        if (k + MMVF_MMA_AHEAD < k1) {
+            a[MMVF_MMA_AHEAD - 1] = mmvf_load(x0 + (k + MMVF_MMA_AHEAD)*4);
+            b[MMVF_MMA_AHEAD - 1] = mmvf_load(x1 + (k + MMVF_MMA_AHEAD)*4);
+        }
+        const float4 p = y0[k*8], q = y0[k*8 + 1];
+        uint32_t hi[4], lo[4];
+        mmvf_split(p.x, p.y, hi[0], lo[0]);
+        mmvf_split(p.z, p.w, hi[1], lo[1]);
+        mmvf_split(q.x, q.y, hi[2], lo[2]);
+        mmvf_split(q.z, q.w, hi[3], lo[3]);
+        mmvf_mma(c, u.x, v.x, u.y, v.y, hi[0], hi[1]);
+        mmvf_mma(c, u.z, v.z, u.w, v.w, hi[2], hi[3]);
+        mmvf_mma(c, u.x, v.x, u.y, v.y, lo[0], lo[1]);
+        mmvf_mma(c, u.z, v.z, u.w, v.w, lo[2], lo[3]);
+    }
+    part[warp][lane] = make_float4(c[0], c[1], c[2], c[3]);
+    __syncthreads();
+    if (warp != 0) {
+        return;
+    }
+    float s[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+    for (int i = 0; i < MMVF_MMA_WARPS; ++i) {
+        const float4 p = part[i][lane];
+        s[0] += p.x; s[1] += p.y; s[2] += p.z; s[3] += p.w;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = 2*t + (j & 1);
+        if (col < ncols_dst) {
+            dst[col*stride_col_dst + row + (j >> 1)*8] = s[j];
+        }
+    }
+}
+
+// GGML_CUDA_MMVF_MMA: the fewest columns that take the kernel above (default 5, 0: never)
+static bool mul_mat_vec_bf16_mma_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const int cc, cudaStream_t stream) {
+    static const int min_cols = getenv("GGML_CUDA_MMVF_MMA") ? atoi(getenv("GGML_CUDA_MMVF_MMA")) : 5;
+    if (min_cols <= 0 || src1->ne[1] < min_cols || src1->ne[1] > 8 || !GGML_CUDA_CC_IS_NVIDIA(cc) || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE || src0->type != GGML_TYPE_BF16 ||
+            src0->ne[0] % 32 != 0 || src0->ne[0] < 32*MMVF_MMA_WARPS || src0->ne[1] % 16 != 0 || src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            (uintptr_t) src0->data % 16 != 0 || src0->nb[1] % 16 != 0 || (uintptr_t) src1->data % 16 != 0 || src1->nb[1] % 16 != 0) {
+        return false;
+    }
+    mul_mat_vec_bf16_mma<<<(unsigned) (src0->ne[1]/16), MMVF_MMA_WARPS*32, 0, stream>>>((const char *) src0->data, (const float *) src1->data, (float *) dst->data,
+        (int) src0->ne[0], (int) src1->ne[1], (int64_t) src0->nb[1], (int64_t) (src1->nb[1]/sizeof(float)), (int64_t) (dst->nb[1]/sizeof(float)));
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif
+
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
@@ -693,6 +802,12 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (!ids && !fusion && mul_mat_vec_bf16_mma_cuda(src0, src1, dst, cc, ctx.stream())) {
+        return;
+    }
+#endif
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
 
