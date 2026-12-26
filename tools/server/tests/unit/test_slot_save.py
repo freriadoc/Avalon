@@ -19,6 +19,7 @@ def create_server(tmp_path):
 
 def test_slot_save_restore():
     global server
+    server.cache_ram = 0  # keep the prompt cache from reusing the other slot's request
     server.start()
 
     # First prompt in slot 1 should be fully processed
@@ -547,6 +548,7 @@ def test_slot_save_restore_image_payload_larger_than_context(mmproj_server):
 
 def test_slot_restore_media_file_without_mmproj(mmproj_server):
     server = mmproj_server
+    server.cache_ram = 0  # keep the prompt cache out: a failed restore must leave slot 0 empty
     server.start()
 
     res = server.make_request("POST", "/completions", data={
