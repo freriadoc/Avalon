@@ -4017,11 +4017,13 @@ static void ggml_cuda_host_bounce_wait(cudaEvent_t event) {
 }
 
 // copies rows of 'width' bytes (strided in src and dst) from pageable host memory; true when done.
-// Small copies stay with cudaMemcpyAsync, whose staged path returns
+// Small copies stay with cudaMemcpyAsync. A single-card workload can opt into staged DMA for large
+// copies too, even with an idle iGPU visible. Keep the bounce by default to avoid multi-card stalls.
 bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, size_t spitch,
                                 size_t width, size_t height, void * stream_v) {
+    static const bool on = !getenv("GGML_CUDA_HOST_BOUNCE") || atoi(getenv("GGML_CUDA_HOST_BOUNCE")) != 0;
     cudaStream_t stream = (cudaStream_t) stream_v;
-    if (width == 0 || height == 0 || width * height <= ggml_cuda_host_copy_kernel_min ||
+    if (!on || width == 0 || height == 0 || width * height <= ggml_cuda_host_copy_kernel_min ||
         !ggml_cuda_host_ptr_pageable(src)) {
         return false;
     }
