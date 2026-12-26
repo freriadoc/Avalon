@@ -2331,7 +2331,7 @@ int server_prompt_cache::save_begin(server_prompt & prompt, int n_keep, size_t s
 
     // first check if the current state is contained fully in the cache
     for (const auto & st : states) {
-        if (st.prompt.tokens.get_common_prefix(prompt.tokens) == (int) prompt.tokens.size()) {
+        if (st.prompt.tokens.get_common_prefix(prompt.tokens) == prompt.tokens.size()) {
             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
             return 0;
         }
@@ -2354,7 +2354,7 @@ int server_prompt_cache::save_begin(server_prompt & prompt, int n_keep, size_t s
 
     // remove any cached prompts that are fully contained in the current prompt
     for (auto it = states.begin(); it != states.end();) {
-        if (it->prompt.tokens.get_common_prefix(prompt.tokens) == (int) it->prompt.tokens.size()) {
+        if (it->prompt.tokens.get_common_prefix(prompt.tokens) == it->prompt.tokens.size()) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", (int) it->prompt.tokens.size());
             it = drop(it);
         } else {

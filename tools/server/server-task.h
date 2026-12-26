@@ -676,7 +676,7 @@ struct server_prompt_cache_state {
     // cache evicted it, or, under --cache-disk-all, as soon as it was saved. Only that last kind also holds the state
     // and the checkpoints' data in RAM; a folder that holds no state in RAM holds nothing and the checkpoint sizes
     // are in disk_ckpt_sizes. Losing a state from RAM under memory pressure deletes nothing on disk
-    std::string disk_dir;
+    std::string disk_dir{};
     uint64_t    disk_id    = 0;
     // folder taken over from the entry this state replaces (alloc): the spill below appends to it instead of
     // writing a new one in full
@@ -684,7 +684,7 @@ struct server_prompt_cache_state {
     uint64_t    disk_gen   = 0;
     size_t      disk_bytes = 0;
     bool        disk_dft   = false;
-    std::vector<std::array<size_t, 3>> disk_ckpt_sizes;
+    std::vector<std::array<size_t, 3>> disk_ckpt_sizes{};
 
     // what a handed-over folder holds, as save_disk sees it: the checkpoint table of the replaced entry (in
     // disk_ckpt_sizes order) and the token count of the state the folder covers. the spill extending that folder
@@ -695,7 +695,7 @@ struct server_prompt_cache_state {
         llama_pos pos_max  = 0;
         int64_t   n_tokens = 0;
     };
-    std::vector<disk_ckpt_desc> disk_ckpt_descs;
+    std::vector<disk_ckpt_desc> disk_ckpt_descs{};
     size_t disk_ckpt_tokens = 0;
 
     // --cache-media-throwaway: this state came from a prompt containing media that has not been seen often enough to
@@ -706,7 +706,7 @@ struct server_prompt_cache_state {
     // the layout a folder save would write for this RAM state (llama_state_dir_capture), so that eviction can spill
     // it to disk without a context: [0] = target, [1] = draft. Set when the state was saved while --cache-disk-dir
     // was on; empty when there is no disk tier, when the state has no draft, or when the capture failed
-    std::vector<uint8_t> dir_cap[2];
+    std::vector<uint8_t> dir_cap[2]{};
 
     bool on_disk() const {
         return !disk_dir.empty();
