@@ -7,8 +7,8 @@
 // product, never under a graph capture (then it keeps its rows). Any other Q4_G weight keeps its rows and today's products.
 // Readers: the products of 1 to 16 tokens by vtiles.cuh's kernels (Q, K, V and the gate in one launch, gate and up with the
 // GLU in one launch, a bias or residual added); MMQ by a loader of tiles (mmq-load-tiles.cuh). Both with INT8 activations
-// at one scale a block of 32 columns, llama.cpp's q8_1 (one scale a token, as these models were
-// trained and as QEngine does: steps 0.07 to 0.35 ms shorter, prefill 1 % slower, perplexity +2.2 % on code).
+// at one scale a token, the row's largest value / 127 rounded to fp16, as these models were trained and as QEngine does
+// (scales of 32 columns, the q8_1 of MMQ and of today's other products: 0.9 ms a step longer, 3090, 16 rows).
 // Any other shape of product, a view, and any other operation that reads the weight (get_rows of a tied head: all its rows
 // at each call): through the rows written back in pool memory. get_tensor, set_tensor (synchronous or not) and copies go through the rows.
 // The order of the tiles is the one of QEngine's k_verify_t (MIT, Copyright (c) 2026 Krzysztof Jagus), see vtiles.cuh.
@@ -52,17 +52,21 @@ private:
 };
 // n (1 to 4) products of src1 (T tokens) by weights in tiles in one launch; glu: w[0] the gate, w[1] the up, one output
 // silu(gate) * up in dst[0]. bias: rows added to dst[0] (ldb floats apart, 0: one row), or nullptr. false: not this shape
-// (nothing done)
+// (nothing done). glu_rows: the GLU's tensor if its only readers are products by weights in tiles: the kernel may then write its INT8
+// rows, kept in the context for them, and not the tensor
 bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * const * w, float * const * dst, const int64_t * ld,
-        int n, const ggml_tensor * src1, bool glu, const float * bias, int64_t ldb);
+        int n, const ggml_tensor * src1, bool glu, const float * bias, int64_t ldb, const ggml_tensor * glu_rows = nullptr);
 bool ggml_cuda_q4g_tiles_check();
 // In one launch for 1 to 16 tokens: res = rms_norm(y) * wpost + add, h = rms_norm(res) * wpre, and h's INT8 rows, kept in the
 // context for the products of h that come next (ggml_cuda_q4g_tiles_mul), the values and their order those of the launches it
 // replaces. next: the first weight h is multiplied by. rows_only: h itself is not written (its readers take the INT8 rows). false: not this shape (nothing done). GGML_CUDA_Q4G_RESIDUAL=0: never
 bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_tensor * norm1, const ggml_tensor * mul1, ggml_tensor * res,
-        const ggml_tensor * norm2, ggml_tensor * h, const ggml_tensor * next, bool rows_only);
+        const ggml_tensor * norm2, ggml_tensor * h, const ggml_tensor * const * nexts, int n_next, bool rows_only);
 // The same after a DFlash2 convolution (GGML_OP_DFLASH_CONV): res = conv + add, h = rms_norm(res) * wpre and h's INT8 rows; res and norm nullptr:
 // h is conv itself, with its INT8 rows. GGML_CUDA_Q4G_CONV=0: never
 bool ggml_cuda_q4g_tiles_conv(ggml_backend_cuda_context & ctx, const ggml_tensor * conv, ggml_tensor * res, const ggml_tensor * norm, ggml_tensor * h,
         const ggml_tensor * next, bool rows_only);
+// The buffer of the INT8 rows for another writer than ggml_cuda_q4g_tiles_residual (GGML_OP_WIN_ATTN): T rows of K columns and their scales as vt_quant_row
+// writes them. The writer sets ctx.q4g_act to the tensor once they are launched
+bool ggml_cuda_q4g_tiles_act(ggml_backend_cuda_context & ctx, int64_t K, int64_t T, int8_t ** q, float ** xs, int * ldt);
 void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context & ctx);   // before each graph

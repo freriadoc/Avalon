@@ -15,7 +15,7 @@ constexpr int TILE = 16 + G * 128;                           // uint4 of a tile:
 constexpr int GRP = 64, NG = 3200, PICK_MOST = 1024, BINS = 256, TH = 512, CANDS = 16, SHARES = 4, LDT = 16;   // NG: groups of 64 tokens at most
 
 // scores: 8 warps a block, a block an SM, each warp takes tiles of 16 tokens one after the other; a group ahead
-template <int NT> static __global__ void __launch_bounds__(256) k_scores(const uint4 * __restrict__ w, const int tiles, const int8_t * __restrict__ q, const float2 * __restrict__ xs,
+template <int NT> static __global__ void __launch_bounds__(256) k_scores(const uint4 * __restrict__ w, const int tiles, const int8_t * __restrict__ q, const float * __restrict__ xs,
         const int T, float * __restrict__ z, const int64_t ldz) {
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, me = blockIdx.x * 8 + (threadIdx.x >> 5), step = gridDim.x * 8;
     uint4 v[NT][G][4];
@@ -48,6 +48,7 @@ template <int NT> static __global__ void __launch_bounds__(256) k_scores(const u
             const Grp u = nx;
             if (i + 1 < G) nx = load(tile, i + 1); else if (tile + step < tiles) nx = load(tile + step, 0);
             vt::Head r0, r1; r0.set(u.h.x), r1.set(u.h.y);
+            uint32_t cc[NT][4];
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
 #pragma unroll
@@ -56,18 +57,19 @@ template <int NT> static __global__ void __launch_bounds__(256) k_scores(const u
                     const uint32_t a0 = k.x >> 4 * h & NIB, a1 = k.y >> 4 * h & NIB, a2 = k.z >> 4 * h & NIB, a3 = k.w >> 4 * h & NIB;
 #pragma unroll
                     for (int n = 0; n < NT; ++n) {
-                        uint32_t s[4]; vt::mma(s, a0, a1, a2, a3, h ? v[n][i][c].z : v[n][i][c].x, h ? v[n][i][c].w : v[n][i][c].y, mq);
-                        vt::add(f[n], s, r0.at(), r1.at(), *reinterpret_cast<const float4 *>(xs + (i * 8 + 2 * c + h) * LDT + 2 * t + n * 8));
+                        if (c + h) vt::mma_on(cc[n], a0, a1, a2, a3, h ? v[n][i][c].z : v[n][i][c].x, h ? v[n][i][c].w : v[n][i][c].y); else vt::mma(cc[n], a0, a1, a2, a3, v[n][i][c].x, v[n][i][c].y, mq);
                     }
                 }
             }
+#pragma unroll
+            for (int n = 0; n < NT; ++n) vt::add_tok(f[n], cc[n], r0.at(), r1.at(), *reinterpret_cast<const float2 *>(xs + i * LDT + 2 * t + n * 8));
         }
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int tok = 8 * n + 2 * t + (j & 1);
-                if (tok < T) z[tok * ldz + tile * 16 + g + (j >> 1) * 8] = f[n][j];
+                if (tok < T) z[tok * ldz + tile * 16 + g + (j >> 1) * 8] = f[n][j] * xs[tok - LDT];
             }
         }
     }
@@ -115,10 +117,11 @@ VT_DI int reach_all(const int * bins, const int want, const int most, int * wsum
     return b;
 }
 // list [place][PICK_MOST], count [place]: at least `want` tokens, all whose score lies within a distance of the best one; fewer, but 16 at least, if the next ones are too many
-static __global__ void __launch_bounds__(TH) k_pick_list(const float * __restrict__ z, const float * __restrict__ gmx, const int cn, const int want, int * __restrict__ list, int * __restrict__ count) {
+static __global__ void __launch_bounds__(TH) k_pick_list(const float * __restrict__ z, const float * __restrict__ gmx, const int cn, const int most, int * __restrict__ list, int * __restrict__ count) {
     __shared__ float gm[NG], sv[TH / 32];
     __shared__ int bins[BINS], si[TH / 32], sj[TH / 32], near[NG], ci[NG], ln, n, kept;
     const int tid = threadIdx.x, q = blockIdx.x, ng = cn / GRP;
+    const int want = q == 0 ? CANDS : most;                  // the block's first row is the last accepted token: nobody reads its logits
     const float * r = z + (int64_t) q * cn;
     list += (int64_t) q * PICK_MOST;
     float top = -1e38f, low = 1e38f;
@@ -164,7 +167,7 @@ VT_DI int dot4(uint32_t a, uint32_t b, int c) { int r; asm("dp4a.s32.s32 %0, %1,
 // the exact logits of a place's tokens from the head's tiles and the INT8 rows of its product (a scale a 32 columns): a block a place and one of SHARES parts of its
 // list, a thread 16 neighbouring words of the row. The best 16 to val, id [place * SHARES + share][16]
 constexpr int XG = 26, XT = XG * 16;                          // Glimmer's 6,656 columns
-template <int P> static __global__ void __launch_bounds__(XT) k_exact(const uint4 * __restrict__ w, const int8_t * __restrict__ q8, const float2 * __restrict__ xs, const int ldt, const int * __restrict__ list,
+template <int P> static __global__ void __launch_bounds__(XT) k_exact(const uint4 * __restrict__ w, const int8_t * __restrict__ q8, const float * __restrict__ xs, const int ldt, const int * __restrict__ list,
         const int * __restrict__ count, float * __restrict__ val, int * __restrict__ id) {
     constexpr int MOST = PICK_MOST / SHARES;
     __shared__ float part[XT / 32][MOST], zs[MOST];
@@ -174,8 +177,7 @@ template <int P> static __global__ void __launch_bounds__(XT) k_exact(const uint
     const int all = count[q], n = all > l ? (all - l + SHARES - 1) / SHARES : 0;
     list += (int64_t) q * PICK_MOST + l;
     const uint4 a = reinterpret_cast<const uint4 *>(q8 + (int64_t) q * XG * 256)[tid];
-    const float2 e0 = xs[(int64_t) (i * 8 + 2 * c) * ldt + q], e1 = xs[(int64_t) (i * 8 + 2 * c + 1) * ldt + q];
-    const float so = t == 0 ? e0.x * e0.y + e1.x * e1.y : 0.f;
+    const float sc = xs[q - ldt], so = t == 0 && c == 0 ? sc * xs[(int64_t) i * ldt + q] : 0.f;
     uint4 nw[P]; uint2 nh[P]; int nt[P];
     auto ask = [&](int k) {
 #pragma unroll
@@ -200,7 +202,7 @@ template <int P> static __global__ void __launch_bounds__(XT) k_exact(const uint
             const uint32_t w0 = up ? b[p].y : b[p].x, w1 = up ? b[p].w : b[p].z;
             vt::Head r; r.set(up ? h[p].y : h[p].x);
             const int d0 = dot4(w0 & NIB, a.x, dot4(w1 & NIB, a.y, 0)), d1 = dot4(w0 >> 4 & NIB, a.z, dot4(w1 >> 4 & NIB, a.w, 0));
-            float f = tk[p] < 0 ? 0.f : r.d * (e0.x * d0 + e1.x * d1) + r.m * so;
+            float f = tk[p] < 0 ? 0.f : r.d * (sc * (d0 + d1)) + r.m * so;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) f += __shfl_xor_sync(0xffffffffu, f, o);
             if ((tid & 31) == 0 && k + p < n) part[tid >> 5][k + p] = f;
@@ -319,10 +321,10 @@ static bool make(State & s, ggml_backend_cuda_context & ctx, const ggml_tensor *
     CUDA_CHECK(cudaMemset(s.mem, 0, used));
     float * x = (float *) tmp, * xs = (float *) (tmp + nf), * v = (float *) (tmp + nf + nx * (RANK / BB)); int8_t * q = (int8_t *) (v + (size_t) RANK * PART);
     CUDA_CHECK(cudaMemcpy(x, f.data(), nf, cudaMemcpyHostToDevice));
-    for (int b = 0; b < RANK / BB; ++b) vt::vt_quantize(x + (size_t) b * BB * K, K, K, BB, q + (size_t) b * BB * K, xs + b * (nx / 4), LDT, st);
+    for (int b = 0; b < RANK / BB; ++b) vt::vt_quantize(x + (size_t) b * BB * K, K, K, BB, q + (size_t) b * BB * K, xs + b * (nx / 4) + LDT, LDT, st);
     for (int t = 0; t < N; t += PART) {
         const int n = std::min(PART, N - t);
-        for (int b = 0; b < RANK / BB; ++b) product(s.head + (int64_t) (t / 16) * XG * 132, n / 16, K, BB, q + (size_t) b * BB * K, xs + b * (nx / 4), v + (size_t) b * BB * PART, PART, st);
+        for (int b = 0; b < RANK / BB; ++b) product(s.head + (int64_t) (t / 16) * XG * 132, n / 16, K, BB, q + (size_t) b * BB * K, xs + b * (nx / 4) + LDT, v + (size_t) b * BB * PART, PART, st);
         k_pack<<<n / 16, 128, 0, st>>>(v, PART, s.screen + (int64_t) (t / 16) * TILE);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -364,11 +366,11 @@ void ggml_cuda_screen_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     scr::State & s = *(scr::State *) ctx.screen;
     cudaStream_t st = ctx.stream(); const int T = (int) src1->ne[1], K = (int) src1->ne[0];
     s.T = T; s.head = (const uint4 *) dst->src[0]->data;
-    vt::vt_quantize((const float *) src1->data, K, K, T, s.q, s.xs, scr::LDT, st);
-    scr::product(s.basis, scr::RANK / 16, K, T, s.q, s.xs, s.low, scr::LD, st);
-    vt::vt_quantize(s.low, scr::LD, scr::LD, T, s.ql, s.xl, scr::LDT, st);
-    if (T > 8) scr::k_scores<2><<<s.sms, 256, 0, st>>>(s.screen, s.n / 16, s.ql, (const float2 *) s.xl, T, (float *) dst->data, s.n);
-    else       scr::k_scores<1><<<s.sms, 256, 0, st>>>(s.screen, s.n / 16, s.ql, (const float2 *) s.xl, T, (float *) dst->data, s.n);
+    vt::vt_quantize((const float *) src1->data, K, K, T, s.q, s.xs + scr::LDT, scr::LDT, st);
+    scr::product(s.basis, scr::RANK / 16, K, T, s.q, s.xs + scr::LDT, s.low, scr::LD, st);
+    vt::vt_quantize(s.low, scr::LD, scr::LD, T, s.ql, s.xl + scr::LDT, scr::LDT, st);
+    if (T > 8) scr::k_scores<2><<<s.sms, 256, 0, st>>>(s.screen, s.n / 16, s.ql, s.xl + scr::LDT, T, (float *) dst->data, s.n);
+    else       scr::k_scores<1><<<s.sms, 256, 0, st>>>(s.screen, s.n / 16, s.ql, s.xl + scr::LDT, T, (float *) dst->data, s.n);
     CUDA_CHECK(cudaGetLastError());
 }
 void ggml_cuda_screen_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -376,7 +378,7 @@ void ggml_cuda_screen_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     cudaStream_t st = ctx.stream(); float * z = (float *) dst->src[0]->data; const int parts = 5;
     scr::k_pick_max<<<s.T * parts, 256, 0, st>>>(z, s.n, parts, s.gmx);
     scr::k_pick_list<<<s.T, scr::TH, 0, st>>>(z, s.gmx, s.n, s.want, s.list, s.count);
-    scr::k_exact<8><<<s.T * scr::SHARES, scr::XT, 0, st>>>(s.head, s.q, (const float2 *) s.xs, scr::LDT, s.list, s.count, s.val, s.id);
+    scr::k_exact<8><<<s.T * scr::SHARES, scr::XT, 0, st>>>(s.head, s.q, s.xs + scr::LDT, scr::LDT, s.list, s.count, s.val, s.id);
     scr::k_merge<<<s.T, scr::SHARES * scr::CANDS, 0, st>>>(s.val, s.id, (int) dst->ne[0], (int *) dst->data, z, s.n);
     CUDA_CHECK(cudaGetLastError());
     // GGML_CUDA_DRAFT_SCREEN_CHECK=1 (diagnostic, graphs off): how many of the whole head's best 16 the screen found, and the gap of the logits in common
@@ -384,7 +386,7 @@ void ggml_cuda_screen_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     if (check) {
         static bool told = false; if (!told) { told = true; fprintf(stderr, "SCREEN made in %.0f ms\n", s.ms); }
         const int k = (int) dst->ne[0]; ggml_cuda_pool_alloc<float> full(ctx.pool(), (size_t) s.T * s.n);
-        scr::product(s.head, s.n / 16, scr::XG * 256, s.T, s.q, s.xs, full.get(), s.n, st);
+        scr::product(s.head, s.n / 16, scr::XG * 256, s.T, s.q, s.xs + scr::LDT, full.get(), s.n, st);
         CUDA_CHECK(cudaStreamSynchronize(st));
         std::vector<float> f((size_t) s.T * s.n), y(f.size()); std::vector<int> d((size_t) s.T * k), cnt(16);
         CUDA_CHECK(cudaMemcpy(f.data(), full.get(), f.size() * 4, cudaMemcpyDeviceToHost)); CUDA_CHECK(cudaMemcpy(y.data(), z, y.size() * 4, cudaMemcpyDeviceToHost));

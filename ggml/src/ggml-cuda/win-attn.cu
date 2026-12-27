@@ -15,6 +15,7 @@
 // (AttP::tail), filled first with the ring's tile when the pass starts inside one; the pass after the acceptance takes the copy of
 // the accepted branch back into the ring (k_wz_tails, both ways, from the same table).
 #include "win-attn.cuh"
+#include "q4g-tiles.cuh"
 
 #if defined(GGML_USE_HIP)
 
@@ -127,6 +128,7 @@ wz_state & wz_init(int device) {
     }
     s.pool = (char *) p[0]; s.part = (char *) p[1]; s.sync = (unsigned *) p[2]; s.amax = (float *) p[3]; s.inv = (float *) p[4];
     s.rope = (float4 *) p[5]; s.raw = (gl::bf16 *) p[6]; s.step = (wz_step *) p[7]; s.tail = (char *) p[8];
+    CUDA_CHECK(cudaFuncSetAttribute(gl::k_winzero<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, gl::WZ_SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(gl::k_winzero<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, gl::WZ_SMEM));
     s.ok = true;
     GGML_LOG_INFO("%s: window attention in one launch (QEngine's k_winzero), %d blocks, %.0f MiB of INT8 key tiles\n", __func__, s.sms,
@@ -212,10 +214,23 @@ __global__ void k_wz_import(const __half * __restrict__ k16, const __half * __re
 }
 
 // tiles of the ring into private copies (back = false), or a copy back into the ring, in every window layer
-__global__ void k_wz_tails(const wz_jobs * __restrict__ q, char * pool, char * tail, const bool back, const int nk) {
+// rope (null: not asked): its last T blocks make the step's RoPE rows instead (k_wz_rope: one launch less a step)
+__global__ void k_wz_tails(const wz_jobs * __restrict__ q, char * pool, char * tail, const bool back, const int nk,
+        const int32_t * __restrict__ pos, const float * __restrict__ inv, float4 * __restrict__ rope, const int T) {
     using namespace gl;
-    const int per = WINDOW_LAYERS*nk, n = q->n;
-    for (int u = blockIdx.x; u < n*TAIL_TILES*per; u += gridDim.x) {
+    const int per = WINDOW_LAYERS*nk, n = q->n, grid = rope ? (int) gridDim.x - T : (int) gridDim.x;
+    if ((int) blockIdx.x >= grid) {
+        const int t = blockIdx.x - grid, i = threadIdx.x;
+        if (i < 32) {
+            float a, b, c, d;
+            const float p = (float) pos[t];
+            sincosf(p*inv[2*i], &a, &b);
+            sincosf(p*inv[2*i + 1], &c, &d);
+            rope[(size_t) t*32 + i] = make_float4(b, a, d, c);
+        }
+        return;
+    }
+    for (int u = blockIdx.x; u < n*TAIL_TILES*per; u += grid) {
         const int * j = q->j[u/(TAIL_TILES*per)];
         const int i = u/per % TAIL_TILES, x = u % per, kv = x % nk, l = x/nk;
         if (i >= j[2]) {
@@ -440,15 +455,35 @@ void ggml_cuda_op_win_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         s.freq_base = freq_base;
     }
+    // One switch a piece (0: the kernel of its own, as before): GGML_CUDA_WIN_ATTN_FP32 k_winzero reads the products' fp32 rows (no k_wz_raw),
+    // GGML_CUDA_WIN_ATTN_Q8 it writes the INT8 rows of the product that reads its output (no vt_quant_row), GGML_CUDA_WIN_ATTN_PREP the
+    // RoPE rows come with the copies of the branches.
+    static const auto env_on = [](const char * name) { const char * e = getenv(name); return !e || atoi(e) != 0; };
+    static const bool fp32_on = env_on("GGML_CUDA_WIN_ATTN_FP32"), q8_on = env_on("GGML_CUDA_WIN_ATTN_Q8"), prep_on = env_on("GGML_CUDA_WIN_ATTN_PREP");
+    const bool rows_only = ctx.wz_rows_only;
+    ctx.wz_rows_only = false;
     if (layer == 0) {
-        k_wz_tails<<<gl::TAIL_TILES*WZ_PAGES, 256, 0, stream>>>(&s.step->back, s.pool, s.tail, true, WZ_NK);
-        if (T > 2) {   // (a branch beside the first chain: three rows at least)
-            k_wz_tails<<<std::min(8*s.sms, WZ_COPIES*WZ_PAGES), 256, 0, stream>>>(&s.step->fork, s.pool, s.tail, false, WZ_NK);
+        if (prep_on) {
+            k_wz_tails<<<gl::TAIL_TILES*WZ_PAGES + T, 256, 0, stream>>>(&s.step->back, s.pool, s.tail, true, WZ_NK, s.dpos, s.inv, s.rope, T);
+        } else {
+            k_wz_tails<<<gl::TAIL_TILES*WZ_PAGES, 256, 0, stream>>>(&s.step->back, s.pool, s.tail, true, WZ_NK, nullptr, nullptr, nullptr, 0);
         }
-        k_wz_rope<<<T, 32, 0, stream>>>(s.dpos, s.inv, s.rope, T);
+        if (T > 2) {   // (a branch beside the first chain: three rows at least; behind the copy back, which may write the tiles it takes)
+            k_wz_tails<<<std::min(8*s.sms, WZ_COPIES*WZ_PAGES), 256, 0, stream>>>(&s.step->fork, s.pool, s.tail, false, WZ_NK, nullptr, nullptr, nullptr, 0);
+        }
+        if (!prep_on) {
+            k_wz_rope<<<T, 32, 0, stream>>>(s.dpos, s.inv, s.rope, T);
+        }
     }
-    k_wz_raw<<<dim3(9, T), 512, 0, stream>>>((const float *) q->data, (const float *) k->data, (const float *) v->data, (const float *) g->data,
-            s.raw, WZ_NQ*gl::HD, WZ_NK*gl::HD, step(q, WZ_NQ*gl::HD), step(k, WZ_NK*gl::HD), step(v, WZ_NK*gl::HD), step(g, WZ_NQ*gl::HD));
+    const int sq = step(q, WZ_NQ*gl::HD), sk = step(k, WZ_NK*gl::HD), sv = step(v, WZ_NK*gl::HD), sg = step(g, WZ_NQ*gl::HD);
+    const bool direct = fp32_on && ((uintptr_t) q->data | (uintptr_t) k->data | (uintptr_t) v->data | (uintptr_t) g->data) % 16 == 0 && (sq | sk | sv | sg) % 4 == 0;
+    if (!direct) {
+        k_wz_raw<<<dim3(9, T), 512, 0, stream>>>((const float *) q->data, (const float *) k->data, (const float *) v->data, (const float *) g->data,
+                s.raw, WZ_NQ*gl::HD, WZ_NK*gl::HD, sq, sk, sv, sg);
+    }
+    // the INT8 rows of the product on tiles that alone reads the output, by the kernel's own last stage (QEngine's: the row's largest value behind a barrier of the grid)
+    int8_t * o8 = nullptr; float * o8s = nullptr; int o8ldt = 0;
+    const bool img = q8_on && rows_only && ggml_cuda_q4g_tiles_act(ctx, WZ_NQ*gl::HD, T, &o8, &o8s, &o8ldt);
 
     gl::AttP a = {};
     a.x = s.raw; a.ldx = WZ_RAW; a.at = WZ_AT;
@@ -458,9 +493,24 @@ void ggml_cuda_op_win_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     a.qscale = ggml_get_op_params_f32(dst, 2)*gl::A_LOG; a.gate = true;
     a.zero = &s.step->plan; a.twice = s.step->twice; a.tail = s.tail;
     a.k16 = (__half *) kk->data; a.v16 = (__half *) kv->data; a.cells = (const int64_t *) cells->data; a.ld16 = WZ_NK*gl::HD;
-    a.y32 = (float *) dst->data;
-    gl::k_winzero<false, false><<<s.sms, gl::WZ_TH, gl::WZ_SMEM, stream>>>(a, a.zero, nullptr);
+    a.y32 = img ? nullptr : (float *) dst->data;
+    if (direct) {
+        a.q32 = (const float *) q->data; a.k32 = (const float *) k->data; a.v32 = (const float *) v->data; a.g32 = (const float *) g->data;
+        a.sq32 = sq; a.sk32 = sk; a.sv32 = sv; a.sg32 = sg;
+    }
+    if (img) {
+        a.yq = o8; a.ys = o8s; a.lds = o8ldt;
+    }
+    if (img) {
+        gl::k_winzero<true, false><<<s.sms, gl::WZ_TH, gl::WZ_SMEM, stream>>>(a, a.zero, nullptr);
+    } else {
+        gl::k_winzero<false, false><<<s.sms, gl::WZ_TH, gl::WZ_SMEM, stream>>>(a, a.zero, nullptr);
+    }
     CUDA_CHECK(cudaGetLastError());
+    if (img) {
+        ctx.q4g_act = dst;   // ggml_cuda_q4g_tiles_mul takes them for this tensor
+        ctx.q4g_glu_done = true;
+    }
 }
 
 #endif   // GGML_USE_HIP

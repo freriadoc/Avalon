@@ -6,9 +6,11 @@
 //   G x 4 uint4 of heads, group after group: {scale, offset} fp16 of rows g and g + 8, 8 bytes, for g = 0 .. 7 (min = scale x offset)
 //   G x 4 x 32 uint4 of codes: [group][pair of 64 columns][lane], the fragments of m16n8k32, sub-block 2 pair in the low nibbles, 2 pair + 1 in the high ones
 //   vt_pack16 writes them from the rows and counts the blocks that they would not give back bit for bit (keep the rows of such a tensor); vt_unpack16 gives the rows again
-// ACTIVATIONS: INT8 at a scale a block of 32 columns (llama.cpp's q8_1), by vt_quant_32: q [token][K], in a group of 64 columns word [k % 4][k / 4] at k;
-//   xs [K / 32][ldt tokens] {scale, sum of the codes}. ldt: tokens rounded up to 8
+// ACTIVATIONS: INT8 at one scale a token, the largest |value| of the row / 127 rounded to fp16, which is how the checkpoint was trained (QEngine's a8_scale):
+//   q [token][K], in a group of 64 columns word [k % 4][k / 4] at k; xs [K / 256][ldt tokens]: the sums of the codes; the scales [ldt tokens] lie just before, at xs - ldt.
+//   ldt: tokens rounded up to 8. The products sum integers over a group of 256 columns, and take the scale once, at the end
 // OUTPUTS fp32 rows, a bias added. Up to 4 matrices on the same activations in one launch (Q, K, V, gate), or gate and up with silu(gate) * up as the output.
+//   A GLU that products on tiles alone read is left in bf16 with the largest |value| of each row (Args::amax), so that vt_quant_cols need not read the rows first
 //
 // MIT License
 // Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the
@@ -21,16 +23,27 @@
 #pragma once
 #include <cstdint>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #define VT_DI __device__ __forceinline__
 namespace vt {
-constexpr int64_t scales_len(int K, int ldt) { return (int64_t) K / 32 * ldt * 2; }   // floats: {scale, sum of the codes} [K / 32][ldt]
+constexpr int64_t scales_len(int K, int ldt) { return ((int64_t) K / 256 + 1) * ldt; }   // floats: [ldt] scales, then the sums [K / 256][ldt]
 constexpr uint32_t MAGIC_BITS = 0x4B400000u;                 // 1.5 x 2^23: an integer added to these bits is a float once MAGIC is taken away, without a conversion
 constexpr float MAGIC = 12582912.f;
+VT_DI void put(__nv_bfloat16 * p, float v) { *p = __float2bfloat16(v); }
+VT_DI float as_out(const float *, float v) { return v; }
+VT_DI float as_out(const __nv_bfloat16 *, float v) { return __bfloat162float(__float2bfloat16(v)); }
 VT_DI void put(float * p, float v) { *p = v; }               // an output type of its own: an overload before this header and O
 struct Part { const uint4 * w; void * dst; int64_t ld; int tiles; const float * bias; int64_t ldb; };                              // a matrix: tiles of 16 rows, rows of O (fp32) out, ld elements apart; bias: rows added to the output, ldb apart (0: one row), or null
 struct Args { Part p[4]; int np, K, T, ldt; const int8_t * q; bool glu;      // glu: p[0] gate, p[1] up, the output in p[0].dst
-    const float * xs;                                        // {scale, sum of the codes} [K / 32][ldt]
+    const float * xs;                                        // the sums of the codes [K / 256][ldt], the scales before them
+    float * amax;                                            // a GLU in bf16: [T] the largest |value| of each token's row, raised by the launch (0 before it)
     int groups; };                                           // K / 256, for the loop's bound at NT = 2: a value the compiler cannot tie to the strides made from K. 193 -> 167 us at 16 tokens (3090, gate + up of 19968 rows)
+VT_DI float tok_scale(float peak) { return __half2float(__float2half_rn(fmaxf(__fdiv_rn(peak, 127.f), 0x1p-24f))); }   // of a row's largest |value|, the training's rounding
+VT_DI void raise(float * amax, float v, int tok, int T) {
+#pragma unroll
+    for (int o = 4; o < 32; o <<= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (threadIdx.x % 32 < 4 && tok < T) atomicMax(reinterpret_cast<int *>(amax + tok), __float_as_int(v));
+}
 VT_DI float silu(float x) { return x / (1.f + __expf(-x)); }
 VT_DI uint4 ld_stream(const uint4 * p) {
     uint4 v;
@@ -58,6 +71,18 @@ VT_DI void mma(uint32_t (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(m.x), "r"(m.y), "r"(m.z), "r"(m.w));
 #endif
 }
+VT_DI void mma_on(uint32_t (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    c[0] += a0 + a1 + a2 + a3 + b0 + b1; __trap();
+#else
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+VT_DI void add_tok(float (&f)[4], const uint32_t (&c)[4], const float2 & r0, const float2 & r1, const float2 & u) {   // a group: f += a sum of products + o sum
+    auto v = [&](int j) { return __uint_as_float(c[j]) - MAGIC; };
+    f[0] = fmaf(v(0), r0.x, fmaf(u.x, r0.y, f[0])), f[1] = fmaf(v(1), r0.x, fmaf(u.y, r0.y, f[1])), f[2] = fmaf(v(2), r1.x, fmaf(u.x, r1.y, f[2])), f[3] = fmaf(v(3), r1.x, fmaf(u.y, r1.y, f[3]));
+}
 VT_DI uint4 magic4() { return make_uint4(MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS); }
 // tokens 2 t and 2 t + 1 of 8 (e = {d, sum} of both), rows g and g + 8: f += d (a sum of products + o sum)
 VT_DI void add(float (&f)[4], const uint32_t (&c)[4], const float2 & r0, const float2 & r1, const float4 & e) {
@@ -74,9 +99,11 @@ struct Head {                                                // {scale, offset} 
 VT_DI int tiles_of(const Args & a) { int n = a.p[0].tiles; if (a.glu) return n; for (int i = 1; i < a.np; ++i) n += a.p[i].tiles; return n; }
 
 // 1 to 16 tokens (NT x 8), NW warps a tile. A block is a tile of 16 rows; with GLU 2 x NW warps, half of them on the gate's tile, half on the up's
-// SPAN: a warp takes neighbouring groups (QEngine's way) instead of every NW-th
-template <int NT, int NW, bool GLU, bool SPAN, class O = float> __global__ void __launch_bounds__(NW * (GLU ? 64 : 32)) vt_small(const __grid_constant__ Args a) {
+// SPAN: a warp takes neighbouring groups (QEngine's way) instead of every NW-th. The 1 in the launch bounds lets the compiler take
+// 124 registers instead of 80 (blocks of an SM do not matter here): 83.7 -> 81.9 us for 416 tiles of 19,968 columns, 0.13 ms a step (3090, 16 rows)
+template <int NT, int NW, bool GLU, bool SPAN, class O = float> __global__ void __launch_bounds__(NW * (GLU ? 64 : 32), 1) vt_small(const __grid_constant__ Args a) {
     constexpr int NB = GLU ? 2 * NW : NW;
+    constexpr bool PEAK = GLU && sizeof(O) == 2;
     __shared__ float4 part[NB][NT][32];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, G = a.K / 256, side = GLU ? warp / NW : 0, wi = GLU ? warp % NW : warp;
     int tile = blockIdx.x, pi = side;
@@ -104,6 +131,7 @@ template <int NT, int NW, bool GLU, bool SPAN, class O = float> __global__ void 
         const Grp u = nx;
         if (i + st < ge) nx = load(i + st);                   // a group ahead
         Head r0, r1; r0.set(u.h.x), r1.set(u.h.y);
+        uint32_t cc[NT][4];
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
             uint4 v[NT];
@@ -115,11 +143,12 @@ template <int NT, int NW, bool GLU, bool SPAN, class O = float> __global__ void 
                 const uint32_t a0 = w.x >> 4 * h & NIB, a1 = w.y >> 4 * h & NIB, a2 = w.z >> 4 * h & NIB, a3 = w.w >> 4 * h & NIB;
 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
-                    uint32_t s[4]; mma(s, a0, a1, a2, a3, h ? v[n].z : v[n].x, h ? v[n].w : v[n].y, mq);
-                    add(f[n], s, r0.at(), r1.at(), *reinterpret_cast<const float4 *>(reinterpret_cast<const float2 *>(a.xs) + ((int64_t) i * 8 + 2 * c + h) * a.ldt + 2 * t + n * 8));
+                    if (c + h) mma_on(cc[n], a0, a1, a2, a3, h ? v[n].z : v[n].x, h ? v[n].w : v[n].y); else mma(cc[n], a0, a1, a2, a3, v[n].x, v[n].y, mq);
                 }
             }
         }
+#pragma unroll
+        for (int n = 0; n < NT; ++n) add_tok(f[n], cc[n], r0.at(), r1.at(), *reinterpret_cast<const float2 *>(a.xs + (int64_t) i * a.ldt + 2 * t + n * 8));
     }
 #pragma unroll
     for (int n = 0; n < NT; ++n) part[warp][n][lane] = make_float4(f[n][0], f[n][1], f[n][2], f[n][3]);
@@ -134,11 +163,16 @@ template <int NT, int NW, bool GLU, bool SPAN, class O = float> __global__ void 
 #pragma unroll
             for (int w = 0; w < NW; ++w) { const float4 p = part[s * NW + w][n][lane]; o[s][0] += p.x, o[s][1] += p.y, o[s][2] += p.z, o[s][3] += p.w; }
         }
+        float mv[2] = {0.f, 0.f};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int tok = 8 * n + 2 * t + (j & 1);
+            if (tok < a.T) { const float z = a.xs[tok - a.ldt]; o[0][j] *= z; if (GLU) o[GLU ? 1 : 0][j] *= z; if (PEAK) mv[j & 1] = fmaxf(mv[j & 1], fabsf(as_out((const O *) nullptr, silu(o[0][j]) * o[GLU ? 1 : 0][j]))); }
             if (tok < a.T) { const int64_t row = tile * 16 + g + (j >> 1) * 8; put(static_cast<O *>(a.p[pi].dst) + tok * a.p[pi].ld + row, (GLU ? silu(o[0][j]) * o[GLU ? 1 : 0][j] : o[0][j]) + (a.p[pi].bias ? a.p[pi].bias[tok * a.p[pi].ldb + row] : 0.f)); }
         }
+        if (PEAK)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) raise(a.amax, mv[e], 8 * n + 2 * t + e, a.T);
     }
 }
 
@@ -150,19 +184,21 @@ VT_DI uint4 lds4(unsigned s) { uint4 v; asm volatile("ld.shared.v4.u32 {%0,%1,%2
 struct Plan { int grid, full, parts, total, rgrp; };
 template <int MR, int NT, int RW, int TW> struct Ring {
     static constexpr int VT = RW * MR, TOK = TW * NT * 8, TH = RW * TW * 32, W = RW * TW, WB = VT * 512, ST = WB + TOK * 64;      // a stage: 64 columns of the tiles and the tokens
-    static constexpr int HB = 64, HR = VT * HB, RB = HR + TOK * 64, TAIL = 4 * RB + 16 + 16 * 8;                      // a record: a group's heads and {d, sum}; 4 of them
+    static constexpr int HB = 64, HR = VT * HB, RB = HR + TOK * 4, TAIL = 4 * RB + 16 + 16 * 8;                      // a record: a group's heads and {d, sum}; 4 of them
     static constexpr int S = (101376 - TAIL) / ST > 7 ? 7 : (101376 - TAIL) / ST, SMEM = S * ST + TAIL, PART = TH * MR * NT;
     static_assert(S >= 4, "at least four stages");
 };
+VT_DI void ld16f(const float * p, float (&u)[16]);
 template <int MR, int NT, int RW, int TW, bool GLU, class O = float> __global__ void __launch_bounds__(RW * TW * 32, 1) vt_ring(const __grid_constant__ Args a, const __grid_constant__ Plan pl, unsigned * __restrict__ ctr, uint4 * __restrict__ ws) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800           // as mma
     __trap();
 #else
     using R = Ring<MR, NT, RW, TW>;
+    constexpr bool PEAK = GLU && sizeof(O) == 2;
     static_assert(!GLU || MR % 2 == 0, "gate and up side by side");
     extern __shared__ __align__(128) char sm[];
     __shared__ int s_u, s_last;
-    constexpr int S = R::S, TH = R::TH, NX = (R::TOK * 4 + TH - 1) / TH, NW = (R::VT * 32 + TH - 1) / TH, NRW = R::HR / 16, NR = NRW + R::TOK * 4, H = 4;
+    constexpr int S = R::S, TH = R::TH, NX = (R::TOK * 4 + TH - 1) / TH, NW = (R::VT * 32 + TH - 1) / TH, NRW = R::HR / 16, NR = NRW + R::TOK / 4, H = 4;
     const unsigned s0 = sma(sm), r0 = s0 + S * R::ST, q0 = r0 + 4 * R::RB, b0 = q0 + 16;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, rw = warp / TW, tw = warp % TW;
     const int G = a.K / 256, nvt = GLU ? 2 * a.p[0].tiles : tiles_of(a), nrb = (nvt + R::VT - 1) / R::VT, ntb = (a.T + R::TOK - 1) / R::TOK;
@@ -178,8 +214,7 @@ template <int MR, int NT, int RW, int TW, bool GLU, class O = float> __global__ 
         uint32_t ok;
         do { asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(ok) : "r"(bar), "r"(parity) : "memory"); } while (!ok);
     };
-    const unsigned wl = s0 + (rw * MR * 32 + lane) * 16, xl = s0 + R::WB + ((tw * NT * 8 + g) * 4 + t) * 16, hl = r0 + rw * MR * R::HB + g * (R::HB / 8), dl = r0 + R::HR + (tw * NT * 8 + 2 * t) * 8;
-    const float2 * ds = reinterpret_cast<const float2 *>(a.xs);
+    const unsigned wl = s0 + (rw * MR * 32 + lane) * 16, xl = s0 + R::WB + ((tw * NT * 8 + g) * 4 + t) * 16, hl = r0 + rw * MR * R::HB + g * (R::HB / 8), dl = r0 + R::HR + (tw * NT * 8 + 2 * t) * 4;
     int ii = 0, is = 0, ci = 0, cs = 0;
     for (;;) {
         if (tid == 0) s_u = (int) atomicInc(ctr, pl.total + pl.grid - 1);        // a launch takes total + grid tickets: back at 0 by itself
@@ -204,7 +239,7 @@ template <int MR, int NT, int RW, int TW, bool GLU, class O = float> __global__ 
             for (int i0 = 0; i0 < NR; i0 += TH) {
                 const int i = i0 + tid;
                 if (i < NRW) cp16(d + i * 16, (i0 ? tileof(i / H) + i % H : hg) + (int64_t) gr * 4);
-                else if (i < NR) { const int j = i - NRW, k = j / (R::TOK / 2), p = j % (R::TOK / 2) * 2; cp16(d + i * 16, ds + (int64_t) (gr * 8 + k) * a.ldt + tok0 + (p < nt ? p : 0)); }
+                else if (i < NR) { const int p = (i - NRW) * 4; cp16(d + i * 16, a.xs + (int64_t) gr * a.ldt + tok0 + (p < nt ? p : 0)); }
             }
         };
         int kg = 0;                                          // the stage's place in its group: 4 stages of weights, then the next group's heads
@@ -232,7 +267,7 @@ template <int MR, int NT, int RW, int TW, bool GLU, class O = float> __global__ 
 #pragma unroll 1
         for (int gr = gb; gr < ge; ++gr) {
             const unsigned ro = (gr & 3) * R::RB;
-            Head hd[MR][2];
+            Head hd[MR][2]; uint32_t cc[MR][NT][4];
 #pragma unroll
             for (int h = 0; h < 4; ++h) {
                 const int k = (gr - gb) * 4 + h;
@@ -251,20 +286,22 @@ template <int MR, int NT, int RW, int TW, bool GLU, class O = float> __global__ 
                 for (int n = 0; n < NT; ++n) v[n] = lds4(xl + so + n * 512);
 #pragma unroll
                 for (int b = 0; b < 2; ++b) {
-                    uint4 e[NT];
-#pragma unroll
-                    for (int n = 0; n < NT; ++n) e[n] = lds4(dl + ro + (2 * h + b) * R::TOK * 8 + n * 64);
 #pragma unroll
                     for (int r = 0; r < MR; ++r) {
-                        const float2 x0 = hd[r][0].at(), x1 = hd[r][1].at();
                         const uint32_t a0 = w[r].x >> 4 * b & NIB, a1 = w[r].y >> 4 * b & NIB, a2 = w[r].z >> 4 * b & NIB, a3 = w[r].w >> 4 * b & NIB;
 #pragma unroll
                         for (int n = 0; n < NT; ++n) {
-                            uint32_t s[4]; mma(s, a0, a1, a2, a3, b ? v[n].z : v[n].x, b ? v[n].w : v[n].y, mq);
-                            add(f[r][n], s, x0, x1, make_float4(__uint_as_float(e[n].x), __uint_as_float(e[n].y), __uint_as_float(e[n].z), __uint_as_float(e[n].w)));
+                            if (h + b) mma_on(cc[r][n], a0, a1, a2, a3, b ? v[n].z : v[n].x, b ? v[n].w : v[n].y); else mma(cc[r][n], a0, a1, a2, a3, v[n].x, v[n].y, mq);
                         }
                     }
                 }
+                if (h == 3)
+#pragma unroll
+                    for (int n = 0; n < NT; ++n) {
+                        float2 u; asm volatile("ld.shared.v2.f32 {%0,%1}, [%2];" : "=f"(u.x), "=f"(u.y) : "r"(dl + ro + n * 32) : "memory");
+#pragma unroll
+                        for (int r = 0; r < MR; ++r) add_tok(f[r][n], cc[r][n], hd[r][0].at(), hd[r][1].at(), u);
+                    }
                 if (lane == 0) { unsigned long long z; asm volatile("mbarrier.arrive.shared.b64 %0, [%1];" : "=l"(z) : "r"(b0 + (S + ci) * 8) : "memory"); }
                 if (++ci == S) ci = 0, ++cs;
                 if (k + S - 1 < NK) issue(k + S - 1);
@@ -300,11 +337,16 @@ template <int MR, int NT, int RW, int TW, bool GLU, class O = float> __global__ 
             int pi; const int tl = loc(v0 + k, pi);
 #pragma unroll
             for (int n = 0; n < NT; ++n) {
+                float mv[2] = {0.f, 0.f};
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int tk = tok0 + (tw * NT + n) * 8 + 2 * t + (j & 1), row = tl * 16 + g + (j >> 1) * 8; const Part & p = a.p[pi];
+                    if (tk - tok0 < nt) { const float z = a.xs[tk - a.ldt]; f[r][n][j] *= z; if (GLU) f[GLU ? r + 1 : r][n][j] *= z; if (PEAK) mv[j & 1] = fmaxf(mv[j & 1], fabsf(as_out((const O *) nullptr, silu(f[r][n][j]) * f[GLU ? r + 1 : r][n][j]))); }
                     if (tk - tok0 < nt) put(static_cast<O *>(p.dst) + tk * p.ld + row, (GLU ? silu(f[r][n][j]) * f[GLU ? r + 1 : r][n][j] : f[r][n][j]) + (p.bias ? p.bias[tk * p.ldb + row] : 0.f));
                 }
+                if (PEAK)
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) raise(a.amax, mv[e], tok0 + (tw * NT + n) * 8 + 2 * t + e, a.T);
             }
         }
     }
@@ -384,12 +426,7 @@ VT_DI void ld16f(const float * p, float (&u)[16]) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) { const float4 v = reinterpret_cast<const float4 *>(p)[i]; u[4 * i] = v.x, u[4 * i + 1] = v.y, u[4 * i + 2] = v.z, u[4 * i + 3] = v.w; }
 }
-VT_DI void vt_put(const float (&x)[16], int j, int8_t * q, float2 * ds, int64_t ldt, int row) {          // thread j's 16 columns from j x 16 on, by a whole warp
-    float m = 0.f;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) m = fmaxf(m, fabsf(x[i]));
-    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
-    const float d = m * (1.f / 127.f), inv = d > 0.f ? 1.f / d : 0.f;
+VT_DI void put_tok(const float (&x)[16], float inv, int j, int8_t * q, float * xs, int64_t ldt, int row) {
     int sum = 0; uint32_t w[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -397,16 +434,50 @@ VT_DI void vt_put(const float (&x)[16], int j, int8_t * q, float2 * ds, int64_t 
 #pragma unroll
         for (int b = 0; b < 4; ++b) { const int c = max(-127, min(127, __float2int_rn(x[4 * i + b] * inv))); sum += c, w[i] |= (uint32_t) (c & 255) << 8 * b; }
     }
-    // word i of thread 4 a + b goes to word 4 i + b of the 64 columns: a store of 16 bytes a thread
     words(q, j, w);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    if (!(j & 1)) ds[(j >> 1) * ldt + row] = make_float2(d, (float) sum);
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (!(j & 15)) xs[(j >> 4) * ldt + row] = (float) sum;
 }
-__global__ inline void __launch_bounds__(32) vt_quant_32(const float * __restrict__ x, int64_t ldx, int K, int8_t * __restrict__ q, float * __restrict__ xs, int ldt) {
-    const int row = blockIdx.x, j = blockIdx.y * 32 + threadIdx.x; float u[16];
-    ld16f(x + row * ldx + j * 16, u);
-    vt_put(u, j, q + (int64_t) row * K, reinterpret_cast<float2 *>(xs), ldt, row);
+VT_DI float row_max(float m, float * sm) {                   // over a block; sm: a float a warp
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    __syncthreads();
+    if (!(threadIdx.x & 31)) sm[threadIdx.x >> 5] = m;
+    __syncthreads();
+    for (int w = 0; w < (int) (blockDim.x >> 5); ++w) m = fmaxf(m, sm[w]);
+    __syncthreads();
+    return m;
 }
-// T rows of K columns -> q, xs [scales_len] for vt_small. K a multiple of 512
-inline void vt_quantize(const float * x, int64_t ldx, int K, int T, int8_t * q, float * xs, int ldt, cudaStream_t st) { vt_quant_32<<<dim3(T, K / 512), 32, 0, st>>>(x, ldx, K, q, xs, ldt); }
+__global__ inline void vt_quant_row(const float * __restrict__ x, int64_t ldx, int K, int8_t * __restrict__ q, int64_t ldq, float * __restrict__ xs, int ldt) {
+    __shared__ float sm[32];
+    const int row = blockIdx.x; float u[16], m = 0.f;
+    for (int j = threadIdx.x; j < K / 16; j += blockDim.x) {
+        ld16f(x + row * ldx + j * 16, u);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) m = fmaxf(m, fabsf(u[i]));
+    }
+    m = row_max(m, sm);
+    if (threadIdx.x == 0) xs[row - ldt] = tok_scale(m);
+    const float inv = 1.f / tok_scale(m);
+    for (int j = threadIdx.x; j < K / 16; j += blockDim.x) { if (K / 16 > (int) blockDim.x) ld16f(x + row * ldx + j * 16, u); put_tok(u, inv, j, q + (int64_t) row * ldq, xs, ldt, row); }
+}
+// bf16 rows of a GLU, their largest values known: 512 columns of a row a warp. grid T x K / 512, 32 threads
+__global__ inline void __launch_bounds__(32) vt_quant_cols(const __nv_bfloat16 * __restrict__ x, int64_t ldx, int K, int8_t * __restrict__ q, float * __restrict__ xs, const float * __restrict__ peak, int ldt) {
+    const int row = blockIdx.x, j = blockIdx.y * 32 + threadIdx.x; float u[16]; const float s = tok_scale(peak[row]);
+    if (j == 0) xs[row - ldt] = s;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint4 v = reinterpret_cast<const uint4 *>(x + row * ldx + j * 16)[i]; const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int b = 0; b < 4; ++b) u[8 * i + 2 * b] = __uint_as_float(w[b] << 16), u[8 * i + 2 * b + 1] = __uint_as_float(w[b] & 0xffff0000u);
+    }
+    put_tok(u, 1.f / s, j, q + (int64_t) row * K, xs, ldt, row);
+}
+// T rows of K columns -> q, xs (the sums; the scales before them)
+inline void vt_quantize(const float * x, int64_t ldx, int K, int T, int8_t * q, float * xs, int ldt, cudaStream_t st) {
+    const int n = K / 16; int th = 32;
+    for (int c = 64; c <= 512; c += 32) if (n % c == 0) th = c;
+    vt_quant_row<<<T, th, 0, st>>>(x, ldx, K, q, K, xs, ldt);
+}
 }  // namespace vt

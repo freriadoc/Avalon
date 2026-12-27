@@ -7245,7 +7245,7 @@ static bool ggml_cuda_q4g_rows_only(const ggml_cgraph * cgraph, const int i) {
         return false;
     }
     int readers = 0;
-    for (int j = i + 1; j < cgraph->n_nodes && cgraph->nodes[j]->op != GGML_OP_RMS_NORM; j++) {
+    for (int j = i + 1; j < cgraph->n_nodes && cgraph->nodes[j]->op != GGML_OP_RMS_NORM && (h->op != GGML_OP_GLU || cgraph->nodes[j]->op != GGML_OP_GLU); j++) {
         const ggml_tensor * n = cgraph->nodes[j];
         for (int s = 0; s < GGML_MAX_SRC; s++) {
             if (n->src[s] == h) {
@@ -7269,6 +7269,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_WIN_ATTN) {   // the next thing launched: ggml_cuda_op_win_attn
+        cuda_ctx->wz_rows_only = ggml_cuda_q4g_rows_only(cgraph, i);
+        return 0;
+    }
 
 #if !defined(GGML_USE_HIP)
     if (node->op == GGML_OP_MUL_MAT && node->src[2] != nullptr && ggml_cuda_screen_match(*cuda_ctx, cgraph, i)) {
@@ -8391,6 +8396,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     fusion_data.q8_count = cuda_ctx->q8_1_out.count;
                 }
 
+                static const bool q4g_glu = !getenv("GGML_CUDA_Q4G_GLU_ROWS") || atoi(getenv("GGML_CUDA_Q4G_GLU_ROWS")) != 0;
+                fusion_data.q4g_rows = q4g_glu && !ids && src0->type == GGML_TYPE_Q4_G && ggml_cuda_q4g_rows_only(cgraph, i + 2);
                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
@@ -8672,6 +8679,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 2;
     }
 
+    // the first weights the products of x ask for, from node k on (ggml_cuda_q4g_tiles_residual)
+    const ggml_tensor * q4g_next[4];
+    const auto q4g_nexts = [&](const int k, const ggml_tensor * x) {
+        int n_q4g_next = 0;
+        for (int j = k; j < std::min(cgraph->n_nodes, k + 16) && n_q4g_next < 4; j++) {
+            const ggml_tensor * m = cgraph->nodes[j];
+            if (m->op == GGML_OP_MUL_MAT && m->src[1] == x && m->src[0]->type == GGML_TYPE_Q4_G) {
+                q4g_next[n_q4g_next++] = m->src[0];
+            }
+        }
+        return n_q4g_next;
+    };
     if (node->op == GGML_OP_DFLASH_CONV) {
         // a DFlash2 convolution with the INT8 rows of the product it feeds, or with the residual, the norm and its INT8 rows (GGML_CUDA_Q4G_TILES)
         int k[4], n = i + 1;
@@ -8717,7 +8736,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (norm->op == GGML_OP_RMS_NORM && norm->src[0] == cgraph->nodes[i + 2] && mul->op == GGML_OP_MUL && mm->op == GGML_OP_MUL_MAT && mm->src[1] == mul &&
                     mm->src[0]->type == GGML_TYPE_Q4_G && !((mul->flags | cgraph->nodes[i + 2]->flags) & (GGML_TENSOR_FLAG_HALF | GGML_TENSOR_FLAG_ELIDED)) &&
                     ggml_can_fuse_subgraph_ext(cgraph, nodes, 2, ops, &k[1], 1) &&
-                    ggml_cuda_q4g_tiles_residual(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], norm, mul, mm->src[0],
+                    ggml_cuda_q4g_tiles_residual(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], norm, mul, q4g_next, q4g_nexts(k[2], mul),
                             ggml_cuda_q4g_rows_only(cgraph, k[1]))) {
                 return k[1] - i;
             }

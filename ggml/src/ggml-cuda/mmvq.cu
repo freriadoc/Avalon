@@ -4095,7 +4095,7 @@ void ggml_cuda_mul_mat_vec_q(
                 CUDA_CHECK(cudaStreamSynchronize(stream));
             }
             if (ggml_cuda_q4g_tiles_mul(ctx, ws, ds, lds, glu ? 2 : 1, src1, glu, xb ? (const float *) xb->data : nullptr,
-                        xb && xb->ne[1] > 1 ? (int64_t) (xb->nb[1] / sizeof(float)) : 0)) {
+                        xb && xb->ne[1] > 1 ? (int64_t) (xb->nb[1] / sizeof(float)) : 0, glu && fusion->q4g_rows ? dst : nullptr)) {
                 if (fusion && fusion->q8_dst) {
                     ctx.q8_1_out.valid = false;   // the kernel on tiles does not write the q8_1 of its output
                 }

@@ -1762,7 +1762,11 @@ struct ggml_backend_cuda_context {
     std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
     // the INT8 rows of q4g_act, written with it by ggml_cuda_q4g_tiles_residual (q4g-tiles.cu); freed with the context
     const ggml_tensor * q4g_act = nullptr;
+    // GGML_OP_WIN_ATTN, set for the node that comes next (ggml_cuda_try_fuse): products on tiles alone read its rows, the op writes these as INT8 and not as fp32
+    bool wz_rows_only = false;
     void *              q4g_act_buf = nullptr;
+    const ggml_tensor * q4g_glu = nullptr;   // a GLU left as bf16 rows, their largest values in the buffer
+    bool q4g_glu_done = false;   // the buffer's largest values are no longer 0: a GLU has raised them since the last row kernel
     uint64_t head_tiles_epoch = 0;   // GGML_CUDA_HEAD_TILES: ggml_cuda_head_tiles_epoch() the captured graphs were made under
 
     int64_t last_graph_eviction_sweep = 0;
@@ -1967,6 +1971,7 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    bool       q4g_rows  = false;   // the readers of the GLU are products by Q4_G weights in tiles: bf16 rows and their largest values are enough
     // the q8_1 of the result written by the kernel too (ggml_cuda_q8_1_produce_padded): see the device args
     void *     q8_dst    = nullptr;
     uint32_t   q8_stride = 0;

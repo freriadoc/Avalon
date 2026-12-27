@@ -50,6 +50,9 @@ struct AttP {
     const WzP* zero;                                         // window layers: the plan of k_winzero (kernels/attention_zero.cuh) for this step, null: k_attention
     // AVALON (k_winzero only): llama.cpp's KV rows F16 [cell][ld16] (null: not written) and each token's cell; the gated output as fp32 rows [token][ldy]
     __half *k16, *v16; const int64_t* cells; int ld16; float* y32;
+    // AVALON (k_winzero only): the products' fp32 rows read in place of x (q32 null: x), [token][heads x 128] in llama.cpp's order of the RoPE pairs, s*: floats
+    // from a token to the next
+    const float *q32, *k32, *v32, *g32; int sq32, sk32, sv32, sg32;
 };
 constexpr int A_W = UTILES, A_LD = 4;                        // warps with rows; in global layers: warps that only load key tiles
 template <bool GLOB> constexpr int A_TH = (A_W + (GLOB ? A_LD : 0)) * 32;   // threads of a block
