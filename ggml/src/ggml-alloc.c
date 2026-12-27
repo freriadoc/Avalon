@@ -97,6 +97,9 @@ enum ggml_status ggml_tallocr_alloc(struct ggml_tallocr * talloc, struct ggml_te
 // dynamic tensor allocator
 
 #define GGML_VBUFFER_MAX_CHUNKS 16
+// a prompt in several batches, its draft and the steps between two prompts record more than 8: the plan of the last batch, gone,
+// was made again in full (Muse Glimmer: 8.7 ms with the GPU idle on an RTX 3090 host)
+#define GGML_ALLOC_PLAN_MEMOS 32
 
 // relative memory address within an allocation that can be split into multiple buffers (chunks)
 struct buffer_address {
@@ -567,7 +570,7 @@ struct ggml_gallocr {
         int n_chunks;
         size_t chunk_sizes[GGML_VBUFFER_MAX_CHUNKS];
         double ratio; // the full plan's total over its live maximum (a reordered plan: its source's)
-    } plan_memo[8];
+    } plan_memo[GGML_ALLOC_PLAN_MEMOS];
     int plan_memo_next;
 
     // changes whenever a buffer is allocated again or freed: the tensors placed before are no longer valid
@@ -624,7 +627,7 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc->plan_defer);
     free(galloc->plan_addr);
     free(galloc->plan_defer_mark);
-    for (int m = 0; m < 8; m++) {
+    for (int m = 0; m < GGML_ALLOC_PLAN_MEMOS; m++) {
         free(galloc->plan_memo[m].blocks);
         free(galloc->plan_memo[m].order);
     }
@@ -1112,7 +1115,7 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
             const int memo_any = getenv("GGML_ALLOC_PLAN_MEMO_ANY") ? atoi(getenv("GGML_ALLOC_PLAN_MEMO_ANY")) : 0;
             int    best_m     = -1;
             size_t best_total = 0;
-            for (int m = 0; m < 8 && !(memo_any && best_m >= 0); m++) {
+            for (int m = 0; m < GGML_ALLOC_PLAN_MEMOS && !(memo_any && best_m >= 0); m++) {
                 struct ggml_alloc_plan_memo * pm = &galloc->plan_memo[m];
                 if (pm->blocks == NULL || pm->alloc != (const void *) alloc || pm->cap != alloc->max_chunk_size || pm->n != n) {
                     continue;
@@ -1206,9 +1209,9 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
             reorder_rel = getenv("GGML_ALLOC_PLAN_REORDER_REL") ? atoi(getenv("GGML_ALLOC_PLAN_REORDER_REL")) : 1;
         }
         if (!memo_hit && order && !getenv("GGML_ALLOC_PLAN_BY_SIZE") && !(getenv("GGML_ALLOC_PLAN_REORDER") && atoi(getenv("GGML_ALLOC_PLAN_REORDER")) == 0)) {
-            for (int q = 0; q < 8 && !reordered; q++) {
+            for (int q = 0; q < GGML_ALLOC_PLAN_MEMOS && !reordered; q++) {
                 // the latest plans first
-                const struct ggml_alloc_plan_memo * pm = &galloc->plan_memo[(galloc->plan_memo_next + 7 - q) % 8];
+                const struct ggml_alloc_plan_memo * pm = &galloc->plan_memo[(galloc->plan_memo_next + GGML_ALLOC_PLAN_MEMOS - 1 - q) % GGML_ALLOC_PLAN_MEMOS];
                 if (pm->blocks == NULL || pm->order == NULL || pm->order[0] < 0 || pm->alloc != (const void *) alloc ||
                         pm->cap != alloc->max_chunk_size || pm->n != n) {
                     continue;
@@ -1243,7 +1246,7 @@ static void ggml_gallocr_plan(ggml_gallocr_t galloc) {
                     : ggml_alloc_plan_ex(blocks, n, alloc->max_chunk_size, chunk_sizes, GGML_VBUFFER_MAX_CHUNKS, alloc->live_max, order);
             }
             struct ggml_alloc_plan_memo * pm = &galloc->plan_memo[galloc->plan_memo_next];
-            galloc->plan_memo_next = (galloc->plan_memo_next + 1) % 8;
+            galloc->plan_memo_next = (galloc->plan_memo_next + 1) % GGML_ALLOC_PLAN_MEMOS;
             struct ggml_alloc_plan_block * copy = (struct ggml_alloc_plan_block *) realloc(pm->blocks, n*sizeof(struct ggml_alloc_plan_block));
             if (copy) {
                 memcpy(copy, blocks, n*sizeof(struct ggml_alloc_plan_block));
