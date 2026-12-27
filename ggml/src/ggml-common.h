@@ -348,6 +348,13 @@ typedef struct {
 static_assert(sizeof(block_q4_g) == 2*sizeof(float) + QK_K/2, "wrong q4_g block size/padding");
 static_assert(sizeof(block_q4_K) == 2*sizeof(ggml_half) + K_SCALE_SIZE + QK_K/2, "wrong q4_K block size/padding");
 
+// GGML_TYPE_KV4 (ggml-quants.h): 128 values, 4-bit codes, then the record (scale, offset over the block's own unit) of each group of 32
+typedef struct {
+    uint8_t     qs[64];
+    ggml_half   hd[4][2];
+} block_kv4;
+static_assert(sizeof(block_kv4) == 80, "wrong kv4 block size/padding");
+
 // 5-bit quantization
 // 8 blocks of 32 elements each
 // weight is represented as x = a * q + b

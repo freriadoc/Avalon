@@ -16,6 +16,9 @@
 #include "common.h"
 #include "tiled/tiled.h"
 
+// GGML_TYPE_KV4 (ggml-quants.c): the reference alone, a cache row format that only ggml_glob_attn reads
+void quantize_row_kv4_ref(const float * GGML_RESTRICT x, block_kv4 * GGML_RESTRICT y, int64_t k);
+
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
 #elif !defined(__FreeBSD__) && !defined(__NetBSD__) && !defined(__OpenBSD__)
@@ -364,6 +367,10 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_IQ3_K] = {
         .vec_dot                  = ggml_vec_dot_iq3_k_q8_K,
         .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_KV4] = {
+        .from_float               = (ggml_from_float_t) quantize_row_kv4_ref,
         .nrows                    = 1,
     },
     [GGML_TYPE_Q4_G] = {

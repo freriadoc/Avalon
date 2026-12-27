@@ -255,6 +255,12 @@ public:
     // whether the op can take this ubatch, already applied: rows of one sequence, each one after an earlier row (a chain, or a
     // tree by ubatch->parent), and the sequence's positions without a hole from the window's first one on. Else: the plain path
     bool wz_ok(const llama_ubatch & ubatch) const;
+
+    // ggml_glob_attn (the full attention in one launch on GGML_TYPE_KV4 rows, muse-glimmer.cpp), for an applied ubatch: can the op
+    // take it (rows of one sequence, each behind its parent; every cell in use holds a key of that sequence, but for the pass's
+    // own and for empty ones, which lie in two tiles of 64 cells at most), and the words of its step (ggml.h)
+    bool ga_ok(const llama_ubatch & ubatch, const slot_info & sinfo, std::vector<int32_t> * step = nullptr) const;
+    bool ga_ok_chain(const llama_ubatch & ubatch, const slot_info & sinfo, std::vector<int32_t> * step) const;   // more than 16 rows
     // ggml_draft_attn (dflash.cpp): can the backend's op take this block of a drafter (consecutive rows of one sequence behind a window of
     // context rows without a hole)? step: its message {n, first position, first row to take from the cache, how many, their cells}
     // (wz_end: the backend's tiles hold every context row below it)
@@ -508,6 +514,8 @@ public:
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_wz    (ggml_tensor * imp, ggml_tensor * step, const llama_ubatch * ubatch) const;   // llama_kv_cache::wz_step
     bool wz_ok(const llama_ubatch & ubatch) const { return kv->wz_ok(ubatch); }
+    bool ga_ok(const llama_ubatch & ubatch) const { return i_cur < sinfos.size() && kv->ga_ok(ubatch, sinfos[i_cur]); }
+    void set_input_ga(ggml_tensor * step, const llama_ubatch * ubatch) const;   // llama_kv_cache::ga_ok
     bool da_ok(const llama_ubatch & ubatch) const { return kv->da_ok(ubatch); }
     void set_input_da(ggml_tensor * step, const llama_ubatch * ubatch) const;   // llama_kv_cache::da_ok
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;

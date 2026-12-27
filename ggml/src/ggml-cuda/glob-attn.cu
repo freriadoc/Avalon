@@ -1,0 +1,380 @@
+// GGML_OP_WIN_ATTN, mode 1 (ggml_glob_attn): Muse Glimmer's full-attention layers of a pass of 1 to 16 tokens of one sequence in
+// one launch per layer, by QEngine's k_attention: the norms of Q and K, the K and V rows stored in the model's trained 4-bit
+// format, INT8 scores over every cell in use, P x V, sigmoid(gate) x the output. The kernel and its plan (att_plan) are QEngine's
+// (qe/, github.com/bpx03/qengine; MIT License, Copyright (c) 2026 Krzysztof Jagus, see qe/LICENSE), with the changes marked
+// AVALON there.
+//
+// The keys are llama.cpp's cache rows themselves (GGML_TYPE_KV4, 160 B a cell and layer for the two K/V heads; QEngine: tiles
+// by position in pages of its own): a key tile is 64 consecutive cells. A pass sees every cell below the first tile that holds
+// one of its own cells or an empty one, and of the (at most two) tiles from there on what the step's table says, token by
+// token: a tree of drafts needs no private copies, its rows have cells of their own.
+// Nothing here depends on how many cells are in use when a graph is built or captured: the plan of a step (which block takes
+// which key tiles for which tokens), the tokens' cells and those masks are host work when llama.cpp sets the step's input
+// tensor (GGML_CUDA_GLOB_ATTN_STEP), copied to device tables at fixed addresses that the captured graphs read.
+#include "glob-attn.cuh"
+
+#if defined(GGML_USE_HIP)
+
+bool ggml_cuda_glob_attn_supported(int, const ggml_tensor *) { return false; }
+void ggml_cuda_op_glob_attn(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("ggml_glob_attn: NVIDIA only"); }
+void ggml_cuda_glob_attn_step(int, const int32_t *, int) {}
+void ggml_cuda_glob_attn_release(const ggml_backend_cuda_context *) {}
+
+#else
+
+#include "qe/config.h"
+#include "qe/kernels/attention.cuh"
+
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+namespace {
+
+constexpr int GA_T      = 16;                    // tokens of a step
+constexpr int GA_NQ     = gl::HEADS, GA_NK = gl::KV_HEADS;
+constexpr int GA_RAW    = (2*GA_NQ + 2*GA_NK)*gl::HD;   // a token's raw rows: q, k, v, gate
+// room for parts (50,688 B each): a unit of rows whose segments of keys would need more parts than there is room stays whole, on one block
+// (16 rows x 2 K/V heads x ~20 segments = 640 at a long context). GGML_CUDA_GA_PARTS (trial; QEngine: 2,048 = 104 MiB)
+static int ga_parts() { static const int n = getenv("GGML_CUDA_GA_PARTS") ? std::max(64, atoi(getenv("GGML_CUDA_GA_PARTS"))) : 1024; return n; }
+#define GA_PARTS ga_parts()
+constexpr int GA_GRID   = 256;                   // SMs at most
+constexpr int GA_SEGS   = 8*GA_GRID;             // gl::segs_of
+constexpr int GA_SPLITS = GA_T*GA_NK;
+// where a token's raw rows lie, in pieces of 128: q [32], k [2], v [2], gate [32]
+constexpr gl::AttAt GA_AT{{0, 16}, {36, 52}, {32, 33}, {34, 35}};
+
+// a step's tables on the device: the plan changes when the cells in use pass a tile, the rest at every step
+struct ga_plan { int off[GA_GRID + 1 + gl::OFF_X]; gl::AttSplit split[GA_SPLITS]; gl::AttSeg seg[GA_SEGS]; };
+struct ga_toks { gl::AttTok tok[GA_T]; uint64_t vis[1 + 2*GA_T]; };
+
+struct ga_state {
+    bool tried = false, ok = false;
+    int sms = 0;
+    char * part = nullptr, * fold = nullptr, * q8 = nullptr;
+    unsigned * sync = nullptr;
+    float * amax = nullptr, * qs = nullptr;
+    gl::bf16 * raw = nullptr;
+    ga_plan * plan = nullptr;
+    ga_toks * toks = nullptr;
+    size_t bytes = 0;
+    // the plan the device holds: tokens, tiles
+    int n = 0, key[3] = {-1, -1, -1};
+    size_t plan_bytes = 0;
+    bool plan_ok = false;
+    // as for the window attention (win-attn.cu): the tables go to the card when the input is set, queued on the stream that
+    // runs the op, from pinned host slots taken in turn, each guarded by an event
+    // a pass of more than 16 tokens (GGML_GLOB_ATTN_STEP_WORDS): its records' plans one after the other in b_plan (b_off: where, on the
+    // host), their tokens and masks in b_toks; grown when a pass needs more
+    char * b_plan = nullptr, * hb_plan = nullptr; ga_toks * b_toks = nullptr, * hb_toks = nullptr;
+    size_t b_plan_cap = 0, b_toks_cap = 0;
+    std::vector<size_t> b_off; std::vector<int> b_n, b_splits;
+    int b_T = 0;
+    cudaEvent_t b_done = nullptr;
+    static constexpr int SLOTS = 8;
+    ga_plan * h_plan[SLOTS] = {}; ga_toks * h_toks[SLOTS] = {}; cudaEvent_t h_done[SLOTS] = {}; int slot = 0;
+    cudaStream_t stream = nullptr;
+    ggml_backend_buffer_t owner_kv = nullptr;
+    const ggml_backend_cuda_context * owner_ctx = nullptr;
+};
+ga_state g_ga[GGML_CUDA_MAX_DEVICES];
+std::mutex g_ga_lock;
+
+ggml_backend_buffer_t ga_kv_of(const ggml_tensor * op) {
+    const ggml_tensor * kk = op->src[5];
+    return kk == nullptr ? nullptr : kk->view_src ? kk->view_src->buffer : kk->buffer;
+}
+
+ga_state & ga_init(int device) {
+    ga_state & s = g_ga[device];
+    if (s.tried) {
+        return s;
+    }
+    std::lock_guard<std::mutex> lock(g_ga_lock);
+    if (s.tried) {
+        return s;
+    }
+    s.tried = true;
+    if (ggml_cuda_highest_compiled_arch(ggml_cuda_info().devices[device].cc) < GGML_CUDA_CC_AMPERE || GGML_CUDA_CC_IS_AMD(ggml_cuda_info().devices[device].cc)) {
+        return s;
+    }
+    ggml_cuda_set_device(device);
+    cudaDeviceProp pr;
+    if (cudaGetDeviceProperties(&pr, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return s;
+    }
+    s.sms = pr.multiProcessorCount;
+    if (s.sms > GA_GRID || s.sms < 16) {
+        return s;
+    }
+    void * p[9] = {};
+    const size_t sz[9] = { (size_t) GA_PARTS*gl::PART_B, gl::fold_bytes(s.sms), (size_t) GA_NK*GA_T*2048, sizeof(unsigned), GA_T*sizeof(float),
+                           (size_t) GA_NK*GA_T*16*sizeof(float), (size_t) GA_T*GA_RAW*sizeof(gl::bf16), sizeof(ga_plan), sizeof(ga_toks) };
+    s.bytes = 0;
+    for (int i = 0; i < 9; ++i) {
+        if (cudaMalloc(&p[i], sz[i]) != cudaSuccess) {
+            (void) cudaGetLastError();
+            for (int j = 0; j < i; ++j) {
+                cudaFree(p[j]);
+            }
+            GGML_LOG_WARN("%s: no memory for the full attention's buffers: the op is not offered\n", __func__);
+            return s;
+        }
+        CUDA_CHECK(cudaMemset(p[i], 0, sz[i]));
+        s.bytes += sz[i];
+    }
+    s.part = (char *) p[0]; s.fold = (char *) p[1]; s.q8 = (char *) p[2]; s.sync = (unsigned *) p[3]; s.amax = (float *) p[4];
+    s.qs = (float *) p[5]; s.raw = (gl::bf16 *) p[6]; s.plan = (ga_plan *) p[7]; s.toks = (ga_toks *) p[8];
+    CUDA_CHECK(cudaFuncSetAttribute(gl::k_attention<true, false, 0, gl::KEYS_ALL>, cudaFuncAttributeMaxDynamicSharedMemorySize, gl::A_SMEM<true>));
+    gl::att_switches(s.sms);
+    s.ok = true;
+    GGML_LOG_INFO("%s: full attention in one launch on 4-bit cache rows (QEngine's k_attention), %d blocks, %.1f MiB of buffers\n", __func__, s.sms,
+            s.bytes/1048576.0);
+    return s;
+}
+
+// the four products' fp32 rows as the bf16 raw rows k_attention reads: [token][q 4096 | k 256 | v 256 | gate 4096]
+__global__ void k_ga_raw(const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v, const float * __restrict__ g,
+        gl::bf16 * __restrict__ raw, const int nq, const int nk, const int sq, const int sk, const int sv, const int sg) {   // s*: floats from a token to the next
+    const int t = blockIdx.y, per = 2*nq + 2*nk;
+    for (int i = blockIdx.x*blockDim.x + threadIdx.x; i < per/2; i += gridDim.x*blockDim.x) {
+        const int c = 2*i;
+        const float * s = c < nq ? q + (size_t) t*sq + c : c < nq + nk ? k + (size_t) t*sk + (c - nq) : c < nq + 2*nk ? v + (size_t) t*sv + (c - nq - nk)
+                                                                                                              : g + (size_t) t*sg + (c - nq - 2*nk);
+        *reinterpret_cast<__nv_bfloat162 *>(raw + (size_t) t*per + c) = __floats2bfloat162_rn(s[0], s[1]);
+    }
+}
+
+}   // namespace
+
+bool ggml_cuda_glob_attn_supported(int device, const ggml_tensor * op) {
+    static const bool on = !getenv("GGML_CUDA_GLOB_ATTN") || atoi(getenv("GGML_CUDA_GLOB_ATTN")) != 0;
+    if (!on || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    const ggml_tensor * q = op->src[0], * k = op->src[1];
+    const int64_t T = ggml_nelements(q)/(GA_NQ*gl::HD);
+    const int layer = ggml_get_op_params_i32(op, 1);
+    if (!(T >= 1 && T <= 65536 && ggml_nelements(op->src[4]) == GGML_GLOB_ATTN_STEP_WORDS(T) && ggml_nelements(q) == T*GA_NQ*gl::HD && ggml_nelements(k) == T*GA_NK*gl::HD &&
+           op->src[5]->type == GGML_TYPE_KV4 && op->src[6]->type == GGML_TYPE_KV4 && ggml_nelements(op->src[5]) % (GA_NK*gl::HD*gl::KT) == 0 && ggml_nelements(op->src[5]) == ggml_nelements(op->src[6]) &&
+           layer >= 0 && layer < gl::GLOBAL_LAYERS && ga_init(device).ok)) {
+        return false;
+    }
+    const ggml_backend_buffer_t kv = ga_kv_of(op);
+    std::lock_guard<std::mutex> lock(g_ga_lock);
+    ga_state & s = g_ga[device];
+    if (kv == nullptr) {
+        return true;   // (asked before the cache is allocated: can a card take the op at all)
+    }
+    if (s.owner_kv == nullptr) {
+        s.owner_kv = kv;
+    }
+    return s.owner_kv == kv;
+}
+
+void ggml_cuda_glob_attn_release(const ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lock(g_ga_lock);
+    for (int device = 0; device < GGML_CUDA_MAX_DEVICES; ++device) {
+        ga_state & s = g_ga[device];
+        if (!s.ok || (s.owner_ctx != ctx && s.owner_ctx != nullptr)) {
+            continue;
+        }
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        for (void * p : { (void *) s.part, (void *) s.fold, (void *) s.q8, (void *) s.sync, (void *) s.amax, (void *) s.qs, (void *) s.raw,
+                          (void *) s.plan, (void *) s.toks, (void *) s.b_plan, (void *) s.b_toks }) {
+            if (p != nullptr) {
+                CUDA_CHECK(cudaFree(p));
+            }
+        }
+        if (s.b_done != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(s.b_done));
+            if (s.hb_plan != nullptr) { CUDA_CHECK(cudaFreeHost(s.hb_plan)); }
+            if (s.hb_toks != nullptr) { CUDA_CHECK(cudaFreeHost(s.hb_toks)); }
+        }
+        for (int i = 0; i < ga_state::SLOTS; ++i) {
+            if (s.h_plan[i] != nullptr) {
+                CUDA_CHECK(cudaFreeHost(s.h_plan[i]));
+                CUDA_CHECK(cudaFreeHost(s.h_toks[i]));
+                CUDA_CHECK(cudaEventDestroy(s.h_done[i]));
+            }
+        }
+        s = ga_state();
+    }
+}
+
+// a pass of more than 16 tokens: the plan, tokens and masks of each of its records
+static void ga_step_chain(ga_state & s, int device, const int32_t * d, int count) {
+    const int C = d[0];
+    int T = 0;
+    for (int j = 0; j < C; ++j) {
+        T += d[1 + j*GGML_GLOB_ATTN_RECORD];
+    }
+    GGML_ASSERT(C >= 1 && T > GA_T && count == GGML_GLOB_ATTN_STEP_WORDS(T));
+    ggml_cuda_set_device(device);
+    if (s.b_done == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.b_done, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventSynchronize(s.b_done));   // (the copies of the pass before ran: the host buffers are free)
+    std::vector<gl::AttPlan> plans(C);
+    s.b_off.assign(C, 0); s.b_n.assign(C, 0); s.b_splits.assign(C, 0);
+    size_t bytes = 0;
+    for (int j = 0; j < C; ++j) {
+        const int32_t * r = d + 1 + j*GGML_GLOB_ATTN_RECORD;
+        const int n = r[0], used = r[1], tail0 = r[2];
+        GGML_ASSERT(n >= 1 && n <= GA_T && used >= n && tail0 >= 0 && tail0 < 65536 && (used - 1)/gl::KT <= tail0 + 1);
+        gl::AttRun run{0, 0, used - n, n};
+        run.open = true;
+        plans[j] = gl::att_plan({run}, gl::AttDims{GA_NQ, GA_NK, GA_NQ/GA_NK}, s.sms, true, false, GA_PARTS);
+        const gl::AttPlan & p = plans[j];
+        GGML_ASSERT((int) p.off.size() == s.sms + gl::OFF_X && p.parts <= GA_PARTS);
+        s.b_off[j] = bytes; s.b_n[j] = n; s.b_splits[j] = (int) p.split.size();
+        bytes += (p.off.size()*sizeof(int) + p.split.size()*sizeof(gl::AttSplit) + p.seg.size()*sizeof(gl::AttSeg) + 63) & ~(size_t) 63;
+    }
+    if (bytes > s.b_plan_cap || (size_t) C > s.b_toks_cap) {
+        CUDA_CHECK(cudaStreamSynchronize(s.stream));
+        if (s.b_plan != nullptr) {
+            CUDA_CHECK(cudaFree(s.b_plan)); CUDA_CHECK(cudaFree(s.b_toks)); CUDA_CHECK(cudaFreeHost(s.hb_plan)); CUDA_CHECK(cudaFreeHost(s.hb_toks));
+        }
+        s.b_plan_cap = bytes + bytes/2; s.b_toks_cap = (size_t) C + 32;
+        CUDA_CHECK(cudaMalloc((void **) &s.b_plan, s.b_plan_cap));
+        CUDA_CHECK(cudaMalloc((void **) &s.b_toks, s.b_toks_cap*sizeof(ga_toks)));
+        CUDA_CHECK(cudaMallocHost((void **) &s.hb_plan, s.b_plan_cap));
+        CUDA_CHECK(cudaMallocHost((void **) &s.hb_toks, s.b_toks_cap*sizeof(ga_toks)));
+    }
+    for (int j = 0; j < C; ++j) {
+        const int32_t * r = d + 1 + j*GGML_GLOB_ATTN_RECORD, * cells = r + 3, * vis = r + 19;
+        const gl::AttPlan & p = plans[j];
+        char * h = s.hb_plan + s.b_off[j];
+        memcpy(h, p.off.data(), p.off.size()*sizeof(int));                           h += p.off.size()*sizeof(int);
+        memcpy(h, p.split.data(), p.split.size()*sizeof(gl::AttSplit));              h += p.split.size()*sizeof(gl::AttSplit);
+        memcpy(h, p.seg.data(), p.seg.size()*sizeof(gl::AttSeg));
+        ga_toks * t = s.hb_toks + j;
+        memset(t, 0, sizeof(*t));
+        for (int i = 0; i < r[0]; ++i) {
+            t->tok[i] = gl::AttTok{0, {0, 0}, cells[i], i, 0, 0};
+            t->vis[1 + 2*i]     = (uint64_t) (uint32_t) vis[4*i]     | (uint64_t) (uint32_t) vis[4*i + 1] << 32;
+            t->vis[1 + 2*i + 1] = (uint64_t) (uint32_t) vis[4*i + 2] | (uint64_t) (uint32_t) vis[4*i + 3] << 32;
+        }
+        t->vis[0] = (uint64_t) r[2];
+    }
+    CUDA_CHECK(cudaMemcpyAsync(s.b_plan, s.hb_plan, bytes, cudaMemcpyHostToDevice, s.stream));
+    CUDA_CHECK(cudaMemcpyAsync(s.b_toks, s.hb_toks, (size_t) C*sizeof(ga_toks), cudaMemcpyHostToDevice, s.stream));
+    CUDA_CHECK(cudaEventRecord(s.b_done, s.stream));
+    if (!s.stream) {
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    }
+    s.b_T = T;
+}
+
+void ggml_cuda_glob_attn_step(int device, const int32_t * d, int count) {
+    ga_state & s = ga_init(device);
+    if (!s.ok) {
+        return;
+    }
+    if (count > 3 + 5*GA_T) {
+        ga_step_chain(s, device, d, count);
+        return;
+    }
+    const int n = d[0], used = d[1], tail0 = d[2];
+    const int32_t * cells = d + 3, * vis = d + 3 + n;
+    GGML_ASSERT(n >= 1 && n <= GA_T && count == 3 + 5*n && used >= n && tail0 >= 0 && tail0 < 65536 && (used - 1)/gl::KT <= tail0 + 1);
+
+    ggml_cuda_set_device(device);
+    if (!s.h_plan[0]) {
+        for (int i = 0; i < ga_state::SLOTS; ++i) {
+            CUDA_CHECK(cudaMallocHost((void **) &s.h_plan[i], sizeof(ga_plan)));
+            CUDA_CHECK(cudaMallocHost((void **) &s.h_toks[i], sizeof(ga_toks)));
+            CUDA_CHECK(cudaEventCreateWithFlags(&s.h_done[i], cudaEventDisableTiming));
+        }
+    }
+    s.slot = (s.slot + 1) & (ga_state::SLOTS - 1);
+    CUDA_CHECK(cudaEventSynchronize(s.h_done[s.slot]));   // (its last copies ran; an event never recorded returns at once)
+
+    // The plan: every row sees the tiles of all cells in use (an open run that ends at the last one); which of the last cells a
+    // row does not see is the masks' business. It changes with the tokens and when the cells in use pass a tile
+    const int key[3] = { n, (used - n)/gl::KT, (used - 1)/gl::KT };
+    if (!s.plan_ok || memcmp(key, s.key, sizeof(key)) != 0) {
+        gl::AttRun r{0, 0, used - n, n};
+        r.open = true;
+        const gl::AttPlan p = gl::att_plan({r}, gl::AttDims{GA_NQ, GA_NK, GA_NQ/GA_NK}, s.sms, true, false, GA_PARTS);
+        GGML_ASSERT((int) p.off.size() == s.sms + gl::OFF_X && p.seg.size() <= (size_t) GA_SEGS && p.split.size() <= (size_t) GA_SPLITS && p.parts <= GA_PARTS);
+        ga_plan * h = s.h_plan[s.slot];
+        memcpy(h->off, p.off.data(), p.off.size()*sizeof(int));
+        memcpy(h->split, p.split.data(), p.split.size()*sizeof(gl::AttSplit));
+        memcpy(h->seg, p.seg.data(), p.seg.size()*sizeof(gl::AttSeg));
+        s.plan_bytes = offsetof(ga_plan, seg) + p.seg.size()*sizeof(gl::AttSeg);
+        CUDA_CHECK(cudaMemcpyAsync(s.plan, h, s.plan_bytes, cudaMemcpyHostToDevice, s.stream));   // (s.stream null, the first step: the default stream)
+        memcpy(s.key, key, sizeof(key));
+    }
+    ga_toks * t = s.h_toks[s.slot];
+    for (int i = 0; i < n; ++i) {
+        t->tok[i] = gl::AttTok{0, {0, 0}, cells[i], i, 0, 0};
+        t->vis[1 + 2*i]     = (uint64_t) (uint32_t) vis[4*i]     | (uint64_t) (uint32_t) vis[4*i + 1] << 32;
+        t->vis[1 + 2*i + 1] = (uint64_t) (uint32_t) vis[4*i + 2] | (uint64_t) (uint32_t) vis[4*i + 3] << 32;
+    }
+    t->vis[0] = (uint64_t) tail0;
+    CUDA_CHECK(cudaMemcpyAsync(s.toks, t, sizeof(ga_toks), cudaMemcpyHostToDevice, s.stream));
+    CUDA_CHECK(cudaEventRecord(s.h_done[s.slot], s.stream));
+    if (!s.stream) {
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    }
+    s.n = n; s.plan_ok = true;
+}
+
+void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ga_state & s = ga_init(ctx.device);
+    GGML_ASSERT(s.ok);
+    {
+        std::lock_guard<std::mutex> lock(g_ga_lock);
+        const ggml_backend_buffer_t kv = ga_kv_of(dst);
+        if (s.owner_kv == nullptr) {
+            s.owner_kv = kv;
+        }
+        GGML_ASSERT(s.owner_kv == kv && "ggml_glob_attn: the buffers serve another KV cache");
+        s.owner_ctx = &ctx;
+    }
+    cudaStream_t stream = ctx.stream();
+    s.stream = stream;
+    const int layer = ggml_get_op_params_i32(dst, 1);
+
+    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * g = dst->src[3];
+    const ggml_tensor * kk = dst->src[5], * kv = dst->src[6];
+    const int T = (int) (ggml_nelements(q)/(GA_NQ*gl::HD));
+    GGML_ASSERT((T > GA_T ? s.b_T == T : s.plan_ok && s.n == T) && "ggml_glob_attn: no plan for this step (its input was not set through the backend)");
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    const auto step = [](const ggml_tensor * t, int per) { return (int) ((t->ne[0] == per ? t->nb[1] : t->nb[2])/sizeof(float)); };   // [per, T] or [128, heads, T]
+
+    const int sq = step(q, GA_NQ*gl::HD), sk = step(k, GA_NK*gl::HD), sv = step(v, GA_NK*gl::HD), sg = step(g, GA_NQ*gl::HD);
+    gl::AttP a = {};
+    a.x = s.raw; a.ldx = GA_RAW; a.at = GA_AT;
+    a.d = gl::AttDims{GA_NQ, GA_NK, GA_NQ/GA_NK}; a.kv0 = 0; a.nkv = GA_NK;
+    a.layer = layer; a.q8 = s.q8; a.qs = s.qs; a.qcap = GA_T;
+    a.part = s.part; a.fold = s.fold; a.sync = s.sync;
+    a.ldy = GA_NQ*gl::HD; a.amax = s.amax;
+    a.qscale = ggml_get_op_params_f32(dst, 2)*gl::A_LOG; a.gate = true;
+    a.k4 = (char *) kk->data; a.v4 = (char *) kv->data;
+    // a pass of at most 16 tokens: one launch, on the step's tables; more: its records one after the other, each on its own
+    const int C = T > GA_T ? (int) s.b_n.size() : 1;
+    for (int j = 0, row = 0; j < C; ++j) {
+        const int n = T > GA_T ? s.b_n[j] : T;
+        k_ga_raw<<<dim3(9, n), 512, 0, stream>>>((const float *) q->data + (size_t) row*sq, (const float *) k->data + (size_t) row*sk, (const float *) v->data + (size_t) row*sv,
+                (const float *) g->data + (size_t) row*sg, s.raw, GA_NQ*gl::HD, GA_NK*gl::HD, sq, sk, sv, sg);
+        if (T > GA_T) {
+            const char * p = s.b_plan + s.b_off[j];
+            a.off = (const int *) p; a.split = (const gl::AttSplit *) (p + (size_t) (s.sms + gl::OFF_X)*sizeof(int));
+            a.seg = (const gl::AttSeg *) ((const char *) a.split + (size_t) s.b_splits[j]*sizeof(gl::AttSplit));
+            a.tok = s.b_toks[j].tok; a.vis = s.b_toks[j].vis;
+        } else {
+            a.tok = s.toks->tok; a.off = s.plan->off; a.seg = s.plan->seg; a.split = s.plan->split; a.vis = s.toks->vis;
+        }
+        a.y32 = (float *) dst->data + (size_t) row*a.ldy;
+        gl::k_attention<true, false, 0, gl::KEYS_ALL><<<s.sms, gl::A_TH<true>, gl::A_SMEM<true>, stream>>>(a);
+        row += n;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+#endif   // GGML_USE_HIP

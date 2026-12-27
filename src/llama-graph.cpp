@@ -352,6 +352,20 @@ bool llm_graph_input_da::can_reuse(const llm_graph_params & params) {
     return off ? !ok : ok;
 }
 
+void llm_graph_input_ga::set_input(const llama_ubatch * ubatch) {
+    if (!step || !step->buffer) {
+        return;   // (no layer took the op)
+    }
+    mctx->get_base()->set_input_ga(step, ubatch);
+}
+
+bool llm_graph_input_ga::can_reuse(const llm_graph_params & params) {
+    mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
+
+    const bool ok = mctx->get_base()->ga_ok(params.ubatch);
+    return off ? !ok : ok && step->ne[0] == GGML_GLOB_ATTN_STEP_WORDS((int64_t) params.ubatch.n_tokens);
+}
+
 void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && attn_scale) {
         const int64_t n_tokens = ubatch->n_tokens;

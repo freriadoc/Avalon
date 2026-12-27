@@ -250,6 +250,24 @@ public:
     const llama_kv_cache_iswa_context * mctx;
 };
 
+// ggml_glob_attn (muse-glimmer.cpp): the step's words (llama_kv_cache::ga_ok), from which the backend plans the launch
+class llm_graph_input_ga : public llm_graph_input_i {
+public:
+    llm_graph_input_ga(const llama_kv_cache_iswa_context * mctx) : mctx(mctx) {}
+    virtual ~llm_graph_input_ga() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    // off: a graph that would have taken the op but for its ubatch: kept while ubatches are such
+    bool off = false;
+
+    ggml_tensor * step = nullptr; // I32 [3 + 5*n_batch]
+
+    const llama_kv_cache_iswa_context * mctx;
+};
+
 // temperature tuning, used by llama4
 class llm_graph_input_attn_temp : public llm_graph_input_i {
 public:

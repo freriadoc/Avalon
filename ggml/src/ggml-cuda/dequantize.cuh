@@ -121,6 +121,17 @@ static __device__ __forceinline__ void dequantize_q8_0(const void * vx, const in
     v.y *= d;
 }
 
+// GGML_TYPE_KV4: values iqs and iqs + 64 of a block of 128
+static __device__ __forceinline__ void dequantize_kv4(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_kv4 * x = (const block_kv4 *) vx;
+    const int G = iqs >> 5, i = iqs & 31;
+    const int at = ((i >> 2) & 3)*16 + (i & 3), sh = i & 16 ? 4 : 0;
+    const uint32_t * r = (const uint32_t *) x[ib].hd;   // the groups' records m | S | c
+    const float u = __uint_as_float(((r[0] >> 13 & 7) | (r[1] >> 13 & 7) << 3 | (r[2] >> 13 & 7) << 6 | (r[3] >> 13 & 7) << 9) << 19)*(1.0f/256.0f);
+    v.x = (float) ((int) ((x[ib].qs[at + G*4]       >> sh) & 15)*(int) (r[G]     & 0x1fff) + ((int) r[G]     >> 16) - 128)*u;
+    v.y = (float) ((int) ((x[ib].qs[at + (G + 2)*4] >> sh) & 15)*(int) (r[G + 2] & 0x1fff) + ((int) r[G + 2] >> 16) - 128)*u;
+}
+
 //================================== k-quants
 
 // Each call dequantizes one super-block of QK_K values into y using the

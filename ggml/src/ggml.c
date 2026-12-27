@@ -794,6 +794,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_q4_g,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q4_g_ref,
     },
+    [GGML_TYPE_KV4] = {
+        .type_name                = "kv4",
+        .blck_size                = 128,
+        .type_size                = sizeof(block_kv4),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_kv4,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_kv4_ref,
+    },
     [GGML_TYPE_Q5_K] = {
         .type_name                = "q5_K",
         .blck_size                = QK_K,
@@ -5730,7 +5738,6 @@ struct ggml_tensor * ggml_flash_attn_ext(
     return result;
 }
 
-
 void ggml_flash_attn_ext_set_prec(
         struct ggml_tensor * a,
         enum ggml_prec       prec) {
@@ -6737,6 +6744,41 @@ void ggml_gated_delta_net_set_replay(
 }
 
 // ggml_lightning_indexer
+
+struct ggml_tensor * ggml_glob_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * step,
+        struct ggml_tensor  * kv_k,
+        struct ggml_tensor  * kv_v,
+        int32_t               layer,
+        float                 q_scale) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32);
+    const int64_t n_t = ggml_nelements(q) / (q->ne[0] == 128 ? 128 * q->ne[1] : q->ne[0]);   // [128, heads, n_t] or [heads * 128, n_t]
+    GGML_ASSERT(step->type == GGML_TYPE_I32 && ggml_nelements(step) == GGML_GLOB_ATTN_STEP_WORDS(n_t));
+    GGML_ASSERT(ggml_nelements(q) % n_t == 0 && ggml_nelements(q) == ggml_nelements(gate) && ggml_nelements(k) == ggml_nelements(v));
+    GGML_ASSERT(kv_k->type == GGML_TYPE_KV4 && kv_v->type == GGML_TYPE_KV4);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ggml_nelements(q) / n_t, n_t);
+
+    ggml_set_op_params_i32(result, 0, 1);   // mode: the full-attention layers
+    ggml_set_op_params_i32(result, 1, layer);
+    ggml_set_op_params_f32(result, 2, q_scale);
+
+    result->op     = GGML_OP_WIN_ATTN;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = gate;
+    result->src[4] = step;
+    result->src[5] = kv_k;
+    result->src[6] = kv_v;
+
+    return result;
+}
 
 struct ggml_tensor * ggml_draft_attn(
         struct ggml_context * ctx,

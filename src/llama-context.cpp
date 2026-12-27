@@ -567,9 +567,36 @@ llama_context::llama_context(
 
     // init the memory module
     if (!hparams.vocab_only) {
+        // Muse Glimmer was trained with 4-bit K/V rows in its full-attention layers (qat_quantization_spec.json): that format
+        // (GGML_TYPE_KV4, 4.2 kB a token in place of 13.3) when the user chose none and a card takes ggml_glob_attn, which reads
+        // it. One sequence only (the op takes no other pass): with several slots, f16 as before. LLAMA_GLIMMER_KV4=0: f16 as before
+        ggml_type type_k = params.type_k, type_v = params.type_v;
+        {
+            static const bool kv4_on = !getenv("LLAMA_GLIMMER_KV4") || atoi(getenv("LLAMA_GLIMMER_KV4")) != 0;
+            if (kv4_on && model.arch == LLM_ARCH_MUSE_GLIMMER && params.kv_type_default && cparams.n_seq_max == 1 && type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16 &&
+                    cparams.flash_attn && model.hparams.n_head() == 32 && model.hparams.n_head_kv() == 2 && model.hparams.n_embd_head_k() == 128) {
+                ggml_init_params ip = { ggml_tensor_overhead()*16, nullptr, true };
+                ggml_context * c = ggml_init(ip);
+                ggml_tensor * op = ggml_glob_attn(c, ggml_new_tensor_2d(c, GGML_TYPE_F32, 32*128, 1), ggml_new_tensor_2d(c, GGML_TYPE_F32, 2*128, 1),
+                        ggml_new_tensor_2d(c, GGML_TYPE_F32, 2*128, 1), ggml_new_tensor_2d(c, GGML_TYPE_F32, 32*128, 1), ggml_new_tensor_1d(c, GGML_TYPE_I32, 8),
+                        ggml_new_tensor_2d(c, GGML_TYPE_KV4, 2*128, 64), ggml_new_tensor_2d(c, GGML_TYPE_KV4, 2*128, 64), 0, 1.0f);
+                bool all = true;
+                for (int il = 0; il < (int) model.hparams.n_layer(); ++il) {
+                    if (!model.hparams.is_swa(il)) {
+                        ggml_backend_dev_t dev = model.dev_layer(il);
+                        all = all && dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && ggml_backend_dev_supports_op(dev, op);
+                    }
+                }
+                ggml_free(c);
+                if (all) {
+                    type_k = type_v = GGML_TYPE_KV4;
+                    LLAMA_LOG_INFO("%s: Muse Glimmer: the cache of the full-attention layers in the model's trained 4-bit format (kv4)\n", __func__);
+                }
+            }
+        }
         llama_memory_params params_mem = {
-            /*.type_k    =*/ params.type_k,
-            /*.type_v    =*/ params.type_v,
+            /*.type_k    =*/ type_k,
+            /*.type_v    =*/ type_v,
             /*.swa_full  =*/ params.swa_full,
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
@@ -4413,7 +4440,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
         // a host input it went device -> host, then back with the scheduler's copy (2 x 10 MB a 256-token pass)
         // and the two inputs of GGML_OP_WIN_ATTN (muse-glimmer.cpp): the backend plans the pass when they are set
         if (strcmp(name, "qsa_pool_layout") == 0 || strcmp(name, "mtp_h_input_dev") == 0 ||
-                strcmp(name, "dflash_feat_dev") == 0 || strcmp(name, "wz_pos") == 0 || strcmp(name, "wz_imp") == 0 || strcmp(name, "da_step") == 0) {
+                strcmp(name, "dflash_feat_dev") == 0 || strcmp(name, "wz_pos") == 0 || strcmp(name, "wz_imp") == 0 || strcmp(name, "ga_step") == 0 || strcmp(name, "da_step") == 0) {
             for (const auto & backend : backends) {
                 if (ggml_backend_dev_type(ggml_backend_get_device(backend.get())) == GGML_BACKEND_DEVICE_TYPE_GPU &&
                         ggml_backend_supports_op(backend.get(), cur)) {
@@ -5968,6 +5995,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.type_k_swa                  =*/ GGML_TYPE_COUNT,
         /*.type_v_swa                  =*/ GGML_TYPE_COUNT,
+        /*.kv_type_default             =*/ true,
         /*.moe_cache_mode              =*/ LLAMA_MOE_CACHE_MODE_UNSPECIFIED,
         /*.moe_cache_budget_mib        =*/ 0,
         /*.moe_cache_reserve_mib       =*/ 0,

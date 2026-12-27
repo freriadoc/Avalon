@@ -437,7 +437,8 @@ extern "C" {
         GGML_TYPE_IQ5_K   = 46, // ik_llama.cpp's IQ5_K (140 there) (176 B / 256)
         GGML_TYPE_IQ6_K   = 47, // ik_llama.cpp's IQ6_K (141 there) (212 B / 256)
         GGML_TYPE_Q4_G    = 48, // 4-bit, one fp32 scale and one fp32 min per 256 (Q4_K with all sub-scales 1 and equal mins, 136 B / 256)
-        GGML_TYPE_COUNT   = 49,
+        GGML_TYPE_KV4     = 49, // Muse Glimmer's trained 4-bit K/V rows: 128 values = 80 B, groups of 32 with an fp16 scale and offset (ggml-quants.h)
+        GGML_TYPE_COUNT   = 50,
     };
 
     // [TAG_GGML_PREC]
@@ -2876,6 +2877,32 @@ extern "C" {
             int32_t               layer,       // its number among the window layers
             float                 q_scale,
             float                 freq_base);
+
+    // GGML_OP_WIN_ATTN, mode 1: Muse Glimmer's full-attention layers for a pass of a few tokens of the one sequence, in one launch
+    // (after QEngine's k_attention): the norms of Q and K, the K and V rows stored as GGML_TYPE_KV4, the scores over every cell in
+    // use, P x V, sigmoid(gate) x the output. Nothing in the graph depends on how many cells are in use: the backend reads it,
+    // the tokens' cells and what each token sees of the last cells from `step`.
+    //   step         I32 [3 + 5 n_t], an input: n_t, the cells in use (all below the last one hold a key), the first tile of 64
+    //                cells with a cell that not every token sees (the pass's own, an empty one); each token's cell; then for each
+    //                token and the two tiles from that one on, the 64 cells it sees (two I32, low bits first)
+    //   kv_k, kv_v   GGML_TYPE_KV4, the layer's whole cache: rows of n_head_kv * 128
+    // More than 16 tokens (a prompt's chain): step is I32 [GGML_GLOB_ATTN_STEP_WORDS(n_t)]: the number of records, then records of
+    // GGML_GLOB_ATTN_RECORD words, each a step of at most 16 consecutive rows of the pass as above at fixed places (n, cells in use, first
+    // tile; 16 cells; 16 x 4 words of what a row sees), run one after the other: the rows of the records before count as cells in use.
+    // result: F32 [n_head * 128, n_t]
+#define GGML_GLOB_ATTN_RECORD 83
+#define GGML_GLOB_ATTN_STEP_WORDS(n) ((n) <= 16 ? 3 + 5*(n) : 1 + (((n) + 15)/16 + 129)*GGML_GLOB_ATTN_RECORD)
+    GGML_API struct ggml_tensor * ggml_glob_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * step,
+            struct ggml_tensor  * kv_k,
+            struct ggml_tensor  * kv_v,
+            int32_t               layer,       // its number among the full-attention layers
+            float                 q_scale);
 
     // GGML_OP_WIN_ATTN, mode 2: the attention of a drafter's block (DFlash2: rows that all see one another and the window of context rows before
     // them, whose K and V are in the cache, normed and turned). q, k, v: the products' rows, F32 [heads x 128, n]; qn, kn: the weights of the

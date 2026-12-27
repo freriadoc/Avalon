@@ -6620,6 +6620,8 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             {
                 VALIDATE_ROW_DATA_DM_F16_IMPL(block_q4_K, data, nb, d, dmin);
             } break;
+        case GGML_TYPE_KV4:
+            break;
         case GGML_TYPE_Q4_G:
             {
                 const block_q4_g * q = (const block_q4_g *) data;
@@ -6735,4 +6737,85 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
     }
 
     return true;
+}
+
+// ---- GGML_TYPE_KV4 (ggml-quants.h). fp32 throughout, each step rounded once, as the CUDA kernels compute it
+// (after QEngine's att_prep, src/models/glimmer/kernels/attention.cuh: MIT License, Copyright (c) 2026 Krzysztof Jagus)
+
+static inline float kv4_up5(float m) {   // rounded up to 5 significant bits
+    union { float f; uint32_t u; } v;
+    v.f = m > 1e-30f ? m : 1e-30f;
+    v.u = (v.u + 0x0007ffffu) & 0xfff80000u;
+    return v.f;
+}
+
+void quantize_row_kv4_ref(const float * GGML_RESTRICT x, block_kv4 * GGML_RESTRICT y, int64_t k) {
+    assert(k % 128 == 0);
+    for (int64_t b = 0; b < k/128; ++b) {
+        float sc[4], of[4], big = 0.0f;
+        memset(y[b].qs, 0, sizeof(y[b].qs));
+        for (int G = 0; G < 4; ++G) {
+            const float * v = x + b*128 + 32*G;
+            float hi = v[0], lo = v[0];
+            for (int i = 1; i < 32; ++i) {
+                hi = v[i] > hi ? v[i] : hi;
+                lo = v[i] < lo ? v[i] : lo;
+            }
+            const volatile float span  = hi - lo > 0.0f ? hi - lo : fabsf(hi);
+            const volatile float s15   = span/15.0f;
+            const ggml_half      hs    = GGML_FP32_TO_FP16(s15 > 0x1p-24f ? s15 : 0x1p-24f);
+            const float          scale = GGML_FP16_TO_FP32(hs);
+            const volatile float lq    = lo/scale;
+            const ggml_half      ho    = GGML_FP32_TO_FP16(lq);
+            const float          off   = GGML_FP16_TO_FP32(ho);
+            sc[G] = scale;
+            of[G] = off;
+            for (int i = 0; i < 32; ++i) {
+                const volatile float q = v[i]/scale;
+                const volatile float d = q - off;
+                int c = (int) nearbyintf(d);
+                c = c < 0 ? 0 : c > 15 ? 15 : c;
+                y[b].qs[((i >> 2) & 3)*16 + G*4 + (i & 3)] |= (uint8_t) (c << (i & 16 ? 4 : 0));
+            }
+            const volatile float p0 = off*scale;
+            const volatile float o15 = off + 15.0f;
+            const volatile float p1 = o15*scale;
+            big = fabsf(p0) > big ? fabsf(p0) : big;
+            big = fabsf(p1) > big ? fabsf(p1) : big;
+        }
+        const volatile float b127 = big*(1.0f/127.0f);
+        const float          S    = kv4_up5(b127 > 0x1p-14f ? b127 : 0x1p-14f);
+        const volatile float z    = 256.0f/S;
+        union { float f; uint32_t u; } sb;
+        sb.f = S;
+        for (int G = 0; G < 4; ++G) {
+            const volatile float mz = sc[G]*z;
+            const volatile float p  = of[G]*sc[G];
+            const volatile float pz = p*z;
+            const uint32_t m = (uint32_t) (int) nearbyintf(mz), c = (uint32_t) ((int) nearbyintf(pz) + 128);
+            const uint32_t r = m | ((sb.u >> 19) >> (3*G) & 7) << 13 | c << 16;
+            y[b].hd[G][0] = (ggml_half) (r & 0xffff);
+            y[b].hd[G][1] = (ggml_half) (r >> 16);
+        }
+    }
+}
+
+void dequantize_row_kv4(const block_kv4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % 128 == 0);
+    for (int64_t b = 0; b < k/128; ++b) {
+        union { float f; uint32_t u; } S;
+        S.u = 0;
+        for (int G = 0; G < 4; ++G) {
+            S.u |= (uint32_t) ((x[b].hd[G][0] >> 13) & 7) << (3*G);
+        }
+        S.u <<= 19;
+        const float u = S.f*(1.0f/256.0f);
+        for (int G = 0; G < 4; ++G) {
+            const int m = x[b].hd[G][0] & 0x1fff, c = (int) (int16_t) x[b].hd[G][1] - 128;
+            for (int i = 0; i < 32; ++i) {
+                const int q = (x[b].qs[((i >> 2) & 3)*16 + G*4 + (i & 3)] >> (i & 16 ? 4 : 0)) & 15;
+                y[b*128 + 32*G + i] = (float) (q*m + c)*u;
+            }
+        }
+    }
 }

@@ -66,6 +66,7 @@
 #include "ggml-cuda/qsa-select.cuh"
 #include "ggml-cuda/qsa-decode.cuh"
 #include "ggml-cuda/win-attn.cuh"
+#include "ggml-cuda/glob-attn.cuh"
 #include "ggml-cuda/draft-attn.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/sum.cuh"
@@ -1093,6 +1094,7 @@ void ggml_cuda_prime_queues(int device) {
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_win_attn_release(this);   // GGML_OP_WIN_ATTN: its key tiles, the stream and the cache rows they point to
+    ggml_cuda_glob_attn_release(this);
     ggml_cuda_draft_attn_release(this);
     delete mk_owned;
     ggml_cuda_unregister_context(this);
@@ -1300,6 +1302,10 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 
     // GGML_OP_WIN_ATTN: its two inputs carry a message to the backend (the step's plan, the rows to take first), not data
     // for a kernel: nothing is written on the card here, where the pass before may still run
+    if (tensor->name[0] == 'g' && tensor->name[1] == 'a' && offset == 0 && strcmp(tensor->name, GGML_CUDA_GLOB_ATTN_STEP) == 0) {
+        ggml_cuda_glob_attn_step(ctx->device, (const int32_t *) data, (int) (size / sizeof(int32_t)));   // ggml_glob_attn, likewise
+        return;
+    }
     if (tensor->name[0] == 'd' && tensor->name[1] == 'a' && offset == 0 && strcmp(tensor->name, GGML_CUDA_DRAFT_ATTN_STEP) == 0) {
         ggml_cuda_draft_attn_step(ctx->device, (const int32_t *) data, (int) (size / sizeof(int32_t)));   // ggml_draft_attn, likewise
         return;
@@ -3968,6 +3974,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_qsa_decode(ctx, dst);
             break;
         case GGML_OP_WIN_ATTN:
+            if (ggml_get_op_params_i32(dst, 0) == 1) {
+                ggml_cuda_op_glob_attn(ctx, dst);   // ggml_glob_attn
+                break;
+            }
             if (ggml_get_op_params_i32(dst, 0) == 2) {
                 ggml_cuda_op_draft_attn(ctx, dst);   // ggml_draft_attn
                 break;
@@ -4579,6 +4589,14 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
 
         if (ggml_cuda_is_view_or_noop(node)) {
             continue;
+        }
+
+        // ggml_glob_attn on a pass of more than 16 tokens: its launches (how many, of how many rows, on which plan) follow the pass's
+        // records, which a captured graph would replay as they were for another pass
+        // (GGML_CUDA_GA_CHUNK_GRAPH=1, a trial: captured all the same, to show the failure)
+        static const bool ga_chunk_graph = getenv("GGML_CUDA_GA_CHUNK_GRAPH") && atoi(getenv("GGML_CUDA_GA_CHUNK_GRAPH")) != 0;
+        if (!ga_chunk_graph && node->op == GGML_OP_WIN_ATTN && ggml_get_op_params_i32(node, 0) == 1 && ggml_nelements(node->src[0]) > 16*32*128) {
+            use_cuda_graph = false;
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
@@ -12825,7 +12843,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                            (
                                (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16 ||
                                op->type == GGML_TYPE_Q4_0 || op->type == GGML_TYPE_Q4_1 || op->type == GGML_TYPE_Q5_0 ||
-                               op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_IQ4_NL) &&
+                               op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_IQ4_NL || op->type == GGML_TYPE_KV4) &&
                                op->src[0]->type == GGML_TYPE_F32
                            ) || (
                                op->type == GGML_TYPE_F16 && op->src[0]->type == GGML_TYPE_F16
@@ -13142,7 +13160,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_QSA_DECODE:
             return ggml_cuda_qsa_decode_supported(op);
         case GGML_OP_WIN_ATTN:
-            return ggml_get_op_params_i32(op, 0) == 2 ? ggml_cuda_draft_attn_supported(dev_ctx->device, op) : ggml_cuda_win_attn_supported(dev_ctx->device, op);
+            return ggml_get_op_params_i32(op, 0) == 2 ? ggml_cuda_draft_attn_supported(dev_ctx->device, op) :
+                   ggml_get_op_params_i32(op, 0) == 1 ? ggml_cuda_glob_attn_supported(dev_ctx->device, op) : ggml_cuda_win_attn_supported(dev_ctx->device, op);
 
         default:
             return false;

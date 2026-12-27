@@ -323,7 +323,7 @@ llama_kv_cache::llama_kv_cache(
         bool attn_rot_k =
             !attn_rot_disable &&
             n_embd_head_k_all > 0 &&
-            ggml_is_quantized(type_k) &&
+            ggml_is_quantized(type_k) && type_k != GGML_TYPE_KV4 &&   // (the model's trained format: rows as they are)
             hparams.n_embd_head_k() % 64 == 0;
 
         // always create Hadamard rotation tensors for DeepSeek lightning indexers
@@ -336,7 +336,7 @@ llama_kv_cache::llama_kv_cache(
         const bool attn_rot_v =
             !attn_rot_disable &&
             n_embd_head_v_all > 0 &&
-            ggml_is_quantized(type_v) &&
+            ggml_is_quantized(type_v) && type_v != GGML_TYPE_KV4 &&   // (the model's trained format: rows as they are)
             hparams.n_embd_head_v() % 64 == 0;
 
         if (attn_rot_k) {
@@ -1723,6 +1723,188 @@ ggml_tensor * llama_kv_cache::build_input_v_rot(ggml_context * ctx) const {
     }
 
     return res;
+}
+
+// A pass of more than 16 rows (a prompt): one chain, cut into steps of at most 16 consecutive rows that the op runs one after the
+// other; a step sees the rows of those before it as cells in use, and the cells of the rows after it as empty ones. The rows take
+// the free cells in rising order, the holes that rejected drafts left near the end first: a step is cut where its own and the
+// empty cells would not fit the two tiles that the op masks token by token. LLAMA_GLIMMER_GA_BATCH=0: such passes go to flash
+// attention (after a conversion of the 4-bit rows to a buffer as large as the cache)
+bool llama_kv_cache::ga_ok_chain(const llama_ubatch & ubatch, const slot_info & sinfo, std::vector<int32_t> * step) const {
+    static const bool on = !getenv("LLAMA_GLIMMER_GA_BATCH") || atoi(getenv("LLAMA_GLIMMER_GA_BATCH")) != 0;
+    const int32_t n = (int32_t) ubatch.n_tokens;
+    if (!on || n <= 16 || n > 65536 || ubatch.pos == nullptr || ubatch.seq_id == nullptr || ubatch.n_seq_id == nullptr ||
+            n_seq_max != 1 || sinfo.n_stream() != 1 || (int32_t) sinfo.idxs[0].size() != n) {
+        return false;
+    }
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return false;
+    }
+    const auto & idx = sinfo.idxs[0];
+    for (int32_t i = 0; i < n; ++i) {
+        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq_id || (ubatch.parent && ubatch.parent[i] != i - 1) ||
+                (i > 0 && (ubatch.pos[i] != ubatch.pos[i - 1] + 1 || idx[i] <= idx[i - 1]))) {
+            return false;
+        }
+    }
+    const auto & cells = v_cells[sinfo.strm[0]];
+    const uint32_t used = cells.used_max_p1();
+    if (used < (uint32_t) n || used > cells.size() || cells.size() % 64 != 0 || cells.seq_pos_max(seq_id) != ubatch.pos[n - 1]) {
+        return false;
+    }
+    const auto row_of = [&](uint32_t c) {   // the pass's row in cell c, -1: none
+        const auto it = std::lower_bound(idx.begin(), idx.end(), c);
+        return it != idx.end() && *it == c ? (int32_t) (it - idx.begin()) : -1;
+    };
+    // the empty cells below the last one in use (128 at most, and near it), and the last cell that held a key before the pass
+    const uint32_t n_empty = used - cells.get_used();
+    if (n_empty > 128) {
+        return false;
+    }
+    std::vector<uint32_t> empty;
+    int64_t old_max = -1;
+    const uint32_t scan = std::min<uint32_t>(used, (used - idx[0]) + 256);
+    for (uint32_t c = used; c-- > used - scan;) {
+        if (cells.is_empty(c)) {
+            empty.push_back(c);
+        } else if (old_max < 0 && row_of(c) < 0) {
+            old_max = c;
+        }
+    }
+    if (empty.size() != n_empty) {
+        return false;
+    }
+    if (old_max < 0 && scan < used) {
+        old_max = (int64_t) (used - scan) - 1;   // (below the scan every cell holds a key: no empty one is left)
+    }
+    const int32_t most = (n + 15)/16 + 129;
+    std::vector<int32_t> out(1, 0);
+    for (int32_t r = 0; r < n;) {
+        int32_t m = std::min(16, n - r);
+        uint32_t used_j = 0, tail0 = 0;
+        for (; m >= 1; --m) {
+            used_j = (uint32_t) std::max<int64_t>(old_max, idx[r + m - 1]) + 1;
+            uint32_t first = idx[r];
+            for (const uint32_t c : empty) {
+                if (c < used_j) {
+                    first = std::min(first, c);
+                }
+            }
+            tail0 = first/64;
+            if ((used_j - 1)/64 <= tail0 + 1 && tail0 < 65536) {
+                break;
+            }
+        }
+        if (m < 1 || out[0] >= most) {
+            return false;
+        }
+        if (step != nullptr) {
+            const size_t at = out.size();
+            out.resize(at + GGML_GLOB_ATTN_RECORD, 0);
+            out[at] = m; out[at + 1] = (int32_t) used_j; out[at + 2] = (int32_t) tail0;
+            uint32_t others[4] = {0, 0, 0, 0};      // the cells every row of the step sees: keys of before the pass, rows of the steps before
+            for (uint32_t c = tail0*64; c < used_j; ++c) {
+                if (!cells.is_empty(c)) {
+                    const int32_t row = row_of(c);
+                    if (row < r) {
+                        others[(c - tail0*64) >> 5] |= 1u << (c & 31);
+                    }
+                }
+            }
+            for (int32_t i = 0; i < m; ++i) {
+                out[at + 3 + i] = (int32_t) idx[r + i];
+                const uint32_t c = idx[r + i] - tail0*64;
+                others[c >> 5] |= 1u << (c & 31);       // (a chain: row i sees the rows r .. i)
+                for (int w = 0; w < 4; ++w) {
+                    out[at + 19 + 4*i + w] = (int32_t) others[w];
+                }
+            }
+        }
+        out[0]++;
+        r += m;
+    }
+    if (step != nullptr) {
+        out.resize(GGML_GLOB_ATTN_STEP_WORDS(n), 0);
+        *step = std::move(out);
+    }
+    return true;
+}
+
+bool llama_kv_cache::ga_ok(const llama_ubatch & ubatch, const slot_info & sinfo, std::vector<int32_t> * step) const {
+    const int32_t n = (int32_t) ubatch.n_tokens;
+    if (n > 16) {
+        return ga_ok_chain(ubatch, sinfo, step);
+    }
+    if (n < 1 || n > 16 || ubatch.pos == nullptr || ubatch.seq_id == nullptr || ubatch.n_seq_id == nullptr ||
+            n_seq_max != 1 || sinfo.n_stream() != 1 || (int32_t) sinfo.idxs[0].size() != n) {
+        return false;
+    }
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return false;
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        const int32_t q = ubatch.parent ? ubatch.parent[i] : i - 1;
+        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq_id ||
+                (i == 0 ? q != -1 : q < 0 || q >= i || ubatch.pos[i] != ubatch.pos[q] + 1)) {
+            return false;
+        }
+    }
+    const auto & cells = v_cells[sinfo.strm[0]];
+    const uint32_t used = cells.used_max_p1();
+    llama_pos pmax = ubatch.pos[0];
+    for (int32_t i = 1; i < n; ++i) {
+        pmax = std::max(pmax, ubatch.pos[i]);
+    }
+    if (used < (uint32_t) n || used > cells.size() || cells.size() % 64 != 0 || cells.seq_pos_max(seq_id) != pmax) {
+        return false;   // (a cell at a later position than the pass: it would be seen)
+    }
+    // the first cell that not every row sees: the pass's own, or an empty one
+    uint32_t first = used;
+    for (int32_t i = 0; i < n; ++i) {
+        first = std::min(first, sinfo.idxs[0][i]);
+    }
+    uint32_t holes = used - cells.get_used();
+    for (uint32_t c = used; holes > 0 && c-- > 0 && used - c <= 128;) {
+        if (cells.is_empty(c)) {
+            first = std::min(first, c);
+            --holes;
+        }
+    }
+    const uint32_t tail0 = first/64;
+    if (holes > 0 || (used - 1)/64 > tail0 + 1 || tail0 >= 65536) {
+        return false;
+    }
+    if (step == nullptr) {
+        return true;
+    }
+    step->assign(3 + 5*n, 0);
+    (*step)[0] = n;
+    (*step)[1] = (int32_t) used;
+    (*step)[2] = (int32_t) tail0;
+    std::vector<int32_t> row_of(128, -1);   // of the cells from tail0 * 64 on: the pass's row there
+    for (int32_t i = 0; i < n; ++i) {
+        (*step)[3 + i] = (int32_t) sinfo.idxs[0][i];
+        row_of[sinfo.idxs[0][i] - tail0*64] = i;
+    }
+    uint32_t others[4] = {0, 0, 0, 0};      // the cells every row sees
+    for (uint32_t c = tail0*64; c < used; ++c) {
+        if (!cells.is_empty(c) && row_of[c - tail0*64] < 0) {
+            others[(c - tail0*64) >> 5] |= 1u << (c & 31);
+        }
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        uint32_t see[4] = { others[0], others[1], others[2], others[3] };
+        for (int32_t p = i; p >= 0; p = ubatch.parent ? ubatch.parent[p] : p - 1) {
+            const uint32_t c = sinfo.idxs[0][p] - tail0*64;
+            see[c >> 5] |= 1u << (c & 31);
+        }
+        for (int w = 0; w < 4; ++w) {
+            (*step)[3 + n + 4*i + w] = (int32_t) see[w];
+        }
+    }
+    return true;
 }
 
 bool llama_kv_cache::da_ok(const llama_ubatch & ubatch, std::vector<int32_t> * step) const {
@@ -3388,6 +3570,13 @@ ggml_tensor * llama_kv_cache_context::layer_rot(ggml_tensor * rot, int32_t il) c
 
 void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {
     kv->set_input_k_shift(dst);
+}
+
+void llama_kv_cache_context::set_input_ga(ggml_tensor * step, const llama_ubatch * ubatch) const {
+    std::vector<int32_t> st;
+    const bool ok = kv->ga_ok(*ubatch, sinfos[i_cur], &st);
+    GGML_ASSERT(ok && (int64_t) st.size() == ggml_nelements(step) && "ggml_glob_attn: a graph for a pass it cannot take");
+    ggml_backend_tensor_set(step, st.data(), 0, st.size()*sizeof(int32_t));
 }
 
 void llama_kv_cache_context::set_input_da(ggml_tensor * step, const llama_ubatch * ubatch) const {

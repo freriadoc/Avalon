@@ -15,6 +15,7 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
 
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
     load_swa_pattern(ml, 4);
+    hparams.rope_pattern = hparams.is_swa_impl;   // (the full-attention layers have no RoPE: a context shift leaves their keys as they are)
 
     switch (hparams.n_layer()) {
         case 52: type = LLM_TYPE_30B; break;
@@ -120,7 +121,23 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
         res->add_input(std::move(inp));
         wz_try = false;
     }
-    int il_swa = 0;
+    // The full-attention layers likewise (ggml_glob_attn, after QEngine's k_attention), on cache rows in the model's trained
+    // 4-bit format (GGML_TYPE_KV4, llama-context.cpp): the op stores the pass's K and V rows itself and reads on the card how
+    // many cells are in use, so these graphs do not depend on it.
+    llm_graph_input_ga * inp_ga = nullptr;
+    // LLAMA_GLIMMER_GA=0: the 4-bit rows kept, read by flash attention after a conversion (the format's own error, in a control)
+    static const bool ga_on = !getenv("LLAMA_GLIMMER_GA") || atoi(getenv("LLAMA_GLIMMER_GA")) != 0;
+    bool ga_try = ga_on && wz_backend != nullptr && cparams.n_seq_max == 1 && cparams.flash_attn && cparams.causal_attn &&
+        n_embd_head == 128 && n_head == 32 && n_head_kv == 2 &&
+        mctx_iswa->get_base()->type_k() == GGML_TYPE_KV4 && mctx_iswa->get_base()->type_v() == GGML_TYPE_KV4 &&
+        inp_attn->self_k_rot == nullptr && inp_attn->self_v_rot == nullptr;
+    if (ga_try && !mctx_iswa->get_base()->ga_ok(ubatch)) {
+        auto inp = std::make_unique<llm_graph_input_ga>(mctx_iswa);
+        inp->off = true;
+        res->add_input(std::move(inp));
+        ga_try = false;
+    }
+    int il_swa = 0, il_glob = 0;
 
     for (int il = 0; il < n_layer; ++il) {
         // expose per-layer residual for speculative drafts (see LLM_KV_TARGET_LAYERS).
@@ -196,7 +213,34 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
                     }
                 }
             }
-            il_swa += use_rope ? 1 : 0;
+            if (ga_try && !use_rope && il_glob < 13 &&
+                    loaded(model.layers[il].attn_q_norm) && loaded(model.layers[il].attn_k_norm) &&
+                    ggml_backend_get_device(wz_backend) == model.dev_layer(il)) {
+                const float q_scale = static_cast<const llama_model_muse_glimmer &>(model).wz_q_scales()[il];
+                if (q_scale != 0.0f) {
+                    if (!inp_ga) {
+                        auto inp = std::make_unique<llm_graph_input_ga>(mctx_iswa);
+                        inp->step = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, GGML_GLOB_ATTN_STEP_WORDS(n_tokens));
+                        ggml_set_input(inp->step);    // (flagged an output too, and kept on the card: as wz_pos above)
+                        ggml_set_output(inp->step);
+                        cb(inp->step, "ga_step", -1);
+                        inp_ga = (llm_graph_input_ga *) res->add_input(std::move(inp));
+                    }
+                    fused = ggml_glob_attn(ctx0, Qcur, Kcur, Vcur, gate, inp_ga->step,
+                            mctx_iswa->get_base()->get_k_all(ctx0, il), mctx_iswa->get_base()->get_v_all(ctx0, il), il_glob, q_scale);
+                    if (!ggml_backend_supports_op(wz_backend, fused)) {
+                        fused  = nullptr;
+                        ga_try = false;
+                    }
+                    static bool said = false;
+                    if (!said) {
+                        said = true;
+                        LLAMA_LOG_INFO("%s: full-attention layers in one launch on 4-bit cache rows: %s (%d tokens)\n", __func__, fused ? "on" : "not taken by the backend", (int) n_tokens);
+                    }
+                }
+            }
+            il_swa  += use_rope ? 1 : 0;
+            il_glob += use_rope ? 0 : 1;
 
             if (fused) {
                 cur = fused;

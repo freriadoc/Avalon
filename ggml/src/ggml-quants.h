@@ -29,6 +29,16 @@ GGML_API void quantize_row_nvfp4_ref(const float * GGML_RESTRICT x, block_nvfp4 
 GGML_API void quantize_row_q2_K_ref(const float * GGML_RESTRICT x, block_q2_K * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_q3_K_ref(const float * GGML_RESTRICT x, block_q3_K * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_q4_K_ref(const float * GGML_RESTRICT x, block_q4_K * GGML_RESTRICT y, int64_t k);
+// GGML_TYPE_KV4: the 4-bit K/V rows Muse Glimmer 1.5 was trained with (qat_quantization_spec.json of the checkpoint), per token and
+// K/V head, in groups of 32 values: span = high - low if > 0, else |high|; scale = fp16(max(span / 15, 2^-24)); offset = fp16(low / scale);
+// code = rtne(x / scale - offset) in 0 .. 15; value = (code + offset) * scale. A block is a head's 128 values: the codes in the byte
+// order of QEngine's T4 tiles (byte t * 16 + G * 4 + e: value 32 G + 4 t + e in the low nibble, 32 G + 16 + 4 t + e in the high
+// one). Stored after the codes, in the place of {scale, offset}: QEngine's T4 record of each group G = 0 .. 3, the same 16 bytes, which is what the
+// attention kernel reads. With S = max |value| of the block / 127 (at least 2^-14), rounded up to 5 significant bits: m = rtne(256 scale / S) in bits
+// 0 .. 12, three bits of S's 12 (float bits 19 .. 30) in bits 13 .. 15, c = rtne(256 offset scale / S) + 128 in bits 16 .. 31.
+// Read back: value = (code m + c - 128) S / 256, the values QEngine computes with
+GGML_API void quantize_row_kv4_ref(const float * GGML_RESTRICT x, block_kv4 * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_kv4(const block_kv4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_q4_g_ref(const float * GGML_RESTRICT x, block_q4_g * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_q5_K_ref(const float * GGML_RESTRICT x, block_q5_K * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_q6_K_ref(const float * GGML_RESTRICT x, block_q6_K * GGML_RESTRICT y, int64_t k);

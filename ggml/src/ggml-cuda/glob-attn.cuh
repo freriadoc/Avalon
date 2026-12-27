@@ -1,0 +1,13 @@
+// GGML_OP_WIN_ATTN, mode 1 (ggml_glob_attn, ggml.h): Muse Glimmer's full-attention layers for a pass of 1 to 16 tokens in one
+// launch, by QEngine's k_attention (qe/kernels/attention.cuh; MIT License, Copyright (c) 2026 Krzysztof Jagus, qe/LICENSE) on
+// llama.cpp's cache rows in the model's trained 4-bit format (GGML_TYPE_KV4). NVIDIA, Ampere and later.
+#include "common.cuh"
+
+// the name of the step's input tensor of a graph with the op: the backend plans the launch when it is set
+#define GGML_CUDA_GLOB_ATTN_STEP "ga_step"
+
+bool ggml_cuda_glob_attn_supported(int device, const ggml_tensor * op);
+void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_glob_attn_release(const ggml_backend_cuda_context * ctx);
+// the next pass as llama.cpp sets it (host), 3 + 5 n words (ggml_glob_attn): the plan of k_attention for it, to the device
+void ggml_cuda_glob_attn_step(int device, const int32_t * step, int count);

@@ -134,6 +134,43 @@ static __device__ void quantize_f32_q5_1_block(const float * __restrict__ x, blo
     memcpy(y->qh, &qh, sizeof(qh));
 }
 
+// GGML_TYPE_KV4 (ggml-quants.h, quantize_row_kv4_ref): every step rounded once, whatever the compiler may fuse or reorder elsewhere
+static __device__ void quantize_f32_kv4_block(const float * __restrict__ x, block_kv4 * __restrict__ y) {
+    for (int j = 0; j < 64; j++) {
+        y->qs[j] = 0;
+    }
+    float sc[4], of[4], big = 0.0f;
+    for (int G = 0; G < 4; G++) {
+        const float * v = x + 32*G;
+        float hi = v[0], lo = v[0];
+        for (int i = 1; i < 32; i++) {
+            hi = fmaxf(hi, v[i]);
+            lo = fminf(lo, v[i]);
+        }
+        const float d     = __fsub_rn(hi, lo);
+        const float span  = d > 0.0f ? d : fabsf(hi);
+        const half  hs    = __float2half_rn(fmaxf(__fdiv_rn(span, 15.0f), 0x1p-24f));
+        const float scale = __half2float(hs);
+        const half  ho    = __float2half_rn(__fdiv_rn(lo, scale));
+        const float off   = __half2float(ho);
+        sc[G] = scale;
+        of[G] = off;
+        for (int i = 0; i < 32; i++) {
+            const int c = max(0, min(15, __float2int_rn(__fsub_rn(__fdiv_rn(v[i], scale), off))));
+            y->qs[((i >> 2) & 3)*16 + G*4 + (i & 3)] |= (uint8_t) (c << (i & 16 ? 4 : 0));
+        }
+        big = fmaxf(big, fmaxf(fabsf(__fmul_rn(off, scale)), fabsf(__fmul_rn(__fadd_rn(off, 15.0f), scale))));
+    }
+    const float    S  = __uint_as_float((__float_as_uint(fmaxf(fmaxf(__fmul_rn(big, 1.0f/127.0f), 0x1p-14f), 1e-30f)) + 0x0007ffffu) & 0xfff80000u);
+    const float    z  = __fdiv_rn(256.0f, S);
+    const uint32_t sb = __float_as_uint(S) >> 19;
+    for (int G = 0; G < 4; G++) {
+        const uint32_t m = (uint32_t) __float2int_rn(__fmul_rn(sc[G], z)), c = (uint32_t) (__float2int_rn(__fmul_rn(__fmul_rn(of[G], sc[G]), z)) + 128);
+        const uint32_t r = m | (sb >> (3*G) & 7) << 13 | c << 16;
+        ((uint32_t *) y->hd)[G] = r;
+    }
+}
+
 static __device__ void quantize_f32_q8_0_block(const float * __restrict__ x, block_q8_0 * __restrict__ y) {
     float amax = 0.0f; // absolute max
 
