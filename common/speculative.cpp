@@ -215,6 +215,9 @@ struct common_speculative_impl {
     // the draft reads the target's last W positions only (common_speculative_window); 0: all of them
     virtual int32_t window() const { return 0; }
 
+    // rows of the sequence were left out of process(), all behind the window: what the draft holds of it goes (common_speculative_skip)
+    virtual void skip(llama_seq_id /*seq_id*/) {}
+
     // draft() reads the prompt's tokens (common_speculative_draft_params::prompt): the n-gram drafters only
     virtual bool reads_prompt() const { return false; }
 
@@ -1826,6 +1829,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     int32_t window() const override { return nat.d ? 0 : n_window; }
 
+    void skip(llama_seq_id seq_id) override {
+        auto * mem = nat.d || seq_id < 0 || seq_id >= (llama_seq_id) n_seq ? nullptr : llama_get_memory(params.ctx_dft);
+        if (mem && llama_memory_seq_pos_max(mem, seq_id) >= 0) {
+            llama_memory_seq_rm(mem, seq_id, -1, -1);
+        }
+    }
+
     bool process_early() const override {
         // the ggml drafter only (the GPU drafter's own path reads the target's rows on the host)
         static const bool early = !getenv("LLAMA_DFLASH_EARLY") || atoi(getenv("LLAMA_DFLASH_EARLY")) != 0;
@@ -1909,6 +1919,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (tail_on && n_window > 0 && beg > i_batch_beg[seq_id] &&
                         batch_in.tokens[end].pos[0] - batch_in.tokens[beg].pos[0] >= n_window - 1) {
                     i_batch_beg[seq_id] = beg;
+                    skip(seq_id);   // a hole in front of the tail: the positions held, further back, are outside the window too
                 }
             }
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
@@ -4412,6 +4423,21 @@ bool common_speculative_process_early(common_speculative * spec) {
         }
     }
     return true;
+}
+
+void common_speculative_skip(common_speculative * spec, const common_batch & batch) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (int32_t i = 0; i < batch.size(); ++i) {
+        const llama_seq_id id = batch.tokens[i].seq_id;
+        if (i > 0 && id == batch.tokens[i - 1].seq_id) {
+            continue;
+        }
+        for (auto & impl : spec->impls) {
+            impl->skip(id);
+        }
+    }
 }
 
 int32_t common_speculative_window(const common_speculative * spec) {

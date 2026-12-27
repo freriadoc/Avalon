@@ -111,6 +111,11 @@ bool common_speculative_process_early(common_speculative * spec);
 // A prompt's batch followed by W prompt tokens or more does not need common_speculative_process()
 int32_t common_speculative_window(const common_speculative * spec);
 
+// the batch is one that common_speculative_process() does not get (a prompt's batch followed by the draft's whole window): what
+// the draft holds of its sequences is further back still, outside its window, and is dropped. Its memory takes consecutive
+// positions only: kept, it refused the prompt's last batches after the hole
+void common_speculative_skip(common_speculative * spec, const common_batch & batch);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 

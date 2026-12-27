@@ -4992,6 +4992,9 @@ private:
         }
 
         int ret = 0;
+        if (spec_skip) {
+            common_speculative_skip(spec.get(), batch.view);   // the draft's memory would not follow the batches it gets next
+        }
         bool spec_done = spec_skip, spec_ok = true;   // the draft's processing done early (common_speculative_process_early)
         const int64_t dt0 = ggml_time_us(); int64_t dw0 = 0, dw1 = 0;
         queue_tasks.yield_to_queue([&]() {
