@@ -703,7 +703,7 @@ static void q4g_residual_launch(const q4g_residual_args & a, const unsigned T, c
 static constexpr int Q4G_ACT_K = 16384, Q4G_LDT = 64;
 static int q4g_ldt(const int64_t T) { return T > 32 ? Q4G_LDT : T > 16 ? 32 : T > 8 ? 16 : 8; }
 // q4g_act_buf: INT8 rows, their scales and sums, the largest values of a GLU's rows, then the ring's counters (at 0 between two launches) and its partial sums
-static constexpr size_t Q4G_XS = ((size_t) vt::scales_len(Q4G_ACT_K, Q4G_LDT) * sizeof(float) + 255) / 256 * 256, Q4G_ACT_SIZE = Q4G_LDT * Q4G_ACT_K + Q4G_XS + 256, Q4G_RING_CTR = 4096, Q4G_RING_WS = 4u << 20;
+static constexpr size_t Q4G_XS = ((size_t) vt::scales_len(Q4G_ACT_K, Q4G_LDT) * sizeof(float) + 255) / 256 * 256, Q4G_ACT_SIZE = Q4G_LDT * Q4G_ACT_K + Q4G_XS + 256, Q4G_RING_CTR = 4096, Q4G_RING_WS = 6u << 20;   // down at 64 rows in 3 pieces a unit: 4.9 MiB
 // a prompt's kernel, ctx.q4g_chunk_buf (6.3 MiB on a 3090): its counters (at 0 between two launches), the largest values of a GLU's rows, the scales and sums of the INT8
 // rows that ggml_cuda_q4g_tiles_residual leaves in the place of their fp32 rows, and the kernel's partial sums, a piece a block
 typedef vt::ChunkShape<4, 4, 4, 2> q4g_chunk;
