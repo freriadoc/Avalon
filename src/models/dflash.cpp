@@ -731,7 +731,15 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
     ggml_tensor * inp_tokens = inp->tokens;
 
-    ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+    // the rows sent in the table's type, dequantized on the device (llm_graph_context::build_inp_embd)
+    ggml_tensor * inpL = nullptr;
+    if (llama_embd_raw_rows(tok_embd, n_tokens)) {
+        ggml_tensor * rows = ggml_get_rows_raw(ctx0, tok_embd, inp->tokens);
+        ggml_build_forward_order(gf, rows);
+        inpL = ggml_cast(ctx0, rows, GGML_TYPE_F32);
+    } else {
+        inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+    }
     if (hparams.f_embedding_scale != 0.0f) {
         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
     }

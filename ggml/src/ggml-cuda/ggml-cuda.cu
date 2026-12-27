@@ -8843,6 +8843,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 2;
     }
 
+    if (node->op == GGML_OP_CONCAT && ggml_get_op_params_i32(node, 0) == 0) {
+        // a chain of concatenations along the rows (a DFlash draft's target features) read by products by weights in tiles alone: their INT8 rows
+        const ggml_tensor * x[8] = { node->src[0], node->src[1] };
+        int n = 2, last = i;
+        while (n < 8 && last + 1 < cgraph->n_nodes && cgraph->nodes[last + 1]->op == GGML_OP_CONCAT && ggml_get_op_params_i32(cgraph->nodes[last + 1], 0) == 0 &&
+                cgraph->nodes[last + 1]->src[0] == cgraph->nodes[last] && cgraph->nodes[last + 1]->src[1] != cgraph->nodes[last] &&
+                ggml_node_get_use_count(cgraph, last) == 1 && !(cgraph->nodes[last]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            x[n++] = cgraph->nodes[++last]->src[1];
+        }
+        if (last > i && ggml_cuda_q4g_rows_only(cgraph, last) && ggml_cuda_q4g_tiles_parts(*cuda_ctx, x, n, cgraph->nodes[last])) {
+            return last - i;
+        }
+    }
+
     // the first weights the products of x ask for, from node k on (ggml_cuda_q4g_tiles_residual)
     const ggml_tensor * q4g_next[4];
     const auto q4g_nexts = [&](const int k, const ggml_tensor * x) {

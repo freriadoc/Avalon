@@ -2754,8 +2754,12 @@ bool llama_embd_raw_rows(const ggml_tensor * table, int64_t n_rows) {
         case GGML_TYPE_IQ4_NL:   // UD-Q3_K_XL's token_embd (3090, 22 Dec. 2026: 156 MB of F32 rows copied before a 19k prompt)
             return true;
         case GGML_TYPE_Q4_K:     // Muse Glimmer's: 54 MB of F32 rows for 2048 tokens, the GPU idle for 2.7 ms before each batch of a
-        case GGML_TYPE_Q4_G:     // prompt (RTX 3090). For a prompt only: a step's 16 rows gain nothing
-            return n_rows > LLAMA_GRAPH_SMALL_MAX_TOKENS;
+        case GGML_TYPE_Q4_G:     // prompt (RTX 3090); a step's 16 to 24 rows, sent for the draft and for the verification: 24 us each
+        {
+            // LLAMA_EMBD_RAW_SMALL=0: for a prompt only
+            static const bool small = !getenv("LLAMA_EMBD_RAW_SMALL") || atoi(getenv("LLAMA_EMBD_RAW_SMALL")) != 0;
+            return small || n_rows > LLAMA_GRAPH_SMALL_MAX_TOKENS;
+        }
         default:
             return false;
     }
