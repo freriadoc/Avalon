@@ -432,6 +432,20 @@ public:
         return -1;
     }
 
+    // the number of different positions of sequence seq_id present in the cells
+    size_t seq_pos_n(llama_seq_id seq_id) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        size_t n = 0;
+        llama_pos last = -1;
+        for (const auto & e : seq_pos[seq_id]) {   // (pos, cell) pairs in the order of the positions
+            n   += e.first != last;
+            last = e.first;
+        }
+        return n;
+    }
+
     // the minimum position of sequence seq_id currently present in any of the cells
     // return -1 if the sequence is not present
     llama_pos seq_pos_min(llama_seq_id seq_id) const {

@@ -210,6 +210,26 @@ public:
     const llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 };
 
+// GGML_OP_WIN_ATTN (muse-glimmer.cpp): the tokens' positions, from which the backend plans the launch, and the rows
+// of the KV cache it must take first (llama_kv_cache::wz_import)
+class llm_graph_input_wz : public llm_graph_input_i {
+public:
+    llm_graph_input_wz(const llama_kv_cache_iswa_context * mctx) : mctx(mctx) {}
+    virtual ~llm_graph_input_wz() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    // off: a graph that would have taken the op but for its ubatch (llama_kv_cache::wz_ok said no): kept while ubatches are such
+    bool off = false;
+
+    ggml_tensor * pos = nullptr; // I32 [2*n_batch + 3]: llama_kv_cache::wz_step
+    ggml_tensor * imp = nullptr; // I32 [2 + n_swa]
+
+    const llama_kv_cache_iswa_context * mctx;
+};
+
 // temperature tuning, used by llama4
 class llm_graph_input_attn_temp : public llm_graph_input_i {
 public:

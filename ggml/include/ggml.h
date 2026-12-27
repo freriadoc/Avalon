@@ -594,6 +594,7 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_QSA_SELECT,
         GGML_OP_QSA_DECODE,
+        GGML_OP_WIN_ATTN,
 
         GGML_OP_UNARY,
 
@@ -2849,6 +2850,32 @@ extern "C" {
     //   meta         I32 [4]  first position (or < 0 for order mode), complete pools (as ggml_qsa_pool_layout's)
     //   k, v         [head_dim, n_head_kv, n_cells] (F16, Q8_0, Q4_0)
     // result: F32 [head_dim, n_head, 1, n_t] (flash attention's layout)
+    // The sliding-window attention of a few consecutive tokens of one sequence in one launch, on the raw products of the
+    // layer: the RMS norms of Q and K (no weight: q_scale is Q's), RoPE, the K and V rows written to the KV cache, the
+    // scores over the last 2048 positions, sigmoid(gate) x the output. A backend keeps the window's keys in a form of its
+    // own (CUDA: INT8 tiles after QEngine's k_winzero, win-attn.cu), filled from the cache's rows whenever something else
+    // wrote them: src[8], an input I32 {first position, n, cell of each}, set by the caller before each pass (n = 0: nothing
+    // to take). No CPU implementation: built only for a backend that supports it.
+    //   q, gate      F32 [n_head * 128, n_t]      k, v   F32 [n_head_kv * 128, n_t]
+    //   pos          I32 [2 n_t + 3], an input: each token's position, each token's parent among them (-1: none; a token
+    //                sees the cache, its ancestors and itself, at its parent's position + 1), then the private copy of
+    //                branches that the pass takes back first {copy, tile, tiles} (0: none)
+    //   cells        I64 [n_t]: the rows of kv_k, kv_v the tokens are stored in
+    //   kv_k, kv_v   F16, rows of n_head_kv * 128
+    // result: F32 [n_head * 128, n_t]
+    GGML_API struct ggml_tensor * ggml_win_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * pos,
+            struct ggml_tensor  * kv_k,
+            struct ggml_tensor  * kv_v,
+            struct ggml_tensor  * cells,
+            int32_t               layer,       // its number among the window layers
+            float                 q_scale,
+            float                 freq_base);
     GGML_API struct ggml_tensor * ggml_qsa_decode(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,

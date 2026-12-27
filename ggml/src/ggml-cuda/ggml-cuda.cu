@@ -65,6 +65,7 @@
 #include "ggml-cuda/dflash-conv.cuh"
 #include "ggml-cuda/qsa-select.cuh"
 #include "ggml-cuda/qsa-decode.cuh"
+#include "ggml-cuda/win-attn.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/sum.cuh"
 #include "ggml-cuda/sumrows.cuh"
@@ -1090,6 +1091,7 @@ void ggml_cuda_prime_queues(int device) {
 }
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    ggml_cuda_win_attn_release(this);   // GGML_OP_WIN_ATTN: its key tiles, the stream and the cache rows they point to
     delete mk_owned;
     ggml_cuda_unregister_context(this);
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
@@ -1293,6 +1295,19 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     const ggml_cuda_hc_tiles_write rows(tensor);
     const ggml_cuda_head_tiles_write head_rows(tensor);   // GGML_CUDA_HEAD_TILES
     const ggml_cuda_q4g_tiles_write q4g_rows(tensor);     // GGML_CUDA_Q4G_TILES
+
+    // GGML_OP_WIN_ATTN: its two inputs carry a message to the backend (the step's plan, the rows to take first), not data
+    // for a kernel: nothing is written on the card here, where the pass before may still run
+    if (tensor->name[0] == 'w' && tensor->name[1] == 'z' && offset == 0) {
+        if (strcmp(tensor->name, GGML_CUDA_WIN_ATTN_POS) == 0) {
+            ggml_cuda_win_attn_positions(ctx->device, (const int32_t *) data, (int) (size / sizeof(int32_t)));
+            return;
+        }
+        if (strcmp(tensor->name, GGML_CUDA_WIN_ATTN_IMP) == 0) {
+            ggml_cuda_win_attn_import(ctx->device, (const int32_t *) data, tensor->data);
+            return;
+        }
+    }
 
     cudaStream_t st = ggml_cuda_once_stream(ctx->device);
     cudaError_t err = cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, st);
@@ -3945,6 +3960,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_QSA_DECODE:
             ggml_cuda_op_qsa_decode(ctx, dst);
+            break;
+        case GGML_OP_WIN_ATTN:
+            ggml_cuda_op_win_attn(ctx, dst);
             break;
         default:
             return false;
@@ -13092,6 +13110,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return true;
         case GGML_OP_QSA_DECODE:
             return ggml_cuda_qsa_decode_supported(op);
+        case GGML_OP_WIN_ATTN:
+            return ggml_cuda_win_attn_supported(dev_ctx->device, op);
 
         default:
             return false;

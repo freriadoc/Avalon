@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <tuple>
+#include <mutex>
 
 class llama_memory_hybrid_idx_context;
 
@@ -1157,6 +1158,12 @@ struct llama_model_muse_glimmer : public llama_model_base {
     llama_model_muse_glimmer(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+
+    // GGML_OP_WIN_ATTN: by layer, the one value of attn_q_norm's weight (qk_scale_factor) when attn_k_norm's is ones, else 0;
+    // read from the loaded weights once, by the first graph that asks
+    const std::vector<float> & wz_q_scales() const;
+    mutable std::once_flag     wz_q_once;
+    mutable std::vector<float> wz_q;
 
     struct graph : public llm_graph_context {
         graph(const llama_model & model, const llm_graph_params & params);

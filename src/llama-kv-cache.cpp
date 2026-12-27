@@ -440,6 +440,8 @@ llama_kv_cache::llama_kv_cache(
 }
 
 void llama_kv_cache::clear(bool data) {
+    wz_end = -1;
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -469,6 +471,8 @@ void llama_kv_cache::clear(bool data) {
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    wz_end = p1 < 0 && p0 >= 0 ? std::min(wz_end, p0) : -1;   // GGML_OP_WIN_ATTN: a cut tail leaves the tiles before it
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return true;
@@ -528,6 +532,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    wz_end = -1;
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -620,6 +626,30 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 }
 
 bool llama_kv_cache::seq_keep_rows(llama_seq_id seq_id, const int32_t * rows, int32_t n_rows) {
+    // GGML_OP_WIN_ATTN: the kept path ends in a branch; beside the first chain, its private copy is taken back by the next pass
+    if (wz_seen == wz_applies && !wz_branch.empty() && tree_seq == seq_id && n_rows > 0) {
+        int32_t last = rows[0];
+        for (int32_t i = 1; i < n_rows; ++i) {
+            if (rows[i] >= 0 && rows[i] < (int32_t) wz_depth.size() && wz_depth[rows[i]] > wz_depth[last]) {
+                last = rows[i];
+            }
+        }
+        if (last >= 0 && last < (int32_t) wz_depth.size() && wz_depth[last] + 1 == n_rows) {
+            const llama_pos end = wz_pos0 + n_rows;
+            if (wz_branch[last] > 0) {
+                wz_back[0] = wz_branch[last];
+                wz_back[1] = wz_pos0/64;
+                wz_back[2] = (end - 1)/64 - wz_pos0/64 + 1;
+                wz_end     = end;
+            } else {
+                wz_end = std::min(wz_end, end);
+            }
+        } else {
+            wz_end = -1;
+        }
+        wz_branch.clear();
+    }
+
     if (tree_cells.empty() || tree_seq != seq_id) {
         return false;
     }
@@ -642,6 +672,8 @@ bool llama_kv_cache::seq_keep_rows(llama_seq_id seq_id, const int32_t * rows, in
 }
 
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+    wz_end = -1;
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -669,6 +701,8 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    wz_end = -1;
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -719,6 +753,8 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    wz_end = -1;
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -1200,6 +1236,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 }
 
 void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -1686,6 +1723,84 @@ ggml_tensor * llama_kv_cache::build_input_v_rot(ggml_context * ctx) const {
     }
 
     return res;
+}
+
+bool llama_kv_cache::wz_ok(const llama_ubatch & ubatch) const {
+    const int32_t n = (int32_t) ubatch.n_tokens;
+    if (n < 1 || ubatch.pos == nullptr || ubatch.seq_id == nullptr || ubatch.n_seq_id == nullptr) {
+        return false;
+    }
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return false;
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        const int32_t q = ubatch.parent ? ubatch.parent[i] : i - 1;
+        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq_id ||
+                (i == 0 ? q != -1 : q < 0 || q >= i || ubatch.pos[i] != ubatch.pos[q] + 1)) {
+            return false;
+        }
+    }
+    if (wz_end >= ubatch.pos[0] && wz_applies == wz_seen + 1) {
+        return true;   // the ring holds the rows' window: nothing but the op applied a ubatch since it took the cache's keys (wz_step)
+    }
+    // else the op takes its keys from the cache: all the positions of the window must be there
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    const llama_pos pmin = cells.seq_pos_min(seq_id), pmax = cells.seq_pos_max(seq_id);
+    const llama_pos first = std::max<llama_pos>(0, ubatch.pos[0] - (llama_pos) (model.hparams.n_swa - 1));
+    return pmin >= 0 && pmin <= first && (llama_pos) cells.seq_pos_n(seq_id) == pmax - pmin + 1;
+}
+
+void llama_kv_cache::wz_step(const llama_ubatch * ubatch, std::vector<int32_t> & imp, std::vector<int32_t> & step) const {
+    const llama_pos pos0 = ubatch->pos[0];
+    const int32_t   n    = (int32_t) ubatch->n_tokens;
+
+    // the rows' branches: a new one wherever a row does not follow the row before it
+    step.assign(2*n + 3, 0);
+    wz_branch.assign(n, 0);
+    wz_depth .assign(n, 0);
+    int32_t branches = 0;
+    int32_t chain    = n;   // rows of the first chain
+    for (int32_t i = 0; i < n; ++i) {
+        const int32_t q = ubatch->parent ? ubatch->parent[i] : i - 1;
+        GGML_ASSERT((i == 0 ? q == -1 : q >= 0 && q < i && ubatch->pos[i] == ubatch->pos[q] + 1) &&
+                "GGML_OP_WIN_ATTN: every row of a ubatch must follow an earlier one");
+        if (i > 0 && q != i - 1) {
+            if (branches++ == 0) {
+                chain = i;
+            }
+        }
+        wz_branch[i] = branches;
+        wz_depth [i] = i > 0 ? wz_depth[q] + 1 : 0;
+        step[i]      = ubatch->pos[i];
+        step[n + i]  = q;
+    }
+
+    const bool follows = wz_applies == wz_seen + 1;   // nothing but the op applied a ubatch since its last pass
+    imp.assign(2, 0);
+    if (wz_end < pos0 || !follows) {
+        const llama_pos first = std::max<llama_pos>(0, pos0 - (llama_pos) (model.hparams.n_swa - 1));
+        imp[0] = first;
+        imp[1] = pos0 - first;
+        imp.resize(2 + imp[1], -1);
+        const llama_seq_id seq_id = ubatch->seq_id[0][0];
+        const auto & cells = v_cells[seq_to_stream[seq_id]];
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (cells.is_empty(i) || !cells.seq_has(i, seq_id)) {
+                continue;
+            }
+            const llama_pos p = cells.pos_get(i);
+            if (p >= first && p < pos0) {
+                imp[2 + (p - first)] = (int32_t) i;
+            }
+        }
+    } else if (wz_back[0] > 0) {
+        std::copy(wz_back, wz_back + 3, step.begin() + 2*n);
+    }
+    wz_back[0] = 0;
+    wz_end     = pos0 + chain;
+    wz_seen    = wz_applies;
+    wz_pos0    = pos0;
 }
 
 void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
@@ -2435,6 +2550,8 @@ void llama_kv_cache::state_read_sinfo(
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
 const slot_info_vec_t *   sinfos_in) {
+    wz_end = -1;
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2984,6 +3101,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 }
 
 void llama_kv_cache::state_clear(llama_seq_id seq_id) {
+    wz_end = -1;
     if (seq_id == -1) {
         clear(true);
         return;
@@ -3013,6 +3131,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id) {
 
 // the cleared ranges mirror the write pattern of state_read_data() - keep both in sync
 void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo) {
+    wz_end = -1;
     if (seq_id == -1) {
         clear(true);
         return;
@@ -3150,6 +3269,7 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
+    kv->wz_applied();   // (here and not in apply_ubatch: prepare() applies every ubatch once more to plan the batch)
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv = kv->get_n_kv(sinfos[i_cur]);
 
@@ -3224,6 +3344,15 @@ ggml_tensor * llama_kv_cache_context::layer_rot(ggml_tensor * rot, int32_t il) c
 
 void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {
     kv->set_input_k_shift(dst);
+}
+
+void llama_kv_cache_context::set_input_wz(ggml_tensor * imp, ggml_tensor * step, const llama_ubatch * ubatch) const {
+    std::vector<int32_t> rows, st;
+    kv->wz_step(ubatch, rows, st);
+    GGML_ASSERT((int64_t) rows.size() <= ggml_nelements(imp) && (int64_t) st.size() == ggml_nelements(step));
+    // the import first: the backend plans the pass when the step is set
+    ggml_backend_tensor_set(imp,  rows.data(), 0, rows.size()*sizeof(int32_t));
+    ggml_backend_tensor_set(step, st.data(),   0, st.size()*sizeof(int32_t));
 }
 
 void llama_kv_cache_context::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {

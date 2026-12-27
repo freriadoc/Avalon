@@ -1131,6 +1131,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_POST",
     "QSA_SELECT",
     "QSA_DECODE",
+    "WIN_ATTN",
 
     "UNARY",
 
@@ -1152,7 +1153,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DFLASH_CONV",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1252,6 +1253,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_post(x, residual, post, comb)",
     "qsa_select(sel, top_score, kq_mask)",
     "qsa_decode(q, idx_q, idx_k, ...)",
+    "win_attn(q, k, v, gate, pos, kv_k, kv_v, cells)",
 
     "unary(x)",
 
@@ -1273,7 +1275,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dflash_conv(x)",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6735,6 +6737,45 @@ void ggml_gated_delta_net_set_replay(
 }
 
 // ggml_lightning_indexer
+
+struct ggml_tensor * ggml_win_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * pos,
+        struct ggml_tensor  * kv_k,
+        struct ggml_tensor  * kv_v,
+        struct ggml_tensor  * cells,
+        int32_t               layer,
+        float                 q_scale,
+        float                 freq_base) {
+    const int64_t n_t = ggml_nelements(cells);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_nelements(q) % n_t == 0 && ggml_nelements(q) == ggml_nelements(gate) && ggml_nelements(k) == ggml_nelements(v));
+    GGML_ASSERT(pos->type == GGML_TYPE_I32 && cells->type == GGML_TYPE_I64 && ggml_nelements(pos) == 2*n_t + 3);
+    GGML_ASSERT(kv_k->type == GGML_TYPE_F16 && kv_v->type == GGML_TYPE_F16);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ggml_nelements(q) / n_t, n_t);
+
+    ggml_set_op_params_i32(result, 0, 0);   // mode: the attention
+    ggml_set_op_params_i32(result, 1, layer);
+    ggml_set_op_params_f32(result, 2, q_scale);
+    ggml_set_op_params_f32(result, 3, freq_base);
+
+    result->op     = GGML_OP_WIN_ATTN;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = gate;
+    result->src[4] = pos;
+    result->src[5] = kv_k;
+    result->src[6] = kv_v;
+    result->src[7] = cells;
+
+    return result;
+}
 
 struct ggml_tensor * ggml_qsa_decode(
         struct ggml_context * ctx,

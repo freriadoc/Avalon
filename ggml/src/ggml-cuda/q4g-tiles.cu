@@ -651,17 +651,23 @@ bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_te
             return false;
         }
     }
-    // a row is read whole before its outputs are written: an output may lie on an input exactly, on nothing else
+    // a row is read whole before its outputs are written: an output may lie on an input exactly, on nothing else; with one
+    // row, anywhere on the inputs (every thread of the block has loaded them before the first write: block_reduce's barrier),
+    // which ggml-alloc does when the residual's block was freed next to another one (Muse Glimmer's window attention op)
     const auto apart = [](const ggml_tensor * p, const ggml_tensor * q) {
         const char * p0 = (const char *) p->data, * q0 = (const char *) q->data;
         return p0 + ggml_nbytes(p) <= q0 || q0 + ggml_nbytes(q) <= p0;
     };
+    static const bool one_row_any = !getenv("GGML_CUDA_Q4G_RESIDUAL_ONE_ROW") || atoi(getenv("GGML_CUDA_Q4G_RESIDUAL_ONE_ROW")) != 0;   // 0: the rule of several rows
     for (const ggml_tensor * o : { (const ggml_tensor *) res, (const ggml_tensor *) h }) {
-        if (!apart(o, wpost) || !apart(o, wpre) || (o->data != y->data && !apart(o, y)) || (o->data != add->data && !apart(o, add))) {
+        if (o == h && rows_only) {
+            continue;   // not written
+        }
+        if (!apart(o, wpost) || !apart(o, wpre) || ((T > 1 || !one_row_any) && ((o->data != y->data && !apart(o, y)) || (o->data != add->data && !apart(o, add))))) {
             return false;
         }
     }
-    if (!apart(res, h)) {
+    if (!rows_only && !apart(res, h)) {
         return false;
     }
     q4g_residual_args a{};

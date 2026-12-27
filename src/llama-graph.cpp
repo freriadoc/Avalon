@@ -280,7 +280,7 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
 }
 
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
-    if (ubatch->pos && pos) {
+    if (ubatch->pos && pos && pos->buffer) {   // (no reader when GGML_OP_WIN_ATTN takes every layer with RoPE)
         const int64_t n_tokens = ubatch->n_tokens;
 
         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
@@ -319,6 +319,20 @@ bool llm_graph_input_pos::can_reuse(const llm_graph_params & params) {
     res &= pos->ne[0] == params.ubatch.n_tokens*n_pos_per_embd;
 
     return res;
+}
+
+void llm_graph_input_wz::set_input(const llama_ubatch * ubatch) {
+    if (!pos || !pos->buffer || !imp || !imp->buffer) {
+        return;   // (no layer took the op)
+    }
+    mctx->get_swa()->set_input_wz(imp, pos, ubatch);
+}
+
+bool llm_graph_input_wz::can_reuse(const llm_graph_params & params) {
+    mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
+
+    const bool ok = mctx->get_swa()->wz_ok(params.ubatch);
+    return off ? !ok : ok && pos->ne[0] == 2*(int64_t) params.ubatch.n_tokens + 3;
 }
 
 void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
@@ -826,7 +840,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
-        if (self_v_idxs_swa) {
+        if (self_v_idxs_swa && self_v_idxs_swa->buffer) {   // (GGML_OP_WIN_ATTN takes the K indices only)
             mctx->get_swa()->set_input_v_idxs(self_v_idxs_swa, ubatch);
         }
     }
