@@ -2544,6 +2544,12 @@ void common_checkpoint_spare::resize(std::vector<uint8_t> & data, size_t size) {
         }
         // the states of a context differ by ~2 MiB (113.7 to 116.0 MiB seen): the largest one seen fits them all
         largest = std::max(largest, size);
+        for (size_t i = more.size(); i-- > 0 && buf.capacity() < size; ) {
+            if (more[i].capacity() >= size) {
+                buf.swap(more[i]);
+                more.erase(more.begin() + i);
+            }
+        }
         const bool spare = buf.capacity() >= size;
         if (spare) {
             data.swap(buf);
@@ -2556,7 +2562,7 @@ void common_checkpoint_spare::resize(std::vector<uint8_t> & data, size_t size) {
 
 void common_checkpoint_spare::prepare() {
     std::lock_guard<std::mutex> lock(mu);
-    if (busy || largest == 0 || buf.capacity() > 0) {
+    if (busy || largest == 0 || buf.capacity() > 0 || !more.empty()) {
         return;
     }
     if (worker.joinable()) {
@@ -2581,8 +2587,25 @@ void common_checkpoint_spare::recycle(std::vector<uint8_t> & data) {
         buf.swap(data);
         return;
     }
+    if (data.capacity() >= largest) {
+        more.push_back(std::move(data));
+        data = {};
+        return;
+    }
     // not kept: freed by a thread, not by the caller's (the server's, between two requests: 11 ms per 112.6 MiB state)
     std::thread([gone = std::move(data)]() mutable { std::vector<uint8_t>().swap(gone); }).detach();
+}
+
+void common_checkpoint_spare::trim() {
+    std::lock_guard<std::mutex> lock(mu);
+    if (!busy && buf.capacity() == 0 && !more.empty()) {
+        buf.swap(more.back());
+        more.pop_back();
+    }
+    if (!more.empty()) {
+        std::thread([gone = std::move(more)]() mutable { gone.clear(); }).detach();
+        more.clear();
+    }
 }
 
 void common_prompt_checkpoint::update_tgt(

@@ -1334,14 +1334,19 @@ struct common_checkpoint_spare {
     // ~50 ms of page faults do not run beside its steps. A request that comes before it is done waits for it
     void prepare();
 
-    // the buffer of a checkpoint that goes (its pages already there) kept as the spare, if none is there; else freed by a
-    // thread of its own (data left empty)
+    // the buffer of a checkpoint that goes (its pages already there) kept as the spare, or behind it for the request's next
+    // checkpoints (data left empty): freeing two states of 118 MiB before a request's first batch held it 17 ms, by a thread
+    // too (the process's memory map is locked meanwhile)
     void recycle(std::vector<uint8_t> & data);
+
+    // the buffers behind the spare freed, by a thread: called when an answer is done
+    void trim();
 
 private:
     static constexpr size_t floor_bytes = (size_t) 16 << 20;   // small states: nothing to gain
     std::mutex mu;
     std::vector<uint8_t> buf;
+    std::vector<std::vector<uint8_t>> more;   // behind buf, each of at least largest bytes when it came
     std::thread worker;
     bool busy = false;
     size_t largest = 0;

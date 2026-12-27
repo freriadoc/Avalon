@@ -1871,6 +1871,8 @@ private:
                 if (ckpt_pending && ckpt_pending_slot == slot.id) {
                     checkpoint_finish();   // held, and no step came
                 }
+                ckpt_spare.trim();
+                ckpt_spare_dft.trim();
                 ckpt_spare.prepare();
                 ckpt_spare_dft.prepare();
                 // the prompt cache's staging for this slot's next save (server_prompt_cache::stage_reserve)
@@ -3150,7 +3152,7 @@ private:
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         it->pos_min, it->pos_max, it->n_tokens, (float) it->size() / 1024 / 1024);
 
-                ckpt_spare.recycle(it->data_tgt);
+                ckpt_spare.recycle(it->data_tgt); ckpt_spare_dft.recycle(it->data_dft);
                 it = slot.prompt.checkpoints.erase(it);
                 continue;
             }
@@ -3166,7 +3168,7 @@ private:
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            ckpt_spare.recycle(slot.prompt.checkpoints.front().data_tgt);
+            ckpt_spare.recycle(slot.prompt.checkpoints.front().data_tgt); ckpt_spare_dft.recycle(slot.prompt.checkpoints.front().data_dft);
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
         }
 
@@ -3176,7 +3178,7 @@ private:
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if (it->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", it->n_tokens);
-                    ckpt_spare.recycle(it->data_tgt);
+                    ckpt_spare.recycle(it->data_tgt); ckpt_spare_dft.recycle(it->data_dft);
                     it = slot.prompt.checkpoints.erase(it);
                 } else {
                     ++it;
@@ -4585,7 +4587,7 @@ private:
                                     const auto & cur = *it;
                                     if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
                                         SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
-                                        ckpt_spare.recycle(it->data_tgt);
+                                        ckpt_spare.recycle(it->data_tgt); ckpt_spare_dft.recycle(it->data_dft);
                                         it = slot.prompt.checkpoints.erase(it);
                                     } else {
                                         ++it;
@@ -4743,8 +4745,22 @@ private:
                     // ubatch, while the break makes a small ubatch of it, whose experts run mostly on the CPU (19k prompt,
                     // a 42-token header: ~0.9 s of the first prompt, ~0.2 s of each next one, 5785 -> 5581 ms). The
                     // checkpoint served a request that keeps that header and changes everything after it only
-                    constexpr int32_t ckpt_user_min = 512;
+                    // (a dense model has no such ubatch: the header costs its tokens, once instead of at each new conversation:
+                    // Muse Glimmer's 149, first token 16 ms sooner on an RTX 3090. LLAMA_SERVER_CKPT_HEADER=0: 512 too)
+                    static const bool ckpt_header = !getenv("LLAMA_SERVER_CKPT_HEADER") || atoi(getenv("LLAMA_SERVER_CKPT_HEADER")) != 0;
+                    const int32_t ckpt_user_min = ckpt_header && dense_tgt ? 96 : 512;
                     const auto last_user_pos = spans.last_user_message_pos() >= ckpt_user_min ? spans.last_user_message_pos() : -1;
+                    // no break where a checkpoint is already made: a request restored from it starts one token before it, and that
+                    // token was a pass of its own (~20 ms for Muse Glimmer on an RTX 3090). It becomes this task's, as in create_checkpoint
+                    const auto ckpt_made = [&](int64_t n_tokens) {
+                        for (auto & c : slot.prompt.checkpoints) {
+                            if (c.n_tokens == n_tokens && (!c.data_tgt.empty() || &c == ckpt_pending)) {
+                                c.id_task = slot.task->id;
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
@@ -4813,7 +4829,7 @@ private:
                                     stop = s;
                                 }
                             }
-                            if (last_user_pos > pos && last_user_pos < stop) {
+                            if (last_user_pos > pos && last_user_pos < stop && !ckpt_made(last_user_pos)) {
                                 stop = last_user_pos;
                             }
                         }
@@ -4868,7 +4884,7 @@ private:
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         // (with snapshots: a checkpoint there, created after the decode)
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens()) && slot.prompt.n_tokens() >= ckpt_user_min) {
+                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens()) && slot.prompt.n_tokens() >= ckpt_user_min && !ckpt_made(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
                             const int64_t last_ckpt = use_snaps && !snaps_cur.empty() ? snaps_cur.back().n_tokens :
