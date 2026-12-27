@@ -35,9 +35,6 @@ static_assert(4 * WZ_RAW <= 16 * WZ_HBB && WZ_FOLDS * WZ_FW <= WZ_SMEM, "shared 
 DI void wz_sts(unsigned s, uint32_t v) { asm volatile("st.volatile.shared.u32 [%0], %1;" ::"r"(s), "r"(v) : "memory"); }
 #endif
 struct WzRaw { uint2 w; float4 c; };                         // a head's 128 raw values of a lane; its RoPE pair
-#ifndef GL_ON_HOST
-DI uint32_t wz_bf2(float x, float y) { const __nv_bfloat162 v = __floats2bfloat162_rn(x, y); return *reinterpret_cast<const uint32_t*>(&v); }   // AVALON: two fp32 as the bf16 pair of a raw row
-#endif
 
 // All tiles of a piece in one phase: every pair's scores side by side, one barrier, then P x V. Measured against it ( to K19): phases of one or two tiles,
 // which overlap copies with products (5 us longer at 16 rows: half of the warps wait for the other half in each), the tail's keys in loops over arrays (2.5 to 6 us longer),
@@ -84,17 +81,8 @@ template <bool DEC, bool STAMP = false> __global__ void __launch_bounds__(WZ_TH,
     // ---- raw rows (att_prep's arithmetic, in the same order)
     auto raw = [&](int tk, int piece, bool rope) {
         WzRaw v;
-        if (a.q32 && rope) {                                 // AVALON: K as fp32, llama.cpp's pairs (2 j, 2 j + 1) are the pairs (j, 64 + j) here: the lane's dims are 4 lane to 4 lane + 3
-            const float4 x = *reinterpret_cast<const float4*>(a.k32 + (size_t)tk * a.sk32 + (piece - a.at.k[0]) * HD + 4 * lane);
-            v.w = make_uint2(wz_bf2(x.x, x.z), wz_bf2(x.y, x.w));
-        } else if (a.q32) {                                  // V
-            const float* r = a.v32 + (size_t)tk * a.sv32 + (piece - a.at.v[0]) * HD + d0;
-            const float2 x = *reinterpret_cast<const float2*>(r), y = *reinterpret_cast<const float2*>(r + 64);
-            v.w = make_uint2(wz_bf2(x.x, x.y), wz_bf2(y.x, y.y));
-        } else {
-            const uint32_t* r = reinterpret_cast<const uint32_t*>(a.x + (size_t)tk * a.ldx + piece * HD);
-            v.w = make_uint2(r[lane], r[lane + 32]);
-        }
+        const uint32_t* r = reinterpret_cast<const uint32_t*>(a.x + (size_t)tk * a.ldx + piece * HD);
+        v.w = make_uint2(r[lane], r[lane + 32]);
         v.c = rope ? a.rope[(size_t)tk * 32 + lane] : make_float4(0.f, 0.f, 0.f, 0.f);
         return v;
     };
@@ -215,7 +203,7 @@ template <bool DEC, bool STAMP = false> __global__ void __launch_bounds__(WZ_TH,
         for (int i = 0; i < R; i++) {
             const char* src = reinterpret_cast<const char*>(a.x + (size_t)(pc.tok0 + i) * a.ldx + a.at.q[kv] * HD);
             const char* rp = reinterpret_cast<const char*>(a.rope + (size_t)(pc.tok0 + i) * 32);
-            if (tid < 256) { if (!a.q32) cp16(sb + WZ_HB + i * WZ_RAW + tid * 16, src + tid * 16); }
+            if (tid < 256) cp16(sb + WZ_HB + i * WZ_RAW + tid * 16, src + tid * 16);
             else if (tid < 288) cp16(sb + WZ_HB + i * WZ_RAW + tid * 16, rp + (tid - 256) * 16);
         }
         __syncwarp();
@@ -226,24 +214,14 @@ template <bool DEC, bool STAMP = false> __global__ void __launch_bounds__(WZ_TH,
         __syncwarp();
         cp_commit();                                         // one commit group for all tiles
         if (me) mark(0);
-        // AVALON: the fp32 q rows of this warp (its row of each row tile, as q_raw is asked for them) by plain loads, behind the requests of the tiles
-        float4 qf[4] = {};
-#pragma unroll
-        for (int i = 0; i < 4; i++)
-            if (a.q32 && (i < R || i == 1)) {
-                const int jj = min(warp + 16 * i, R * 16 - 1);
-                qf[i] = *reinterpret_cast<const float4*>(a.q32 + (size_t)(pc.tok0 + (jj >> 4)) * a.sq32 + (a.at.q[kv] + (jj & 15)) * HD + 4 * lane);
-            }
         __syncwarp();
         cp_wait<1>();
         __syncthreads();                                     // the raw rows are there
         auto q_raw = [&](int jj) {                           // (a row past the piece's: the last one again, not stored)
-            const float4 x = qf[(jj >> 4) & 3];
             jj = min(jj, R * 16 - 1);
             const char* b = sm + WZ_HB + (jj >> 4) * WZ_RAW;
             WzRaw v;
-            if (a.q32) v.w = make_uint2(wz_bf2(x.x, x.z), wz_bf2(x.y, x.w));
-            else v.w = make_uint2(*reinterpret_cast<const uint32_t*>(b + (jj & 15) * 256 + lane * 4), *reinterpret_cast<const uint32_t*>(b + (jj & 15) * 256 + 128 + lane * 4));
+            v.w = make_uint2(*reinterpret_cast<const uint32_t*>(b + (jj & 15) * 256 + lane * 4), *reinterpret_cast<const uint32_t*>(b + (jj & 15) * 256 + 128 + lane * 4));
             v.c = *reinterpret_cast<const float4*>(b + 4096 + lane * 16);
             return v;
         };
@@ -488,15 +466,7 @@ template <bool DEC, bool STAMP = false> __global__ void __launch_bounds__(WZ_TH,
                                               : a.gate_in + ((size_t)ftok * a.nkv + a.kv0 + fkv) * (HD * 32) + (fvw * 32 + lane) * 16;
         auto gate_words = [&] { return by_tiles ? make_uint4(ld1v(gw), ld1v(gw + 16), ld1v(gw + GN), ld1v(gw + GN + 16)) : ld4v(gw); };
         uint4 gn = make_uint4(EMPTY16, 0, 0, 0);
-        float2 gf[2][2] = {};
         if (gw) gn = gate_words();
-        else if (a.gate && a.g32) {                          // AVALON: the thread's four pairs of the gate as fp32
-#pragma unroll
-            for (int r = 0; r < 2; r++)
-#pragma unroll
-                for (int n = 0; n < 2; n++)
-                    gf[n][r] = *reinterpret_cast<const float2*>(a.g32 + (size_t)ftok * a.sg32 + (a.at.g[fkv] - a.at.g[0] + g + 8 * r) * HD + 16 * fvw + 8 * n + 2 * t);
-        }
         else if (a.gate) cp16(fb + WZ_SEGS * 640 + lane * 16, reinterpret_cast<const char*>(a.x + (size_t)ftok * a.ldx + (a.at.g[fkv] + (lane >> 1)) * HD + 16 * fvw + 8 * (lane & 1)));
         __syncwarp();
         cp_commit();
@@ -507,7 +477,7 @@ template <bool DEC, bool STAMP = false> __global__ void __launch_bounds__(WZ_TH,
 #pragma unroll
             for (int r = 0; r < 2; r++)
 #pragma unroll
-                for (int n = 0; n < 2; n++) gt[n][r] = a.g32 ? wz_bf2(gf[n][r].x, gf[n][r].y) : *reinterpret_cast<const uint32_t*>(sm + warp * WZ_FW + WZ_SEGS * 640 + ((g + 8 * r) * 2 + n) * 16 + t * 4);
+                for (int n = 0; n < 2; n++) gt[n][r] = *reinterpret_cast<const uint32_t*>(sm + warp * WZ_FW + WZ_SEGS * 640 + ((g + 8 * r) * 2 + n) * 16 + t * 4);
         float M[2] = {-1e37f, -1e37f}, L[2] = {0.f, 0.f};
         uint32_t o[2][2] = {};
         // the weights are a chain of their own (maximum, weight), a third as long as the values' behind them

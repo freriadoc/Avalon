@@ -477,11 +477,10 @@ void ggml_cuda_op_win_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         ggml_cuda_op_win_chunk(ctx, dst, s.pool, s.inv);
         return;
     }
-    // One switch a piece (0: the kernel of its own, as before): GGML_CUDA_WIN_ATTN_FP32 k_winzero reads the products' fp32 rows (no k_wz_raw),
-    // GGML_CUDA_WIN_ATTN_Q8 it writes the INT8 rows of the product that reads its output (no vt_quant_row), GGML_CUDA_WIN_ATTN_PREP the
+    // One switch a piece (0: the kernel of its own, as before): GGML_CUDA_WIN_ATTN_Q8 k_winzero writes the INT8 rows of the product that reads its output (no vt_quant_row), GGML_CUDA_WIN_ATTN_PREP the
     // RoPE rows come with the copies of the branches.
     static const auto env_on = [](const char * name) { const char * e = getenv(name); return !e || atoi(e) != 0; };
-    static const bool fp32_on = env_on("GGML_CUDA_WIN_ATTN_FP32"), q8_on = env_on("GGML_CUDA_WIN_ATTN_Q8"), prep_on = env_on("GGML_CUDA_WIN_ATTN_PREP");
+    static const bool q8_on = env_on("GGML_CUDA_WIN_ATTN_Q8"), prep_on = env_on("GGML_CUDA_WIN_ATTN_PREP");
     const bool rows_only = ctx.wz_rows_only;
     ctx.wz_rows_only = false;
     if (layer == 0) {
@@ -500,8 +499,7 @@ void ggml_cuda_op_win_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int sq = step(q, WZ_NQ*gl::HD), sk = step(k, WZ_NK*gl::HD), sv = step(v, WZ_NK*gl::HD), sg = step(g, WZ_NQ*gl::HD);
     const bool given = s.raw_op == dst;   // the products wrote the raw rows
     s.raw_op = nullptr;
-    const bool direct = !given && fp32_on && ((uintptr_t) q->data | (uintptr_t) k->data | (uintptr_t) v->data | (uintptr_t) g->data) % 16 == 0 && (sq | sk | sv | sg) % 4 == 0;
-    if (!direct && !given) {
+    if (!given) {
         k_wz_raw<<<dim3(9, T), 512, 0, stream>>>((const float *) q->data, (const float *) k->data, (const float *) v->data, (const float *) g->data,
                 s.raw, WZ_NQ*gl::HD, WZ_NK*gl::HD, sq, sk, sv, sg);
     }
@@ -518,10 +516,6 @@ void ggml_cuda_op_win_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     a.zero = &s.step->plan; a.twice = s.step->twice; a.tail = s.tail;
     a.k16 = (__half *) kk->data; a.v16 = (__half *) kv->data; a.cells = (const int64_t *) cells->data; a.ld16 = WZ_NK*gl::HD;
     a.y32 = img ? nullptr : (float *) dst->data;
-    if (direct) {
-        a.q32 = (const float *) q->data; a.k32 = (const float *) k->data; a.v32 = (const float *) v->data; a.g32 = (const float *) g->data;
-        a.sq32 = sq; a.sk32 = sk; a.sv32 = sv; a.sg32 = sg;
-    }
     if (img) {
         a.yq = o8; a.ys = o8s; a.lds = o8ldt;
     }
