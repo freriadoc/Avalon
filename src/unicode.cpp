@@ -492,6 +492,112 @@ static std::vector<size_t> unicode_regex_split_custom_llama3(const std::string &
     return bpe_offsets;
 }
 
+// GPT-4o (also Llama 4, MiniMax M2, Muse Glimmer 1.5): the regex of LLAMA_VOCAB_PRE_TYPE_GPT4O, matched as the general path below matches it. A = a letter or mark
+// that is not an ASCII lower-case letter, B = one that is not an ASCII upper-case letter: [^\r\n\p{L}\p{N}]?A*B+(contraction)?|[^\r\n\p{L}\p{N}]?A+B*(contraction)?
+static std::vector<size_t> unicode_regex_split_custom_gpt4o(const std::string & text, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size() + text.size()/4);
+
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    enum : uint8_t { L = 1, M = 2, N = 4, S = 8, CRLF = 16, UPPER = 32, LOWER = 64 };
+    std::vector<uint8_t> cls(cpts.size());
+    for (size_t i = 0; i < cpts.size(); ++i) {
+        const auto fl = unicode_cpt_flags_from_cpt(cpts[i]);
+        cls[i] = (fl.is_whitespace ? S : fl.is_letter ? L : fl.is_accent_mark ? M : fl.is_number ? N : 0) |
+                 (cpts[i] == '\r' || cpts[i] == '\n' ? CRLF : 0) | (cpts[i] >= 'A' && cpts[i] <= 'Z' ? UPPER : 0) | (cpts[i] >= 'a' && cpts[i] <= 'z' ? LOWER : 0);
+    }
+
+    size_t start = 0;
+    for (const auto offset : offsets) {
+        const size_t end = start + offset;
+        assert(end <= cpts.size());
+
+        const auto is_a = [&](size_t p) { return p < end && (cls[p] & (L | M)) && !(cls[p] & LOWER); };
+        const auto is_b = [&](size_t p) { return p < end && (cls[p] & (L | M)) && !(cls[p] & UPPER); };
+        // the end of A*B+ (0) or A+B* (1) from p on, p: no match
+        const auto word = [&](size_t p, int form) -> size_t {
+            size_t a = p;
+            while (is_a(a)) {
+                ++a;
+            }
+            if (form == 1 && a == p) {
+                return p;
+            }
+            size_t b = a;
+            while (is_b(b)) {
+                ++b;
+            }
+            if (form == 0 && b == a) {   // A* gives back up to its last letter that is a B too
+                while (b > p && !is_b(b - 1)) {
+                    --b;
+                }
+            }
+            return b;
+        };
+        const auto contraction = [&](size_t p) -> size_t {
+            if (p + 1 >= end || cpts[p] != '\'') {
+                return p;
+            }
+            const auto low = [&](size_t q) -> uint32_t { return q < end ? (cls[q] & UPPER ? cpts[q] + 32 : cpts[q]) : 0; };
+            const uint32_t x = low(p + 1), y = low(p + 2);
+            if (x == 's' || x == 't' || x == 'm' || x == 'd') {
+                return p + 2;
+            }
+            return (x == 'r' && y == 'e') || (x == 'v' && y == 'e') || (x == 'l' && y == 'l') ? p + 3 : p;
+        };
+
+        for (size_t pos = start; pos < end; ) {
+            const uint8_t c = cls[pos];
+            size_t to = pos;
+
+            const bool lead = !(c & (CRLF | L | N));
+            for (int form = 0; form < 2 && to == pos; ++form) {
+                if (lead) {
+                    const size_t e = word(pos + 1, form);
+                    to = e > pos + 1 ? e : pos;
+                }
+                if (to == pos) {
+                    to = word(pos, form);
+                }
+            }
+            if (to > pos) {
+                to = contraction(to);
+            } else if (c & N) {                                  // \p{N}{1,3}
+                while (to < end && to < pos + 3 && (cls[to] & N)) {
+                    ++to;
+                }
+            } else {
+                size_t p = pos + (cpts[pos] == ' ');             //  ?[^\s\p{L}\p{N}]+[\r\n/]*
+                const size_t p0 = p;
+                while (p < end && !(cls[p] & (S | L | N))) {
+                    ++p;
+                }
+                if (p > p0) {
+                    while (p < end && ((cls[p] & CRLF) || cpts[p] == '/')) {
+                        ++p;
+                    }
+                    to = p;
+                } else {
+                    size_t w = pos, nl = 0;
+                    while (w < end && (cls[w] & S)) {
+                        nl = cls[w] & CRLF ? w + 1 : nl;
+                        ++w;
+                    }
+                    to = nl > 0 ? nl :                           // \s*[\r\n]+
+                         w < end && w > pos + 1 ? w - 1 : w;     // \s+(?!\S)|\s+
+                    to = std::max(to, pos + 1);
+                }
+            }
+            bpe_offsets.push_back(to - pos);
+            pos = to;
+        }
+        start = end;
+    }
+
+    return bpe_offsets;
+}
+
 static std::vector<size_t> unicode_regex_split_custom_k2_horizon(const std::string & text, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets; // store the offset of each word
     bpe_offsets.reserve(offsets.size()); // Reserve memory for the approximate size
@@ -1236,6 +1342,9 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
         // K2-Horizon: llama3 splitter with marks + ZWNJ/ZWJ inside letter runs
         // (the generic std::regex fallback cannot parse \p{..} on MSVC)
         bpe_offsets = unicode_regex_split_custom_k2_horizon(text, offsets);
+    } else if (
+            regex_expr == "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        bpe_offsets = unicode_regex_split_custom_gpt4o(text, offsets);
     } else if (regex_expr == "\\p{Han}+") {
         // K2's first pattern - handle all K2 patterns together
         bpe_offsets = unicode_regex_split_custom_kimi_k2(text, offsets);
