@@ -53,6 +53,7 @@ struct AttP {
     // AVALON (k_winzero only): the products' fp32 rows read in place of x (q32 null: x), [token][heads x 128] in llama.cpp's order of the RoPE pairs, s*: floats
     // from a token to the next
     const float *q32, *k32, *v32, *g32; int sq32, sk32, sv32, sg32;
+    bool x16;                                                // AVALON (KEYS_CHAIN): each of those rows in bf16, in the first half of its place
     // AVALON (k_attention<true>, the full-attention layers): the keys are the layer's cache in llama.cpp, QEngine's T4 tiles as they are: tile (cell / 64) of K/V head kv at
     // t4 + (tile * nk + kv) * T4_B, a cell's key at cell % 64 there (K codes, V codes, K records, V records). AttTok::pos = the token's cell. vis: [0] the first tile with a
     // cell that not every row sees, then [1 + 2 token + i] the cells of tile [0] + i that the token sees (the plan ends at tile [0] + 2 at most)
@@ -190,6 +191,13 @@ template <bool GLOB, int KEYS = KEYS_ALL> DI void att_prep(const AttP& a, int T,
             const __half2* const h = reinterpret_cast<const __half2*>((isv ? a.v16 : a.k16) + (size_t)icell * a.ld16 + (hr - nq - (isv ? nk : 0)) * HD);
             const float2 x = __half22float2(h[lane]), y = __half22float2(h[lane + 32]);
             f[0] = x.x, f[1] = x.y, f[2] = y.x, f[3] = y.y;
+        } else if (KEYS == KEYS_CHAIN && a.x16) {              // AVALON: in bf16
+            const float* const u0 = isq ? a.q32 + (size_t)tk * a.sq32 : isv ? a.v32 + (size_t)tk * a.sv32 : a.k32 + (size_t)tk * a.sk32;
+            const uint32_t* const u = reinterpret_cast<const uint32_t*>(u0) + (isq ? hr : isv ? hr - nq - nk : hr - nq) * (HD / 2);
+            const bool turn = !GLOB && !isv;                 // llama.cpp's RoPE pairs, as below
+            const float2 p = b2(u[turn ? d0 : lane]), q = b2(u[turn ? d0 + 1 : lane + 32]);
+            if (turn) f[0] = p.x, f[1] = q.x, f[2] = p.y, f[3] = q.y;
+            else f[0] = p.x, f[1] = p.y, f[2] = q.x, f[3] = q.y;
         } else if (!ONLYQ && (!GLOB || KEYS == KEYS_CHAIN) && a.q32) {               // AVALON: the products' fp32 rows
             const float* const u = isq ? a.q32 + (size_t)tk * a.sq32 + hr * HD : isv ? a.v32 + (size_t)tk * a.sv32 + (hr - nq - nk) * HD : a.k32 + (size_t)tk * a.sk32 + (hr - nq) * HD;
             if (KEYS == KEYS_CHAIN && !GLOB && !isv) f[0] = u[2 * d0], f[1] = u[2 * d0 + 2], f[2] = u[2 * d0 + 1], f[3] = u[2 * d0 + 3];   // llama.cpp's RoPE pairs (2 j, 2 j + 1) are (j, 64 + j) here
@@ -685,7 +693,7 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
                     uint32_t* y = reinterpret_cast<uint32_t*>(a.y + (size_t)tk * a.ldy + col);
                     uint32_t gv[16];
 #pragma unroll
-                    for (int n = 0; n < 16; n++) gv[n] = KEYS == KEYS_CHAIN ? bf2(a.g32 + (size_t)tk * a.sg32 + col + 8 * n) : a.gate ? gt[n * 4] : 0u;
+                    for (int n = 0; n < 16; n++) gv[n] = KEYS == KEYS_CHAIN ? a.x16 ? reinterpret_cast<const uint32_t*>(a.g32 + (size_t)tk * a.sg32)[(col + 8 * n) / 2] : bf2(a.g32 + (size_t)tk * a.sg32 + col + 8 * n) : a.gate ? gt[n * 4] : 0u;
 #pragma unroll
                     for (int n = 0; n < 16; n++) {
                         const uint32_t w2 = gated(v[n][r], gv[n], a.gate, am);
@@ -728,7 +736,8 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
             for (int r = 0; r < 2; r++) {
                 const int row = s.row0 + min(g + 8 * r, s.nrow - 1);
                 const uint32_t* q = reinterpret_cast<const uint32_t*>(a.x + (size_t)(s.tok + row / nh) * a.ldx + (a.at.g[s.kv] + row % nh) * HD + 16 * warp + 2 * t);
-                if (KEYS == KEYS_CHAIN) { const float* const u = a.g32 + (size_t)(s.tok + row / nh) * a.sg32 + (s.kv * nh + row % nh) * HD + 16 * warp + 2 * t; gt[0][r] = bf2(u), gt[1][r] = bf2(u + 8); }
+                if (KEYS == KEYS_CHAIN && a.x16) { const uint32_t* const u = reinterpret_cast<const uint32_t*>(a.g32 + (size_t)(s.tok + row / nh) * a.sg32) + ((s.kv * nh + row % nh) * HD + 16 * warp + 2 * t) / 2; gt[0][r] = u[0], gt[1][r] = u[4]; }
+                else if (KEYS == KEYS_CHAIN) { const float* const u = a.g32 + (size_t)(s.tok + row / nh) * a.sg32 + (s.kv * nh + row % nh) * HD + 16 * warp + 2 * t; gt[0][r] = bf2(u), gt[1][r] = bf2(u + 8); }
                 else if (!GIN && KEYS != KEYS_FRONT && a.gate) gt[0][r] = q[0], gt[1][r] = q[4];
             }
         char* const gw = GIN == 2 ? a.gate_in + gate_at(((a.kv0 + s.kv) * 16 + g) * 8 + (warp & 7), s.tok + s.row0 / nh) + t * 4

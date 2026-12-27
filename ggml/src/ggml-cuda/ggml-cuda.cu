@@ -7410,6 +7410,11 @@ static bool ggml_cuda_attn_raw_products(ggml_backend_cuda_context & ctx, const g
             return false;
         }
     }
+    if (T > ggml_cuda_q4g_tiles_tmax()) {   // a prompt's batch: in the tensors' own rows
+        static const bool on = !getenv("GGML_CUDA_Q4G_HALF4") || atoi(getenv("GGML_CUDA_Q4G_HALF4")) != 0;   // 0: fp32 rows
+        ctx.q4g_half4_next = on && (window ? T > 32 : ggml_cuda_glob_attn_chain(ctx.device, T)) ? op : nullptr;
+        return false;   // the caller launches the four products
+    }
     void * raw = window ? ggml_cuda_win_attn_raw(ctx.device, op) : ggml_cuda_glob_attn_raw(ctx.device, op);
     if (raw == nullptr) {
         return false;
@@ -7426,6 +7431,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    GGML_ASSERT(!cuda_ctx->q4g_half || (node->op == GGML_OP_RMS_NORM && node->src[0] == cuda_ctx->q4g_half));
+    cuda_ctx->q4g_half_next = nullptr;
+    if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_Q4_G && i + 3 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM &&
+            cgraph->nodes[i + 1]->src[0] == node && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, i) == 1 &&
+            ggml_cuda_can_fuse(cgraph, i + 1, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
+        ggml_cuda_q4g_half_plan(*cuda_ctx, node);
+    }
 
     if (node->op == GGML_OP_WIN_ATTN) {   // the next thing launched: ggml_cuda_op_win_attn
         cuda_ctx->wz_rows_only = ggml_cuda_q4g_rows_only(cgraph, i);
@@ -8919,6 +8932,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 return k[1] - i;
             }
         }
+        ggml_cuda_q4g_half_restore(*cuda_ctx);
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
     }
@@ -9402,6 +9416,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 #endif
                 if (ok) {
                     ggml_cuda_mul_mat_vec_q_multi(*cuda_ctx, w, d, n, src1);
+                    cuda_ctx->q4g_half4_next = nullptr;
 #if defined(GGML_USE_HIP)
                     if (ggml_cuda_mm_ao_on()) {
                         ggml_cuda_mm_ao_mark & mk = g_ggml_cuda_mm_ao;

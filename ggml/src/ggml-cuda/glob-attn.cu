@@ -432,7 +432,14 @@ void * ggml_cuda_glob_attn_raw(int device, const ggml_tensor * op) {
     return s.raw;
 }
 
+bool ggml_cuda_glob_attn_chain(int device, int64_t T) {
+    ga_state & s = ga_init(device);
+    return s.ok && T > GA_T && s.chain && s.b_T == T;
+}
+
 void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const bool half = ctx.q4g_half4 == dst;
+    ctx.q4g_half4 = nullptr;
     const bool rows_only = ctx.wz_rows_only;
     ctx.wz_rows_only = false;
     ga_state & s = ga_init(ctx.device);
@@ -477,11 +484,12 @@ void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         a.q8 = s.c_q8; a.qs = s.c_qs; a.qcap = s.c_cap; a.amax = s.c_amax;
         a.q32 = (const float *) q->data; a.k32 = (const float *) k->data; a.v32 = (const float *) v->data; a.g32 = (const float *) g->data;
         a.sq32 = sq; a.sk32 = sk; a.sv32 = sv; a.sg32 = sg;
-        a.y32 = (float *) dst->data;
+        a.y32 = (float *) dst->data; a.x16 = half;
         gl::k_attention<true, false, 0, gl::KEYS_CHAIN><<<s.sms, gl::A_TH<true>, gl::A_SMEM<true>, stream>>>(a);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    GGML_ASSERT(!half);
     // a pass of at most 16 tokens: one launch, on the step's tables; more: its records one after the other, each on its own
     const int C = T > GA_T ? (int) s.b_n.size() : 1;
     const bool given = s.raw_op == dst && T <= GA_T;   // the products wrote the raw rows
@@ -609,6 +617,8 @@ void ggml_cuda_op_win_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     }
     const auto step = [](const ggml_tensor * t, int per) { return (int) ((t->ne[0] == per ? t->nb[1] : t->nb[2])/sizeof(float)); };   // [per, T] or [128, heads, T]
     gl::AttP a = {};
+    a.x16 = ctx.q4g_half4 == dst;
+    ctx.q4g_half4 = nullptr;
     a.ldx = GA_RAW; a.at = GA_AT; a.d = gl::AttDims{GA_NQ, GA_NK, GA_NQ/GA_NK}; a.kv0 = 0; a.nkv = GA_NK;
     a.layer = layer; a.pool = pool; a.q8 = s.c_q8; a.qs = s.c_qs; a.qcap = s.c_cap; a.amax = s.c_amax;
     a.part = s.part; a.fold = s.fold; a.sync = s.sync; a.ldy = GA_NQ*gl::HD;

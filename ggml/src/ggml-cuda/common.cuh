@@ -1769,6 +1769,10 @@ struct ggml_backend_cuda_context {
     void *              mm_few_buf  = nullptr;   // mm-few.cu
     const ggml_tensor * q4g_glu = nullptr;   // a GLU left as bf16 rows, their largest values in the buffer
     bool q4g_glu_done = false;   // the buffer's largest values are no longer 0: a GLU has raised them since the last row kernel
+    // a prompt's product whose rows were written in bf16, in the first half of each row (ggml_cuda_q4g_half_plan): the residual that comes next reads them so
+    const ggml_tensor * q4g_half_next = nullptr, * q4g_half = nullptr;
+    // likewise the attention (GGML_OP_WIN_ATTN) that alone reads a prompt's Q, K, V and gate, written so in one launch
+    const ggml_tensor * q4g_half4_next = nullptr, * q4g_half4 = nullptr;
     uint64_t head_tiles_epoch = 0;   // GGML_CUDA_HEAD_TILES: ggml_cuda_head_tiles_epoch() the captured graphs were made under
 
     int64_t last_graph_eviction_sweep = 0;

@@ -134,6 +134,23 @@ DI void chunk_end(float (&f)[MR][NT][4], int j, int piece, int tile, int tok, co
         if (q < nt) atomicMax(reinterpret_cast<int*>(a.amax + tok + q), __float_as_int(__bfloat162float(__float2bfloat16(mv[0]))));   // values >= 0 order as integers
         return;
     }
+    if constexpr (!GLU && sizeof(O) == 2) {                  // bf16 rows, no bias
+        static_assert(B == 8);
+        float z[TT];
+#pragma unroll
+        for (int i = 0; i < TT; i++) { const int q = t * TT + i; z[i] = a.xs[tok + (q < nt ? q : 0) - a.ldt]; }
+#pragma unroll
+        for (int i = 0; i < TT; i++) {
+            auto value = [&](int b) { return f[b >> 1][i >> 1][(b & 1) * 2 + (i & 1)] * z[i]; };
+            uint32_t e[4];
+#pragma unroll
+            for (int k = 0; k < 4; k++) { const __nv_bfloat162 b = __floats2bfloat162_rn(value(2 * k), value(2 * k + 1)); e[k] = *reinterpret_cast<const uint32_t*>(&b); }
+            const uint4 r = turn8(e, g);
+            const int q = t * TT + i;
+            if (q < nt) *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(a.p[pi].dst) + (size_t)(tok + q) * a.p[pi].ld + col + g * 8) = r;
+        }
+        return;
+    }
 #pragma unroll
     for (int i = 0; i < TT; i++) {
         const int q = t * TT + i;
@@ -162,9 +179,13 @@ struct ChunkOrder {
     uint32_t ends[4];                                        // behind which products of a step a straight run of code ends (run_end)
     int zero;                                                // 1: a group's sums start at 0 and become floats by a conversion, not at MAGIC_BITS: four registers less
 };
-constexpr ChunkOrder CHUNK_ORDER[2] = {
-    {1, 6, 52, 3, 4, 2, 18, 0, 9, 16, 27, 28, 31, {0x00020000u, 0x000A0000u, 0x00020000u, 0x00040000u}, 1},   // gate_up
-    {1, 7, 44, 0, 5, 4, 22, 0, 12, 16, 29, 28, 28, {0x02100010u, 0x00100010u, 0x00100010u, 0x00020010u}, 1}};  // down, qkvg, o
+// found by a search over the places (3090, 2048 tokens; the same values): gate and up -1.0 %, down -1.4 %, Q, K, V and o -0.8 % against QEngine's orders. A flag set too early gives right values most of the
+// time: every new order goes through its race check first (tests/glimmer_chunk_host.cpp there)
+constexpr ChunkOrder CHUNK_ORDER[4] = {
+    {1,6,52,2,4,2,18,0,12,28,27,19,31,{0x08024040u,0x000a0000u,0x02000000u,0x00040000u},1},   // gate and up
+    {1,9,44,0,5,4,22,1,11,19,29,28,28,{0x02100010u,0x04100011u,0x00100010u,0x00004000u},1},   // Q, K, V and the gate
+    {1,10,44,0,5,4,22,0,12,16,29,27,26,{0x02100010u,0x00120010u,0x00100010u,0x00801000u},1},   // down
+    {1,7,44,0,5,4,22,0,12,16,29,28,28,{0x02140010u,0x44100010u,0x00180010u,0x02000000u},1}};  // o
 
 template <int MR, int NT, int RW, int TW, bool GLU, int K, class O = float>
 __global__ void __launch_bounds__(256, 1) vt_chunk(const __grid_constant__ Args a, const __grid_constant__ ChunkPlan pl, unsigned * __restrict__ ctr, float4 * __restrict__ ws) {
@@ -175,7 +196,7 @@ __global__ void __launch_bounds__(256, 1) vt_chunk(const __grid_constant__ Args 
     constexpr int G = K / 256, TT = 2 * NT, NW = RW * MR / 8, Q = 2 * MR * NT, ST = P::ST, BAR = 4 * ST, FLG = BAR + 16;   // Q: products of a step
     constexpr int SPAN = 64, CX = P::TOK / SPAN, READS = 16;  // tokens that one copy of all threads covers; copies; reads of a unit's place: 8 loaders, 8 consumers
     constexpr uint32_t FLIP = 0x01010101u;
-    constexpr ChunkOrder W = CHUNK_ORDER[GLU ? 0 : 1];
+    constexpr ChunkOrder W = CHUNK_ORDER[GLU ? 0 : K == 19968 ? 2 : K == 4096 ? 3 : 1];
     constexpr uint32_t BIAS = W.bias ? MAGIC_BITS : 0u;
     static_assert(W.bias || !W.half);
     static_assert(P::TOK % SPAN == 0);

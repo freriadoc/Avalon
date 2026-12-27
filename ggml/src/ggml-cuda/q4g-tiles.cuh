@@ -78,6 +78,10 @@ bool ggml_cuda_q4g_tiles_conv(ggml_backend_cuda_context & ctx, const ggml_tensor
 // The buffer of the INT8 rows for another writer than ggml_cuda_q4g_tiles_residual (GGML_OP_WIN_ATTN): T rows of K columns and their scales as vt_quant_row
 // writes them. The writer sets ctx.q4g_act to the tensor once they are launched
 bool ggml_cuda_q4g_tiles_act(ggml_backend_cuda_context & ctx, int64_t K, int64_t T, int8_t ** q, float ** xs, int * ldt);
+// y, a prompt's product that the residual launch alone reads, comes next: its rows may be written in bf16 (ctx.q4g_half), half the bytes left in the L2 and read back.
+// _restore: rows the residual did not take, back in fp32
+bool ggml_cuda_q4g_half_plan(ggml_backend_cuda_context & ctx, const ggml_tensor * y);
+void ggml_cuda_q4g_half_restore(ggml_backend_cuda_context & ctx);
 // The INT8 rows of cat, n matrices of as many columns side by side, from the matrices: cat itself is not written (every reader a product by a weight in
 // tiles). GGML_CUDA_Q4G_PARTS=0: never
 bool ggml_cuda_q4g_tiles_parts(ggml_backend_cuda_context & ctx, const ggml_tensor * const * x, int n, const ggml_tensor * cat);

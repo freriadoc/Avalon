@@ -8,6 +8,7 @@
 
 bool ggml_cuda_glob_attn_supported(int device, const ggml_tensor * op);
 void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_glob_attn_chain(int device, int64_t T);   // a pass of T > 16 tokens runs in one launch
 void * ggml_cuda_glob_attn_raw(int device, const ggml_tensor * op);   // as ggml_cuda_win_attn_raw
 void ggml_cuda_glob_attn_release(const ggml_backend_cuda_context * ctx);
 // the next pass as llama.cpp sets it (host), 3 + 5 n words (ggml_glob_attn): the plan of k_attention for it, to the device
