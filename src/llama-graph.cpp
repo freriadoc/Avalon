@@ -2738,7 +2738,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     return moe_out;
 }
 
-bool llama_embd_raw_rows(const ggml_tensor * table) {
+bool llama_embd_raw_rows(const ggml_tensor * table, int64_t n_rows) {
     // a table in host memory whose type a GPU backend dequantizes by a copy (ggml_cast): its rows are sent quantized
     // (Q8_0: 2720 bytes per row of 2560 instead of 10240). LLAMA_EMBD_RAW_ROWS=0: the rows dequantized on the host
     static const bool enabled = !getenv("LLAMA_EMBD_RAW_ROWS") || atoi(getenv("LLAMA_EMBD_RAW_ROWS")) != 0;
@@ -2753,6 +2753,9 @@ bool llama_embd_raw_rows(const ggml_tensor * table) {
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_IQ4_NL:   // UD-Q3_K_XL's token_embd (3090, 22 Dec. 2026: 156 MB of F32 rows copied before a 19k prompt)
             return true;
+        case GGML_TYPE_Q4_K:     // Muse Glimmer's: 54 MB of F32 rows for 2048 tokens, the GPU idle for 2.7 ms before each batch of a
+        case GGML_TYPE_Q4_G:     // prompt (RTX 3090). For a prompt only: a step's 16 rows gain nothing
+            return n_rows > LLAMA_GRAPH_SMALL_MAX_TOKENS;
         default:
             return false;
     }
@@ -2812,7 +2815,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
     // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
     if (inp->path_tok) {
-        if (llama_embd_raw_rows(tok_embd)) {
+        if (llama_embd_raw_rows(tok_embd, ubatch.n_tokens)) {
             // the rows gathered in their type on the host, dequantized by the GPU that reads them: a quarter of the bytes
             // copied and kept for Q8_0 (llama_embd_raw_rows)
             ggml_tensor * rows = ggml_get_rows_raw(ctx0, tok_embd, inp->tokens);

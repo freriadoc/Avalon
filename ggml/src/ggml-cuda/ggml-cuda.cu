@@ -12008,6 +12008,29 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
     }
+    // the residual of a prompt batch and the norm of the next product in one launch (ggml_cuda_q4g_tiles_residual): it reads the
+    // product before it while it writes the rows, which may lie on it exactly or not at all
+    {
+        for (int i = 0; params->add_alloc_dep && !disable_fusion && i + 2 < cgraph->n_nodes; i++) {
+            ggml_tensor * n1 = cgraph->nodes[i], * m1 = cgraph->nodes[i + 1], * res = cgraph->nodes[i + 2];
+            if (n1->op != GGML_OP_RMS_NORM || m1->op != GGML_OP_MUL || res->op != GGML_OP_ADD || n1->ne[1] <= ggml_cuda_q4g_tiles_tmax() ||
+                    (m1->src[0] != n1 && m1->src[1] != n1) || (res->src[0] != m1 && res->src[1] != m1)) {
+                continue;
+            }
+            ggml_tensor * k[3] = {};
+            for (int j = i + 3, n = 0; j < cgraph->n_nodes && n < 3; j++) {
+                if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                    k[n++] = cgraph->nodes[j];
+                }
+            }
+            if (!k[2] || k[0]->op != GGML_OP_RMS_NORM || k[0]->src[0] != res || k[1]->op != GGML_OP_MUL || (k[1]->src[0] != k[0] && k[1]->src[1] != k[0]) ||
+                    k[2]->op != GGML_OP_MUL_MAT || k[2]->src[1] != k[1] || !ggml_cuda_q4g_tiles_chunk(k[2]->src[0], n1->ne[1])) {
+                continue;
+            }
+            ggml_tensor * y = n1->src[0];
+            params->add_alloc_dep(params->user_data, y->view_src ? y->view_src : y, k[1]);
+        }
+    }
     // the q and k norms of a prompt batch before attention (rms_norm * w, rope, rotation: ggml_cuda_norm_rope_match): the
     // kernel writes the rotation alone, or the Q8_0 rows of the cache alone, so the norm, its product and the rope (and
     // the rotation then) are not allocated; nor is the rotation of v its SET_ROWS takes (ggml_cuda_fwht_set_rows_planned).
@@ -13044,8 +13067,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_IQ4_NL) {
                     return true;
                 }
-                if (src0_type == GGML_TYPE_IQ4_NL && src1_type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
-                        ggml_is_contiguous(op->src[1]) && op->src[0]->ne[0] % QK4_NL == 0) {
+                if ((src0_type == GGML_TYPE_IQ4_NL || src0_type == GGML_TYPE_Q4_K || src0_type == GGML_TYPE_Q4_G) && src1_type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && op->src[0]->ne[0] % ggml_blck_size(src0_type) == 0) {
                     return true;
                 }
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_I32) {
