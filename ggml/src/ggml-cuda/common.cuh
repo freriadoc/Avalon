@@ -1762,6 +1762,7 @@ struct ggml_backend_cuda_context {
     std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
     // the INT8 rows of q4g_act, written with it by ggml_cuda_q4g_tiles_residual (q4g-tiles.cu); freed with the context
     const ggml_tensor * q4g_act = nullptr;
+    void * q4g_chunk_buf = nullptr;   // a prompt's products on tiles: counters and partial sums (q4g-tiles.cu)
     // GGML_OP_WIN_ATTN, set for the node that comes next (ggml_cuda_try_fuse): products on tiles alone read its rows, the op writes these as INT8 and not as fp32
     bool wz_rows_only = false;
     void *              q4g_act_buf = nullptr;

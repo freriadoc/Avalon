@@ -182,7 +182,7 @@ template <bool GLOB, int KEYS = KEYS_ALL> DI void att_prep(const AttP& a, int T,
             rw = ld2v(w);
             for (Patience wait; rw.x == EMPTY16 || rw.y == EMPTY16; wait()) rw = ld2v(w);
             st2v(w, make_uint2(EMPTY16, EMPTY16));
-        } else rw = imp || (!ONLYQ && !GLOB && a.q32) ? make_uint2(0, 0) : make_uint2(r[lane], r[lane + 32]);
+        } else rw = imp || (!ONLYQ && (!GLOB || KEYS == KEYS_CHAIN) && a.q32) ? make_uint2(0, 0) : make_uint2(r[lane], r[lane + 32]);
         if (KEYS == KEYS_REST && isq && a.front_send) st2v(a.front_send + ((size_t)tk * a.nkv * a.d.nh + a.kv0 * a.d.nh + hr) * 256 + lane * 8, make_uint2(filled(rw.x), filled(rw.y)));
         const float2 p = b2(rw.x), q = b2(rw.y);
         float f[4] = {p.x, p.y, q.x, q.y};
@@ -190,9 +190,10 @@ template <bool GLOB, int KEYS = KEYS_ALL> DI void att_prep(const AttP& a, int T,
             const __half2* const h = reinterpret_cast<const __half2*>((isv ? a.v16 : a.k16) + (size_t)icell * a.ld16 + (hr - nq - (isv ? nk : 0)) * HD);
             const float2 x = __half22float2(h[lane]), y = __half22float2(h[lane + 32]);
             f[0] = x.x, f[1] = x.y, f[2] = y.x, f[3] = y.y;
-        } else if (!ONLYQ && !GLOB && a.q32) {               // AVALON: the products' fp32 rows
+        } else if (!ONLYQ && (!GLOB || KEYS == KEYS_CHAIN) && a.q32) {               // AVALON: the products' fp32 rows
             const float* const u = isq ? a.q32 + (size_t)tk * a.sq32 + hr * HD : isv ? a.v32 + (size_t)tk * a.sv32 + (hr - nq - nk) * HD : a.k32 + (size_t)tk * a.sk32 + (hr - nq) * HD;
-            f[0] = u[d0], f[1] = u[d0 + 1], f[2] = u[d0 + 64], f[3] = u[d0 + 65];
+            if (KEYS == KEYS_CHAIN && !GLOB && !isv) f[0] = u[2 * d0], f[1] = u[2 * d0 + 2], f[2] = u[2 * d0 + 1], f[3] = u[2 * d0 + 3];   // llama.cpp's RoPE pairs (2 j, 2 j + 1) are (j, 64 + j) here
+            else f[0] = u[d0], f[1] = u[d0 + 1], f[2] = u[d0 + 64], f[3] = u[d0 + 65];
         }
         if (!isv && !imp) {
             float rs = rsqrtf(shadd<32>(row_sq(f)) * (1.f / HD) + 1e-5f);
@@ -204,6 +205,11 @@ template <bool GLOB, int KEYS = KEYS_ALL> DI void att_prep(const AttP& a, int T,
                 const float x0 = f[0] * rs, x1 = f[1] * rs, y0 = f[2] * rs, y1 = f[3] * rs;
                 rope_turn(f, x0, x1, y0, y1, c);
             }
+        }
+        if constexpr (KEYS == KEYS_CHAIN && !GLOB) if (!isq && a.k16) {   // AVALON: the row of llama.cpp's cache too
+            __half2* const w = reinterpret_cast<__half2*>((isv ? a.v16 : a.k16) + (size_t)a.cells[tk] * a.ld16 + (hr - nq - (isv ? nk : 0)) * HD);
+            if (isv) w[lane] = __floats2half2_rn(f[0], f[1]), w[lane + 32] = __floats2half2_rn(f[2], f[3]);
+            else w[2 * lane] = __floats2half2_rn(f[0], f[2]), w[2 * lane + 1] = __floats2half2_rn(f[1], f[3]);
         }
         const float am = shmax<32>(fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
         if (isq) {                                           // the A fragment of row rr of its tile
@@ -333,6 +339,7 @@ DI uint32_t fold_v(uint32_t v, uint32_t x, float w) {
     return hu(__floats2half2_rn(fmaf(w, b.x - a.x, a.x), fmaf(w, b.y - a.y, a.y)));
 }
 
+DI uint32_t bf2(const float* p) { const float2 v = *reinterpret_cast<const float2*>(p); const __nv_bfloat162 y = __floats2bfloat162_rn(v.x, v.y); return *reinterpret_cast<const uint32_t*>(&y); }   // AVALON
 DI uint32_t gated(uint32_t v, uint32_t g, bool gate, float& am) {   // fp16 pair x sigmoid(gate) as bf16
     const float2 a = h2(v), z = b2(g);
     const __nv_bfloat162 y = gate ? __floats2bfloat162_rn(a.x / (1.f + __expf(-z.x)), a.y / (1.f + __expf(-z.y))) : __floats2bfloat162_rn(a.x, a.y);
@@ -426,7 +433,8 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
         if (!(sg->fold & GOES_ON) && warp * 16 < sg->nrow) {
             const int nh = a.d.nh;
             // AVALON, full-attention layers: at = the row tile's token, span = the first tile whose cells some row does not see (AttP::vis)
-            if constexpr (GLOB) at = sg->tok + (sg->row0 + warp * 16) / nh, span = (unsigned)__ldcg(a.vis);
+            if constexpr (GLOB && KEYS == KEYS_CHAIN) at = a.tok[sg->tok + (sg->row0 + warp * 16) / nh].pos, span = (unsigned)(at + 1) / KT;
+            else if constexpr (GLOB) at = sg->tok + (sg->row0 + warp * 16) / nh, span = (unsigned)__ldcg(a.vis);
             else {
             at = a.tok[sg->tok + (sg->row0 + warp * 16) / nh].pos;
             span = ((sg->last >= 0 ? sg->last : at) + 1) / KT | (GLOB ? 0 : (max(0, at + 15 / nh - WINDOW + 1) + KT - 1) / KT) << 16;
@@ -485,10 +493,12 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
                     if (GLOB && !all) {                      // keys that the row must not see. A row tile of a global layer is one token (nh = 16, att_launch), so its rows see the same keys: one
                         // mask for both. (Little code and no registers here: at the limit the sums would be spilled in every tile)
                         // AVALON: the cells of this tile that the token sees, from the step's table (QEngine: its keys 8 j + e < n, n from the positions)
-                        const uint64_t see = __ldcg(a.vis + 1 + 2 * at + (now - (int)span)) >> (2 * t);
+                        uint64_t see = 0;
+                        const int nsee = at + 1 - now * KT - 2 * t;   // KEYS_CHAIN: as QEngine
+                        if constexpr (KEYS != KEYS_CHAIN) see = __ldcg(a.vis + 1 + 2 * at + (now - (int)span)) >> (2 * t);
 #pragma unroll
                         for (int j = 0; j < 8; j++) {
-                            const uint32_t two = (uint32_t)(see >> (8 * j)), seen = (two & 1 ? 0xffffu : 0u) | (two & 2 ? 0xffff0000u : 0u);
+                            const uint32_t two = (uint32_t)(see >> (8 * j)), seen = KEYS == KEYS_CHAIN ? (8 * j < nsee ? 0xffffu : 0u) | (8 * j + 1 < nsee ? 0xffff0000u : 0u) : (two & 1 ? 0xffffu : 0u) | (two & 2 ? 0xffff0000u : 0u);
                             sc[j][0] = uh((hu(sc[j][0]) & seen) | (0xfbfffbffu & ~seen)), sc[j][1] = uh((hu(sc[j][1]) & seen) | (0xfbfffbffu & ~seen)), vz[j] &= seen;   // -65504, 0
                         }
                     }
@@ -675,11 +685,11 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
                     uint32_t* y = reinterpret_cast<uint32_t*>(a.y + (size_t)tk * a.ldy + col);
                     uint32_t gv[16];
 #pragma unroll
-                    for (int n = 0; n < 16; n++) gv[n] = a.gate ? gt[n * 4] : 0u;
+                    for (int n = 0; n < 16; n++) gv[n] = KEYS == KEYS_CHAIN ? bf2(a.g32 + (size_t)tk * a.sg32 + col + 8 * n) : a.gate ? gt[n * 4] : 0u;
 #pragma unroll
                     for (int n = 0; n < 16; n++) {
                         const uint32_t w2 = gated(v[n][r], gv[n], a.gate, am);
-                        if (GLOB && a.y32) *reinterpret_cast<float2*>(a.y32 + (size_t)tk * a.ldy + col + 8 * n) = b2(w2);   // AVALON
+                        if ((GLOB || KEYS == KEYS_CHAIN) && a.y32) *reinterpret_cast<float2*>(a.y32 + (size_t)tk * a.ldy + col + 8 * n) = b2(w2);   // AVALON
                         else y[n * 4] = w2;
                     }
                 }
@@ -718,7 +728,8 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
             for (int r = 0; r < 2; r++) {
                 const int row = s.row0 + min(g + 8 * r, s.nrow - 1);
                 const uint32_t* q = reinterpret_cast<const uint32_t*>(a.x + (size_t)(s.tok + row / nh) * a.ldx + (a.at.g[s.kv] + row % nh) * HD + 16 * warp + 2 * t);
-                if (!GIN && KEYS != KEYS_FRONT && a.gate) gt[0][r] = q[0], gt[1][r] = q[4];
+                if (KEYS == KEYS_CHAIN) { const float* const u = a.g32 + (size_t)(s.tok + row / nh) * a.sg32 + (s.kv * nh + row % nh) * HD + 16 * warp + 2 * t; gt[0][r] = bf2(u), gt[1][r] = bf2(u + 8); }
+                else if (!GIN && KEYS != KEYS_FRONT && a.gate) gt[0][r] = q[0], gt[1][r] = q[4];
             }
         char* const gw = GIN == 2 ? a.gate_in + gate_at(((a.kv0 + s.kv) * 16 + g) * 8 + (warp & 7), s.tok + s.row0 / nh) + t * 4
                        : GIN ? a.gate_in + ((size_t)(s.tok + s.row0 / nh) * a.nkv + a.kv0 + s.kv) * (HD * 32) + (tid & 255) * 16 : nullptr;   // (tid: of the first 8 warps)
@@ -807,7 +818,7 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
                 uint32_t w2 = 0;
                 if (ok) {
                     w2 = gated(o[n][r], gt[n][r], a.gate, am);
-                    if (!DEC && GLOB && a.y32) *reinterpret_cast<float2*>(a.y32 + (size_t)tk * a.ldy + col + 8 * n) = b2(w2);   // AVALON
+                    if (!DEC && (GLOB || KEYS == KEYS_CHAIN) && a.y32) *reinterpret_cast<float2*>(a.y32 + (size_t)tk * a.ldy + col + 8 * n) = b2(w2);   // AVALON
                     else if (!DEC) *reinterpret_cast<uint32_t*>(a.y + (size_t)tk * a.ldy + col + 8 * n) = w2;
                 }
                 if (DEC) kept[k & (KEEP - 1)][n][r] = w2;

@@ -1118,6 +1118,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (q4g_act_buf != nullptr) {
         CUDA_CHECK(cudaFree(q4g_act_buf));
     }
+    if (q4g_chunk_buf != nullptr) {
+        CUDA_CHECK(cudaFree(q4g_chunk_buf));
+    }
     if (mm_few_buf != nullptr) {
         CUDA_CHECK(cudaFree(mm_few_buf));
     }
@@ -4671,7 +4674,7 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
         // records, which a captured graph would replay as they were for another pass
         // (GGML_CUDA_GA_CHUNK_GRAPH=1, a trial: captured all the same, to show the failure)
         static const bool ga_chunk_graph = getenv("GGML_CUDA_GA_CHUNK_GRAPH") && atoi(getenv("GGML_CUDA_GA_CHUNK_GRAPH")) != 0;
-        if (!ga_chunk_graph && node->op == GGML_OP_WIN_ATTN && ggml_get_op_params_i32(node, 0) == 1 && ggml_nelements(node->src[0]) > 16*32*128) {
+        if (!ga_chunk_graph && node->op == GGML_OP_WIN_ATTN && ggml_get_op_params_i32(node, 0) <= 1 && ggml_nelements(node->src[0]) > 16*32*128) {
             use_cuda_graph = false;
         }
 
@@ -8476,6 +8479,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const ggml_tensor * src1 = up->src[1];
             const ggml_tensor * ids  = up->src[2];
 
+            if (!ids && src1->ne[1] > ggml_cuda_q4g_tiles_tmax() && ggml_cuda_q4g_tiles_chunk_glu(*cuda_ctx, gate, up, glu,
+                        up->src[0]->type == GGML_TYPE_Q4_G && ggml_cuda_q4g_rows_only(cgraph, i + 2))) {   // a prompt on tiles
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_vec_f(up)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
@@ -11930,7 +11940,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     m[0]->src[1] != m[1]->src[1] || !((glu->src[0] == m[0] && glu->src[1] == m[1]) || (glu->src[0] == m[1] && glu->src[1] == m[0]))) {
                 continue;
             }
-            bool take = m[0]->ne[1] <= ggml_cuda_q4g_tiles_tmax() && ggml_nrows(m[0]) == m[0]->ne[1];
+            bool take = ggml_nrows(m[0]) == m[0]->ne[1] && (m[0]->ne[1] <= ggml_cuda_q4g_tiles_tmax() ||
+                (m[0]->src[1]->ne[0] == 6656 && ggml_cuda_q4g_tiles_chunk(m[0]->src[0], m[0]->ne[1]) && ggml_cuda_q4g_tiles_chunk(m[1]->src[0], m[0]->ne[1])));
             for (ggml_tensor * t : m) {
                 take = take && ggml_cuda_q4g_tiles_class(t->src[0]->type, ggml_cuda_info().devices[cuda_ctx->device].cc, t->src[0]->ne[0], t->src[0]->ne[1]) &&
                     !ggml_cuda_q4g_tiles_refused(t->src[0]) && t->view_src == nullptr && !(t->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, t == m[0] ? i : i + 1) == 1;

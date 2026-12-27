@@ -39,6 +39,11 @@ private:
     const ggml_tensor * b;
 };
 int  ggml_cuda_q4g_tiles_tmax();
+// a prompt's product, 65 tokens and more (vchunk.cuh): whether the kernel on tiles takes T tokens by a weight of these sizes. GGML_CUDA_Q4G_CHUNK=0: never (MMQ)
+bool ggml_cuda_q4g_tiles_chunk(const ggml_tensor * w, int64_t T);
+// the SwiGLU of gate x src1 and up x src1 at such a T in one launch, fp32 rows; rows_only (its only readers are products by weights in tiles): bf16 rows in their place.
+// false: not this shape (nothing done)
+bool ggml_cuda_q4g_tiles_chunk_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, ggml_tensor * glu, bool rows_only);
 // w for a reader of rows: w itself, or its rows written back in the pool for the life of this object (w in tiles, or a view
 // of a weight in tiles)
 struct ggml_cuda_q4g_tiles_plain {

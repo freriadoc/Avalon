@@ -11,3 +11,9 @@ void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_glob_attn_release(const ggml_backend_cuda_context * ctx);
 // the next pass as llama.cpp sets it (host), 3 + 5 n words (ggml_glob_attn): the plan of k_attention for it, to the device
 void ggml_cuda_glob_attn_step(int device, const int32_t * step, int count);
+
+// GGML_OP_WIN_ATTN (mode 0) for more than 16 consecutive tokens, on the buffers of ggml_glob_attn: the plan for positions pos0 .. pos0 + T - 1; the layer's
+// launches on the key tiles `pool` of win-attn.cu
+bool ggml_cuda_win_chunk_supported(int device);
+void ggml_cuda_win_chunk_step(int device, int pos0, int T);
+void ggml_cuda_op_win_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst, char * pool, const float * inv);

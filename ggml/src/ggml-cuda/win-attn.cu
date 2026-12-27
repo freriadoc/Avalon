@@ -16,6 +16,7 @@
 // the accepted branch back into the ring (k_wz_tails, both ways, from the same table).
 #include "win-attn.cuh"
 #include "q4g-tiles.cuh"
+#include "glob-attn.cuh"
 
 #if defined(GGML_USE_HIP)
 
@@ -293,7 +294,7 @@ bool ggml_cuda_win_attn_supported(int device, const ggml_tensor * op) {
     const ggml_tensor * q = op->src[0], * k = op->src[1];
     const int64_t T = ggml_nelements(op->src[7]);
     const int layer = ggml_get_op_params_i32(op, 1);
-    if (!(T >= 1 && T <= WZ_T && ggml_nelements(q) == T*WZ_NQ*gl::HD && ggml_nelements(k) == T*WZ_NK*gl::HD &&
+    if (!(T >= 1 && (T <= WZ_T || (T <= 65536 && ggml_cuda_win_chunk_supported(device))) && ggml_nelements(q) == T*WZ_NQ*gl::HD && ggml_nelements(k) == T*WZ_NK*gl::HD &&
            layer >= 0 && layer < gl::WINDOW_LAYERS && wz_init(device).ok && wz_init(device).sms*gl::WZ_FOLDS >= WZ_T*WZ_NK*8)) {
         return false;
     }
@@ -344,7 +345,12 @@ void ggml_cuda_win_attn_positions(int device, const int32_t * d, int count) {
     }
     const int n = (count - 3)/2;
     const int32_t * pos = d, * par = d + n, * back = d + 2*n;
-    GGML_ASSERT(n >= 1 && n <= WZ_T && count == 2*n + 3);
+    GGML_ASSERT(n >= 1 && count == 2*n + 3);
+    if (n > WZ_T) {   // a prompt's tokens, one after the other (llama_kv_cache::wz_ok)
+        ggml_cuda_win_chunk_step(device, pos[0], n);
+        s.pos0 = pos[0]; s.n = n; s.plan_ok = true;
+        return;
+    }
 
     static wz_step host;
     static uint32_t rings[WZ_PAGES];
@@ -454,6 +460,11 @@ void ggml_cuda_op_win_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         CUDA_CHECK(cudaMemcpyAsync(s.inv, iv, sizeof(iv), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         s.freq_base = freq_base;
+    }
+    if (T > WZ_T) {
+        ctx.wz_rows_only = false;
+        ggml_cuda_op_win_chunk(ctx, dst, s.pool, s.inv);
+        return;
     }
     // One switch a piece (0: the kernel of its own, as before): GGML_CUDA_WIN_ATTN_FP32 k_winzero reads the products' fp32 rows (no k_wz_raw),
     // GGML_CUDA_WIN_ATTN_Q8 it writes the INT8 rows of the product that reads its output (no vt_quant_row), GGML_CUDA_WIN_ATTN_PREP the

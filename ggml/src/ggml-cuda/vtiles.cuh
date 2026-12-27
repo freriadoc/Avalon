@@ -37,6 +37,7 @@ struct Part { const uint4 * w; void * dst; int64_t ld; int tiles; const float * 
 struct Args { Part p[4]; int np, K, T, ldt; const int8_t * q; bool glu;      // glu: p[0] gate, p[1] up, the output in p[0].dst
     const float * xs;                                        // the sums of the codes [K / 256][ldt], the scales before them
     float * amax;                                            // a GLU in bf16: [T] the largest |value| of each token's row, raised by the launch (0 before it)
+    int64_t ldq;                                             // vt_chunk: bytes from a row of q to the next one (the others: K)
     int groups; };                                           // K / 256, for the loop's bound at NT = 2: a value the compiler cannot tie to the strides made from K. 193 -> 167 us at 16 tokens (3090, gate + up of 19968 rows)
 VT_DI float tok_scale(float peak) { return __half2float(__float2half_rn(fmaxf(__fdiv_rn(peak, 127.f), 0x1p-24f))); }   // of a row's largest |value|, the training's rounding
 VT_DI void raise(float * amax, float v, int tok, int T) {
@@ -83,7 +84,7 @@ VT_DI void add_tok(float (&f)[4], const uint32_t (&c)[4], const float2 & r0, con
     auto v = [&](int j) { return __uint_as_float(c[j]) - MAGIC; };
     f[0] = fmaf(v(0), r0.x, fmaf(u.x, r0.y, f[0])), f[1] = fmaf(v(1), r0.x, fmaf(u.y, r0.y, f[1])), f[2] = fmaf(v(2), r1.x, fmaf(u.x, r1.y, f[2])), f[3] = fmaf(v(3), r1.x, fmaf(u.y, r1.y, f[3]));
 }
-VT_DI uint4 magic4() { return make_uint4(MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS); }
+__host__ VT_DI uint4 magic4() { return make_uint4(MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS); }
 // tokens 2 t and 2 t + 1 of 8 (e = {d, sum} of both), rows g and g + 8: f += d (a sum of products + o sum)
 VT_DI void add(float (&f)[4], const uint32_t (&c)[4], const float2 & r0, const float2 & r1, const float4 & e) {
     auto v = [&](int j) { return __uint_as_float(c[j]) - MAGIC; };
@@ -462,9 +463,9 @@ __global__ inline void vt_quant_row(const float * __restrict__ x, int64_t ldx, i
     const float inv = 1.f / tok_scale(m);
     for (int j = threadIdx.x; j < K / 16; j += blockDim.x) { if (K / 16 > (int) blockDim.x) ld16f(x + row * ldx + j * 16, u); put_tok(u, inv, j, q + (int64_t) row * ldq, xs, ldt, row); }
 }
-// bf16 rows of a GLU, their largest values known: 512 columns of a row a warp. grid T x K / 512, 32 threads
-__global__ inline void __launch_bounds__(32) vt_quant_cols(const __nv_bfloat16 * __restrict__ x, int64_t ldx, int K, int8_t * __restrict__ q, float * __restrict__ xs, const float * __restrict__ peak, int ldt) {
-    const int row = blockIdx.x, j = blockIdx.y * 32 + threadIdx.x; float u[16]; const float s = tok_scale(peak[row]);
+// bf16 rows of a GLU, their largest values known: 512 columns of a row a warp, whole warps. grid T x K / (16 TH), TH threads
+template <int TH = 32> __global__ void __launch_bounds__(TH) vt_quant_cols(const __nv_bfloat16 * __restrict__ x, int64_t ldx, int K, int8_t * __restrict__ q, float * __restrict__ xs, const float * __restrict__ peak, int ldt) {
+    const int row = blockIdx.x, j = blockIdx.y * TH + threadIdx.x; float u[16]; const float s = tok_scale(peak[row]);
     if (j == 0) xs[row - ldt] = s;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {

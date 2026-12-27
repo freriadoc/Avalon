@@ -109,7 +109,7 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
     llm_graph_input_wz * inp_wz = nullptr;
     const auto * mctx_iswa = static_cast<const llama_kv_cache_iswa_context *>(mctx);
     ggml_backend_t wz_backend = ggml_backend_sched_get_n_backends(sched) == 2 ? ggml_backend_sched_get_backend(sched, 0) : nullptr;
-    bool wz_try = wz_backend != nullptr && n_tokens <= 16 && cparams.n_seq_max == 1 && cparams.flash_attn && cparams.causal_attn &&
+    bool wz_try = wz_backend != nullptr && cparams.n_seq_max == 1 && cparams.flash_attn && cparams.causal_attn &&
         hparams.n_swa == 2048 && n_embd_head == 128 && n_head == 32 && n_head_kv == 2 &&
         mctx_iswa->get_swa()->type_k() == GGML_TYPE_F16 && mctx_iswa->get_swa()->type_v() == GGML_TYPE_F16 &&
         inp_attn->self_k_rot_swa == nullptr && inp_attn->self_v_rot_swa == nullptr && inp_attn->get_k_idxs_swa() != nullptr;

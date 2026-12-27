@@ -1976,6 +1976,11 @@ bool llama_kv_cache::da_ok(const llama_ubatch & ubatch, std::vector<int32_t> * s
     return true;
 }
 
+bool llama_kv_cache::wz_holds(llama_pos pos0) const {
+    const llama_pos first = std::max<llama_pos>(0, pos0 - (llama_pos) (model.hparams.n_swa - 1));
+    return wz_end >= pos0 && (wz_top - 1)/64 - first/64 < 64;
+}
+
 bool llama_kv_cache::wz_ok(const llama_ubatch & ubatch) const {
     const int32_t n = (int32_t) ubatch.n_tokens;
     if (n < 1 || ubatch.pos == nullptr || ubatch.seq_id == nullptr || ubatch.n_seq_id == nullptr) {
@@ -1992,7 +1997,15 @@ bool llama_kv_cache::wz_ok(const llama_ubatch & ubatch) const {
             return false;
         }
     }
-    if (wz_end >= ubatch.pos[0] && wz_applies == wz_seen + 1) {
+    static const bool batch = !getenv("LLAMA_GLIMMER_WZ_BATCH") || atoi(getenv("LLAMA_GLIMMER_WZ_BATCH")) != 0;
+    if (n > 16) {   // a prompt: one chain
+        for (int32_t i = 1; i < n; ++i) {
+            if (!batch || (ubatch.parent && ubatch.parent[i] != i - 1)) {
+                return false;
+            }
+        }
+    }
+    if (wz_holds(ubatch.pos[0]) && wz_applies == wz_seen + 1 && !(n > 16 && wz_back[0] > 0)) {
         return true;   // the ring holds the rows' window: nothing but the op applied a ubatch since it took the cache's keys (wz_step)
     }
     // else the op takes its keys from the cache: all the positions of the window must be there
@@ -2027,9 +2040,11 @@ void llama_kv_cache::wz_step(const llama_ubatch * ubatch, std::vector<int32_t> &
         step[n + i]  = q;
     }
 
-    const bool follows = wz_applies == wz_seen + 1;   // nothing but the op applied a ubatch since its last pass
+    const bool follows = wz_applies == wz_seen + 1 && !(n > 16 && wz_back[0] > 0);   // (a prompt's pass takes no private copy back: from the cache) nothing but the op applied a ubatch since its last pass
     imp.assign(2, 0);
-    if (wz_end < pos0 || !follows) {
+    const bool import = !wz_holds(pos0) || !follows;
+    wz_top = std::max(import ? 0 : wz_top, pos0 + chain);
+    if (import) {
         const llama_pos first = std::max<llama_pos>(0, pos0 - (llama_pos) (model.hparams.n_swa - 1));
         imp[0] = first;
         imp[1] = pos0 - first;

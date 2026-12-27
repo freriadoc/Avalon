@@ -386,6 +386,8 @@ private:
     // GGML_OP_WIN_ATTN: the backend's tiles hold every position < wz_end (-1: nothing); ubatches applied, and their
     // count when the op last ran
     mutable llama_pos wz_end     = -1;
+    mutable llama_pos wz_top     = 0;    // the end of the last positions written there: a tile of the ring (64 of 64 positions) holds the latest
+    bool wz_holds(llama_pos pos0) const; // the window before pos0 is in the tiles
     mutable uint64_t  wz_applies = 0;
     mutable uint64_t  wz_seen    = 0;
     // the op's last ubatch: its first position, each row's branch (0: the first chain, in the tiles; b: private copy b)

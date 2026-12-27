@@ -347,7 +347,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11, int64_
     }
     // GGML_CUDA_Q4G_TILES: the weights in tiles keep mmvq's entries and fusions up to 16 tokens (their own kernels there)
     if (w && ggml_cuda_q4g_tiles_class(type, cc, w->ne[0], w->ne[1]) && !ggml_cuda_q4g_tiles_refused(w)) {
-        return ne11 <= ggml_cuda_q4g_tiles_tmax();
+        return ne11 <= ggml_cuda_q4g_tiles_tmax() || ggml_cuda_q4g_tiles_chunk(w, ne11);
     }
     // GGML_CUDA_MMVQ_MAX=N: MMQ from N + 1 columns on, whatever the card and the type (8: the former thresholds of Ampere)
     static const int mmvq_max = getenv("GGML_CUDA_MMVQ_MAX") ? atoi(getenv("GGML_CUDA_MMVQ_MAX")) : -1;
@@ -4078,6 +4078,10 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t lds[1] = { (int64_t) (nb1 / ts_dst) };
         const auto rows = [&]() {
             ggml_cuda_q4g_tiles_plain p0(ctx, src0), pg(ctx, fusion ? fusion->gate : nullptr);
+            if (!fusion && ne11 > ggml_cuda_q4g_tiles_tmax()) {   // a prompt that the kernel on tiles did not take
+                ggml_cuda_mul_mat_q(ctx, p0.w, src1, ids, dst);
+                return;
+            }
             ggml_cuda_mm_fusion_args_host f2{};
             if (fusion) {
                 f2 = *fusion;
