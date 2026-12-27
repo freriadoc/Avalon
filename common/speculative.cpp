@@ -4138,7 +4138,7 @@ void common_speculative_tree_default(common_params & params) {
     // RTX 3090, 4 series of 48 texts on two cards: 23 drafts +0.9 to +3.3 % of tokens/s against 15; 31 no better than 15
     constexpr int32_t n_tree = 23;
     // LLAMA_DFLASH_COPY=n, 0: never. 32 rows: the kernels of a step stop there
-    const int32_t n_copy = getenv("LLAMA_DFLASH_COPY") ? atoi(getenv("LLAMA_DFLASH_COPY")) : 31;
+    const int32_t n_copy = getenv("LLAMA_DFLASH_COPY") ? atoi(getenv("LLAMA_DFLASH_COPY")) : 63;
     if (!draft.n_max_set) {
         draft.n_max = std::max(n_tree, n_copy);   // sizes the outputs of a step too
     }

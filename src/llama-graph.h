@@ -3,7 +3,7 @@
 // ubatches of at most this many tokens (decoding, a speculative decoder's verification windows and draft passes) keep
 // one graph per shape (llama_context::gf_res_small), and their graphs do not depend on the context length where the
 // model allows it (qwen4exp QSA: llama_memory_hybrid_idx_context::kpool_fixed). Strata verifies up to 8 tokens
-#define LLAMA_GRAPH_SMALL_MAX_TOKENS 32   // a tree of 15 to 31 drafts (Muse Glimmer): its graph was built again at each step
+#define LLAMA_GRAPH_SMALL_MAX_TOKENS 64   // a tree of 15 to 31 drafts and up to 63 copied tokens (Muse Glimmer): its graph was built again at each step
 #define LLAMA_QSA_FIXED_MAX_TOKENS 8
 
 // a ubatch of several sequences builds qwen4exp's dense KQ mask ([n_kv, n_tokens], on the host): larger ubatches hold
