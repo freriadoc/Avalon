@@ -1512,6 +1512,7 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        common_speculative_tree_default(params_base);
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;

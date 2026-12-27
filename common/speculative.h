@@ -32,6 +32,10 @@ std::string common_speculative_type_to_str(enum common_speculative_type type);
 // return the max number of draft tokens based on the speculative parameters
 int32_t common_speculative_n_max(const common_params_speculative * spec);
 
+// Muse Glimmer 1.5's DFlash2 draft on an NVIDIA GPU that runs Q4_G tiles, one sequence: 23 drafts as a tree by default. To call
+// before the contexts are created (their outputs are sized on draft.n_max)
+void common_speculative_tree_default(common_params & params);
+
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 

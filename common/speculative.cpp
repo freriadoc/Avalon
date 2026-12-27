@@ -1551,7 +1551,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     draft_len_rule adapt;
     bool           citron_on = false;   // TEST LLAMA_DFLASH_RULE=citron
     // LLAMA_DFLASH_TREE=n: n drafts as a tree over the block's places, where the target can verify one (common/draft-tree.h)
-    int            tree_n = getenv("LLAMA_DFLASH_TREE") ? atoi(getenv("LLAMA_DFLASH_TREE")) : 0;
+    int            tree_n = 0;   // draft.n_tree (common_speculative_tree_default)
     // LLAMA_DFLASH_TREE_GAIN: tokens that 8 drafts past the 15th must promise to be taken (common_draft_tree::build). By default 0: always tree_n (0.22 and 0.3 were slower than 31 fixed)
     float          tree_gain = getenv("LLAMA_DFLASH_TREE_GAIN") ? (float) atof(getenv("LLAMA_DFLASH_TREE_GAIN")) : 0.0f;
     std::vector<char> fixed_last;      // the sequence's last draft was a fixed one (the server's warm-up)
@@ -1867,6 +1867,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // DFlash input is [id_last, <mask> * (block_size-1)]: in-place denoising yields at most
         // block_size-1 draft tokens, anchor-first DSpark yields a full block_size draft tokens
         const int32_t n_draft_max = is_dspark && sample_from_anchor ? block_size : block_size - 1;
+        tree_n = this->params.n_tree;
         const int32_t n_tree = !is_dspark ? std::min(this->params.n_max, tree_n) : 0;   // a tree may hold more drafts than the block has places
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
             LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
@@ -4077,6 +4078,47 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
     SPC_INF("auto-detected speculative type '%s' from the draft model metadata\n", common_speculative_type_to_str(type).c_str());
 
     return { type };
+}
+
+void common_speculative_tree_default(common_params & params) {
+    auto & draft = params.speculative.draft;
+    if (const char * env = getenv("LLAMA_DFLASH_TREE")) {   // drafts of the tree, 0: a chain
+        draft.n_tree = atoi(env);
+        return;
+    }
+    draft.n_tree = 0;
+    const auto & types = params.speculative.types;
+    if (params.n_parallel != 1 || draft.mparams.path.empty() ||
+            std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) == types.end()) {
+        return;
+    }
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    auto has_tiles = reg ? (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_has_q4g_tiles") : nullptr;
+    if (!has_tiles || !has_tiles()) {
+        return;
+    }
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(draft.mparams.path.c_str(), { /* .no_alloc = */ true, /* .ctx = */ nullptr }));
+    const auto u32 = [&](const char * key) -> uint32_t {
+        const int64_t id = gguf_ctx ? gguf_find_key(gguf_ctx.get(), key) : -1;
+        return id >= 0 && gguf_get_kv_type(gguf_ctx.get(), id) == GGUF_TYPE_UINT32 ? gguf_get_val_u32(gguf_ctx.get(), id) : 0;
+    };
+    const auto is_q4 = [](const gguf_context * g) {
+        const int64_t id = g ? gguf_find_tensor(g, "blk.0.ffn_down.weight") : -1;
+        return id >= 0 && (gguf_get_tensor_type(g, id) == GGML_TYPE_Q4_K || gguf_get_tensor_type(g, id) == GGML_TYPE_Q4_G);
+    };
+    gguf_context_ptr gguf_tgt(gguf_init_from_file(params.model.path.c_str(), { /* .no_alloc = */ true, /* .ctx = */ nullptr }));
+    if (!is_q4(gguf_ctx.get()) || !is_q4(gguf_tgt.get()) || u32("dflash.embedding_length") != 6656 || u32("dflash.block_size") != 16 || u32("dflash.selector_top_k") == 0) {
+        return;
+    }
+    // RTX 3090, 4 series of 48 texts on two cards: 23 drafts +0.9 to +3.3 % of tokens/s against 15; 31 no better than 15
+    constexpr int32_t n_tree = 23;
+    if (!draft.n_max_set) {
+        draft.n_max = n_tree;
+    }
+    if (draft.n_max >= 15) {   // a shorter limit asked for: the chain and its variable length
+        draft.n_tree = std::min(draft.n_max, n_tree);
+        SPC_INF("%d drafts a step as a tree (LLAMA_DFLASH_TREE=0: a chain)\n", draft.n_tree);
+    }
 }
 
 static uint32_t common_get_enabled_speculative_configs(const std::vector<common_speculative_type> & configs) {

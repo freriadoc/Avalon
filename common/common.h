@@ -332,6 +332,8 @@ struct common_params_speculative_draft {
     int32_t n_max = 4; // maximum number of tokens to draft during speculative decoding (MTP: the length is chosen token
                        // by token up to it, common/speculative.cpp; 4 against 2 fixed: +5.2 % on 10 kinds of text, 21 Nov.)
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+    int32_t n_tree = 0; // DFlash2: drafts verified as a tree instead of a chain, up to n_max (0: a chain; common_speculative_tree_default)
+    bool    n_max_set = false; // --spec-draft-n-max given
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)

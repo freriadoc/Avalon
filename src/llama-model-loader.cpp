@@ -1049,6 +1049,17 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
     return cur;
 }
 
+// whether q4_K tensors are loaded as q4_g where every block allows it: LLAMA_Q4K_AS_Q4G=1 / 0, by default where an NVIDIA GPU has
+// the kernels of q4_g tiles
+static bool q4g_enabled() {
+    if (const char * env = getenv("LLAMA_Q4K_AS_Q4G")) {
+        return atoi(env) != 0;
+    }
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    auto has_tiles = reg ? (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_has_q4g_tiles") : nullptr;
+    return has_tiles && has_tiles();
+}
+
 // LLAMA_Q4K_AS_Q4G: whether the device of buft runs a q4_g MUL_MAT (CPU and CUDA / HIP do; Vulkan, Metal, SYCL and
 // others do not, so their tensors stay q4_K), asked once a buffer type
 static bool q4g_buft_supported(ggml_backend_buffer_type_t buft) {
@@ -1608,11 +1619,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
     }
 
-    // LLAMA_Q4K_AS_Q4G=1: a q4_K tensor in a device buffer whose every block has its 8 sub-block scales 1 and its 8 mins
+    // q4g_enabled: a q4_K tensor in a device buffer whose every block has its 8 sub-block scales 1 and its 8 mins
     // equal (Meta's INT4 Muse Glimmer): loaded as q4_g, the same dequantized values in 136 bytes a block instead of 144.
     // 2D only: the 3D tensors of the experts stay q4_K (MUL_MAT_ID and the MoE cache do not run q4_g). The decision must
     // not depend on the load mode or on the memory-fit pass (no_alloc), or --fit would count other sizes than the load's
-    static const bool q4g_on = getenv("LLAMA_Q4K_AS_Q4G") && atoi(getenv("LLAMA_Q4K_AS_Q4G")) != 0;
+    static const bool q4g_on = q4g_enabled();
     if (q4g_on && cur->type == GGML_TYPE_Q4_K && !(flags & TENSOR_ALLOW_RESHAPE) && !(flags & TENSOR_DUPLICATED) && !is_lazy &&
             cur->ne[2] == 1 && cur->ne[3] == 1 && !ggml_backend_buft_is_host(buft) && ggml_is_contiguous(cur) && !packed_view &&
             q4g_buft_supported(buft)) {

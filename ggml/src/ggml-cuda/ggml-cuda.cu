@@ -13552,6 +13552,12 @@ static size_t ggml_backend_cuda_dev_weight_extra_bytes(ggml_backend_dev_t dev, c
     return ggml_cuda_hc_tiles_weight_bytes(t, ((ggml_backend_cuda_device_context *) dev->context)->device);
 }
 
+// whether q4_g products run by the tile kernels here (one NVIDIA GPU, Ampere on): the loader then turns q4_K into q4_g
+static bool ggml_backend_cuda_has_q4g_tiles() {
+    return ggml_cuda_info().device_count == 1 &&
+        ggml_cuda_q4g_tiles_class(GGML_TYPE_Q4_G, ggml_cuda_info().devices[0].cc, 6656, 6656);
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_dev_weight_extra_bytes") == 0) {
@@ -13580,6 +13586,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_runtime_is_hrx") == 0) {
         return (void *)ggml_cuda_runtime_is_hrx;
+    }
+    if (strcmp(name, "ggml_backend_cuda_has_q4g_tiles") == 0) {
+        return (void *)ggml_backend_cuda_has_q4g_tiles;
     }
     if (strcmp(name, "ggml_backend_cuda_gdn_commit") == 0) {
         return (void *)ggml_backend_cuda_gdn_commit;
