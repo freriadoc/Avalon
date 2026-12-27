@@ -983,8 +983,26 @@ bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_te
     return true;
 }
 
+// raw_perm: the rows in bf16 (ggml_cuda_q4g_tiles_mul_raw)
+static bool q4g_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * const * w, float * const * dst, const int64_t * ld,
+        int n, const ggml_tensor * src1, bool glu, const float * bias, int64_t ldb, const ggml_tensor * glu_rows, const bool * raw_perm);
 bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * const * w, float * const * dst, const int64_t * ld,
         const int n, const ggml_tensor * src1, const bool glu, const float * bias, const int64_t ldb, const ggml_tensor * glu_rows) {
+    return q4g_mul(ctx, w, dst, ld, n, src1, glu, bias, ldb, glu_rows, nullptr);
+}
+bool ggml_cuda_q4g_tiles_mul_raw(ggml_backend_cuda_context & ctx, const ggml_tensor * const * w, const int n, const ggml_tensor * src1, void * raw, const int * at,
+        const bool * perm, const int64_t ld) {
+    if (n < 2 || n > 4 || src1->ne[1] > ggml_cuda_q4g_tiles_tmax() || ggml_cuda_q4g_tiles_check()) {
+        return false;
+    }
+    float * d[4]; int64_t l[4];
+    for (int m = 0; m < n; m++) {
+        d[m] = (float *) ((__nv_bfloat16 *) raw + at[m]); l[m] = ld;
+    }
+    return q4g_mul(ctx, w, d, l, n, src1, false, nullptr, 0, nullptr, perm);
+}
+static bool q4g_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * const * w, float * const * dst, const int64_t * ld,
+        const int n, const ggml_tensor * src1, const bool glu, const float * bias, const int64_t ldb, const ggml_tensor * glu_rows, const bool * raw_perm) {
     const int64_t K = src1->ne[0], T = src1->ne[1];
     const bool chunk = T > ggml_cuda_q4g_tiles_tmax();
     if (n < 1 || n > 4 || (glu && n != 2) || T < 1 || (chunk && (!ctx.q4g_chunk_buf || (glu_rows && T > Q4G_CHUNK_ROWS))) || src1->type != GGML_TYPE_F32 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
@@ -1087,6 +1105,14 @@ bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
     const int nw = glu ? nws[1] : n_tiles < 2 * sms ? 8 : n > 1 ? nws[0] : nws[2];
     a.p[0].bias = bias; a.p[0].ldb = ldb;
+    if (raw_perm) {
+        for (int m = 0; m < n; m++) {
+            a.p[m].ldb = raw_perm[m];
+        }
+        if (nw == 2) { q4g_launch_nw<2, false, true, __nv_bfloat16>(a, (unsigned) n_tiles, stream); } else { q4g_launch_nw<8, false, true, __nv_bfloat16>(a, (unsigned) n_tiles, stream); }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     if (glu && T > 8 && !bias && q4g_ring_on() && ctx.q4g_act_buf && sms < 1024) {
         a.p[1].dst = a.p[0].dst; a.p[1].ld = a.p[0].ld;
         q4g_ring_launch(a, sms, (char *) ctx.q4g_act_buf + Q4G_ACT_SIZE, stream);
@@ -1125,6 +1151,7 @@ ggml_cuda_q4g_tiles_plain::~ggml_cuda_q4g_tiles_plain() {}
 bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context &, const ggml_tensor * const *, float * const *, const int64_t *, int, const ggml_tensor *, bool, const float *, int64_t, const ggml_tensor *) { return false; }
 bool ggml_cuda_q4g_tiles_check() { return false; }
 bool ggml_cuda_q4g_tiles_act(ggml_backend_cuda_context &, int64_t, int64_t, int8_t **, float **, int *) { return false; }
+bool ggml_cuda_q4g_tiles_mul_raw(ggml_backend_cuda_context &, const ggml_tensor * const *, int, const ggml_tensor *, void *, const int *, const bool *, int64_t) { return false; }
 void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context &) {}
 bool ggml_cuda_q4g_tiles_conv(ggml_backend_cuda_context &, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, bool) { return false; }
 bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor * const *, int, bool) { return false; }

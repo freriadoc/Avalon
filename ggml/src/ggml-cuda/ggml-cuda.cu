@@ -7371,6 +7371,54 @@ static bool ggml_cuda_q4g_rows_only(const ggml_cgraph * cgraph, const int i) {
     return readers > 0 && readers == ggml_node_get_use_count(cgraph, i);
 }
 
+#if !defined(GGML_USE_HIP)
+// Q, K, V and the gate of an attention in one launch (GGML_OP_WIN_ATTN, modes 0 and 1) that comes next and alone reads them: their products in tiles write its
+// bf16 raw rows, not the four tensors (a conversion or a read twice as wide less, and half the bytes left in the L2). GGML_CUDA_ATTN_RAW=0: the tensors
+static bool ggml_cuda_attn_raw_products(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int * idx, const int n, const ggml_tensor * src1) {
+    int j = idx[n - 1] + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        j++;
+    }
+    const ggml_tensor * op = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+    if (n != 4 || !op || op->op != GGML_OP_WIN_ATTN || ggml_get_op_params_i32(op, 0) > 1) {
+        return false;
+    }
+    const bool window = ggml_get_op_params_i32(op, 0) == 0;
+    const int64_t T = src1->ne[1], nq = ggml_nelements(op->src[0])/T, nk = ggml_nelements(op->src[1])/T;
+    const int at_src[4] = { 0, (int) nq, (int) (nq + nk), (int) (nq + 2*nk) };
+    const ggml_tensor * w[4];
+    int at[4]; bool perm[4]; int seen = 0;
+    for (int m = 0; m < 4; m++) {
+        const ggml_tensor * d = cgraph->nodes[idx[m]];
+        int s = 0;
+        while (s < 4 && op->src[s] != d && op->src[s]->view_src != d) {
+            s++;
+        }
+        if (s == 4 || (seen >> s & 1) || ggml_nelements(op->src[s]) != ggml_nelements(d) || op->src[s]->data != d->data || (d->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                ggml_node_get_use_count(cgraph, idx[m]) != 1) {
+            return false;
+        }
+        for (int k = idx[m] + 1; k < j; k++) {   // the view between them: read by the op alone
+            const ggml_tensor * v = cgraph->nodes[k];
+            if (v->view_src == d && (v != op->src[s] || (v->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, k) != 1)) {
+                return false;
+            }
+        }
+        seen |= 1 << s;
+        w[m] = d->src[0]; at[m] = at_src[s]; perm[m] = window && s < 2;
+        if (!((int) ggml_cuda_q4g_tiles_get(ctx, w[m]))) {
+            return false;
+        }
+    }
+    void * raw = window ? ggml_cuda_win_attn_raw(ctx.device, op) : ggml_cuda_glob_attn_raw(ctx.device, op);
+    if (raw == nullptr) {
+        return false;
+    }
+    GGML_ASSERT(ggml_cuda_q4g_tiles_mul_raw(ctx, w, 4, src1, raw, at, perm, 2*(nq + nk)) && "the products of an attention's raw rows");
+    return true;
+}
+#endif
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
@@ -9333,6 +9381,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                         ok = !(lo < qh && ql < hi);
                     }
                 }
+#if !defined(GGML_USE_HIP)
+                if (ok && ggml_cuda_attn_raw_products(*cuda_ctx, cgraph, idx, n, src1)) {
+                    return idx[n - 1] - i;
+                }
+#endif
                 if (ok) {
                     ggml_cuda_mul_mat_vec_q_multi(*cuda_ctx, w, d, n, src1);
 #if defined(GGML_USE_HIP)

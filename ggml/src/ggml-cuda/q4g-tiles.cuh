@@ -61,6 +61,10 @@ private:
 // rows, kept in the context for them, and not the tensor
 bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * const * w, float * const * dst, const int64_t * ld,
         int n, const ggml_tensor * src1, bool glu, const float * bias, int64_t ldb, const ggml_tensor * glu_rows = nullptr);
+// n (2 to 4) products of src1 (at most ggml_cuda_q4g_tiles_tmax() tokens) in one launch, as the bf16 raw rows an attention in one launch reads: product m at
+// raw + at[m] of each token, ld values from a token to the next; perm[m]: the RoPE pairs (2 j, 2 j + 1) of its heads of 128 at (j, 64 + j). false: nothing done
+bool ggml_cuda_q4g_tiles_mul_raw(ggml_backend_cuda_context & ctx, const ggml_tensor * const * w, int n, const ggml_tensor * src1, void * raw, const int * at,
+        const bool * perm, int64_t ld);
 bool ggml_cuda_q4g_tiles_check();
 // In one launch for 1 to 16 tokens: res = rms_norm(y) * wpost + add, h = rms_norm(res) * wpre, and h's INT8 rows, kept in the
 // context for the products of h that come next (ggml_cuda_q4g_tiles_mul), the values and their order those of the launches it

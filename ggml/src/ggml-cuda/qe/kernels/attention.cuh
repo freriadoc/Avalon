@@ -818,7 +818,7 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
                 uint32_t w2 = 0;
                 if (ok) {
                     w2 = gated(o[n][r], gt[n][r], a.gate, am);
-                    if (!DEC && (GLOB || KEYS == KEYS_CHAIN) && a.y32) *reinterpret_cast<float2*>(a.y32 + (size_t)tk * a.ldy + col + 8 * n) = b2(w2);   // AVALON
+                    if ((GLOB || (!DEC && KEYS == KEYS_CHAIN)) && a.y32) *reinterpret_cast<float2*>(a.y32 + (size_t)tk * a.ldy + col + 8 * n) = b2(w2);   // AVALON (DEC too: when no product takes the INT8 rows)
                     else if (!DEC) *reinterpret_cast<uint32_t*>(a.y + (size_t)tk * a.ldy + col + 8 * n) = w2;
                 }
                 if (DEC) kept[k & (KEEP - 1)][n][r] = w2;
@@ -873,7 +873,7 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
             for (int i = 0; i < 8; i++) v += sum[i * 8 + tid];
             const int row = s.row0 + 2 * tid;
             a.ys[(size_t)((s.kv * nh + row % nh) >> 1) * a.lds + s.tok + row / nh] = (float)v;
-            if (!GLOB) a.ys[s.tok + row / nh - a.lds] = a8_scale(__ldcg(a.amax + s.tok + row / nh));   // AVALON: the token's scale, before the sums, where the products on tiles read it (vtiles.cuh)
+            a.ys[s.tok + row / nh - a.lds] = a8_scale(__ldcg(a.amax + s.tok + row / nh));   // AVALON: the token's scale, before the sums, where the products on tiles read it (vtiles.cuh)
         }
         __syncthreads();
     }

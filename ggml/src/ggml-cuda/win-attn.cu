@@ -60,6 +60,7 @@ struct wz_state {
     float * amax = nullptr, * inv = nullptr;
     float4 * rope = nullptr;
     gl::bf16 * raw = nullptr;
+    const ggml_tensor * raw_op = nullptr;   // the op whose raw rows its products wrote (ggml_cuda_win_attn_raw)
     wz_step * step = nullptr;
     char * tail = nullptr;
     float freq_base = 0.0f;
@@ -420,6 +421,16 @@ void ggml_cuda_win_attn_positions(int device, const int32_t * d, int count) {
     s.pos0 = pos[0]; s.n = n; s.plan_ok = true;
 }
 
+void * ggml_cuda_win_attn_raw(int device, const ggml_tensor * op) {
+    static const bool on = !getenv("GGML_CUDA_ATTN_RAW") || atoi(getenv("GGML_CUDA_ATTN_RAW")) != 0;
+    wz_state & s = wz_init(device);
+    if (!on || !s.ok || ggml_nelements(op->src[7]) > WZ_T) {
+        return nullptr;
+    }
+    s.raw_op = op;
+    return s.raw;
+}
+
 void ggml_cuda_op_win_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     wz_state & s = wz_init(ctx.device);
     GGML_ASSERT(s.ok);
@@ -487,8 +498,10 @@ void ggml_cuda_op_win_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
     }
     const int sq = step(q, WZ_NQ*gl::HD), sk = step(k, WZ_NK*gl::HD), sv = step(v, WZ_NK*gl::HD), sg = step(g, WZ_NQ*gl::HD);
-    const bool direct = fp32_on && ((uintptr_t) q->data | (uintptr_t) k->data | (uintptr_t) v->data | (uintptr_t) g->data) % 16 == 0 && (sq | sk | sv | sg) % 4 == 0;
-    if (!direct) {
+    const bool given = s.raw_op == dst;   // the products wrote the raw rows
+    s.raw_op = nullptr;
+    const bool direct = !given && fp32_on && ((uintptr_t) q->data | (uintptr_t) k->data | (uintptr_t) v->data | (uintptr_t) g->data) % 16 == 0 && (sq | sk | sv | sg) % 4 == 0;
+    if (!direct && !given) {
         k_wz_raw<<<dim3(9, T), 512, 0, stream>>>((const float *) q->data, (const float *) k->data, (const float *) v->data, (const float *) g->data,
                 s.raw, WZ_NQ*gl::HD, WZ_NK*gl::HD, sq, sk, sv, sg);
     }

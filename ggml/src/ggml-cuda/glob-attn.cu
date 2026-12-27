@@ -13,6 +13,7 @@
 // which key tiles for which tokens), the tokens' cells and those masks are host work when llama.cpp sets the step's input
 // tensor (GGML_CUDA_GLOB_ATTN_STEP), copied to device tables at fixed addresses that the captured graphs read.
 #include "glob-attn.cuh"
+#include "q4g-tiles.cuh"
 #include "convert.cuh"
 
 #if defined(GGML_USE_HIP)
@@ -48,6 +49,7 @@ constexpr int GA_GRID   = 256;                   // SMs at most
 constexpr int GA_SEGS   = 8*GA_GRID;             // gl::segs_of
 constexpr int GA_SPLITS = GA_T*GA_NK;
 // where a token's raw rows lie, in pieces of 128: q [32], k [2], v [2], gate [32]
+constexpr size_t GA_Y8 = (size_t) GA_T*GA_NQ*gl::HD + (size_t) (GA_NQ*gl::HD/256 + 1)*GA_T*sizeof(float);   // INT8 rows, scales and sums
 constexpr gl::AttAt GA_AT{{0, 16}, {36, 52}, {32, 33}, {34, 35}};
 
 // a step's tables on the device: the plan changes when the cells in use pass a tile, the rest at every step
@@ -61,6 +63,8 @@ struct ga_state {
     unsigned * sync = nullptr;
     float * amax = nullptr, * qs = nullptr;
     gl::bf16 * raw = nullptr;
+    const ggml_tensor * raw_op = nullptr;   // the op whose raw rows its products wrote (ggml_cuda_glob_attn_raw)
+    char * y8 = nullptr;                    // INT8 rows and sums that nothing reads: the output goes to its fp32 rows
     ga_plan * plan = nullptr;
     ga_toks * toks = nullptr;
     size_t bytes = 0;
@@ -101,6 +105,13 @@ ggml_backend_buffer_t ga_kv_of(const ggml_tensor * op) {
     return kk == nullptr ? nullptr : kk->view_src ? kk->view_src->buffer : kk->buffer;
 }
 
+// a pass of at most 16 tokens: the kernel's last stage writes the INT8 rows of the product that reads the output (as QEngine's). GGML_CUDA_GLOB_ATTN_Q8=0: a
+// kernel of its own does
+bool ga_dec() {
+    static const bool on = !getenv("GGML_CUDA_GLOB_ATTN_Q8") || atoi(getenv("GGML_CUDA_GLOB_ATTN_Q8")) != 0;
+    return on;
+}
+
 ga_state & ga_init(int device) {
     ga_state & s = g_ga[device];
     if (s.tried) {
@@ -124,11 +135,11 @@ ga_state & ga_init(int device) {
     if (s.sms > GA_GRID || s.sms < 16) {
         return s;
     }
-    void * p[9] = {};
-    const size_t sz[9] = { (size_t) GA_PARTS*gl::PART_B, gl::fold_bytes(s.sms), (size_t) GA_NK*GA_T*2048, sizeof(unsigned), GA_T*sizeof(float),
-                           (size_t) GA_NK*GA_T*16*sizeof(float), (size_t) GA_T*GA_RAW*sizeof(gl::bf16), sizeof(ga_plan), sizeof(ga_toks) };
+    void * p[10] = {};
+    const size_t sz[10] = { (size_t) GA_PARTS*gl::PART_B, gl::fold_bytes(s.sms), (size_t) GA_NK*GA_T*2048, sizeof(unsigned), GA_T*sizeof(float),
+                           (size_t) GA_NK*GA_T*16*sizeof(float), (size_t) GA_T*GA_RAW*sizeof(gl::bf16), sizeof(ga_plan), sizeof(ga_toks), GA_Y8 };
     s.bytes = 0;
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 10; ++i) {
         if (cudaMalloc(&p[i], sz[i]) != cudaSuccess) {
             (void) cudaGetLastError();
             for (int j = 0; j < i; ++j) {
@@ -141,8 +152,9 @@ ga_state & ga_init(int device) {
         s.bytes += sz[i];
     }
     s.part = (char *) p[0]; s.fold = (char *) p[1]; s.q8 = (char *) p[2]; s.sync = (unsigned *) p[3]; s.amax = (float *) p[4];
-    s.qs = (float *) p[5]; s.raw = (gl::bf16 *) p[6]; s.plan = (ga_plan *) p[7]; s.toks = (ga_toks *) p[8];
+    s.qs = (float *) p[5]; s.raw = (gl::bf16 *) p[6]; s.plan = (ga_plan *) p[7]; s.toks = (ga_toks *) p[8]; s.y8 = (char *) p[9];
     CUDA_CHECK(cudaFuncSetAttribute(gl::k_attention<true, false, 0, gl::KEYS_ALL>, cudaFuncAttributeMaxDynamicSharedMemorySize, gl::A_SMEM<true>));
+    CUDA_CHECK(cudaFuncSetAttribute(gl::k_attention<true, true, 0, gl::KEYS_ALL>, cudaFuncAttributeMaxDynamicSharedMemorySize, gl::A_SMEM<true>));
     CUDA_CHECK(cudaFuncSetAttribute(gl::k_attention<true, false, 0, gl::KEYS_CHAIN>, cudaFuncAttributeMaxDynamicSharedMemorySize, gl::A_SMEM<true>));
     CUDA_CHECK(cudaFuncSetAttribute(gl::k_attention<false, false, 0, gl::KEYS_CHAIN>, cudaFuncAttributeMaxDynamicSharedMemorySize, gl::A_SMEM<false>));
     gl::att_switches(s.sms);
@@ -385,7 +397,7 @@ void ggml_cuda_glob_attn_step(int device, const int32_t * d, int count) {
     if (!s.plan_ok || memcmp(key, s.key, sizeof(key)) != 0) {
         gl::AttRun r{0, 0, used - n, n};
         r.open = true;
-        const gl::AttPlan p = gl::att_plan({r}, gl::AttDims{GA_NQ, GA_NK, GA_NQ/GA_NK}, s.sms, true, false, GA_PARTS);
+        const gl::AttPlan p = gl::att_plan({r}, gl::AttDims{GA_NQ, GA_NK, GA_NQ/GA_NK}, s.sms, true, ga_dec(), GA_PARTS);
         GGML_ASSERT((int) p.off.size() == s.sms + gl::OFF_X && p.seg.size() <= (size_t) GA_SEGS && p.split.size() <= (size_t) GA_SPLITS && p.parts <= GA_PARTS);
         ga_plan * h = s.h_plan[s.slot];
         memcpy(h->off, p.off.data(), p.off.size()*sizeof(int));
@@ -410,7 +422,19 @@ void ggml_cuda_glob_attn_step(int device, const int32_t * d, int count) {
     s.n = n; s.plan_ok = true;
 }
 
+void * ggml_cuda_glob_attn_raw(int device, const ggml_tensor * op) {
+    static const bool on = !getenv("GGML_CUDA_ATTN_RAW") || atoi(getenv("GGML_CUDA_ATTN_RAW")) != 0;
+    ga_state & s = ga_init(device);
+    if (!on || !s.ok || ggml_nelements(op->src[0]) > (int64_t) GA_T*GA_NQ*gl::HD) {
+        return nullptr;
+    }
+    s.raw_op = op;
+    return s.raw;
+}
+
 void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const bool rows_only = ctx.wz_rows_only;
+    ctx.wz_rows_only = false;
     ga_state & s = ga_init(ctx.device);
     GGML_ASSERT(s.ok);
     {
@@ -460,9 +484,11 @@ void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     }
     // a pass of at most 16 tokens: one launch, on the step's tables; more: its records one after the other, each on its own
     const int C = T > GA_T ? (int) s.b_n.size() : 1;
+    const bool given = s.raw_op == dst && T <= GA_T;   // the products wrote the raw rows
+    s.raw_op = nullptr;
     for (int j = 0, row = 0; j < C; ++j) {
         const int n = T > GA_T ? s.b_n[j] : T;
-        k_ga_raw<<<dim3(9, n), 512, 0, stream>>>((const float *) q->data + (size_t) row*sq, (const float *) k->data + (size_t) row*sk, (const float *) v->data + (size_t) row*sv,
+        if (!given) k_ga_raw<<<dim3(9, n), 512, 0, stream>>>((const float *) q->data + (size_t) row*sq, (const float *) k->data + (size_t) row*sk, (const float *) v->data + (size_t) row*sv,
                 (const float *) g->data + (size_t) row*sg, s.raw, GA_NQ*gl::HD, GA_NK*gl::HD, sq, sk, sv, sg);
         if (T > GA_T) {
             const char * p = s.b_plan + s.b_off[j];
@@ -473,6 +499,21 @@ void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             a.tok = s.toks->tok; a.off = s.plan->off; a.seg = s.plan->seg; a.split = s.plan->split; a.vis = s.toks->vis;
         }
         a.y32 = (float *) dst->data + (size_t) row*a.ldy;
+        if (T <= GA_T && ga_dec()) {
+            int8_t * o8 = nullptr; float * o8s = nullptr; int o8ldt = 0;
+            const bool img = rows_only && ggml_cuda_q4g_tiles_act(ctx, GA_NQ*gl::HD, T, &o8, &o8s, &o8ldt);
+            if (img) {
+                a.y32 = nullptr; a.yq = o8; a.ys = o8s; a.lds = o8ldt;
+            } else {
+                a.yq = (int8_t *) s.y8; a.ys = (float *) (s.y8 + (size_t) GA_T*GA_NQ*gl::HD) + GA_T; a.lds = GA_T;
+            }
+            gl::k_attention<true, true, 0, gl::KEYS_ALL><<<s.sms, gl::A_TH<true>, gl::A_SMEM<true>, stream>>>(a);
+            if (img) {
+                ctx.q4g_act = dst;   // ggml_cuda_q4g_tiles_mul takes them for this tensor
+                ctx.q4g_glu_done = true;
+            }
+            break;
+        }
         gl::k_attention<true, false, 0, gl::KEYS_ALL><<<s.sms, gl::A_TH<true>, gl::A_SMEM<true>, stream>>>(a);
         row += n;
     }

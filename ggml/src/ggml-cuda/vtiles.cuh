@@ -99,6 +99,11 @@ struct Head {                                                // {scale, offset} 
 };
 VT_DI int tiles_of(const Args & a) { int n = a.p[0].tiles; if (a.glu) return n; for (int i = 1; i < a.np; ++i) n += a.p[i].tiles; return n; }
 
+// a row's place in its token: as it is, or, for bf16 rows that an attention reads (not a GLU) with ldb set, in heads of 128 whose dims 2 j and 2 j + 1 go to
+// j and 64 + j (llama.cpp's RoPE pairs, QEngine's)
+template <bool GLU, class O> VT_DI int64_t raw_dim(const int64_t row, const Part & p) {
+    return !GLU && sizeof(O) == 2 && p.ldb ? (row & ~127ll) + ((row & 127) >> 1) + (row & 1) * 64 : row;
+}
 // 1 to 16 tokens (NT x 8), NW warps a tile. A block is a tile of 16 rows; with GLU 2 x NW warps, half of them on the gate's tile, half on the up's
 // SPAN: a warp takes neighbouring groups (QEngine's way) instead of every NW-th. The 1 in the launch bounds lets the compiler take
 // 124 registers instead of 80 (blocks of an SM do not matter here): 83.7 -> 81.9 us for 416 tiles of 19,968 columns, 0.13 ms a step (3090, 16 rows)
@@ -169,7 +174,7 @@ template <int NT, int NW, bool GLU, bool SPAN, class O = float> __global__ void 
         for (int j = 0; j < 4; ++j) {
             const int tok = 8 * n + 2 * t + (j & 1);
             if (tok < a.T) { const float z = a.xs[tok - a.ldt]; o[0][j] *= z; if (GLU) o[GLU ? 1 : 0][j] *= z; if (PEAK) mv[j & 1] = fmaxf(mv[j & 1], fabsf(as_out((const O *) nullptr, silu(o[0][j]) * o[GLU ? 1 : 0][j]))); }
-            if (tok < a.T) { const int64_t row = tile * 16 + g + (j >> 1) * 8; put(static_cast<O *>(a.p[pi].dst) + tok * a.p[pi].ld + row, (GLU ? silu(o[0][j]) * o[GLU ? 1 : 0][j] : o[0][j]) + (a.p[pi].bias ? a.p[pi].bias[tok * a.p[pi].ldb + row] : 0.f)); }
+            if (tok < a.T) { const int64_t row = tile * 16 + g + (j >> 1) * 8; put(static_cast<O *>(a.p[pi].dst) + tok * a.p[pi].ld + raw_dim<GLU, O>(row, a.p[pi]), (GLU ? silu(o[0][j]) * o[GLU ? 1 : 0][j] : o[0][j]) + (a.p[pi].bias ? a.p[pi].bias[tok * a.p[pi].ldb + row] : 0.f)); }
         }
         if (PEAK)
 #pragma unroll

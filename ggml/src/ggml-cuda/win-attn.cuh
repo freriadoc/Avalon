@@ -7,6 +7,9 @@
 
 bool ggml_cuda_win_attn_supported(int device, const ggml_tensor * op);
 void ggml_cuda_op_win_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// the bf16 raw rows of op (mode 0) for the products that come right before it to write themselves, [token][q | k | v | gate], null: not for this op; the op then
+// reads them and not its sources. GGML_CUDA_ATTN_RAW=0: null
+void * ggml_cuda_win_attn_raw(int device, const ggml_tensor * op);
 // The key tiles of a card serve one KV cache at a time: the first whose graph asks (ggml_cuda_win_attn_supported) owns them, the
 // others are answered no and keep the plain path. When the backend context that ran the owner's op is freed: the tiles and every
 // pointer kept (stream, cache rows) are dropped, and the next cache to ask owns new ones.
