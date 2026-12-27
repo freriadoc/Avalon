@@ -35,11 +35,11 @@ void ggml_cuda_win_attn_release(const ggml_backend_cuda_context *) {}
 
 namespace {
 
-constexpr int WZ_T      = 16;                    // tokens of a step (a chain no deeper than WZ_KEYS x 8)
+constexpr int WZ_T      = 32;                    // tokens of a step (a chain no deeper than WZ_KEYS x 8)
 constexpr int WZ_NQ     = gl::HEADS, WZ_NK = gl::KV_HEADS;
 constexpr int WZ_RAW    = (2*WZ_NQ + 2*WZ_NK)*gl::HD;   // a token's raw rows: q, k, v, gate
 constexpr int WZ_PAGES  = gl::WINDOW_LAYERS*WZ_NK;
-constexpr int WZ_COPIES = WZ_T - 1;              // private copies: branches beside the first chain
+constexpr int WZ_COPIES = 24;                    // private copies: branches beside the first chain (llama_kv_cache::wz_ok), 2.7 MB each
 constexpr int WZ_TWICE  = WZ_COPIES*WZ_T;        // rows stored once more
 
 struct wz_jobs { int n; int j[WZ_COPIES][3]; };  // {copy, first tile, tiles}

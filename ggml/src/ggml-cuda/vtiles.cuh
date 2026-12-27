@@ -348,13 +348,162 @@ template <int MR, int NT, int RW, int TW, bool GLU, class O = float> __global__ 
                 for (int j = 0; j < 4; ++j) {
                     const int tk = tok0 + (tw * NT + n) * 8 + 2 * t + (j & 1), row = tl * 16 + g + (j >> 1) * 8; const Part & p = a.p[pi];
                     if (tk - tok0 < nt) { const float z = a.xs[tk - a.ldt]; f[r][n][j] *= z; if (GLU) f[GLU ? r + 1 : r][n][j] *= z; if (PEAK) mv[j & 1] = fmaxf(mv[j & 1], fabsf(as_out((const O *) nullptr, silu(f[r][n][j]) * f[GLU ? r + 1 : r][n][j]))); }
-                    if (tk - tok0 < nt) put(static_cast<O *>(p.dst) + tk * p.ld + row, (GLU ? silu(f[r][n][j]) * f[GLU ? r + 1 : r][n][j] : f[r][n][j]) + (p.bias ? p.bias[tk * p.ldb + row] : 0.f));
+                    if (tk - tok0 < nt) put(static_cast<O *>(p.dst) + tk * p.ld + raw_dim<GLU, O>(row, p), (GLU ? silu(f[r][n][j]) * f[GLU ? r + 1 : r][n][j] : f[r][n][j]) + (p.bias ? p.bias[tk * p.ldb + row] : 0.f));
                 }
                 if (PEAK)
 #pragma unroll
                     for (int e = 0; e < 2; ++e) raise(a.amax, mv[e], tok0 + (tw * NT + n) * 8 + 2 * t + e, a.T);
             }
         }
+    }
+#endif
+}
+// 17 to 32 tokens, up to 8 tiles an SM: QEngine's round of a step (its k_round with 256 columns a stage). A block owns a range of the tiles and takes them through all the
+// columns, W tiles by TW warps each, a warp NE of the row tiles; the loads of a stage come before its products. HW: with one round, the warps that no tile is left for
+// copy the rows' bytes and the groups' records of every stage. No tickets, no partial sums
+constexpr int RD_SMAX = 10, RD_REC = 8;                      // RD_REC: groups whose heads and sums are in shared memory
+template <int NT, int W, int TW> struct Round {
+    static constexpr int TOK = NT * 8, TH = W * TW * 32, WB = W * 2048, ST = WB + TOK * 256, HB = W * 64, RB = HB + TOK * 4, TAIL = RD_REC * RB + 16 + 2 * RD_SMAX * 8;
+    static constexpr int FIT = (100352 - TAIL) / ST, S = FIT > RD_SMAX ? RD_SMAX : FIT, SMEM = S * ST + TAIL;
+    static_assert(S >= 3, "at least three stages");
+};
+template <int NT, int W, int TW, bool HW, class O = float> __global__ void __launch_bounds__(W * TW * 32, 1) vt_round(const __grid_constant__ Args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800           // as mma
+    __trap();
+#else
+    using P = Round<NT, W, TW>;
+    constexpr int NE = (NT + TW - 1) / TW, S = P::S, DEPTH = 2;
+    extern __shared__ __align__(128) char sm[];
+    const unsigned s0 = sma(sm), r0 = s0 + S * P::ST, q0 = r0 + RD_REC * P::RB, b0 = q0 + 16;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, G = a.K / 256, nb = gridDim.x, b = blockIdx.x, all = tiles_of(a), nt = a.T;
+    const int t0 = (int) ((int64_t) all * b / nb), t1 = (int) ((int64_t) all * (b + 1) / nb), n = t1 - t0, nr = (n + W - 1) / W, most = nr ? (n + nr - 1) / nr : 0, na = TW * most, A = na * 32;
+    if (!nr) return;
+    const int nhw = HW && nr == 1 ? W * TW - na : 0, ts = warp / TW, tw = warp % TW, e0 = tw * NE;
+    auto wait = [&](unsigned bar, unsigned parity) {
+        uint32_t ok;
+        do { asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(ok) : "r"(bar), "r"(parity) : "memory"); } while (!ok);
+    };
+    if (tid == 0) {
+        *reinterpret_cast<uint4 *>(sm + S * P::ST + RD_REC * P::RB) = magic4();
+        for (int i = 0; i < S; ++i) {
+            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(b0 + i * 8), "r"(A + nhw * 32) : "memory");
+            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(b0 + (S + i) * 8), "r"(na) : "memory");
+        }
+    }
+    __syncthreads();
+    auto part_of = [&](int v, int & pi) { pi = 0; while (pi + 1 < a.np && v >= a.p[pi].tiles) v -= a.p[pi++].tiles; return v; };
+    auto tile_at = [&](int v) { int pi; const int tl = part_of(v, pi); return a.p[pi].w + (int64_t) tl * G * 132; };
+    if (warp >= na) {
+        if (nhw) {                                           // a helper: as far ahead as the ring has room
+            const int hq = (warp - na) * 32 + lane, HT = nhw * 32, nrw = n * 4;
+            int hi = 0, hs = 0;
+#pragma unroll 1
+            for (int k = 0; k < G; ++k) {
+                if (hs) wait(b0 + (S + hi) * 8, (hs - 1) & 1);
+                const unsigned d = s0 + hi * P::ST;
+#pragma unroll 1
+                for (int q = hq; q < P::TOK * 16; q += HT) {
+                    const int c = q / (P::TOK * 4), z = q % (P::TOK * 4), row = z >> 2;
+                    cp16(d + P::WB + c * P::TOK * 64 + z * 16, a.q + (int64_t) (row < nt ? row : 0) * a.K + (z & 3) * 16 + (int64_t) (k * 4 + c) * 64, row < nt);
+                }
+#pragma unroll 1
+                for (int w = 0; w < 2; ++w) {
+                    const int j = w == 0 ? (k == 0 ? 0 : -1) : (k + 1 < G ? k + 1 : -1);
+                    if (j < 0) continue;
+                    const unsigned e = r0 + (j & (RD_REC - 1)) * P::RB;
+#pragma unroll 1
+                    for (int q = hq; q < nrw + P::TOK / 4; q += HT) {
+                        if (q < nrw) cp16(e + q * 16, tile_at(t0 + (q >> 2)) + j * 4 + (q & 3));
+                        else { const int v = (q - nrw) * 4; cp16(e + P::HB + v * 4, a.xs + (int64_t) j * a.ldt + (v < nt ? v : 0)); }
+                    }
+                }
+                asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(b0 + hi * 8) : "memory");
+                if (++hi == S) hi = 0, ++hs;
+            }
+        }
+        return;
+    }
+    const unsigned wl = s0 + (ts * 32 + lane) * 16, xl = s0 + P::WB + (g * 4 + t) * 16 + e0 * 512, scl = r0 + (ts * 8 + g) * 8, xsl = r0 + P::HB + 2 * t * 4 + e0 * 32;   // (a row tile past NT: bytes nobody uses)
+    const int NRW = most * 4;
+    const uint4 mq = lds4(q0);
+    int ii = 0, is = 0, ci = 0, cs = 0;
+#pragma unroll 1
+    for (int r = 0; r < nr; ++r) {
+        const int tile0 = t0 + (int) ((int64_t) n * r / nr), ntile = t0 + (int) ((int64_t) n * (r + 1) / nr) - tile0;
+        const bool wok = ts < ntile;
+        int pi; const int tl = part_of(tile0 + (wok ? ts : 0), pi);
+        const uint4 * const wg = a.p[pi].w + (int64_t) tl * G * 132 + G * 4 + lane;
+        const uint4 * const hg = tid < NRW ? tile_at(tile0 + ((tid >> 2) < ntile ? tid >> 2 : 0)) + (tid & 3) : nullptr;
+        const int8_t * xg[NT]; bool xok[NT];
+#pragma unroll
+        for (int i = 0; i < NT; ++i) { const int q = tid + i * A; xok[i] = (q >> 2) < nt; xg[i] = a.q + (int64_t) (xok[i] ? q >> 2 : 0) * a.K + (q & 3) * 16; }
+        auto records = [&](int j) {
+            const unsigned d = r0 + (j & (RD_REC - 1)) * P::RB;
+            if (tid < NRW) cp16(d + tid * 16, hg + j * 4);
+            else if (tid - NRW < P::TOK / 4) { const int q = (tid - NRW) * 4; cp16(d + P::HB + q * 4, a.xs + (int64_t) j * a.ldt + (q < nt ? q : 0)); }
+        };
+        auto issue = [&](int k) {
+            if (is) wait(b0 + (S + ii) * 8, (is - 1) & 1);
+            const unsigned d = s0 + ii * P::ST;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) if (c % TW == tw) cp16(d + c * (P::WB / 4) + (ts * 32 + lane) * 16, wg + (k * 4 + c) * 32, wok);
+            if (!nhw) {
+#pragma unroll
+                for (int i = 0; i < NT; ++i)
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) if (tid + i * A < P::TOK * 4) cp16(d + P::WB + c * P::TOK * 64 + (tid + i * A) * 16, xg[i] + (k * 4 + c) * 64, xok[i]);
+                if (k == 0) records(0);
+                if (k + 1 < G) records(k + 1);
+            }
+            asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(b0 + ii * 8) : "memory");
+            if (++ii == S) ii = 0, ++is;
+        };
+#pragma unroll 1
+        for (int k = 0; k < DEPTH && k < G; ++k) issue(k);
+        float f[NE][4];
+#pragma unroll
+        for (int e = 0; e < NE; ++e) f[e][0] = f[e][1] = f[e][2] = f[e][3] = 0.f;
+#pragma unroll 1
+        for (int gr = 0; gr < G; ++gr) {
+            wait(b0 + ci * 8, cs & 1);
+            uint4 w[4], v[4][NE]; uint32_t cc[NE][4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                w[c] = lds4(wl + ci * P::ST + c * (P::WB / 4));
+#pragma unroll
+                for (int e = 0; e < NE; ++e) v[c][e] = lds4(xl + ci * P::ST + c * P::TOK * 64 + e * 512);
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const uint32_t a0 = w[c].x >> 4 * h & NIB, a1 = w[c].y >> 4 * h & NIB, a2 = w[c].z >> 4 * h & NIB, a3 = w[c].w >> 4 * h & NIB;
+#pragma unroll
+                    for (int e = 0; e < NE; ++e) {
+                        if (c + h) mma_on(cc[e], a0, a1, a2, a3, h ? v[c][e].z : v[c][e].x, h ? v[c][e].w : v[c][e].y); else mma(cc[e], a0, a1, a2, a3, v[c][e].x, v[c][e].y, mq);
+                    }
+                }
+            const unsigned ro = (gr & (RD_REC - 1)) * P::RB;
+            uint2 z; asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(z.x), "=r"(z.y) : "r"(scl + ro) : "memory");
+            Head h0, h1; h0.set(z.x), h1.set(z.y);
+#pragma unroll
+            for (int e = 0; e < NE; ++e) {
+                float2 u; asm volatile("ld.shared.v2.f32 {%0,%1}, [%2];" : "=f"(u.x), "=f"(u.y) : "r"(xsl + ro + e * 32) : "memory");
+                add_tok(f[e], cc[e], h0.at(), h1.at(), u);
+            }
+            if (lane == 0) { unsigned long long y; asm volatile("mbarrier.arrive.shared.b64 %0, [%1];" : "=l"(y) : "r"(b0 + (S + ci) * 8) : "memory"); }   // after the records too
+            if (++ci == S) ci = 0, ++cs;
+            if (gr + DEPTH < G) issue(gr + DEPTH);
+        }
+        if (!wok) continue;
+        const Part & p = a.p[pi];
+#pragma unroll
+        for (int e = 0; e < NE; ++e)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int tk = (e0 + e) * 8 + 2 * t + (j & 1);
+                if (tk < nt) { const int64_t row = tl * 16 + g + (j >> 1) * 8; put(static_cast<O *>(p.dst) + tk * p.ld + raw_dim<false, O>(row, p), f[e][j] * a.xs[tk - a.ldt]); }
+            }
     }
 #endif
 }

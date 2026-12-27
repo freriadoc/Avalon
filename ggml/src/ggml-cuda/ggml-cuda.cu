@@ -4670,11 +4670,11 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
             continue;
         }
 
-        // ggml_glob_attn on a pass of more than 16 tokens: its launches (how many, of how many rows, on which plan) follow the pass's
+        // ggml_glob_attn on a pass of more than 32 tokens: its launches (how many, of how many rows, on which plan) follow the pass's
         // records, which a captured graph would replay as they were for another pass
         // (GGML_CUDA_GA_CHUNK_GRAPH=1, a trial: captured all the same, to show the failure)
         static const bool ga_chunk_graph = getenv("GGML_CUDA_GA_CHUNK_GRAPH") && atoi(getenv("GGML_CUDA_GA_CHUNK_GRAPH")) != 0;
-        if (!ga_chunk_graph && node->op == GGML_OP_WIN_ATTN && ggml_get_op_params_i32(node, 0) <= 1 && ggml_nelements(node->src[0]) > 16*32*128) {
+        if (!ga_chunk_graph && node->op == GGML_OP_WIN_ATTN && ggml_get_op_params_i32(node, 0) <= 1 && ggml_nelements(node->src[0]) > 32*32*128) {
             use_cuda_graph = false;
         }
 

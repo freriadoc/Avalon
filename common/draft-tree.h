@@ -19,12 +19,22 @@ struct common_draft_tree {
     // (place 0: the first K scores). At most n_nodes drafts in n_branches chains.
     // tokens: the drafts, a parent before its children; parents: the index of each one's parent in tokens, -1: the last token
     static void build(const float * lattice, size_t stride, int K, int n_places, int n_nodes, int n_branches,
-            std::vector<llama_token> & tokens, std::vector<int32_t> & parents) {
+            std::vector<llama_token> & tokens, std::vector<int32_t> & parents, float gain = 0.0f) {
         common_draft_tree t(lattice, stride, K, n_places, n_branches);
         t.open(-1);
         t.pick();
         while ((int) t.nodes.size() < n_nodes && t.best >= 0) {
             t.take();
+        }
+        // past 15 drafts, 8 more only where the tokens expected of them (the sum of their probabilities) reach gain: sizes 15, 23 and 31
+        for (size_t n = 15; gain > 0.0f && n < t.nodes.size(); n += 8) {
+            float sum = 0.0f;
+            for (size_t i = n; i < std::min(n + 8, t.nodes.size()); ++i) {
+                sum += t.nodes[i].p;
+            }
+            if (sum < gain) {
+                t.nodes.resize(n);
+            }
         }
         t.rows(tokens, parents);
     }

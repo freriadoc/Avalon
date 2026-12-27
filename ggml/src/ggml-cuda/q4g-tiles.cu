@@ -102,7 +102,7 @@ bool ggml_cuda_q4g_tiles_check() {
     static const bool on = getenv("GGML_CUDA_Q4G_TILES_CHECK") && atoi(getenv("GGML_CUDA_Q4G_TILES_CHECK")) > 0;
     return on;
 }
-int ggml_cuda_q4g_tiles_tmax() { return 16; }   // more tokens: MMQ with the loader of tiles, or a prompt's kernel
+int ggml_cuda_q4g_tiles_tmax() { return 32; }   // more tokens: MMQ with the loader of tiles, or a prompt's kernel
 bool ggml_cuda_q4g_tiles_chunk(const ggml_tensor * w, const int64_t T) {
     static const bool on = !getenv("GGML_CUDA_Q4G_CHUNK") || atoi(getenv("GGML_CUDA_Q4G_CHUNK")) != 0;
     return on && T > 64 && T <= 65536 && w->type == GGML_TYPE_Q4_G && (w->ne[0] == 4096 || w->ne[0] == 6656 || w->ne[0] == 19968) && w->ne[1] % 256 == 0 &&
@@ -360,7 +360,11 @@ ggml_cuda_q4g_tiles_plain::~ggml_cuda_q4g_tiles_plain() {
 }
 
 template <int NW, bool GLU, bool SPAN, class O = float> static void q4g_launch_nw(const vt::Args & a, const unsigned grid, cudaStream_t stream) {
-    if (a.T > 8) {
+    if (a.T > 24) {
+        vt::vt_small<4, NW, GLU, SPAN, O><<<grid, NW * (GLU ? 64 : 32), 0, stream>>>(a);
+    } else if (a.T > 16) {
+        vt::vt_small<3, NW, GLU, SPAN, O><<<grid, NW * (GLU ? 64 : 32), 0, stream>>>(a);
+    } else if (a.T > 8) {
         vt::vt_small<2, NW, GLU, SPAN, O><<<grid, NW * (GLU ? 64 : 32), 0, stream>>>(a);
     } else {
         vt::vt_small<1, NW, GLU, SPAN, O><<<grid, NW * (GLU ? 64 : 32), 0, stream>>>(a);
@@ -659,7 +663,8 @@ static void q4g_residual_launch(const q4g_residual_args & a, const unsigned T, c
         q4g_residual<1024, 4><<<T, 1024, 0, stream>>>(a);
     }
 }
-static constexpr int Q4G_ACT_K = 16384, Q4G_LDT = 16;
+static constexpr int Q4G_ACT_K = 16384, Q4G_LDT = 32;
+static int q4g_ldt(const int64_t T) { return T > 16 ? Q4G_LDT : T > 8 ? 16 : 8; }
 // q4g_act_buf: INT8 rows, their scales and sums, the largest values of a GLU's rows, then the ring's counters (at 0 between two launches) and its partial sums
 static constexpr size_t Q4G_XS = ((size_t) vt::scales_len(Q4G_ACT_K, Q4G_LDT) * sizeof(float) + 255) / 256 * 256, Q4G_ACT_SIZE = Q4G_LDT * Q4G_ACT_K + Q4G_XS + 256, Q4G_RING_CTR = 4096, Q4G_RING_WS = 4u << 20;
 // a prompt's kernel, ctx.q4g_chunk_buf (6.3 MiB on a 3090): its counters (at 0 between two launches), the largest values of a GLU's rows, the scales and sums of the INT8
@@ -683,7 +688,53 @@ static bool q4g_ring_on() {
     static const bool on = !getenv("GGML_CUDA_Q4G_RING") || atoi(getenv("GGML_CUDA_Q4G_RING")) != 0;
     return on;
 }
+// gate and up of 17 to 24 and of 25 to 32 tokens (QEngine's shapes)
+template <int NT, int TW> static void q4g_ring_wide(const vt::Args & a, const int sms, char * mem, cudaStream_t stream) {
+    typedef vt::Ring<2, NT, 8, TW> R;
+    static bool set[2] = {};   // one device (ggml_cuda_q4g_tiles_class)
+    if (!set[a.amax != nullptr]) {
+        CUDA_CHECK(a.amax ? cudaFuncSetAttribute(vt::vt_ring<2, NT, 8, TW, true, __nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, R::SMEM)
+                          : cudaFuncSetAttribute(vt::vt_ring<2, NT, 8, TW, true, float>, cudaFuncAttributeMaxDynamicSharedMemorySize, R::SMEM));
+        set[a.amax != nullptr] = true;
+    }
+    const vt::Plan plan = vt::vt_plan<R>(2 * a.p[0].tiles, a.groups, a.T, sms, std::max(1, (int) ((3u << 20) / (R::VT * 16 * a.K / 2))), Q4G_RING_WS);
+    if (a.amax) {
+        vt::vt_ring<2, NT, 8, TW, true, __nv_bfloat16><<<sms, R::TH, R::SMEM, stream>>>(a, plan, (unsigned *) mem, (uint4 *) (mem + Q4G_RING_CTR));
+    } else {
+        vt::vt_ring<2, NT, 8, TW, true, float><<<sms, R::TH, R::SMEM, stream>>>(a, plan, (unsigned *) mem, (uint4 *) (mem + Q4G_RING_CTR));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+// the other products of 17 to 32 tokens in QEngine's round (vt_round): Q, K, V and the gate with 8 warps on a tile each, o and down with two on each of 8 tiles.
+// GGML_CUDA_Q4G_ROUND=0, or more than 8 tiles an SM: false, vt_small
+template <int NT, int TW, bool HW, class O> static void q4g_round_launch(const vt::Args & a, const int sms, cudaStream_t stream) {
+    typedef vt::Round<NT, 8, TW> R;
+    static const cudaError_t set = cudaFuncSetAttribute(vt::vt_round<NT, 8, TW, HW, O>, cudaFuncAttributeMaxDynamicSharedMemorySize, R::SMEM);
+    CUDA_CHECK(set);
+    vt::vt_round<NT, 8, TW, HW, O><<<sms, R::TH, R::SMEM, stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+}
+template <class O> static bool q4g_round(const vt::Args & a, const int n_tiles, const int sms, cudaStream_t stream) {
+    static const bool on = !getenv("GGML_CUDA_Q4G_ROUND") || atoi(getenv("GGML_CUDA_Q4G_ROUND")) != 0;
+    if (!on || a.T <= 16 || a.T > 32 || sms < 64 || n_tiles > 8*sms || n_tiles < 2*sms || a.p[0].bias) {
+        return false;
+    }
+    if (a.np > 1) {
+        if (a.T <= 24) { q4g_round_launch<3, 1, false, O>(a, sms, stream); } else { q4g_round_launch<4, 1, false, O>(a, sms, stream); }
+    } else {
+        if (a.T <= 24) { q4g_round_launch<3, 2, false, O>(a, sms, stream); } else { q4g_round_launch<4, 2, true, O>(a, sms, stream); }
+    }
+    return true;
+}
 static void q4g_ring_launch(const vt::Args & a, const int sms, char * mem, cudaStream_t stream) {
+    if (a.T > 24) {
+        q4g_ring_wide<2, 2>(a, sms, mem, stream);
+        return;
+    }
+    if (a.T > 16) {
+        q4g_ring_wide<3, 1>(a, sms, mem, stream);
+        return;
+    }
     const vt::Plan plan = vt::vt_plan<q4g_ring>(2 * a.p[0].tiles, a.groups, a.T, sms, std::max(1, (int) ((3u << 20) / (q4g_ring::VT * 16 * a.K / 2))), Q4G_RING_WS);
     if (a.amax) {
         vt::vt_ring<2, 2, 8, 1, true, __nv_bfloat16><<<sms, q4g_ring::TH, q4g_ring::SMEM, stream>>>(a, plan, (unsigned *) mem, (uint4 *) (mem + Q4G_RING_CTR));
@@ -858,7 +909,7 @@ bool ggml_cuda_q4g_tiles_conv(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     a.y = (const float *) y->data; a.dyn = (const float *) dyn->data + (size_t) side * a.n_groups * kernel; a.base = (const float *) base->data + (size_t) side * K * kernel;
     a.h = rows_only ? nullptr : (float *) h->data; a.q = (int8_t *) ctx.q4g_act_buf;
-    a.K = (int) K; a.ldt = T > 8 ? Q4G_LDT : 8;
+    a.K = (int) K; a.ldt = q4g_ldt(T);
     a.xs = (float *) (a.q + Q4G_LDT * Q4G_ACT_K) + a.ldt;
     a.T = (int) T;
     const bool wide = K == 13 * 512 && a.n_taps == 2 && q4g_rows16();
@@ -878,7 +929,7 @@ bool ggml_cuda_q4g_tiles_act(ggml_backend_cuda_context & ctx, const int64_t K, c
     if (!ctx.q4g_act_buf || T < 1 || T > ggml_cuda_q4g_tiles_tmax() || K % 512 != 0 || K > Q4G_ACT_K) {
         return false;
     }
-    *ldt = T > 8 ? Q4G_LDT : 8;   // as ggml_cuda_q4g_tiles_mul reads them
+    *ldt = q4g_ldt(T);   // as ggml_cuda_q4g_tiles_mul reads them
     *q = (int8_t *) ctx.q4g_act_buf; *xs = (float *) (*q + Q4G_LDT * Q4G_ACT_K) + *ldt;
     return true;
 }
@@ -966,7 +1017,7 @@ bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_te
     q4g_residual_args a{};
     a.y = (const float *) y->data; a.wpost = (const float *) wpost->data; a.add = (const float *) add->data; a.wpre = (const float *) wpre->data;
     a.res = (float *) res->data; a.h = rows_only ? nullptr : (float *) h->data; a.q = (int8_t *) ctx.q4g_act_buf;
-    a.ldy = a.lda = K; a.K = (int) K; a.ldt = T > 8 ? Q4G_LDT : 8;
+    a.ldy = a.lda = K; a.K = (int) K; a.ldt = q4g_ldt(T);
     a.xs = (float *) (a.q + Q4G_LDT * Q4G_ACT_K) + a.ldt; a.amax = q4g_amax(ctx.q4g_act_buf); a.ldq = K;
     if (chunk) {
         a.ldt = (int) (T + 63) / 64 * 64; a.q = (int8_t *) h->data; a.ldq = h->nb[1];
@@ -1015,7 +1066,7 @@ static bool q4g_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * const *
         }
     }
     cudaStream_t stream = ctx.stream();
-    const int ldt = chunk ? (int) (T + 63) / 64 * 64 : T > 8 ? Q4G_LDT : 8;   // as ggml_cuda_q4g_tiles_residual
+    const int ldt = chunk ? (int) (T + 63) / 64 * 64 : q4g_ldt(T);   // as ggml_cuda_q4g_tiles_residual
     ggml_cuda_pool_alloc<int8_t> q(ctx.pool(), (size_t) T * K);
     ggml_cuda_pool_alloc<float>  sc(ctx.pool(), (size_t) vt::scales_len((int) K, ldt));
     vt::Args a{};
@@ -1109,6 +1160,9 @@ static bool q4g_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * const *
         for (int m = 0; m < n; m++) {
             a.p[m].ldb = raw_perm[m];
         }
+        if (q4g_round<__nv_bfloat16>(a, n_tiles, sms, stream)) {
+            return true;
+        }
         if (nw == 2) { q4g_launch_nw<2, false, true, __nv_bfloat16>(a, (unsigned) n_tiles, stream); } else { q4g_launch_nw<8, false, true, __nv_bfloat16>(a, (unsigned) n_tiles, stream); }
         CUDA_CHECK(cudaGetLastError());
         return true;
@@ -1116,6 +1170,9 @@ static bool q4g_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * const *
     if (glu && T > 8 && !bias && q4g_ring_on() && ctx.q4g_act_buf && sms < 1024) {
         a.p[1].dst = a.p[0].dst; a.p[1].ld = a.p[0].ld;
         q4g_ring_launch(a, sms, (char *) ctx.q4g_act_buf + Q4G_ACT_SIZE, stream);
+        return true;
+    }
+    if (!glu && q4g_round<float>(a, n_tiles, sms, stream)) {
         return true;
     }
     if (nws[3]) { q4g_launch<true>(a, nw, glu, stream); } else { q4g_launch<false>(a, nw, glu, stream); }

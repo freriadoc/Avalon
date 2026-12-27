@@ -1750,7 +1750,7 @@ ggml_tensor * llama_kv_cache::build_input_v_rot(ggml_context * ctx) const {
     return res;
 }
 
-// A pass of more than 16 rows (a prompt): one chain, cut into steps of at most 16 consecutive rows that the op runs one after the
+// A pass of more than 32 rows (a prompt): one chain, cut into steps of at most 16 consecutive rows that the op runs one after the
 // other; a step sees the rows of those before it as cells in use, and the cells of the rows after it as empty ones. The rows take
 // the free cells in rising order, the holes that rejected drafts left near the end first: a step is cut where its own and the
 // empty cells would not fit the two tiles that the op masks token by token. LLAMA_GLIMMER_GA_BATCH=0: such passes go to flash
@@ -1758,7 +1758,7 @@ ggml_tensor * llama_kv_cache::build_input_v_rot(ggml_context * ctx) const {
 bool llama_kv_cache::ga_ok_chain(const llama_ubatch & ubatch, const slot_info & sinfo, std::vector<int32_t> * step) const {
     static const bool on = !getenv("LLAMA_GLIMMER_GA_BATCH") || atoi(getenv("LLAMA_GLIMMER_GA_BATCH")) != 0;
     const int32_t n = (int32_t) ubatch.n_tokens;
-    if (!on || n <= 16 || n > 65536 || ubatch.pos == nullptr || ubatch.seq_id == nullptr || ubatch.n_seq_id == nullptr ||
+    if (!on || n <= 32 || n > 65536 || ubatch.pos == nullptr || ubatch.seq_id == nullptr || ubatch.n_seq_id == nullptr ||
             n_seq_max != 1 || sinfo.n_stream() != 1 || (int32_t) sinfo.idxs[0].size() != n) {
         return false;
     }
@@ -1858,10 +1858,10 @@ bool llama_kv_cache::ga_ok_chain(const llama_ubatch & ubatch, const slot_info & 
 
 bool llama_kv_cache::ga_ok(const llama_ubatch & ubatch, const slot_info & sinfo, std::vector<int32_t> * step) const {
     const int32_t n = (int32_t) ubatch.n_tokens;
-    if (n > 16) {
+    if (n > 32) {
         return ga_ok_chain(ubatch, sinfo, step);
     }
-    if (n < 1 || n > 16 || ubatch.pos == nullptr || ubatch.seq_id == nullptr || ubatch.n_seq_id == nullptr ||
+    if (n < 1 || n > 32 || ubatch.pos == nullptr || ubatch.seq_id == nullptr || ubatch.n_seq_id == nullptr ||
             n_seq_max != 1 || sinfo.n_stream() != 1 || (int32_t) sinfo.idxs[0].size() != n) {
         return false;
     }
@@ -1990,22 +1990,28 @@ bool llama_kv_cache::wz_ok(const llama_ubatch & ubatch) const {
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
         return false;
     }
+    int32_t branches = 0;   // beside the first chain: at most 24 private copies (win-attn.cu)
+    int32_t depth[32] = {}; // of a step's rows: the kernel makes 16 keys of a chain (WZ_KEYS x 8), a longer one is not for it
     for (int32_t i = 0; i < n; ++i) {
         const int32_t q = ubatch.parent ? ubatch.parent[i] : i - 1;
-        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq_id ||
+        branches += i > 0 && q != i - 1;
+        if (branches > 24 || ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq_id ||
                 (i == 0 ? q != -1 : q < 0 || q >= i || ubatch.pos[i] != ubatch.pos[q] + 1)) {
+            return false;
+        }
+        if (n <= 32 && i > 0 && (depth[i] = depth[q] + 1) >= 16) {
             return false;
         }
     }
     static const bool batch = !getenv("LLAMA_GLIMMER_WZ_BATCH") || atoi(getenv("LLAMA_GLIMMER_WZ_BATCH")) != 0;
-    if (n > 16) {   // a prompt: one chain
+    if (n > 32) {   // a prompt: one chain
         for (int32_t i = 1; i < n; ++i) {
             if (!batch || (ubatch.parent && ubatch.parent[i] != i - 1)) {
                 return false;
             }
         }
     }
-    if (wz_holds(ubatch.pos[0]) && wz_applies == wz_seen + 1 && !(n > 16 && wz_back[0] > 0)) {
+    if (wz_holds(ubatch.pos[0]) && wz_applies == wz_seen + 1 && !(n > 32 && wz_back[0] > 0)) {
         return true;   // the ring holds the rows' window: nothing but the op applied a ubatch since it took the cache's keys (wz_step)
     }
     // else the op takes its keys from the cache: all the positions of the window must be there
@@ -2040,7 +2046,7 @@ void llama_kv_cache::wz_step(const llama_ubatch * ubatch, std::vector<int32_t> &
         step[n + i]  = q;
     }
 
-    const bool follows = wz_applies == wz_seen + 1 && !(n > 16 && wz_back[0] > 0);   // (a prompt's pass takes no private copy back: from the cache) nothing but the op applied a ubatch since its last pass
+    const bool follows = wz_applies == wz_seen + 1 && !(n > 32 && wz_back[0] > 0);   // (a prompt's pass takes no private copy back: from the cache) nothing but the op applied a ubatch since its last pass
     imp.assign(2, 0);
     const bool import = !wz_holds(pos0) || !follows;
     wz_top = std::max(import ? 0 : wz_top, pos0 + chain);

@@ -1552,6 +1552,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool           citron_on = false;   // TEST LLAMA_DFLASH_RULE=citron
     // LLAMA_DFLASH_TREE=n: n drafts as a tree over the block's places, where the target can verify one (common/draft-tree.h)
     int            tree_n = getenv("LLAMA_DFLASH_TREE") ? atoi(getenv("LLAMA_DFLASH_TREE")) : 0;
+    // LLAMA_DFLASH_TREE_GAIN: tokens that 8 drafts past the 15th must promise to be taken (common_draft_tree::build). By default 0: always tree_n (0.22 and 0.3 were slower than 31 fixed)
+    float          tree_gain = getenv("LLAMA_DFLASH_TREE_GAIN") ? (float) atof(getenv("LLAMA_DFLASH_TREE_GAIN")) : 0.0f;
     std::vector<char> fixed_last;      // the sequence's last draft was a fixed one (the server's warm-up)
     citron_window  cw;
     double         conf = 0.0;   // LLAMA_DFLASH_CONF: Strata's rule alone (our rule off)
@@ -1865,13 +1867,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // DFlash input is [id_last, <mask> * (block_size-1)]: in-place denoising yields at most
         // block_size-1 draft tokens, anchor-first DSpark yields a full block_size draft tokens
         const int32_t n_draft_max = is_dspark && sample_from_anchor ? block_size : block_size - 1;
+        const int32_t n_tree = !is_dspark ? std::min(this->params.n_max, tree_n) : 0;   // a tree may hold more drafts than the block has places
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
             LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
                     __func__, this->params.n_max, this->params.n_min, block_size, n_draft_max);
             this->params.n_max = std::min(this->params.n_max, n_draft_max);
             this->params.n_min = std::min(this->params.n_min, n_draft_max);
         }
-        this->n_max = this->params.n_max;
+        this->n_max = std::max(this->params.n_max, n_tree);
 
         {
             const char * ad = getenv("LLAMA_DFLASH_ADAPT");
@@ -2333,7 +2336,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // a tree of tree_n drafts over all the places of the lattice (common/draft-tree.h) instead of the chain
                 if (tree_n > 0 && dp.result_parent && !fixed) {
                     common_draft_tree::build(lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec, selector_top_k,
-                            n_block_tokens - 1, tree_n, 24, result, *dp.result_parent);
+                            n_block_tokens - 1, tree_n, 24, result, *dp.result_parent, tree_gain);
                     nat.stat_p.clear();
                     if (adapt_on) {
                         adapt.no_draft(seq_id);

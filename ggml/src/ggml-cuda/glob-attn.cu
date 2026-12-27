@@ -38,7 +38,7 @@ void ggml_cuda_op_win_chunk(ggml_backend_cuda_context &, ggml_tensor *, char *, 
 
 namespace {
 
-constexpr int GA_T      = 16;                    // tokens of a step
+constexpr int GA_T      = 32;                    // tokens of a step
 constexpr int GA_NQ     = gl::HEADS, GA_NK = gl::KV_HEADS;
 constexpr int GA_RAW    = (2*GA_NQ + 2*GA_NK)*gl::HD;   // a token's raw rows: q, k, v, gate
 // room for parts (50,688 B each): a unit of rows whose segments of keys would need more parts than there is room stays whole, on one block

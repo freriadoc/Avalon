@@ -2889,12 +2889,12 @@ extern "C" {
     //                cells with a cell that not every token sees (the pass's own, an empty one); each token's cell; then for each
     //                token and the two tiles from that one on, the 64 cells it sees (two I32, low bits first)
     //   kv_k, kv_v   GGML_TYPE_KV4, the layer's whole cache: rows of n_head_kv * 128; on a card, the two halves of one tensor in tiles (GGML_TENSOR_FLAG_KV4_TILES)
-    // More than 16 tokens (a prompt's chain): step is I32 [GGML_GLOB_ATTN_STEP_WORDS(n_t)]: the number of records, then records of
+    // More than 32 tokens (a prompt's chain): step is I32 [GGML_GLOB_ATTN_STEP_WORDS(n_t)]: the number of records, then records of
     // GGML_GLOB_ATTN_RECORD words, each a step of at most 16 consecutive rows of the pass as above at fixed places (n, cells in use, first
     // tile; 16 cells; 16 x 4 words of what a row sees), run one after the other: the rows of the records before count as cells in use.
     // result: F32 [n_head * 128, n_t]
 #define GGML_GLOB_ATTN_RECORD 83
-#define GGML_GLOB_ATTN_STEP_WORDS(n) ((n) <= 16 ? 3 + 5*(n) : 1 + (((n) + 15)/16 + 129)*GGML_GLOB_ATTN_RECORD)
+#define GGML_GLOB_ATTN_STEP_WORDS(n) ((n) <= 32 ? 3 + 5*(n) : 1 + (((n) + 15)/16 + 129)*GGML_GLOB_ATTN_RECORD)
     GGML_API struct ggml_tensor * ggml_glob_attn(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
