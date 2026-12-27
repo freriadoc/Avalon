@@ -1765,6 +1765,7 @@ struct ggml_backend_cuda_context {
     // GGML_OP_WIN_ATTN, set for the node that comes next (ggml_cuda_try_fuse): products on tiles alone read its rows, the op writes these as INT8 and not as fp32
     bool wz_rows_only = false;
     void *              q4g_act_buf = nullptr;
+    void *              mm_few_buf  = nullptr;   // mm-few.cu
     const ggml_tensor * q4g_glu = nullptr;   // a GLU left as bf16 rows, their largest values in the buffer
     bool q4g_glu_done = false;   // the buffer's largest values are no longer 0: a GLU has raised them since the last row kernel
     uint64_t head_tiles_epoch = 0;   // GGML_CUDA_HEAD_TILES: ggml_cuda_head_tiles_epoch() the captured graphs were made under

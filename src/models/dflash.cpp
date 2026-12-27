@@ -514,7 +514,8 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
 
     // a position's score reads only the candidate sets at pos-1 and pos, so a run
     // of positions has no internal dependency and scores in one batched matmul
-    auto score_run = [&](int64_t beg_pos, int64_t n_pos, ggml_tensor * pred_ids) {
+    // pred: the predecessors' rows [rank, n_pred, n_pos, n_blocks]
+    auto score_run = [&](int64_t beg_pos, int64_t n_pos, ggml_tensor * predecessor) {
         ggml_tensor * cand_run = ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, n_pos, n_blocks,
                     cand_blk->nb[1], cand_blk->nb[2], beg_pos * cand_blk->nb[1]));
         ggml_tensor * unary_run = ggml_cont(ctx0, ggml_view_3d(ctx0, unary_blk, top_k, n_pos, n_blocks,
@@ -522,14 +523,11 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         ggml_tensor * gate_run = ggml_cont(ctx0, ggml_view_3d(ctx0, gate_blk, rank, n_pos, n_blocks,
                     gate_blk->nb[1], gate_blk->nb[2], beg_pos * gate_blk->nb[1]));
 
-        const int64_t n_pred = pred_ids->ne[0] / (n_pos * n_blocks);
+        const int64_t n_pred = predecessor->ne[1];
 
         ggml_tensor * successor = ggml_reshape_4d(ctx0,
                 ggml_get_rows(ctx0, model.dflash_selector_next, ggml_reshape_1d(ctx0, cand_run, top_k * n_pos * n_blocks)),
                 rank, top_k, n_pos, n_blocks);
-        ggml_tensor * predecessor = ggml_reshape_4d(ctx0,
-                ggml_get_rows(ctx0, model.dflash_selector_prev, pred_ids),
-                rank, n_pred, n_pos, n_blocks);
 
         ggml_tensor * gate_bcast = ggml_reshape_4d(ctx0, gate_run, rank, 1, n_pos, n_blocks);
         ggml_tensor * cond  = ggml_mul(ctx0, predecessor, ggml_repeat(ctx0, gate_bcast, predecessor));
@@ -540,28 +538,33 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         ggml_tensor * unary_bcast = ggml_reshape_4d(ctx0, unary_run, top_k, 1, n_pos, n_blocks);
         score = ggml_add(ctx0, score, ggml_repeat(ctx0, unary_bcast, score));
 
-        ggml_tensor * row = ggml_concat(ctx0,
+        return ggml_concat(ctx0,
                 ggml_cast(ctx0, cand_run, GGML_TYPE_F32),
                 ggml_reshape_3d(ctx0, score, top_k * top_k, n_pos, n_blocks), 0);
-        return ggml_pad(ctx0, row, n_embd - row_used, 0, 0, 0);
+    };
+    auto pred_rows = [&](ggml_tensor * ids, int64_t n_pred, int64_t n_pos) {
+        return ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, model.dflash_selector_prev, ids), rank, n_pred, n_pos, n_blocks);
     };
 
-    ggml_tensor * packed = ggml_fill(ctx0,
-            ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, 1, n_blocks), 0.0f);
-
+    ggml_tensor * packed = nullptr;
     if (block_size > 1) {
-        // Position 1 alone: its predecessor is the anchor token, one id per
-        // sequence rather than a candidate set.
+        // position 1: its predecessor is the anchor token, one id per sequence rather than a candidate set
         ggml_tensor * anchor_ids = ggml_cont_1d(ctx0,
                 ggml_view_2d(ctx0, tokens, 1, n_blocks, tokens_per_block * tokens->nb[0], 0), n_blocks);
-        packed = ggml_concat(ctx0, packed, score_run(1, 1, anchor_ids), 1);
-    }
-    if (block_size > 2) {
-        ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
-                ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
-                        cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
-                top_k * (block_size - 2) * n_blocks);
-        packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
+        ggml_tensor * pred = pred_rows(anchor_ids, 1, 1);
+        if (block_size > 2) {
+            // the anchor's row once per candidate, so that every position scores in one run
+            ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
+                    ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
+                            cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
+                    top_k * (block_size - 2) * n_blocks);
+            pred = ggml_concat(ctx0, ggml_repeat_4d(ctx0, pred, rank, top_k, 1, n_blocks),
+                    pred_rows(prev_ids, top_k, block_size - 2), 2);
+        }
+        // position 0 has no row of its own: zeros
+        packed = ggml_pad_ext(ctx0, score_run(1, block_size - 1, pred), 0, n_embd - row_used, 1, 0, 0, 0, 0, 0);
+    } else {
+        packed = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, 1, n_blocks), 0.0f);
     }
 
     packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);

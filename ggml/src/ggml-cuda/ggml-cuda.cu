@@ -34,6 +34,7 @@
 #include "ggml-cuda/fwht-gate-body.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
+#include "ggml-cuda/mm-few.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/dense-kx.cuh"
 #include "ggml-cuda/mmvf.cuh"
@@ -1116,6 +1117,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_screen_free(screen);
     if (q4g_act_buf != nullptr) {
         CUDA_CHECK(cudaFree(q4g_act_buf));
+    }
+    if (mm_few_buf != nullptr) {
+        CUDA_CHECK(cudaFree(mm_few_buf));
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -3334,6 +3338,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return;
         }
         case GGML_CUDA_MM_MMF:
+            if (ggml_cuda_mul_mat_few(ctx, src0, src1, dst)) {
+                return;
+            }
             ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
             return;
         case GGML_CUDA_MM_MMVQ:
