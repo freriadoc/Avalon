@@ -1402,6 +1402,8 @@ private:
     // if swa_full is enabled, this is set to 0 to simulate a non-SWA model
     int32_t n_swa;
 
+    bool dense_tgt = false;   // no experts: a prompt goes in full ubatches
+
     // slots / clients
     std::vector<server_slot> slots;
 
@@ -1757,6 +1759,7 @@ private:
         }
 
         n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
+        dense_tgt = llama_model_n_expert(model_tgt) == 0;
 
         // Necessary similarity of prompt for slot selection
         slot_prompt_similarity = params_base.slot_prompt_similarity;
@@ -4775,6 +4778,11 @@ private:
                     // full one): cut at n_ubatch, a batch went in two ubatches, the second short (8 GiB of VRAM, a 250k
                     // prompt at -ub 4096: 4033 tokens a batch, 2816 + 1217, 122 ubatches instead of 89)
                     const int32_t n_ubatch_cut = (int32_t) llama_n_ubatch_fit(ctx_tgt, (uint32_t) std::max(0, slot.task->n_tokens() - slot.prompt.n_tokens()));
+                    // a dense model uploads no expert: a ubatch costs its tokens, in whole tiles of attention from a multiple of the
+                    // ubatch, so full ubatches then what is left (Muse Glimmer, 14 068 tokens at -ub 2048: 7 x 2010, each the
+                    // price of 2048). LLAMA_SERVER_FULL_CUT=0: equal ones too
+                    static const bool full_cut_env = !getenv("LLAMA_SERVER_FULL_CUT") || atoi(getenv("LLAMA_SERVER_FULL_CUT")) != 0;
+                    const bool full_cut = full_cut_env && dense_tgt;
                     if (slot.n_ckpt_tail < 0) {
                         static const bool ckpt_equal = !getenv("LLAMA_SERVER_CKPT_EQUAL") || atoi(getenv("LLAMA_SERVER_CKPT_EQUAL")) != 0;
                         const int32_t g   = std::min(n_batch, n_ubatch_cut);
@@ -4785,6 +4793,9 @@ private:
                                 rem -= (rem + k - 1) / k;
                             }
                             slot.n_ckpt_tail = rem;
+                        }
+                        if (full_cut && g > 0 && slot.task->n_tokens() - slot.prompt.n_tokens() > g) {   // the last multiple of g
+                            slot.n_ckpt_tail = std::max(0, (slot.task->n_tokens() - 1) % g - 3);
                         }
                     }
                     const int32_t n_ckpt_tail = slot.n_ckpt_tail;
@@ -4809,7 +4820,7 @@ private:
                         const int32_t r = stop - pos;
                         if (r > g) {
                             const int32_t k = (r + g - 1) / g;
-                            n_batch_cur = std::min<int32_t>(n_batch, (int32_t) batch.size() + (r + k - 1) / k);
+                            n_batch_cur = std::min<int32_t>(n_batch, (int32_t) batch.size() + (full_cut ? g - pos % g : (r + k - 1) / k));
                         } else if (use_snaps && r > 0) {
                             n_batch_cur = std::min<int32_t>(n_batch, (int32_t) batch.size() + r);
                         }
