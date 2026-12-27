@@ -2876,6 +2876,25 @@ extern "C" {
             int32_t               layer,       // its number among the window layers
             float                 q_scale,
             float                 freq_base);
+
+    // GGML_OP_WIN_ATTN, mode 2: the attention of a drafter's block (DFlash2: rows that all see one another and the window of context rows before
+    // them, whose K and V are in the cache, normed and turned). q, k, v: the products' rows, F32 [heads x 128, n]; qn, kn: the weights of the
+    // norms of Q and K [128]; step: I32, a message to the backend (llama_kv_cache::da_ok); kv_k, kv_v: the layer's cache rows, F16.
+    // The result: F32 [q heads x 128, n]
+    GGML_API struct ggml_tensor * ggml_draft_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * qn,
+            struct ggml_tensor  * step,
+            struct ggml_tensor  * kv_k,
+            struct ggml_tensor  * kv_v,
+            struct ggml_tensor  * kn,
+            int32_t               layer,
+            float                 q_scale,
+            float                 freq_base);
+
     GGML_API struct ggml_tensor * ggml_qsa_decode(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,

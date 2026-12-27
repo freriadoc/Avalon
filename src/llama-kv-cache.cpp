@@ -1725,6 +1725,50 @@ ggml_tensor * llama_kv_cache::build_input_v_rot(ggml_context * ctx) const {
     return res;
 }
 
+bool llama_kv_cache::da_ok(const llama_ubatch & ubatch, std::vector<int32_t> * step) const {
+    const int32_t n = (int32_t) ubatch.n_tokens, W = 2048, room = 2112;   // (the kernel's window; GGML_CUDA_DRAFT_ATTN_IMP)
+    if (n < 1 || n > 16 || ubatch.pos == nullptr || ubatch.seq_id == nullptr || ubatch.n_seq_id == nullptr || n_seq_max != 1 ||
+            (int32_t) model.hparams.n_swa != W) {
+        return false;
+    }
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return false;
+    }
+    const llama_pos pos0 = ubatch.pos[0];
+    for (int32_t i = 0; i < n; ++i) {
+        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq_id || ubatch.pos[i] != pos0 + i) {
+            return false;
+        }
+    }
+    // the context rows of the window, and of them those the tiles do not hold yet: each position once
+    const auto & rows = v_cells[seq_to_stream[seq_id]].seq_pos_get(seq_id);
+    const llama_pos lo = std::max<llama_pos>(0, pos0 - W), first = wz_end >= lo && wz_end <= pos0 ? wz_end : lo;
+    if (rows.empty() || rows.begin()->first > lo || pos0 - first > room) {
+        return false;
+    }
+    if (step != nullptr) {
+        step->assign(4 + room, -1);
+        (*step)[0] = n; (*step)[1] = pos0; (*step)[2] = first; (*step)[3] = pos0 - first;
+    }
+    llama_pos p = first;
+    for (auto it = rows.lower_bound({first, 0}); it != rows.end() && it->first < pos0; ++it, ++p) {
+        if (it->first != p) {
+            return false;
+        }
+        if (step != nullptr) {
+            (*step)[4 + (p - first)] = (int32_t) it->second;
+        }
+    }
+    if (p != pos0) {
+        return false;
+    }
+    if (step != nullptr) {
+        wz_end = pos0;
+    }
+    return true;
+}
+
 bool llama_kv_cache::wz_ok(const llama_ubatch & ubatch) const {
     const int32_t n = (int32_t) ubatch.n_tokens;
     if (n < 1 || ubatch.pos == nullptr || ubatch.seq_id == nullptr || ubatch.n_seq_id == nullptr) {
@@ -3344,6 +3388,13 @@ ggml_tensor * llama_kv_cache_context::layer_rot(ggml_tensor * rot, int32_t il) c
 
 void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {
     kv->set_input_k_shift(dst);
+}
+
+void llama_kv_cache_context::set_input_da(ggml_tensor * step, const llama_ubatch * ubatch) const {
+    std::vector<int32_t> st;
+    const bool ok = kv->da_ok(*ubatch, &st);
+    GGML_ASSERT(ok && (int64_t) st.size() == ggml_nelements(step) && "ggml_draft_attn: a graph for a pass it cannot take");
+    ggml_backend_tensor_set(step, st.data(), 0, st.size()*sizeof(int32_t));
 }
 
 void llama_kv_cache_context::set_input_wz(ggml_tensor * imp, ggml_tensor * step, const llama_ubatch * ubatch) const {

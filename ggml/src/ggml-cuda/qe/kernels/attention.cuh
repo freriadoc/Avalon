@@ -53,6 +53,9 @@ struct AttP {
     // AVALON (k_winzero only): the products' fp32 rows read in place of x (q32 null: x), [token][heads x 128] in llama.cpp's order of the RoPE pairs, s*: floats
     // from a token to the next
     const float *q32, *k32, *v32, *g32; int sq32, sk32, sv32, sg32;
+    // AVALON (k_attention<false>, the drafter's block): imp {first position, n, cell of each}: rows of llama.cpp's cache (k16, v16: F16 [cell][ld16], normed and
+    // turned) whose K and V go to the window tiles first, as the keys of these positions (QEngine stores them with a launch of their own, nq = 0)
+    const int* imp; int ring_n;
 };
 constexpr int A_W = UTILES, A_LD = 4;                        // warps with rows; in global layers: warps that only load key tiles
 template <bool GLOB> constexpr int A_TH = (A_W + (GLOB ? A_LD : 0)) * 32;   // threads of a block
@@ -127,10 +130,13 @@ DI float up5(float m) {                                      // rounded up to 5 
 DI float half_r(float x) { return __half2float(__float2half_rn(x)); }
 constexpr int T8_K = 16384, T8_V = 16896;                 // the scales in a tile T8
 DI __half v_scale(float s) { return __float2half_rn(s * 256.f); }
-DI char* t8_at(uint64_t win, const AttP& a, int kv, int tile) { return a.pool + reinterpret_cast<const uint32_t*>(win)[a.layer * a.nkv + a.kv0 + kv] * PAGE_B + (size_t)(tile & (RING_TILES - 1)) * T8_B; }
+// AVALON: a.ring_n tiles a ring when set (the drafter's block: a window of 2048 positions and its 16 rows span 34 tiles at most), RING_TILES otherwise
+DI char* t8_at(uint64_t win, const AttP& a, int kv, int tile) {
+    const uint32_t page = reinterpret_cast<const uint32_t*>(win)[a.layer * a.nkv + a.kv0 + kv];
+    return a.ring_n ? a.pool + (size_t)page * a.ring_n * T8_B + (size_t)(tile % a.ring_n) * T8_B : a.pool + page * PAGE_B + (size_t)(tile & (RING_TILES - 1)) * T8_B;
+}
 // tile i of a tail in private copy `copy` (from 1)
 template <bool GLOB> DI char* tail_at(const AttP& a, int layer, int copy, int kv, int i) {
-    static_assert(!GLOB, "AVALON: TAIL_KV_B holds the window layers only");
     return a.tail + (size_t)((copy - 1) * a.d.nk + kv) * TAIL_KV_B + (GLOB ? (size_t)TAIL_TILES * WINDOW_LAYERS * T8_B + (size_t)(layer * TAIL_TILES + i) * T4_B : (size_t)(layer * TAIL_TILES + i) * T8_B);
 }
 DI char* t4_at(uint32_t page, const AttP& a, int tile) { return a.pool + page * PAGE_B + ((size_t)a.layer * PAGE_TILES + (tile & (PAGE_TILES - 1))) * T4_B; }
@@ -152,12 +158,16 @@ template <bool GLOB, int KEYS = KEYS_ALL> DI void att_prep(const AttP& a, int T,
     constexpr bool ONLYQ = KEYS == KEYS_FRONT;               // rows of q, nothing is stored
     const int lane = threadIdx.x & 31, nq = a.d.nq, nk = a.d.nk, per = ONLYQ ? nq : nq + 2 * nk, d0 = 2 * lane;
     const int G = d0 >> 5, b = (d0 >> 4) & 1, t = (d0 >> 2) & 3, e = d0 & 3;
-    for (int it = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); it < T * per + again * 2 * nk; it += gridDim.x * (blockDim.x >> 5)) {
+    const int nimp = !GLOB && !ONLYQ && a.imp ? a.imp[1] : 0;   // AVALON
+    for (int it = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); it < T * per + (again + nimp) * 2 * nk; it += gridDim.x * (blockDim.x >> 5)) {
         int tk = it / per, hr = it % per, tail = 0;
-        const bool more = it >= T * per;
-        if (more) { const int e = it - T * per; const int2 w = a.twice[e / (2 * nk)]; tk = w.x, tail = w.y, hr = nq + e % (2 * nk); }
+        const bool more = it >= T * per, imp = it >= T * per + again * 2 * nk;
+        int icell = 0, ipos = 0;
+        if (imp) { const int e = it - T * per - again * 2 * nk; tk = 0, hr = nq + e % (2 * nk), ipos = a.imp[0] + e / (2 * nk), icell = a.imp[2 + e / (2 * nk)]; if (icell < 0) continue; }
+        else if (more) { const int e = it - T * per; const int2 w = a.twice[e / (2 * nk)]; tk = w.x, tail = w.y, hr = nq + e % (2 * nk); }
         const bool isq = hr < nq, isv = hr >= nq + nk;
-        const AttTok k = a.tok[tk];
+        AttTok k = a.tok[tk];
+        if (imp) k.pos = ipos;                               // AVALON
         if (!more) tail = k.tail;
         if (!ONLYQ && hr == 0 && lane == 0) a.amax[tk] = 0.f;
         const int piece = isq ? a.at.q[hr / a.d.nh] + hr % a.d.nh : isv ? a.at.v[hr - nq - nk] : a.at.k[hr - nq];
@@ -168,11 +178,19 @@ template <bool GLOB, int KEYS = KEYS_ALL> DI void att_prep(const AttP& a, int T,
             rw = ld2v(w);
             for (Patience wait; rw.x == EMPTY16 || rw.y == EMPTY16; wait()) rw = ld2v(w);
             st2v(w, make_uint2(EMPTY16, EMPTY16));
-        } else rw = make_uint2(r[lane], r[lane + 32]);
+        } else rw = imp || (!ONLYQ && !GLOB && a.q32) ? make_uint2(0, 0) : make_uint2(r[lane], r[lane + 32]);
         if (KEYS == KEYS_REST && isq && a.front_send) st2v(a.front_send + ((size_t)tk * a.nkv * a.d.nh + a.kv0 * a.d.nh + hr) * 256 + lane * 8, make_uint2(filled(rw.x), filled(rw.y)));
         const float2 p = b2(rw.x), q = b2(rw.y);
         float f[4] = {p.x, p.y, q.x, q.y};
-        if (!isv) {
+        if (imp) {                                           // AVALON: a K or V row of the cache
+            const __half2* const h = reinterpret_cast<const __half2*>((isv ? a.v16 : a.k16) + (size_t)icell * a.ld16 + (hr - nq - (isv ? nk : 0)) * HD);
+            const float2 x = __half22float2(h[lane]), y = __half22float2(h[lane + 32]);
+            f[0] = x.x, f[1] = x.y, f[2] = y.x, f[3] = y.y;
+        } else if (!ONLYQ && !GLOB && a.q32) {               // AVALON: the products' fp32 rows
+            const float* const u = isq ? a.q32 + (size_t)tk * a.sq32 + hr * HD : isv ? a.v32 + (size_t)tk * a.sv32 + (hr - nq - nk) * HD : a.k32 + (size_t)tk * a.sk32 + (hr - nq) * HD;
+            f[0] = u[d0], f[1] = u[d0 + 1], f[2] = u[d0 + 64], f[3] = u[d0 + 65];
+        }
+        if (!isv && !imp) {
             float rs = rsqrtf(shadd<32>(row_sq(f)) * (1.f / HD) + 1e-5f);
             const float* nw = isq ? a.qn : a.kn;
             if (nw) f[0] *= nw[d0], f[1] *= nw[d0 + 1], f[2] *= nw[d0 + 64], f[3] *= nw[d0 + 65];
@@ -318,6 +336,9 @@ DI uint32_t gated(uint32_t v, uint32_t g, bool gate, float& am) {   // fp16 pair
 // GIN: the gates come from another card, 1: in the order of the threads, 2: of the tiles (AttP). A form of its own: the code costs long chunks 1.5 % even where it is skipped
 // KEYS (global, not DEC): KEYS_FRONT computes the fronts of both K/V heads for other cards, KEYS_REST goes on from those of its head
 template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void __launch_bounds__(A_TH<GLOB>, 1) k_attention(const __grid_constant__ AttP a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800   // AVALON: tensor operations on INT8, cp.async, mbarrier (as k_winzero); the ops are not offered below Ampere
+    __trap();
+#else
     extern __shared__ __align__(128) char sm[];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, grid = gridDim.x;
     const int s0 = a.off[blockIdx.x], s1 = a.off[blockIdx.x + 1], nsplit = a.off[grid + 1], T = a.off[grid + 2];
@@ -820,9 +841,11 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
             for (int i = 0; i < 8; i++) v += sum[i * 8 + tid];
             const int row = s.row0 + 2 * tid;
             a.ys[(size_t)((s.kv * nh + row % nh) >> 1) * a.lds + s.tok + row / nh] = (float)v;
+            if (!GLOB) a.ys[s.tok + row / nh - a.lds] = a8_scale(__ldcg(a.amax + s.tok + row / nh));   // AVALON: the token's scale, before the sums, where the products on tiles read it (vtiles.cuh)
         }
         __syncthreads();
     }
+#endif   // AVALON: __CUDA_ARCH__ >= 800
 }
 
 #ifndef GL_ON_HOST

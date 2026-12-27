@@ -230,6 +230,26 @@ public:
     const llama_kv_cache_iswa_context * mctx;
 };
 
+// ggml_draft_attn (dflash.cpp): the step's message (llama_kv_cache::da_ok), from which the backend plans the launch
+class llm_graph_input_da : public llm_graph_input_i {
+public:
+    llm_graph_input_da(const llama_kv_cache_iswa_context * mctx) : mctx(mctx) {}
+    virtual ~llm_graph_input_da() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    // off: a graph that would have taken the op but for its ubatch: kept while ubatches are such
+    bool off = false;
+    // a layer took the op. Not off and not used: the backend refused it, the graph is the plain one, whatever the ubatch
+    bool used = false;
+
+    ggml_tensor * step = nullptr; // I32 [4 + 2112]
+
+    const llama_kv_cache_iswa_context * mctx;
+};
+
 // temperature tuning, used by llama4
 class llm_graph_input_attn_temp : public llm_graph_input_i {
 public:

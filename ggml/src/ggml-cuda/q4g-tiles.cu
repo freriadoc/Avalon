@@ -801,7 +801,18 @@ bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor 
         vt::vt_quant_cols<<<dim3((unsigned) T, (unsigned) (K / 512)), 32, 0, stream>>>((const __nv_bfloat16 *) src1->data, src1->nb[1] / sizeof(float), (int) K, q.get(), sc.get() + ldt, q4g_amax(ctx.q4g_act_buf), ldt);
         CUDA_CHECK(cudaGetLastError());
     } else {
-        vt::vt_quantize((const float *) src1->data, src1->nb[1] / sizeof(float), (int) K, (int) T, q.get(), sc.get() + ldt, ldt, stream);
+        // kept for the products that read the same rows next (the drafter's context: K and V of five layers from one tensor, a launch each).
+        // GGML_CUDA_Q4G_ACT_KEEP=0: quantized again for each
+        static const bool keep = !getenv("GGML_CUDA_Q4G_ACT_KEEP") || atoi(getenv("GGML_CUDA_Q4G_ACT_KEEP")) != 0;
+        if (keep && !glu && ctx.q4g_act_buf && K <= Q4G_ACT_K && !ggml_cuda_q4g_tiles_check()) {
+            int8_t * const qb = (int8_t *) ctx.q4g_act_buf;
+            float * const xb = (float *) (qb + Q4G_LDT * Q4G_ACT_K) + ldt;
+            vt::vt_quantize((const float *) src1->data, src1->nb[1] / sizeof(float), (int) K, (int) T, qb, xb, ldt, stream);
+            a.q = qb; a.xs = xb;
+            ctx.q4g_act = src1;
+        } else {
+            vt::vt_quantize((const float *) src1->data, src1->nb[1] / sizeof(float), (int) K, (int) T, q.get(), sc.get() + ldt, ldt, stream);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
     // warps a tile (measured in a simulator of the pass on a 3090): 2, each on neighbouring groups, everywhere.

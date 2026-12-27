@@ -127,6 +127,10 @@ if (CUDAToolkit_FOUND)
     ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
+    # QEngine's k_attention runs its loop at the register limit of its 16 warps: with ptxas' default level it takes 8 % longer
+    # (its attention.cu); the option counts for the whole file
+    set_source_files_properties(draft-attn.cu PROPERTIES COMPILE_OPTIONS "--ptxas-options=--register-usage-level=6")
+
     ggml_add_backend_library(ggml-cuda
                              ${GGML_HEADERS_CUDA}
                              ${GGML_SOURCES_CUDA}

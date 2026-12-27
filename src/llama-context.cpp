@@ -4413,7 +4413,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
         // a host input it went device -> host, then back with the scheduler's copy (2 x 10 MB a 256-token pass)
         // and the two inputs of GGML_OP_WIN_ATTN (muse-glimmer.cpp): the backend plans the pass when they are set
         if (strcmp(name, "qsa_pool_layout") == 0 || strcmp(name, "mtp_h_input_dev") == 0 ||
-                strcmp(name, "dflash_feat_dev") == 0 || strcmp(name, "wz_pos") == 0 || strcmp(name, "wz_imp") == 0) {
+                strcmp(name, "dflash_feat_dev") == 0 || strcmp(name, "wz_pos") == 0 || strcmp(name, "wz_imp") == 0 || strcmp(name, "da_step") == 0) {
             for (const auto & backend : backends) {
                 if (ggml_backend_dev_type(ggml_backend_get_device(backend.get())) == GGML_BACKEND_DEVICE_TYPE_GPU &&
                         ggml_backend_supports_op(backend.get(), cur)) {

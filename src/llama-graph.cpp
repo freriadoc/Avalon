@@ -335,6 +335,23 @@ bool llm_graph_input_wz::can_reuse(const llm_graph_params & params) {
     return off ? !ok : ok && pos->ne[0] == 2*(int64_t) params.ubatch.n_tokens + 3;
 }
 
+void llm_graph_input_da::set_input(const llama_ubatch * ubatch) {
+    if (!step || !step->buffer) {
+        return;   // (no layer took the op)
+    }
+    mctx->get_swa()->set_input_da(step, ubatch);
+}
+
+bool llm_graph_input_da::can_reuse(const llm_graph_params & params) {
+    mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
+
+    if (!off && !used) {
+        return true;
+    }
+    const bool ok = mctx->get_swa()->da_ok(params.ubatch);
+    return off ? !ok : ok;
+}
+
 void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && attn_scale) {
         const int64_t n_tokens = ubatch->n_tokens;

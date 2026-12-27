@@ -6738,6 +6738,43 @@ void ggml_gated_delta_net_set_replay(
 
 // ggml_lightning_indexer
 
+struct ggml_tensor * ggml_draft_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * qn,
+        struct ggml_tensor  * step,
+        struct ggml_tensor  * kv_k,
+        struct ggml_tensor  * kv_v,
+        struct ggml_tensor  * kn,
+        int32_t               layer,
+        float                 q_scale,
+        float                 freq_base) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 && qn->type == GGML_TYPE_F32 && kn->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_matrix(q) && ggml_is_matrix(k) && ggml_is_matrix(v) && q->ne[1] == k->ne[1] && k->ne[0] == v->ne[0] && k->ne[1] == v->ne[1]);
+    GGML_ASSERT(step->type == GGML_TYPE_I32 && kv_k->type == GGML_TYPE_F16 && kv_v->type == GGML_TYPE_F16);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, q->ne[0], q->ne[1]);
+
+    ggml_set_op_params_i32(result, 0, 2);   // mode: a drafter's block
+    ggml_set_op_params_i32(result, 1, layer);
+    ggml_set_op_params_f32(result, 2, q_scale);
+    ggml_set_op_params_f32(result, 3, freq_base);
+
+    result->op     = GGML_OP_WIN_ATTN;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = qn;
+    result->src[4] = step;
+    result->src[5] = kv_k;
+    result->src[6] = kv_v;
+    result->src[7] = kn;
+
+    return result;
+}
+
 struct ggml_tensor * ggml_win_attn(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,

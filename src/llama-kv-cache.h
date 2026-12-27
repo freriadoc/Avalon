@@ -255,6 +255,10 @@ public:
     // whether the op can take this ubatch, already applied: rows of one sequence, each one after an earlier row (a chain, or a
     // tree by ubatch->parent), and the sequence's positions without a hole from the window's first one on. Else: the plain path
     bool wz_ok(const llama_ubatch & ubatch) const;
+    // ggml_draft_attn (dflash.cpp): can the backend's op take this block of a drafter (consecutive rows of one sequence behind a window of
+    // context rows without a hole)? step: its message {n, first position, first row to take from the cache, how many, their cells}
+    // (wz_end: the backend's tiles hold every context row below it)
+    bool da_ok(const llama_ubatch & ubatch, std::vector<int32_t> * step = nullptr) const;
     // a tree (ubatch->parent): hides from every row the cells of the rows that are not its ancestors
     void set_input_kq_mask_tree(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
@@ -504,6 +508,8 @@ public:
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_wz    (ggml_tensor * imp, ggml_tensor * step, const llama_ubatch * ubatch) const;   // llama_kv_cache::wz_step
     bool wz_ok(const llama_ubatch & ubatch) const { return kv->wz_ok(ubatch); }
+    bool da_ok(const llama_ubatch & ubatch) const { return kv->da_ok(ubatch); }
+    void set_input_da(ggml_tensor * step, const llama_ubatch * ubatch) const;   // llama_kv_cache::da_ok
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_shift   (ggml_tensor * dst) const;

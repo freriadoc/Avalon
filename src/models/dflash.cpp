@@ -736,6 +736,21 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
     res->add_input(std::move(inp));
 
+    // ggml_draft_attn: the block's attention in one launch a layer (the norms of Q and K, RoPE, the scores over the window of context rows
+    // and the block, P x V), where one backend runs the drafter and its cache is a sliding window of F16 rows. LLAMA_DFLASH_ATTN=0: as before
+    ggml_backend_t da_backend = ggml_backend_sched_get_n_backends(sched) == 2 ? ggml_backend_sched_get_backend(sched, 0) : nullptr;
+    static const bool da_on = !getenv("LLAMA_DFLASH_ATTN") || atoi(getenv("LLAMA_DFLASH_ATTN")) != 0;
+    bool da_try = da_on && da_backend != nullptr && use_iswa && n_tokens <= 16 && cparams.n_seq_max == 1 && n_embd_head == 128 && n_head == 32 &&
+            n_head_kv == 8 && n_layer <= 5 && rope_type == LLAMA_ROPE_TYPE_NEOX && n_rot == n_embd_head && freq_scale == 1.0f &&
+            model.layers[0].rope_freqs == nullptr && hparams.f_norm_rms_eps <= 1e-4f;
+    llm_graph_input_da * inp_da = nullptr;
+    if (da_try && !inp_attn_iswa->mctx->get_swa()->da_ok(ubatch)) {
+        auto off = std::make_unique<llm_graph_input_da>(inp_attn_iswa->mctx);
+        off->off = true;
+        res->add_input(std::move(off));
+        da_try = false;
+    }
+
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
 
@@ -757,6 +772,36 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         ggml_build_forward_expand(gf, Kcur);
         ggml_build_forward_expand(gf, Vcur);
 
+        ggml_tensor * fused = nullptr;
+        if (da_try && !shared_kv && layer.attn_sinks == nullptr && hparams.is_swa(il) && layer.attn_q_norm && layer.attn_k_norm &&
+                ggml_nelements(layer.attn_q_norm) == n_embd_head && ggml_nelements(layer.attn_k_norm) == n_embd_head &&
+                ggml_backend_get_device(da_backend) == model.dev_layer(il)) {
+            if (!inp_da) {
+                auto in = std::make_unique<llm_graph_input_da>(inp_attn_iswa->mctx);
+                in->step = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4 + 2112);
+                ggml_set_input(in->step);    // (flagged an output too, and kept on the card, llama-context.cpp: the backend plans the pass when it is set)
+                ggml_set_output(in->step);
+                cb(in->step, "da_step", -1);
+                inp_da = (llm_graph_input_da *) res->add_input(std::move(in));
+            }
+            const auto * kvc = inp_attn_iswa->mctx->get_swa();
+            fused = ggml_draft_attn(ctx0, Qcur, Kcur, Vcur, layer.attn_q_norm, inp_da->step, kvc->get_k_all(ctx0, il), kvc->get_v_all(ctx0, il),
+                    layer.attn_k_norm, il, kq_scale*sqrtf(float(n_embd_head)), freq_base);
+            if (!ggml_backend_supports_op(da_backend, fused)) {
+                fused  = nullptr;
+                da_try = false;
+            }
+            if (fused) {
+                inp_da->used = true;
+                cb(fused, "da_out", il);
+            }
+            static bool said = false;
+            if (!said) {
+                said = true;
+                LLAMA_LOG_INFO("%s: the block's attention in one launch a layer: %s\n", __func__, fused ? "on" : "not taken by the backend");
+            }
+        }
+
         Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
@@ -774,7 +819,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         cb(Vcur, "Vcur", il);
 
         // cache-aware, non-causal attention
-        ggml_tensor * cur = use_iswa
+        ggml_tensor * cur = fused ? build_lora_mm(layer.wo, fused, layer.wo_s) : use_iswa
             ? build_attn(inp_attn_iswa, layer.wo, NULL, layer.wo_s, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
             : build_attn(inp_attn,      layer.wo, NULL, layer.wo_s, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
 

@@ -66,6 +66,7 @@
 #include "ggml-cuda/qsa-select.cuh"
 #include "ggml-cuda/qsa-decode.cuh"
 #include "ggml-cuda/win-attn.cuh"
+#include "ggml-cuda/draft-attn.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/sum.cuh"
 #include "ggml-cuda/sumrows.cuh"
@@ -1092,6 +1093,7 @@ void ggml_cuda_prime_queues(int device) {
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_win_attn_release(this);   // GGML_OP_WIN_ATTN: its key tiles, the stream and the cache rows they point to
+    ggml_cuda_draft_attn_release(this);
     delete mk_owned;
     ggml_cuda_unregister_context(this);
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
@@ -1298,6 +1300,10 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 
     // GGML_OP_WIN_ATTN: its two inputs carry a message to the backend (the step's plan, the rows to take first), not data
     // for a kernel: nothing is written on the card here, where the pass before may still run
+    if (tensor->name[0] == 'd' && tensor->name[1] == 'a' && offset == 0 && strcmp(tensor->name, GGML_CUDA_DRAFT_ATTN_STEP) == 0) {
+        ggml_cuda_draft_attn_step(ctx->device, (const int32_t *) data, (int) (size / sizeof(int32_t)));   // ggml_draft_attn, likewise
+        return;
+    }
     if (tensor->name[0] == 'w' && tensor->name[1] == 'z' && offset == 0) {
         if (strcmp(tensor->name, GGML_CUDA_WIN_ATTN_POS) == 0) {
             ggml_cuda_win_attn_positions(ctx->device, (const int32_t *) data, (int) (size / sizeof(int32_t)));
@@ -3962,6 +3968,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_qsa_decode(ctx, dst);
             break;
         case GGML_OP_WIN_ATTN:
+            if (ggml_get_op_params_i32(dst, 0) == 2) {
+                ggml_cuda_op_draft_attn(ctx, dst);   // ggml_draft_attn
+                break;
+            }
             ggml_cuda_op_win_attn(ctx, dst);
             break;
         default:
@@ -7244,12 +7254,13 @@ static bool ggml_cuda_q4g_rows_only(const ggml_cgraph * cgraph, const int i) {
     if (!on || (h->flags & GGML_TENSOR_FLAG_OUTPUT) || h->view_src != nullptr) {
         return false;
     }
-    int readers = 0;
+    int  readers = 0;
+    bool other   = false;   // a product of other rows on tiles: it may leave its own INT8 rows in the buffer (GGML_CUDA_Q4G_ACT_KEEP)
     for (int j = i + 1; j < cgraph->n_nodes && cgraph->nodes[j]->op != GGML_OP_RMS_NORM && (h->op != GGML_OP_GLU || cgraph->nodes[j]->op != GGML_OP_GLU); j++) {
         const ggml_tensor * n = cgraph->nodes[j];
         for (int s = 0; s < GGML_MAX_SRC; s++) {
             if (n->src[s] == h) {
-                if (n->op != GGML_OP_MUL_MAT || s != 1 || !ggml_cuda_q4g_tiles_is(n->src[0])) {
+                if (other || n->op != GGML_OP_MUL_MAT || s != 1 || !ggml_cuda_q4g_tiles_is(n->src[0])) {
                     return false;
                 }
                 readers++;
@@ -7258,6 +7269,7 @@ static bool ggml_cuda_q4g_rows_only(const ggml_cgraph * cgraph, const int i) {
         if (n->view_src == h) {
             return false;
         }
+        other = other || (n->op == GGML_OP_MUL_MAT && n->src[1] != h && ggml_cuda_q4g_tiles_is(n->src[0]));
     }
     return readers > 0 && readers == ggml_node_get_use_count(cgraph, i);
 }
@@ -13130,7 +13142,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_QSA_DECODE:
             return ggml_cuda_qsa_decode_supported(op);
         case GGML_OP_WIN_ATTN:
-            return ggml_cuda_win_attn_supported(dev_ctx->device, op);
+            return ggml_get_op_params_i32(op, 0) == 2 ? ggml_cuda_draft_attn_supported(dev_ctx->device, op) : ggml_cuda_win_attn_supported(dev_ctx->device, op);
 
         default:
             return false;
