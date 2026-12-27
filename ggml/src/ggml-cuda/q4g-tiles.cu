@@ -102,10 +102,16 @@ bool ggml_cuda_q4g_tiles_check() {
     static const bool on = getenv("GGML_CUDA_Q4G_TILES_CHECK") && atoi(getenv("GGML_CUDA_Q4G_TILES_CHECK")) > 0;
     return on;
 }
+// the drafter's features of a prompt (five tensors side by side) in its kernel too, their INT8 rows from the five tensors. GGML_CUDA_Q4G_CAT_CHUNK=0: MMQ behind the concatenation
+static constexpr int Q4G_CAT_K = 33280;
+static bool q4g_cat_chunk() {
+    static const bool on = !getenv("GGML_CUDA_Q4G_CAT_CHUNK") || atoi(getenv("GGML_CUDA_Q4G_CAT_CHUNK")) != 0;
+    return on;
+}
 int ggml_cuda_q4g_tiles_tmax() { return 32; }   // more tokens: MMQ with the loader of tiles, or a prompt's kernel
 bool ggml_cuda_q4g_tiles_chunk(const ggml_tensor * w, const int64_t T) {
     static const bool on = !getenv("GGML_CUDA_Q4G_CHUNK") || atoi(getenv("GGML_CUDA_Q4G_CHUNK")) != 0;
-    return on && T > 64 && T <= 65536 && w->type == GGML_TYPE_Q4_G && (w->ne[0] == 4096 || w->ne[0] == 6656 || w->ne[0] == 19968) && w->ne[1] % 256 == 0 &&
+    return on && T > 64 && T <= 65536 && w->type == GGML_TYPE_Q4_G && (w->ne[0] == 4096 || w->ne[0] == 6656 || w->ne[0] == 19968 || (w->ne[0] == Q4G_CAT_K && q4g_cat_chunk())) && w->ne[1] % 256 == 0 &&
         w->ne[2] == 1 && w->ne[3] == 1 && ggml_cuda_q4g_tiles_class(w->type, ggml_cuda_info().devices[ggml_cuda_get_device()].cc, w->ne[0], w->ne[1]) &&
         !ggml_cuda_q4g_tiles_refused(w);
 }
@@ -710,7 +716,6 @@ template <bool GLU, int K, class O = float> static void q4g_chunk_launch(const v
 }
 static float * q4g_amax(void * act_buf) { return (float *) ((char *) act_buf + Q4G_LDT * Q4G_ACT_K + Q4G_XS); }
 // behind the ring's: the INT8 rows of a concatenation (ggml_cuda_q4g_tiles_parts), 1.1 MiB
-static constexpr int Q4G_CAT_K = 33280;
 static constexpr size_t Q4G_CAT_OFF = Q4G_ACT_SIZE + Q4G_RING_CTR + Q4G_RING_WS, Q4G_CAT_SIZE = Q4G_LDT * Q4G_CAT_K + (size_t) vt::scales_len(Q4G_CAT_K, Q4G_LDT) * sizeof(float);
 typedef vt::Ring<2, 2, 8, 1> q4g_ring;
 // gate and up at 9 to 16 tokens in one block an SM, which reads the activations once for 16 tiles (QEngine's k_prefill): 172 -> 168 us a layer
@@ -958,7 +963,7 @@ bool ggml_cuda_q4g_tiles_conv(ggml_backend_cuda_context & ctx, const ggml_tensor
 }
 // the INT8 rows of n matrices of Kp columns side by side (n Kp columns), without the concatenated rows: vt_quant_row across them
 static constexpr int Q4G_PARTS = 8;
-struct q4g_parts_args { const float * x[Q4G_PARTS]; int64_t ldx[Q4G_PARTS]; int8_t * q; float * xs; int K, Kp, ldt; };
+struct q4g_parts_args { const float * x[Q4G_PARTS]; int64_t ldx[Q4G_PARTS]; int8_t * q; float * xs; int K, Kp, ldt; int64_t ldq; };
 static __global__ void __launch_bounds__(1024) q4g_parts(const q4g_parts_args a) {
     __shared__ float sm[32];
     const int row = blockIdx.x;
@@ -977,28 +982,43 @@ static __global__ void __launch_bounds__(1024) q4g_parts(const q4g_parts_args a)
     }
     for (int j = threadIdx.x; j < a.K / 16; j += blockDim.x) {
         vt::ld16f(at(j), u);
-        vt::put_tok(u, inv, j, a.q + (int64_t) row * a.K, a.xs, a.ldt, row);
+        vt::put_tok(u, inv, j, a.q + (int64_t) row * a.ldq, a.xs, a.ldt, row);
     }
 }
 bool ggml_cuda_q4g_tiles_parts(ggml_backend_cuda_context & ctx, const ggml_tensor * const * x, const int n, const ggml_tensor * cat) {
     static const bool on = !getenv("GGML_CUDA_Q4G_PARTS") || atoi(getenv("GGML_CUDA_Q4G_PARTS")) > 0;
     const int64_t K = cat->ne[0], T = cat->ne[1], Kp = x[0]->ne[0];
-    if (!on || !ctx.q4g_act_buf || !q4g_ring_on() || n < 2 || n > Q4G_PARTS || K > Q4G_CAT_K || Kp % 512 != 0 || Kp * n != K || T < 1 || T > ggml_cuda_q4g_tiles_tmax() ||
+    if (!on || !ctx.q4g_act_buf || !q4g_ring_on() || n < 2 || n > Q4G_PARTS || K > Q4G_CAT_K || Kp % 512 != 0 || Kp * n != K || T < 1 ||
             cat->ne[2] != 1 || cat->ne[3] != 1) {
         return false;
     }
     q4g_parts_args a{};
-    a.q = (int8_t *) ctx.q4g_act_buf + Q4G_CAT_OFF; a.xs = (float *) (a.q + Q4G_LDT * Q4G_CAT_K) + Q4G_LDT; a.K = (int) K; a.Kp = (int) Kp; a.ldt = Q4G_LDT;
+    a.q = (int8_t *) ctx.q4g_act_buf + Q4G_CAT_OFF; a.xs = (float *) (a.q + Q4G_LDT * Q4G_CAT_K) + Q4G_LDT; a.K = (int) K; a.Kp = (int) Kp; a.ldt = Q4G_LDT; a.ldq = K;
+    const bool chunk = T > ggml_cuda_q4g_tiles_tmax();
+    if (chunk) {   // a prompt's: in cat's own place, as the residual's rows (q4g_mul)
+        a.ldt = (int) (T + 63) / 64 * 64;
+        if (K != Q4G_CAT_K || !q4g_cat_chunk() || !ctx.q4g_chunk_buf || T <= 64 || cat->type != GGML_TYPE_F32 || (uintptr_t) cat->data % 16 != 0 ||
+                vt::scales_len((int) K, a.ldt) * sizeof(float) > Q4G_CHUNK_WS - Q4G_CHUNK_XS) {
+            return false;
+        }
+        a.q = (int8_t *) cat->data; a.ldq = cat->nb[1]; a.xs = (float *) ((char *) ctx.q4g_chunk_buf + Q4G_CHUNK_XS) + a.ldt;
+    }
     for (int m = 0; m < n; m++) {
         if (x[m]->type != GGML_TYPE_F32 || x[m]->ne[0] != Kp || x[m]->ne[1] != T || x[m]->ne[2] != 1 || x[m]->ne[3] != 1 || x[m]->nb[0] != sizeof(float) ||
                 x[m]->nb[1] % 16 != 0 || (uintptr_t) x[m]->data % 16 != 0) {
             return false;
         }
+        if (chunk) {
+            const char * lo = (const char *) x[m]->data, * cl = (const char *) cat->data;
+            if (lo < cl + ggml_nbytes(cat) && cl < lo + ggml_nbytes(x[m])) {
+                return false;
+            }
+        }
         a.x[m] = (const float *) x[m]->data; a.ldx[m] = (int64_t) (x[m]->nb[1] / sizeof(float));
     }
     q4g_parts<<<(unsigned) T, 1024, 0, ctx.stream()>>>(a);
     CUDA_CHECK(cudaGetLastError());
-    ctx.q4g_glu = cat;
+    (chunk ? ctx.q4g_act : ctx.q4g_glu) = cat;
     return true;
 }
 bool ggml_cuda_q4g_half_plan(ggml_backend_cuda_context & ctx, const ggml_tensor * y) {
@@ -1245,6 +1265,7 @@ static bool q4g_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * const *
         } else if (glu)       { q4g_chunk_launch<true, 6656>(a, pl, mem, stream); }
         else if (K == 6656)   { q4g_chunk_launch<false, 6656>(a, pl, mem, stream); }
         else if (K == 4096)   { q4g_chunk_launch<false, 4096>(a, pl, mem, stream); }
+        else if (K == Q4G_CAT_K) { q4g_chunk_launch<false, Q4G_CAT_K>(a, pl, mem, stream); }
         else                  { q4g_chunk_launch<false, 19968>(a, pl, mem, stream); }
         CUDA_CHECK(cudaGetLastError());
         return true;
