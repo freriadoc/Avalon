@@ -686,6 +686,9 @@ extern "C" {
                                        //    as an input (set by the backend's graph_optimize, see ggml-backend-impl.h)
         GGML_TENSOR_FLAG_HALF    = 512, // ...is written by its backend at half its precision, in the first half of its bytes: its
                                         //    buffer type allocates that half only (set by the backend's graph_optimize)
+        GGML_TENSOR_FLAG_KV4_TILES = 1024, // ...is the K and V cache of a layer (GGML_TYPE_KV4, [256, 2 x cells]: the K rows of every cell, then the V rows) laid on its
+                                           // device as QEngine's T4 tiles: the K and V keys of 64 cells and a K/V head together in 10,240 B. Its backend alone knows
+                                           // the layout: reads and writes through the backend and its ops on views of it take a row's bytes where they lie
         GGML_TENSOR_FLAG_ELIDED  = 64, // ...is never written by its backend, which computes its readers from its sources
                                        //    (set by the backend's graph_optimize): its buffer type allocates a stub
     };
@@ -2885,7 +2888,7 @@ extern "C" {
     //   step         I32 [3 + 5 n_t], an input: n_t, the cells in use (all below the last one hold a key), the first tile of 64
     //                cells with a cell that not every token sees (the pass's own, an empty one); each token's cell; then for each
     //                token and the two tiles from that one on, the 64 cells it sees (two I32, low bits first)
-    //   kv_k, kv_v   GGML_TYPE_KV4, the layer's whole cache: rows of n_head_kv * 128
+    //   kv_k, kv_v   GGML_TYPE_KV4, the layer's whole cache: rows of n_head_kv * 128; on a card, the two halves of one tensor in tiles (GGML_TENSOR_FLAG_KV4_TILES)
     // More than 16 tokens (a prompt's chain): step is I32 [GGML_GLOB_ATTN_STEP_WORDS(n_t)]: the number of records, then records of
     // GGML_GLOB_ATTN_RECORD words, each a step of at most 16 consecutive rows of the pass as above at fixed places (n, cells in use, first
     // tile; 16 cells; 16 x 4 words of what a row sees), run one after the other: the rows of the records before count as cells in use.

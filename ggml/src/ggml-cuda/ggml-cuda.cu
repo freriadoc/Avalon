@@ -1239,8 +1239,54 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
     return GGML_STATUS_SUCCESS;
 }
 
+// GGML_TENSOR_FLAG_KV4_TILES (convert.cuh): size bytes of the tensor's logical rows from offset, where they lie in the tiles on the card.
+// out: read them; else written from in, or as value when in is null. The tiles that hold them come to the host, and go back when written
+static void ggml_cuda_kv4t_io(const ggml_tensor * tensor, void * out, const void * in, const uint8_t value, const size_t offset, const size_t size, const int device) {
+    const ggml_tensor * root = ggml_cuda_kv4t_root(tensor);
+    const size_t half = ggml_nbytes(root)/2, at0 = (tensor->view_src ? tensor->view_offs : 0) + offset;
+    GGML_ASSERT(at0 + size <= 2*half);
+    cudaStream_t st = ggml_cuda_once_stream(device);
+    std::vector<char> tiles;
+    for (size_t done = 0; done < size;) {
+        // the part of the range in one plane
+        const size_t at = at0 + done;
+        const int plane = at >= half;
+        const size_t p0 = at - plane*half, n = std::min(size - done, half - p0);
+        const size_t c0 = p0/GGML_CUDA_KV4T_ROW, c1 = (p0 + n - 1)/GGML_CUDA_KV4T_ROW;
+        const size_t b0 = (c0 >> 6)*GGML_CUDA_KV4T_HEADS*GGML_CUDA_KV4T_TILE, b1 = ((c1 >> 6) + 1)*GGML_CUDA_KV4T_HEADS*GGML_CUDA_KV4T_TILE;
+        tiles.resize(b1 - b0);
+        CUDA_CHECK(cudaMemcpyAsync(tiles.data(), (const char *) root->data + b0, b1 - b0, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        for (size_t p = p0; p < p0 + n;) {
+            const size_t  r    = p % GGML_CUDA_KV4T_ROW, b = r % 80;
+            const int64_t cell = (int64_t) (p/GGML_CUDA_KV4T_ROW);
+            const bool    rec  = b >= 64;
+            const size_t  run  = std::min(p0 + n - p, (size_t) (rec ? 80 - b : 64 - b));
+            char * t = tiles.data() + (ggml_cuda_kv4t_at(plane, cell, (int) (r/80), rec) - b0) + (rec ? b - 64 : b);
+            const size_t i = done + (p - p0);
+            if (out != nullptr) {
+                memcpy((char *) out + i, t, run);
+            } else if (in != nullptr) {
+                memcpy(t, (const char *) in + i, run);
+            } else {
+                memset(t, value, run);
+            }
+            p += run;
+        }
+        if (out == nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync((char *) root->data + b0, tiles.data(), b1 - b0, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+        }
+        done += n;
+    }
+}
+
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (ggml_cuda_kv4t_root(tensor) != nullptr) {
+        ggml_cuda_kv4t_io(tensor, nullptr, nullptr, value, offset, size, ctx->device);
+        return;
+    }
 
     const ggml_cuda_hc_tiles_write rows(tensor);
     const ggml_cuda_head_tiles_write head_rows(tensor);   // GGML_CUDA_HEAD_TILES
@@ -1296,6 +1342,10 @@ static cudaError_t ggml_cuda_h2d_staged(void * dst, const void * src, size_t siz
 
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (ggml_cuda_kv4t_root(tensor) != nullptr) {
+        ggml_cuda_kv4t_io(tensor, nullptr, data, 0, offset, size, ctx->device);
+        return;
+    }
     const ggml_cuda_hc_tiles_write rows(tensor);
     const ggml_cuda_head_tiles_write head_rows(tensor);   // GGML_CUDA_HEAD_TILES
     const ggml_cuda_q4g_tiles_write q4g_rows(tensor);     // GGML_CUDA_Q4G_TILES
@@ -1339,6 +1389,10 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (ggml_cuda_kv4t_root(tensor) != nullptr) {
+        ggml_cuda_kv4t_io(tensor, data, nullptr, 0, offset, size, ctx->device);
+        return;
+    }
     if (ggml_cuda_hc_tiles_any(tensor)) {
         ggml_cuda_hc_tiles_read(tensor, data, offset, size, 1, 0, 0);
         return;
@@ -1364,6 +1418,12 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (ggml_cuda_kv4t_root(tensor) != nullptr) {
+        for (size_t i = 0; i < n_copies; i++) {
+            ggml_cuda_kv4t_io(tensor, nullptr, (const char *) data + i*stride_data, 0, offset + i*stride_tensor, size, ctx->device);
+        }
+        return;
+    }
     const ggml_cuda_hc_tiles_write rows(tensor);
     const ggml_cuda_head_tiles_write head_rows(tensor);   // GGML_CUDA_HEAD_TILES
     const ggml_cuda_q4g_tiles_write q4g_rows(tensor);     // GGML_CUDA_Q4G_TILES
@@ -1377,6 +1437,12 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    if (ggml_cuda_kv4t_root(tensor) != nullptr) {
+        for (size_t i = 0; i < n_copies; i++) {
+            ggml_cuda_kv4t_io(tensor, (char *) data + i*stride_data, nullptr, 0, offset + i*stride_tensor, size, ctx->device);
+        }
+        return;
+    }
     if (ggml_cuda_hc_tiles_any(tensor)) {
         ggml_cuda_hc_tiles_read(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
         return;
@@ -1404,6 +1470,9 @@ static bool ggml_cuda_host_copy_by_kernel(void * dst, const void * src, size_t s
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
     if (ggml_cuda_hc_tiles_any(src) || ggml_cuda_hc_tiles_tracks(dst) || ggml_cuda_q4g_tiles_any(src) || ggml_cuda_q4g_tiles_any(dst)) {
         return false;   // through the host: get_tensor, set_tensor
+    }
+    if (ggml_cuda_kv4t_root(src) != nullptr || ggml_cuda_kv4t_root(dst) != nullptr) {
+        return false;   // GGML_TENSOR_FLAG_KV4_TILES: likewise, a view's rows are not where its bytes are
     }
     if (ggml_cuda_head_tiles_placed(src) || ggml_cuda_head_tiles_placed(dst)) {
         return false;   // GGML_CUDA_HEAD_TILES: through the host, get_tensor gives the rows and set_tensor writes rows
@@ -4294,7 +4363,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
-    if (ggml_cuda_hc_tiles_tracks(tensor) || ggml_cuda_head_tiles_placed(tensor) || ggml_cuda_q4g_tiles_any(tensor)) {
+    if (ggml_cuda_hc_tiles_tracks(tensor) || ggml_cuda_head_tiles_placed(tensor) || ggml_cuda_q4g_tiles_any(tensor) || ggml_cuda_kv4t_root(tensor) != nullptr) {
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
         ggml_backend_cuda_buffer_set_tensor(buf, tensor, data, offset, size);
         return;
@@ -4319,7 +4388,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
-    if (ggml_cuda_hc_tiles_any(tensor) || ggml_cuda_head_tiles_placed(tensor) || ggml_cuda_q4g_tiles_any(tensor)) {
+    if (ggml_cuda_hc_tiles_any(tensor) || ggml_cuda_head_tiles_placed(tensor) || ggml_cuda_q4g_tiles_any(tensor) || ggml_cuda_kv4t_root(tensor) != nullptr) {
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
         ggml_backend_cuda_buffer_get_tensor(buf, tensor, data, offset, size);
         return;
@@ -4340,7 +4409,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
-    if (ggml_cuda_hc_tiles_tracks(tensor) || ggml_cuda_head_tiles_placed(tensor) || ggml_cuda_q4g_tiles_any(tensor)) {
+    if (ggml_cuda_hc_tiles_tracks(tensor) || ggml_cuda_head_tiles_placed(tensor) || ggml_cuda_q4g_tiles_any(tensor) || ggml_cuda_kv4t_root(tensor) != nullptr) {
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
         ggml_backend_cuda_buffer_set_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
         return;
@@ -4369,7 +4438,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
-    if (ggml_cuda_hc_tiles_any(tensor) || ggml_cuda_head_tiles_placed(tensor) || ggml_cuda_q4g_tiles_any(tensor)) {
+    if (ggml_cuda_hc_tiles_any(tensor) || ggml_cuda_head_tiles_placed(tensor) || ggml_cuda_q4g_tiles_any(tensor) || ggml_cuda_kv4t_root(tensor) != nullptr) {
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
         ggml_backend_cuda_buffer_get_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
         return;
@@ -4383,7 +4452,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
     if (ggml_cuda_hc_tiles_any(src) || ggml_cuda_hc_tiles_tracks(dst) || ggml_cuda_head_tiles_placed(src) || ggml_cuda_head_tiles_placed(dst) ||
-            ggml_cuda_q4g_tiles_any(src) || ggml_cuda_q4g_tiles_any(dst)) {
+            ggml_cuda_q4g_tiles_any(src) || ggml_cuda_q4g_tiles_any(dst) || ggml_cuda_kv4t_root(src) != nullptr || ggml_cuda_kv4t_root(dst) != nullptr) {
         return false;
     }
 

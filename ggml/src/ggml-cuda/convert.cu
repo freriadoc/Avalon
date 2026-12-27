@@ -867,3 +867,20 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
             return nullptr;
     }
 }
+
+// GGML_TENSOR_FLAG_KV4_TILES: a block of 64 threads a head's row
+static __global__ void k_kv4t_to_f16(const char * __restrict__ t4, const int plane, const int64_t cell0, half * __restrict__ y) {
+    const int64_t ib = blockIdx.x, cell = cell0 + ib/GGML_CUDA_KV4T_HEADS;
+    const int head = (int) (ib % GGML_CUDA_KV4T_HEADS), iqs = threadIdx.x;
+    float2 v;
+    dequantize_kv4_at((const uint8_t *) t4 + ggml_cuda_kv4t_at(plane, cell, head, false), (const uint32_t *) (t4 + ggml_cuda_kv4t_at(plane, cell, head, true)), iqs, v);
+    y[ib*128 + iqs]      = v.x;
+    y[ib*128 + iqs + 64] = v.y;
+}
+
+void ggml_cuda_kv4t_to_f16(const ggml_tensor * root, const int plane, const int64_t cell, const int64_t n, half * y, cudaStream_t stream) {
+    GGML_ASSERT(root != nullptr && (root->flags & GGML_TENSOR_FLAG_KV4_TILES) && cell >= 0 && (size_t) (cell + n)*GGML_CUDA_KV4T_ROW <= ggml_nbytes(root)/2);
+    if (n > 0) {
+        k_kv4t_to_f16<<<(unsigned) (n*GGML_CUDA_KV4T_HEADS), 64, 0, stream>>>((const char *) root->data, plane, cell, y);
+    }
+}

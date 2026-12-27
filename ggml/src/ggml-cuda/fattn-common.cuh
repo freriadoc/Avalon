@@ -1286,7 +1286,16 @@ void launch_fattn(
 
         GGML_ASSERT(f16_extra.K != 0);
         half * K_f16 = (half *) f16_extra.K;
-        if (ggml_is_contiguously_allocated(K)) {
+        if (const ggml_tensor * root = ggml_cuda_kv4t_root(K)) {   // a cache in T4 tiles: the cells' keys from where they lie
+            int plane; int64_t cell;
+            ggml_cuda_kv4t_view(K, 0, plane, cell);
+            GGML_ASSERT(K->type == GGML_TYPE_KV4 && ggml_is_contiguously_allocated(K) && K->ne[0] == 128 && ggml_nelements(K) % (GGML_CUDA_KV4T_HEADS*128) == 0);   // (heads and cells may be permuted: the strides say so)
+            ggml_cuda_kv4t_to_f16(root, plane, cell, ggml_nelements(K)/(GGML_CUDA_KV4T_HEADS*128), K_f16, main_stream);
+
+            nb11 = nb11*bs*sizeof(half)/ts;
+            nb12 = nb12*bs*sizeof(half)/ts;
+            nb13 = nb13*bs*sizeof(half)/ts;
+        } else if (ggml_is_contiguously_allocated(K)) {
             to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
             to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
 
@@ -1320,7 +1329,17 @@ void launch_fattn(
 
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
-            if (ggml_is_contiguously_allocated(V)) {
+            if (const ggml_tensor * root = ggml_cuda_kv4t_root(V)) {   // (as K above)
+                int plane; int64_t cell;
+                ggml_cuda_kv4t_view(V, 0, plane, cell);
+                GGML_ASSERT(V->type == GGML_TYPE_KV4 && ggml_is_contiguously_allocated(V) && V->ne[0] == 128 && ggml_nelements(V) % (GGML_CUDA_KV4T_HEADS*128) == 0);   // (heads and cells may be permuted: the strides say so)
+                ggml_cuda_kv4t_to_f16(root, plane, cell, ggml_nelements(V)/(GGML_CUDA_KV4T_HEADS*128), V_f16, main_stream);
+                V_data = (char *) V_f16;
+
+                nb21 = nb21*bs*sizeof(half)/ts;
+                nb22 = nb22*bs*sizeof(half)/ts;
+                nb23 = nb23*bs*sizeof(half)/ts;
+            } else if (ggml_is_contiguously_allocated(V)) {
                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
                 to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
                 V_data = (char *) V_f16;

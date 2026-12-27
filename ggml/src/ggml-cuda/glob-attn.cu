@@ -4,14 +4,16 @@
 // (qe/, github.com/bpx03/qengine; MIT License, Copyright (c) 2026 Krzysztof Jagus, see qe/LICENSE), with the changes marked
 // AVALON there.
 //
-// The keys are llama.cpp's cache rows themselves (GGML_TYPE_KV4, 160 B a cell and layer for the two K/V heads; QEngine: tiles
-// by position in pages of its own): a key tile is 64 consecutive cells. A pass sees every cell below the first tile that holds
+// The keys are llama.cpp's cache itself, laid as QEngine's T4 tiles (GGML_TENSOR_FLAG_KV4_TILES, convert.cuh: the K and V keys of 64
+// consecutive cells and a K/V head in 10,240 B, 320 B a cell and layer as rows would take; QEngine: tiles by position in pages of
+// its own), which the kernel writes and reads in place with QEngine's own loaders. A pass sees every cell below the first tile that holds
 // one of its own cells or an empty one, and of the (at most two) tiles from there on what the step's table says, token by
 // token: a tree of drafts needs no private copies, its rows have cells of their own.
 // Nothing here depends on how many cells are in use when a graph is built or captured: the plan of a step (which block takes
 // which key tiles for which tokens), the tokens' cells and those masks are host work when llama.cpp sets the step's input
 // tensor (GGML_CUDA_GLOB_ATTN_STEP), copied to device tables at fixed addresses that the captured graphs read.
 #include "glob-attn.cuh"
+#include "convert.cuh"
 
 #if defined(GGML_USE_HIP)
 
@@ -167,6 +169,9 @@ bool ggml_cuda_glob_attn_supported(int device, const ggml_tensor * op) {
     ga_state & s = g_ga[device];
     if (kv == nullptr) {
         return true;   // (asked before the cache is allocated: can a card take the op at all)
+    }
+    if (ggml_cuda_kv4t_root(op->src[5]) == nullptr || ggml_cuda_kv4t_root(op->src[5]) != ggml_cuda_kv4t_root(op->src[6])) {
+        return false;  // (rows a cell, not the tiles that the kernel reads: a cache that is not on a card)
     }
     if (s.owner_kv == nullptr) {
         s.owner_kv = kv;
@@ -355,7 +360,11 @@ void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     a.part = s.part; a.fold = s.fold; a.sync = s.sync;
     a.ldy = GA_NQ*gl::HD; a.amax = s.amax;
     a.qscale = ggml_get_op_params_f32(dst, 2)*gl::A_LOG; a.gate = true;
-    a.k4 = (char *) kk->data; a.v4 = (char *) kv->data;
+    // the layer's cache in T4 tiles (GGML_TENSOR_FLAG_KV4_TILES): kk and kv are its K and its V plane
+    const ggml_tensor * root = ggml_cuda_kv4t_root(kk);
+    GGML_ASSERT(root != nullptr && root == ggml_cuda_kv4t_root(kv) && kk->data == root->data && ggml_nbytes(kk) + ggml_nbytes(kv) == ggml_nbytes(root) &&
+                ggml_nbytes(root) % (GA_NK*gl::T4_B) == 0 && "ggml_glob_attn: the cache is not in tiles");
+    a.t4 = (char *) root->data;
     // a pass of at most 16 tokens: one launch, on the step's tables; more: its records one after the other, each on its own
     const int C = T > GA_T ? (int) s.b_n.size() : 1;
     for (int j = 0, row = 0; j < C; ++j) {

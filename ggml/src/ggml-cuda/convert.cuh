@@ -3,6 +3,31 @@
 
 #define CUDA_DEQUANTIZE_BLOCK_SIZE 256
 
+// GGML_TENSOR_FLAG_KV4_TILES (ggml.h): a layer's K and V cache as QEngine's T4 tiles (qe/attention_plan.h, T4_B; MIT License, Copyright (c) 2026
+// Krzysztof Jagus). The tensor's own bytes are the logical rows, K plane then V plane, 2 heads x 80 B a cell (64 B of codes, 16 B of records);
+// on the card, the tile of 64 cells and head h at ((cell / 64) * 2 + h) * 10,240: K codes [64 keys][64 B], V codes, K records [64][16 B], V records
+#define GGML_CUDA_KV4T_TILE  10240
+#define GGML_CUDA_KV4T_HEADS 2
+#define GGML_CUDA_KV4T_ROW   (GGML_CUDA_KV4T_HEADS*80)
+// where a head's codes (rec false) or records of a cell lie, from the tensor's first byte
+static __host__ __device__ __forceinline__ size_t ggml_cuda_kv4t_at(const int plane, const int64_t cell, const int head, const bool rec) {
+    return (size_t) ((cell >> 6)*GGML_CUDA_KV4T_HEADS + head)*GGML_CUDA_KV4T_TILE + (rec ? 8192 + plane*1024 + (cell & 63)*16 : plane*4096 + (cell & 63)*64);
+}
+// the tiled tensor that t is or is a view of, null: none
+static inline const ggml_tensor * ggml_cuda_kv4t_root(const ggml_tensor * t) {
+    const ggml_tensor * r = t == nullptr ? nullptr : t->view_src ? t->view_src : t;
+    return r != nullptr && (r->flags & GGML_TENSOR_FLAG_KV4_TILES) ? r : nullptr;
+}
+// a view of whole rows of one plane: which plane, its first cell
+static inline void ggml_cuda_kv4t_view(const ggml_tensor * t, const size_t offset, int & plane, int64_t & cell) {
+    const ggml_tensor * r = ggml_cuda_kv4t_root(t);
+    const size_t half = ggml_nbytes(r)/2, at = (t->view_src ? t->view_offs : 0) + offset;
+    GGML_ASSERT(at % GGML_CUDA_KV4T_ROW == 0 && at < 2*half);
+    plane = at >= half; cell = (int64_t) ((at - plane*half)/GGML_CUDA_KV4T_ROW);
+}
+// n cells of a plane from cell on, to f16 [n][2 x 128] (the values of dequantize_kv4)
+void ggml_cuda_kv4t_to_f16(const ggml_tensor * root, int plane, int64_t cell, int64_t n, half * y, cudaStream_t stream);
+
 template<typename T>
 using to_t_cuda_t = void (*)(const void * x, T * y, int64_t k, cudaStream_t stream);
 

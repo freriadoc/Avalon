@@ -232,8 +232,30 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * k = nullptr;
+        ggml_tensor * v = nullptr;
+
+        // Muse Glimmer's trained 4-bit rows (GGML_TYPE_KV4, llama-context.cpp) on an NVIDIA card: K and V of a layer are one tensor, whose
+        // backend lays it as QEngine's tiles (the K and V keys of 64 cells and a K/V head together, GGML_TENSOR_FLAG_KV4_TILES: what
+        // ggml_glob_attn reads and writes in place). k and v are its two halves, the rows of every cell as before for all that follows:
+        // views, set_rows, a state's bytes (ggml_backend_tensor_get / _set give and take the rows), the same 320 B a cell
+        bool kv4_tiles = false;
+        if (has_k && has_v && type_k == GGML_TYPE_KV4 && type_v == GGML_TYPE_KV4 && offload && n_stream == 1 && !v_trans && kv_size % 64 == 0 &&
+                n_embd_k_gqa == 256 && n_embd_v_gqa == 256) {
+            auto * dev = model.dev_layer(il);
+            kv4_tiles = dev != nullptr && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
+        }
+        if (kv4_tiles) {
+            ggml_tensor * kv = ggml_new_tensor_2d(ctx, type_k, n_embd_k_gqa, 2*(int64_t) kv_size);
+            kv->flags |= GGML_TENSOR_FLAG_KV4_TILES;
+            ggml_format_name(kv, "cache_%skv_l%d", name_tag, il);
+            const size_t row = ggml_row_size(type_k, n_embd_k_gqa);
+            k = ggml_view_3d(ctx, kv, n_embd_k_gqa, kv_size, 1, row, row*kv_size, 0);
+            v = ggml_view_3d(ctx, kv, n_embd_v_gqa, kv_size, 1, row, row*kv_size, row*kv_size);
+        } else {
+            k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+            v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        }
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -1474,6 +1496,9 @@ void llama_kv_cache::get_lendable_kv(std::vector<std::pair<const ggml_tensor *, 
     }
     for (const auto & layer : layers) {
         for (const ggml_tensor * t : {layer.k, layer.v}) {
+            if (t && t->view_src && (t->view_src->flags & GGML_TENSOR_FLAG_KV4_TILES)) {
+                continue;   // (a cell's bytes are not a row of the tensor)
+            }
             if (t && t->ne[1] == (int64_t) get_size() && t->ne[2] == 1) {
                 out.emplace_back(t, (size_t) t->nb[1]);
             }

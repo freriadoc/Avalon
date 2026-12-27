@@ -53,15 +53,14 @@ struct AttP {
     // AVALON (k_winzero only): the products' fp32 rows read in place of x (q32 null: x), [token][heads x 128] in llama.cpp's order of the RoPE pairs, s*: floats
     // from a token to the next
     const float *q32, *k32, *v32, *g32; int sq32, sk32, sv32, sg32;
-    // AVALON (k_attention<true>, the full-attention layers): llama.cpp's KV rows are the keys, GGML_TYPE_KV4 [cell][nk x 80 B]: a head's 64 B of
-    // codes in the byte order of a T4 tile's key, then the T4 records of its four groups (m | S | c, in the place of the published {scale, offset}). A key tile = 64 cells; AttTok::pos = the token's cell. vis: [0] the first tile with a cell that not every row sees, then
-    // [1 + 2 token + i] the cells of tile [0] + i that the token sees (the plan ends at tile [0] + 2 at most)
-    char *k4, *v4; const uint64_t* vis;
+    // AVALON (k_attention<true>, the full-attention layers): the keys are the layer's cache in llama.cpp, QEngine's T4 tiles as they are: tile (cell / 64) of K/V head kv at
+    // t4 + (tile * nk + kv) * T4_B, a cell's key at cell % 64 there (K codes, V codes, K records, V records). AttTok::pos = the token's cell. vis: [0] the first tile with a
+    // cell that not every row sees, then [1 + 2 token + i] the cells of tile [0] + i that the token sees (the plan ends at tile [0] + 2 at most)
+    char *t4; const uint64_t* vis;
     // AVALON (k_attention<false>, the drafter's block): imp {first position, n, cell of each}: rows of llama.cpp's cache (k16, v16: F16 [cell][ld16], normed and
     // turned) whose K and V go to the window tiles first, as the keys of these positions (QEngine stores them with a launch of their own, nq = 0)
     const int* imp; int ring_n;
 };
-constexpr int K4_ROW = 80, K4_HDR = 64;                      // AVALON: bytes of a head's row, where the records of its four groups lie
 constexpr int A_W = UTILES, A_LD = 4;                        // warps with rows; in global layers: warps that only load key tiles
 template <bool GLOB> constexpr int A_TH = (A_W + (GLOB ? A_LD : 0)) * 32;   // threads of a block
 constexpr int A_S = 4, A_LA = 2, A_JG = 4, A_NAP = 200;   // slots, tiles a warp fills ahead, groups of 8 keys scored at once; ns between two questions of a loading warp (50 to 500: the same time)
@@ -247,20 +246,21 @@ template <bool GLOB, int KEYS = KEYS_ALL> DI void att_prep(const AttP& a, int T,
             w[i] = cu | cv << 8;
             big = fmaxf(big, fmaxf(fabsf(of[i] * s[i]), fabsf((of[i] + 15.f) * s[i])));
         }
-        // AVALON: the row of the token's cell in llama.cpp's cache (QEngine: its T4 tile), the same bytes: codes, then the records m | S | c in the place of the
-        // published scale and offset. K rows take the floor of V rows too (one format, GGML_TYPE_KV4: quantize_row_kv4_ref); it is below any normed K
+        // AVALON: the key of the token's cell in the T4 tile of llama.cpp's cache (QEngine: the tile of its position, or a private tail). K keys take the floor of
+        // V keys too (one format, GGML_TYPE_KV4: quantize_row_kv4_ref); it is below any normed K
         const float S = up5(fmaxf(shmax<32>(big, 16) * (1.f / 127.f), 0x1p-14f));
         (void)key, (void)kt, (void)tail;
-        char* o = (isv ? a.v4 : a.k4) + ((size_t)k.pos * a.d.nk + kv) * K4_ROW;
+        const int ck = k.pos % KT;
+        char* o = a.t4 + ((size_t)(k.pos / KT) * a.d.nk + kv) * T4_B;
 #pragma unroll
         for (int i = 0; i < 2; i++) {
             const uint32_t both = w[i] | __shfl_xor_sync(0xffffffffu, w[i], 8) << 4;
             const int grp = G + 2 * i;
-            if (!b) *reinterpret_cast<uint16_t*>(o + t * 16 + grp * 4 + e) = (uint16_t)both;
+            if (!b) *reinterpret_cast<uint16_t*>(o + isv * 4096 + ck * 64 + t * 16 + grp * 4 + e) = (uint16_t)both;
             if ((lane & 15) == 0) {
                 const float z = 256.f / S;
                 const uint32_t m = __float2int_rn(s[i] * z), c = __float2int_rn(of[i] * s[i] * z) + 128, sb = (__float_as_uint(S) >> 19) >> (3 * grp) & 7;
-                reinterpret_cast<uint32_t*>(o + K4_HDR)[grp] = m | sb << 13 | c << 16;
+                reinterpret_cast<uint32_t*>(o + 8192 + isv * 1024)[ck * 4 + grp] = m | sb << 13 | c << 16;
             }
         }
     }
@@ -286,22 +286,6 @@ DI Raw t4_load_v(const char* g, int u) {
     const int k0 = s.q * 16 + s.tk * 2, c = s.t * 4 + s.G;    // keys k0 + {0, 1, 8, 9}
     const uint32_t *w = reinterpret_cast<const uint32_t*>(g + 4096) + k0 * 16 + c, *r = reinterpret_cast<const uint32_t*>(g + 9216) + k0 * 4 + (c & 3);
     return {make_uint4(w[0], w[16], w[128], w[144]), make_uint4(r[0], r[4], r[32], r[36]), make_uint4(0, 0, 0, 0)};
-}
-// AVALON: t4_load_k, t4_load_v from the rows of 64 cells (kb, vb: the K and V row of the tile's first cell and of this K/V head; ld: bytes from a cell to the next)
-DI Raw k4_load_k(const char* kb, const char* vb, int ld, int u) {
-    const size_t at = (size_t)(u >> 2) * ld;
-    return {ld_stream(reinterpret_cast<const uint4*>(kb + at) + (u & 3)), ld_stream(reinterpret_cast<const uint4*>(kb + at + K4_HDR)), ld_stream(reinterpret_cast<const uint4*>(vb + at + K4_HDR))};
-}
-DI Raw k4_load_v(const char* vb, int ld, int u) {
-    const VShare s = v_share(u);
-    const int k0 = s.q * 16 + s.tk * 2, c = s.t * 4 + s.G;    // keys k0 + {0, 1, 8, 9}
-    uint32_t w[4], r[4];
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-        const uint32_t* const row = reinterpret_cast<const uint32_t*>(vb + (size_t)(k0 + (i & 1) + (i >> 1) * 8) * ld);
-        w[i] = row[c], r[i] = row[K4_HDR / 4 + (c & 3)];
-    }
-    return {make_uint4(w[0], w[1], w[2], w[3]), make_uint4(r[0], r[1], r[2], r[3]), make_uint4(0, 0, 0, 0)};
 }
 DI void widen(uint32_t w, uint32_t r, uint32_t (&o)[4]) {    // 8 codes -> INT8 in the high bytes of 16-bit halves: (e0, e2), (e1, e3) of the low nibbles, then of the high ones
     const uint32_t m = r & 0x1fffu, c = (uint32_t)((int)r >> 16) * 0x10001u;
@@ -394,11 +378,11 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
             const char* src = nullptr;
 #pragma unroll 1
             for (int tile = from; tile < to; tile++, fi++) {
-                // AVALON: the tile's 64 cells in llama.cpp's cache (QEngine: src = key_tile(s, tile), t4_load_k / t4_load_v)
-                (void)own, (void)src;
-                const int sl = fi & (A_S - 1), u = (warp - A_W) * 32 + lane, ld = a.d.nk * K4_ROW;
-                const char* const kb = a.k4 + ((size_t)tile * KT * a.d.nk + s->kv) * K4_ROW, * const vb = a.v4 + ((size_t)tile * KT * a.d.nk + s->kv) * K4_ROW;
-                const Raw k0 = k4_load_k(kb, vb, ld, u), k1 = k4_load_k(kb, vb, ld, u + 128), v0 = k4_load_v(vb, ld, u), v1 = k4_load_v(vb, ld, u + 128);
+                // AVALON: the tile in llama.cpp's cache (QEngine: src = key_tile(s, tile), in pages of its own)
+                (void)own;
+                src = a.t4 + ((size_t)tile * a.d.nk + s->kv) * T4_B;
+                const int sl = fi & (A_S - 1), u = (warp - A_W) * 32 + lane;
+                const Raw k0 = t4_load_k(src, u), k1 = t4_load_k(src, u + 128), v0 = t4_load_v(src, u), v1 = t4_load_v(src, u + 128);
                 if (fi >= A_S) bar_wait_asleep(bar + (A_S + sl) * 8, (fi / A_S - 1) & 1);   // every warp has read what the slot held
                 char* const d = sm + sl * T8_B;
                 t4_store_k(k0, d, d + T8_K, d + T8_V, u), t4_store_k(k1, d, d + T8_K, d + T8_V, u + 128), t4_store_v(v0, d + 8192, u), t4_store_v(v1, d + 8192, u + 128);
