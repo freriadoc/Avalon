@@ -5189,6 +5189,9 @@ template <> struct moe4_has_dec<GGML_TYPE_Q8_0>    { static constexpr bool value
 // the idea of decoding once for several tokens also in Basalt, github.com/jesusgulfo/basalt, MIT)
 template <> struct moe4_has_dec<GGML_TYPE_IQ3_S>   { static constexpr bool value = true; };
 template <> struct moe4_has_dec<GGML_TYPE_IQ4_XS>  { static constexpr bool value = true; };
+template <> struct moe4_has_dec<GGML_TYPE_IQ4_K>   { static constexpr bool value = true; };
+template <> struct moe4_has_dec<GGML_TYPE_IQ5_K>   { static constexpr bool value = true; };
+template <> struct moe4_has_dec<GGML_TYPE_IQ6_K>   { static constexpr bool value = true; };
 
 template <ggml_type type>
 static __device__ __forceinline__ void moe4_decode(const void * __restrict__ vbq, const int kbx, const int iqs, moe4_dec & o) {
@@ -5299,6 +5302,69 @@ static __device__ __forceinline__ void moe4_decode(const void * __restrict__ vbq
         }
         o.ls0 = (((b->scales_l[iqs/8] >> (iqs & 0x04)) & 0x0F) | (((b->scales_h >> (iqs/2)) & 0x03) << 4)) - 32;
         o.d = __half2float(b->d);
+    } else if constexpr (type == GGML_TYPE_IQ4_K) {
+        // iq4_k, iq5_k, iq6_k: iqs = 4 ib32 (vdr 4), the block of 32 as vec_dot_iq*_k_q8_1: its two halves of 16 (g[0..3],
+        // g[4..7]) with their own grid (extra) and scale (ls0, ls1)
+        const block_iq4_k * b = (const block_iq4_k *) vbq + kbx;
+        const int ib32 = iqs/4;
+        const int extra = b->extra >> (2*ib32);
+        const int8_t * values1 = iq4k_values + ((extra & 1) << 4);
+        const int8_t * values2 = iq4k_values + ((extra & 2) << 3);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t aux = get_int_b4(b->qs, iqs + j);
+            o.g[j + 0] = iqk_lookup16(aux & 0x0f0f0f0f, values1);
+            o.g[j + 4] = iqk_lookup16((aux >> 4) & 0x0f0f0f0f, values2);
+        }
+        const int sh = b->scales_h[ib32/2] >> 4*(ib32%2);
+        o.ls0 = ((b->scales_l[ib32] & 0xf) | ((sh << 4) & 0x30)) - 32;
+        o.ls1 = ((b->scales_l[ib32] >>  4) | ((sh << 2) & 0x30)) - 32;
+        o.d = __half2float(b->d);
+    } else if constexpr (type == GGML_TYPE_IQ5_K) {
+        const block_iq5_k * b = (const block_iq5_k *) vbq + kbx;
+        const int ib32 = iqs/4;
+        const int ib64 = ib32/2, hi = ib32%2;
+        const int extra = b->extra >> (2*ib32);
+        const int8_t * values1 = iq5nl_values + ((extra & 1) << 5);
+        const int8_t * values2 = iq5nl_values + ((extra & 2) << 4);
+        const int * qs = (const int *) (b->qs + 32*ib64);
+        const int * qh = (const int *) (b->qh + 32*(ib64/4));
+        const int hshift = 2*(ib64%4) + hi;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int8_t * values = j < 4 ? values1 : values2;
+            const uint32_t q = ((uint32_t) qs[j] >> 4*hi) & 0x0f0f0f0f;
+            const uint32_t m = (((uint32_t) qh[j] >> hshift) & 0x01010101) * 0xff;
+            o.g[j] = (int) ((iqk_lookup16(q, values + 16) & m) | (iqk_lookup16(q, values) & ~m));
+        }
+        const int ib = 2*ib32;
+        o.ls0 = (((b->scales_l[ib32]     ) & 0xf) | (((b->scales_h[ib/4] >> 2*((ib+0)%4)) & 3) << 4)) - 32;
+        o.ls1 = (((b->scales_l[ib32] >> 4) & 0xf) | (((b->scales_h[ib/4] >> 2*((ib+1)%4)) & 3) << 4)) - 32;
+        o.d = __half2float(b->d);
+    } else if constexpr (type == GGML_TYPE_IQ6_K) {
+        const block_iq6_k * b = (const block_iq6_k *) vbq + kbx;
+        const int ib32 = iqs/4;
+        const int ib64 = ib32/2, hi = ib32%2;
+        const int extra = b->extra >> (2*ib32);
+        const int8_t * values1 = iq6nl_values + ((extra & 1) << 6);
+        const int8_t * values2 = iq6nl_values + ((extra & 2) << 5);
+        const int * qs = (const int *) (b->qs + 32*ib64);
+        const int * qh = (const int *) (b->qh + 32*(ib64/2));
+        const int hshift = 4*(ib64%2) + 2*hi;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int8_t * values = j < 4 ? values1 : values2;
+            const uint32_t q  = ((uint32_t) qs[j] >> 4*hi) & 0x0f0f0f0f;
+            const uint32_t h  = ((uint32_t) qh[j] >> hshift);
+            const uint32_t m0 = (h & 0x01010101) * 0xff;
+            const uint32_t m1 = ((h >> 1) & 0x01010101) * 0xff;
+            const uint32_t v01 = (iqk_lookup16(q, values + 16) & m0) | (iqk_lookup16(q, values +  0) & ~m0);
+            const uint32_t v23 = (iqk_lookup16(q, values + 48) & m0) | (iqk_lookup16(q, values + 32) & ~m0);
+            o.g[j] = (int) ((v23 & m1) | (v01 & ~m1));
+        }
+        o.ls0 = b->scales[2*ib32 + 0];
+        o.ls1 = b->scales[2*ib32 + 1];
+        o.d = __half2float(b->d);
     }
     if constexpr (type == GGML_TYPE_Q8_0) {
         const block_q8_0 * b = (const block_q8_0 *) vbq + kbx;
@@ -5324,6 +5390,15 @@ static __device__ __forceinline__ float moe4_ddot(const moe4_dec & o, const bloc
             s1 = ggml_cuda_dp4a(o.g[4 + k], get_int_b4(yb->qs, 4 + k), s1);
         }
         return o.d * __low2float(yb->ds) * (s0*o.ls0 + s1*o.ls1);
+    } else if constexpr (type == GGML_TYPE_IQ4_K || type == GGML_TYPE_IQ5_K || type == GGML_TYPE_IQ6_K) {
+        const int * q8 = (const int *) y[iqs/4].qs;
+        int s0 = 0, s1 = 0;
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            s0 = ggml_cuda_dp4a(o.g[k],     q8[k],     s0);
+            s1 = ggml_cuda_dp4a(o.g[4 + k], q8[4 + k], s1);
+        }
+        return o.d * __low2float(y[iqs/4].ds) * (o.ls0*s0 + o.ls1*s1);
     } else {
         const block_q8_1 * yb = y + (type == GGML_TYPE_IQ4_XS ? iqs/4 : iqs/2);
         int u[8];
