@@ -2624,6 +2624,22 @@ bool common_prompt_checkpoint::update_tgt_captured(
     return true;
 }
 
+bool common_prompt_checkpoint::update_dft_captured(
+        llama_context * ctx,
+        size_t size,
+        common_checkpoint_spare * spare) {
+    if (spare) {
+        spare->resize(data_dft, size);
+    } else {
+        data_dft.resize(size);
+    }
+    if (llama_state_seq_capture_data(ctx, data_dft.data(), size) != size) {
+        data_dft.clear();
+        return false;
+    }
+    return true;
+}
+
 void common_prompt_checkpoint::update_dft(
         llama_context * ctx,
         llama_seq_id seq_id,

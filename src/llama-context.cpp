@@ -5168,6 +5168,27 @@ size_t llama_context::state_seq_capture(llama_seq_id seq_id, llama_state_seq_fla
         io.write(&seq_id, sizeof(seq_id));
         state_seq_write_data(io, seq_id, flags);
         capture_size = io.n_bytes();
+        // the end of the copies on each device: capture_data waits for them only, not for the ubatches queued after
+        if (capture_events.empty()) {
+            for (const auto & b : backends) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+                if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    capture_events.emplace_back(ggml_backend_event_new(dev));
+                }
+            }
+        }
+        size_t k = 0;
+        capture_has_events = !capture_events.empty();
+        for (const auto & b : backends) {
+            if (ggml_backend_dev_type(ggml_backend_get_device(b.get())) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                ggml_backend_event_t ev = capture_events[k++].get();
+                if (ev) {
+                    ggml_backend_event_record(ev, b.get());
+                } else {
+                    capture_has_events = false;
+                }
+            }
+        }
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error capturing the state: %s\n", __func__, err.what());
         synchronize();   // whatever was queued is done before the buffer is used again
@@ -5180,7 +5201,13 @@ size_t llama_context::state_seq_capture_data(uint8_t * dst, size_t size) {
     if (capture_size == 0 || !capture_buf || !dst || size < capture_size) {
         return 0;
     }
-    synchronize();
+    if (capture_has_events) {
+        for (auto & ev : capture_events) {
+            ggml_backend_event_synchronize(ev.get());
+        }
+    } else {
+        synchronize();
+    }
     memcpy(dst, ggml_backend_buffer_get_base(capture_buf.get()), capture_size);
     return capture_size;
 }

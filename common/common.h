@@ -1383,6 +1383,12 @@ struct common_prompt_checkpoint {
             size_t size,
             common_checkpoint_spare * spare = nullptr);
 
+    // the same for data_dft, ctx being the draft's
+    bool update_dft_captured(
+            llama_context * ctx,
+            size_t size,
+            common_checkpoint_spare * spare = nullptr);
+
     void update_dft(
             llama_context * ctx,
             llama_seq_id seq_id,

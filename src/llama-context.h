@@ -597,6 +597,8 @@ private:
 
     ggml_backend_buffer_ptr capture_buf;   // llama_state_seq_capture: pinned, kept from a capture to the next
     size_t capture_size = 0;
+    std::vector<ggml_backend_event_ptr> capture_events;   // the end of the capture's copies, one per device (else synchronize)
+    bool capture_has_events = false;
 
     bool has_evaluated_once = false;
 

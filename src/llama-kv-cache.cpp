@@ -2738,9 +2738,11 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
             // check the cell is not SWA-masked
             if (add_cell && seq_id != -1) {
-                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
+                // with the cells the window needs up to 4 positions before the end: the server takes its last checkpoint
+                // after the whole prompt and restores it 4 tokens before the end (its template's last tokens change)
+                const llama_pos p1 = std::max<llama_pos>(0, cells.seq_pos_max(seq_id) - 4);
 
-                add_cell = !is_masked;
+                add_cell = !llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), p1);
             }
 
             if (add_cell) {

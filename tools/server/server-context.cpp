@@ -346,6 +346,9 @@ struct server_slot {
     // the request's first batch; -1: not set yet
     int32_t n_ckpt_tail = -1;
 
+    // the checkpoint 4 tokens before the end of the prompt is taken after its first token (checkpoint_prompt_end)
+    bool ckpt_end_due = false;
+
     llama_tokens spec_draft;
 
     // spec_draft is a tree: the parent of each token (index in spec_draft, -1: the sampled token); empty for a chain
@@ -1340,6 +1343,9 @@ private:
     common_prompt_checkpoint * ckpt_pending = nullptr;
     size_t ckpt_pending_size = 0;
     int ckpt_pending_slot = -1;
+    size_t ckpt_pending_size_dft = 0;   // the draft's state, captured too (sliding window); 0: already copied
+    bool ckpt_pending_held = false;     // taken after the first token: copied beside the next step's compute
+    common_checkpoint_spare ckpt_spare_dft;
 
     // after a checkpoint of this slot took the spare buffer: the next one is prepared now
     // - with several slots: a request may come while another's answer is generated, before any answer ends;
@@ -1349,10 +1355,11 @@ private:
     void checkpoint_spare_refill(int id_slot) {
         bool now = slots.size() > 1;
         for (auto & slot : slots) {
-            now = now || (slot.id == id_slot && slot.state == SLOT_STATE_PROCESSING_PROMPT);
+            now = now || (slot.id == id_slot && (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.ckpt_end_due));
         }
         if (now) {
             ckpt_spare.prepare();
+            ckpt_spare_dft.prepare();
         }
     }
 
@@ -1362,7 +1369,9 @@ private:
         }
         common_prompt_checkpoint * cur = ckpt_pending;
         ckpt_pending = nullptr;
-        if (!cur->update_tgt_captured(ctx_tgt, ckpt_pending_size, &ckpt_spare)) {
+        ckpt_pending_held = false;
+        if (!cur->update_tgt_captured(ctx_tgt, ckpt_pending_size, &ckpt_spare) ||
+                (ckpt_pending_size_dft > 0 && !cur->update_dft_captured(ctx_dft, ckpt_pending_size_dft, &ckpt_spare_dft))) {
             // cannot happen (one capture at a time, finished before the next): the checkpoint without a state goes
             SRV_WRN("the captured state of a context checkpoint is gone (slot %d): checkpoint dropped\n", ckpt_pending_slot);
             for (auto & slot : slots) {
@@ -1855,7 +1864,11 @@ private:
                     metrics_on_prediction(slot);
                 }
                 // the next checkpoint's buffer, once an answer is done: with one slot nothing is generated then
+                if (ckpt_pending && ckpt_pending_slot == slot.id) {
+                    checkpoint_finish();   // held, and no step came
+                }
                 ckpt_spare.prepare();
+                ckpt_spare_dft.prepare();
                 // the prompt cache's staging for this slot's next save (server_prompt_cache::stage_reserve)
                 if (prompt_cache && slot.task && slot.task->type == SERVER_TASK_TYPE_COMPLETION && !slot.task->is_child() &&
                         slot.prompt.n_tokens() > 0 && !server_prompt_cache::sync_mode()) {
@@ -3086,12 +3099,29 @@ private:
         return true;
     }
 
+    // the checkpoint 4 tokens before the end of the prompt, from the state after all of it (sliding window): a restore
+    // removes the last positions, as after a snapshot. Taken once the first token is sent, before the cache changes
+    void checkpoint_prompt_end(server_slot & slot, int id_task) {
+        const llama_memory_t mem = llama_get_memory(ctx_tgt);
+        const llama_pos pos_min = llama_memory_seq_pos_min(mem, slot.id);
+        const llama_pos pos_max = llama_memory_seq_pos_max(mem, slot.id) - 4;
+        if (pos_min < 0 || pos_min > std::max(0, pos_max + 1 - n_swa)) {
+            SLT_TRC(slot, "the window before pos %d is no longer in the cache (pos_min = %d): checkpoint skipped\n", pos_max + 1, pos_min);
+            return;
+        }
+        create_checkpoint(slot, 4, pos_min, pos_max, nullptr, id_task);
+        ckpt_pending_held = ckpt_pending != nullptr && slot.is_processing();
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // data_tgt: the state, taken (a snapshot's)
+    // id_task: the task's, when the slot no longer has it
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max,
-            std::vector<uint8_t> * data_tgt = nullptr) {
+            std::vector<uint8_t> * data_tgt = nullptr, int id_task = -1) {
         checkpoint_finish();   // the previous one's state, before the lists change
-        const int id_task = slot.task->id;
+        if (id_task < 0) {
+            id_task = slot.task->id;
+        }
 
         // a checkpoint there is already made, the same state: the checkpoints kept cover tokens of this prompt (those
         // that do not are erased when it comes). This task's snapshot at the end of a batch is the state before the next
@@ -3166,13 +3196,19 @@ private:
             ckpt_pending = &cur;   // copied after the decode that follows (checkpoint_finish)
             ckpt_pending_size = n_captured;
             ckpt_pending_slot = slot.id;
+            ckpt_pending_size_dft = 0;
         } else {
             cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, &ckpt_spare);
             checkpoint_spare_refill(slot.id);
         }
         // a checkpoint from a snapshot takes the draft's state after the whole batch: a restore removes the later
         // positions (seq_rm) after loading it
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (n_captured > 0 && n_swa > 0 && ctx_dft) {
+            ckpt_pending_size_dft = llama_state_seq_capture(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
+        if (n_captured == 0 || ckpt_pending_size_dft == 0) {
+            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
@@ -3973,7 +4009,9 @@ private:
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
                 post_decode(n_tokens, off);
-                checkpoint_finish();   // after the tokens of this decode are sent
+                if (!ckpt_pending_held) {
+                    checkpoint_finish();   // after the tokens of this decode are sent
+                }
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 checkpoint_finish();
@@ -3981,7 +4019,9 @@ private:
                 break; // stop any further processing
             }
         }
-        checkpoint_finish();   // whatever path left the loop
+        if (!ckpt_pending_held) {
+            checkpoint_finish();   // whatever path left the loop
+        }
     }
 
     void pre_decode() {
@@ -4256,6 +4296,7 @@ private:
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
                         slot.n_ckpt_tail = -1;
+                        slot.ckpt_end_due = false;
 
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
@@ -4715,6 +4756,13 @@ private:
                     static const bool snaps_env = !getenv("LLAMA_SERVER_SNAPSHOTS") || atoi(getenv("LLAMA_SERVER_SNAPSHOTS")) != 0;
                     const bool use_snaps = snaps_env && do_checkpoint && n_swa == 0 && params_base.n_parallel == 1 && !has_mtmd &&
                         !input_tokens.has_mtmd && batch.size() == 0;
+                    // a sliding window's cache keeps more than the window: the state after the whole prompt, cut by 4 tokens,
+                    // is the one before its last 4, which need no batch of their own. LLAMA_SERVER_CKPT_END=0: they have one
+                    static const bool ckpt_end_env = !getenv("LLAMA_SERVER_CKPT_END") || atoi(getenv("LLAMA_SERVER_CKPT_END")) != 0;
+                    const bool ckpt_end = ckpt_end_env && do_checkpoint && n_swa > 0 && !has_mtmd && !input_tokens.has_mtmd &&
+                        !slot.task->is_parent() && !slot.task->is_child() &&
+                        ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                        (!ctx_dft || ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART);
                     std::vector<snapshot_req> snaps_cur;
                     int32_t n_batch_cur = n_batch;
                     // The checkpoint "one ubatch before the end" (llama.cpp#20288: 4 + n_ubatch tokens before it) is a forced
@@ -4745,6 +4793,9 @@ private:
                         int32_t       stop  = slot.task->n_tokens();
                         if (do_checkpoint) {
                             for (int offset : {4 + n_ckpt_tail, 4}) {
+                                if (ckpt_end && offset == 4) {
+                                    continue;
+                                }
                                 const int32_t s = slot.task->n_tokens() - std::min(n_batch, offset);
                                 if (s > pos && s < stop) {
                                     stop = s;
@@ -4831,6 +4882,9 @@ private:
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
+                                if (ckpt_end && offset == 4) {
+                                    continue;
+                                }
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     // the last 4 tokens stay a batch of their own (the prompt's logits); a checkpoint
@@ -4864,6 +4918,7 @@ private:
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
+                        slot.ckpt_end_due = ckpt_end && slot.prompt.n_tokens() > 4;
 
                         GGML_ASSERT(batch.size() > 0);
 
@@ -5063,6 +5118,12 @@ private:
         queue_tasks.yield_to_queue([&]() {
             dw0 = ggml_time_us();
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            // a captured checkpoint is copied while the device computes this batch, unless it is the short one that ends
+            // a prompt (its token would wait for the copy). LLAMA_SERVER_CKPT_EARLY=0: after the batch
+            static const bool ckpt_early = !getenv("LLAMA_SERVER_CKPT_EARLY") || atoi(getenv("LLAMA_SERVER_CKPT_EARLY")) != 0;
+            if (ret == 0 && ((ckpt_early && (!has_output || n_swa > 0)) || ckpt_pending_held)) {
+                checkpoint_finish();
+            }
             // the draft's processing of the batch queued behind the target's graph, before the host waits for it: the
             // device goes from the verification to the draft's injection without a host round trip
             if (ret == 0 && spec && !spec_skip && common_speculative_process_early(spec.get())) {
@@ -5313,16 +5374,25 @@ private:
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
             }
 
-            if (!process_token(result, slot)) {
+            const bool ckpt_end_due = slot.ckpt_end_due;
+            const int  ckpt_id_task = slot.task->id;
+            slot.ckpt_end_due = false;
+
+            const bool go_on = process_token(result, slot);
+            if (!go_on) {
                 // release slot because of stop condition
                 slot.print_timings();
                 send_final_response(slot);
                 slot.release();
-
-                return;
             }
 
-            slot.print_timings_tg();
+            if (ckpt_end_due) {
+                checkpoint_prompt_end(slot, ckpt_id_task);
+            }
+
+            if (go_on) {
+                slot.print_timings_tg();
+            }
         });
 
         // speculative decoding - main model sample and accept
