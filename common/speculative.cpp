@@ -1551,6 +1551,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     draft_len_rule adapt;
     bool           citron_on = false;   // TEST LLAMA_DFLASH_RULE=citron
     // LLAMA_DFLASH_TREE=n: n drafts as a tree over the block's places, where the target can verify one (common/draft-tree.h)
+    // draft.n_copy, 0: no copies
+    int            copy_n = 0;
+    std::vector<common_draft_copy> copies;   // by sequence
+    bool reads_prompt() const override { return copy_n > 0; }
     int            tree_n = 0;   // draft.n_tree (common_speculative_tree_default)
     // LLAMA_DFLASH_TREE_GAIN: tokens that 8 drafts past the 15th must promise to be taken (common_draft_tree::build). By default 0: always tree_n (0.22 and 0.3 were slower than 31 fixed)
     float          tree_gain = getenv("LLAMA_DFLASH_TREE_GAIN") ? (float) atof(getenv("LLAMA_DFLASH_TREE_GAIN")) : 0.0f;
@@ -1868,6 +1872,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // block_size-1 draft tokens, anchor-first DSpark yields a full block_size draft tokens
         const int32_t n_draft_max = is_dspark && sample_from_anchor ? block_size : block_size - 1;
         tree_n = this->params.n_tree;
+        const int32_t copy_most = std::min(this->params.n_max, this->params.n_copy);   // before n_max is cut to the block's places
         const int32_t n_tree = !is_dspark ? std::min(this->params.n_max, tree_n) : 0;   // a tree may hold more drafts than the block has places
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
             LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
@@ -1875,7 +1880,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             this->params.n_max = std::min(this->params.n_max, n_draft_max);
             this->params.n_min = std::min(this->params.n_min, n_draft_max);
         }
-        this->n_max = std::max(this->params.n_max, n_tree);
+        copy_n = n_tree > 0 && copy_most > n_tree ? copy_most : 0;
+        copies.resize(copy_n ? n_seq : 0);
+        this->n_max = std::max({ this->params.n_max, n_tree, copy_n });
 
         {
             const char * ad = getenv("LLAMA_DFLASH_ADAPT");
@@ -1990,6 +1997,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+        if (copy_n) {
+            copies[seq_id].begin();
         }
         if (citron_on) {   // Citron makes its AdaptiveWindow anew for each generation
             const double cut = cw.cutoff;
@@ -2277,11 +2287,24 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // record where each block starts and its size
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
+        std::vector<const std::vector<llama_token> *> copy(n_seq, nullptr);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
+            }
+            if (copy_n && dp.result_parent && dp.prompt && !dp.fixed) {
+                static const bool alone = !getenv("LLAMA_DFLASH_RECITE") || atoi(getenv("LLAMA_DFLASH_RECITE")) != 0;
+                copy[seq_id] = &copies[seq_id].look(*dp.prompt, dp.id_last, copy_n);
+                if (alone && copies[seq_id].recites() && (int) copy[seq_id]->size() >= block_size) {
+                    *dp.result = *copy[seq_id];   // the copy alone, as a chain
+                    nat.stat_p.clear();
+                    if (adapt_on) {
+                        adapt.no_draft(seq_id);
+                    }
+                    continue;
+                }
             }
 
             common_sampler_reset(smpls[seq_id].get());
@@ -2337,7 +2360,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // a tree of tree_n drafts over all the places of the lattice (common/draft-tree.h) instead of the chain
                 if (tree_n > 0 && dp.result_parent && !fixed) {
                     common_draft_tree::build(lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec, selector_top_k,
-                            n_block_tokens - 1, tree_n, 24, result, *dp.result_parent, tree_gain);
+                            n_block_tokens - 1, tree_n, 24, result, *dp.result_parent, tree_gain, copy[seq_id], copy_n);
                     nat.stat_p.clear();
                     if (adapt_on) {
                         adapt.no_draft(seq_id);
@@ -4084,9 +4107,11 @@ void common_speculative_tree_default(common_params & params) {
     auto & draft = params.speculative.draft;
     if (const char * env = getenv("LLAMA_DFLASH_TREE")) {   // drafts of the tree, 0: a chain
         draft.n_tree = atoi(env);
+        draft.n_copy = getenv("LLAMA_DFLASH_COPY") ? atoi(getenv("LLAMA_DFLASH_COPY")) : 0;
         return;
     }
     draft.n_tree = 0;
+    draft.n_copy = 0;
     const auto & types = params.speculative.types;
     if (params.n_parallel != 1 || draft.mparams.path.empty() ||
             std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) == types.end()) {
@@ -4112,11 +4137,14 @@ void common_speculative_tree_default(common_params & params) {
     }
     // RTX 3090, 4 series of 48 texts on two cards: 23 drafts +0.9 to +3.3 % of tokens/s against 15; 31 no better than 15
     constexpr int32_t n_tree = 23;
+    // LLAMA_DFLASH_COPY=n, 0: never. 32 rows: the kernels of a step stop there
+    const int32_t n_copy = getenv("LLAMA_DFLASH_COPY") ? atoi(getenv("LLAMA_DFLASH_COPY")) : 31;
     if (!draft.n_max_set) {
-        draft.n_max = n_tree;
+        draft.n_max = std::max(n_tree, n_copy);   // sizes the outputs of a step too
     }
     if (draft.n_max >= 15) {   // a shorter limit asked for: the chain and its variable length
         draft.n_tree = std::min(draft.n_max, n_tree);
+        draft.n_copy = std::min(draft.n_max, n_copy);
         SPC_INF("%d drafts a step as a tree (LLAMA_DFLASH_TREE=0: a chain)\n", draft.n_tree);
     }
 }

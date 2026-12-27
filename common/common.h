@@ -333,6 +333,7 @@ struct common_params_speculative_draft {
                        // by token up to it, common/speculative.cpp; 4 against 2 fixed: +5.2 % on 10 kinds of text, 21 Nov.)
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
     int32_t n_tree = 0; // DFlash2: drafts verified as a tree instead of a chain, up to n_max (0: a chain; common_speculative_tree_default)
+    int32_t n_copy = 0; // DFlash2: drafts of a tree that goes on behind the block's places as an earlier part of the text did (0: never)
     bool    n_max_set = false; // --spec-draft-n-max given
 
     float p_split = 0.1f; // speculative decoding split probability
