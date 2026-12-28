@@ -822,6 +822,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     static const size_t CUDA_POOL_VMM_MAX_SIZE = 1ull << 35; // 32 GB
 
+    ggml_backend_cuda_context & ctx;
     int device;
     int physical_device;
     CUdeviceptr pool_addr = 0;
@@ -832,7 +833,8 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     std::vector<std::pair<CUdeviceptr, size_t>> mappings;
 #endif
 
-    explicit ggml_cuda_pool_vmm(int device) :
+    ggml_cuda_pool_vmm(ggml_backend_cuda_context & ctx, int device) :
+        ctx(ctx),
         device(device),
         physical_device(ggml_cuda_get_physical_device(device)),
         granularity(ggml_cuda_info().devices[device].vmm_granularity) {
@@ -875,15 +877,47 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             // on OOM, surrender MoE cache storage and retry once; each vendor returns its own
             // error enum from cuMemCreate (CUresult on CUDA, hipError_t on HIP, MUresult on MUSA)
             auto create_result = cuMemCreate(&handle, reserve_size, &prop, 0);
-            const bool out_of_memory =
+            const auto out_of_memory_code = [](decltype(create_result) r) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-                create_result == cudaErrorMemoryAllocation;
+                return r == cudaErrorMemoryAllocation;
 #else
-                create_result == CUDA_ERROR_OUT_OF_MEMORY;
+                return r == CUDA_ERROR_OUT_OF_MEMORY;
 #endif
-            if (out_of_memory && ggml_moe_cache_trim(device) > 0) {
+            };
+            if (out_of_memory_code(create_result) && ggml_moe_cache_trim(device) > 0) {
                 create_result = cuMemCreate(&handle, reserve_size, &prop, 0);
             }
+#ifdef USE_CUDA_GRAPH
+            // then the captured graphs, the longest unused first (never the newest: it may be the one being captured). They fill
+            // what the expert cache leaves free, one per batch shape met: the first pool growth after that aborted the server
+            int n_left = 0;
+            while (out_of_memory_code(create_result)) {
+                if (n_left == 0) {
+                    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+                    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
+                    if (capture == cudaStreamCaptureStatusNone && !ggml_cuda_moe_hosted_wait((void *) ctx.stream(), nullptr, device)) {
+                        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));   // a graph still running keeps its memory
+                    }
+                }
+                auto oldest = ctx.cuda_graphs.end();
+                for (auto it = ctx.cuda_graphs.begin(); it != ctx.cuda_graphs.end(); ++it) {
+                    if (it->second->instance != nullptr && it->second->last_used_time < ctx.graph_use_clock &&
+                        (oldest == ctx.cuda_graphs.end() || it->second->last_used_time < oldest->second->last_used_time)) {
+                        oldest = it;
+                    }
+                }
+                if (oldest == ctx.cuda_graphs.end()) {
+                    break;
+                }
+                ctx.cuda_graphs.erase(oldest);
+                n_left++;
+                create_result = cuMemCreate(&handle, reserve_size, &prop, 0);
+            }
+            if (n_left > 0) {
+                GGML_LOG_WARN("%s: no memory for %zu MiB more of temporary buffers (%zu MiB held, %zu in use), %d captured graphs freed\n", __func__,
+                              reserve_size >> 20, pool_size >> 20, pool_used >> 20, n_left);
+            }
+#endif // USE_CUDA_GRAPH
             CU_CHECK(create_result);
 
             // reserve virtual address space (if not already reserved)
@@ -985,7 +1019,7 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
                                                                                [[maybe_unused]] int        stream_no) {
 #if defined(GGML_USE_VMM)
     if (ggml_cuda_info().devices[device].vmm) {
-        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(device));
+        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(ctx, device));
     }
 #endif // defined(GGML_USE_VMM)
     return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(ctx, device));
@@ -4785,8 +4819,16 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 // drafts met new batch shapes until the driver had none left (freriadoc/Avalon#187)
 static bool ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph) {
     int n_left = 0;
+    // the last of the free VRAM stays for the temporary buffers: the driver gives a new graph what an old one leaves, but keeps it from
+    // any other allocation (14 graphs destroyed did not free 4 MiB: the server aborted at the pool's next growth)
+    bool low = false;
+#if !defined(GGML_USE_HIP)
+    size_t mem_free = 0, mem_total = 0;
+    low = cudaMemGetInfo(&mem_free, &mem_total) == cudaSuccess && mem_free < (size_t) 48 << 20;
+#endif
     while (true) {
-        const cudaError_t err = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
+        const cudaError_t err = low ? cudaErrorMemoryAllocation : cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
+        low = false;
         if (err == cudaSuccess) {
             if (n_left > 0) {
                 GGML_LOG_WARN("%s: no memory for a captured graph, %d unused ones freed\n", __func__, n_left);
