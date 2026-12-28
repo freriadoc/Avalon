@@ -2206,7 +2206,7 @@ void llama_context::kv_release_all() {
     }
 }
 
-// DIAGNOSTIC (LLAMA_UBATCH_TIMING=1): the host's phases of each ubatch of more than 1024 tokens (memory, graph build,
+// DIAGNOSTIC (LLAMA_UBATCH_TIMING=1): the host's phases of each ubatch of more than 1024 tokens (LLAMA_UBATCH_TIMING_MIN) (memory, graph build,
 // allocation, inputs, KV lending, launch, the wait for the GPU and the outputs' extraction after it), in ms
 static bool llama_ubatch_timing() {
     static const bool on = getenv("LLAMA_UBATCH_TIMING") && atoi(getenv("LLAMA_UBATCH_TIMING")) != 0;
@@ -2214,7 +2214,8 @@ static bool llama_ubatch_timing() {
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, bool launch) {
-    const bool ut = llama_ubatch_timing() && ubatch.n_tokens > 1024;
+    static const uint32_t ut_min = getenv("LLAMA_UBATCH_TIMING_MIN") ? atoi(getenv("LLAMA_UBATCH_TIMING_MIN")) : 1024;
+    const bool ut = llama_ubatch_timing() && ubatch.n_tokens > ut_min;
     int64_t ut_t[8] = {};
     if (ut) { ut_t[0] = ggml_time_us(); }
     if (mctx && !mctx->apply()) {
@@ -2328,8 +2329,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_synchronize(sched.get());
         ut_t[7] = ggml_time_us();
         const auto ms = [&](int a, int b) { return ut_t[a] && ut_t[b] ? (ut_t[b] - ut_t[a]) / 1e3 : 0.0; };
-        LLAMA_LOG_INFO("%s: ubatch timing (%u tokens%s): since the previous one's end %.1f, apply %.1f, build %.1f, alloc %.1f, "
-                "inputs %.1f, kv %.1f, launch %.1f, gpu wait %.1f ms\n",
+        LLAMA_LOG_INFO("%s: ubatch timing (%u tokens%s): since the previous one's end %.2f, apply %.2f, build %.2f, alloc %.2f, "
+                "inputs %.2f, kv %.2f, launch %.2f, gpu wait %.2f ms\n",
                 __func__, ubatch.n_tokens, ut_t[1] ? "" : ", graph reused", ut_after_us ? (ut_t[0] - ut_after_us) / 1e3 : 0.0,
                 ut_t[1] ? ms(0, 1) : ms(0, 3), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5), ms(5, 6), ms(6, 7));
         ut_after_us = ut_t[7];
@@ -6448,6 +6449,11 @@ llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return ctx->get_sampled_token_ith(i);
+}
+
+llama_token llama_get_sampled_token_only_ith(llama_context * ctx, int32_t i) {
+    const llama_token id = ctx->get_sampled_token_ith(i);
+    return id == LLAMA_TOKEN_NULL || ctx->get_sampled_logits_ith(i) != nullptr || ctx->get_sampled_probs_ith(i) != nullptr ? LLAMA_TOKEN_NULL : id;
 }
 
 float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {

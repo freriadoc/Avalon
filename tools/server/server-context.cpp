@@ -45,6 +45,8 @@ constexpr int HTTP_POLLING_SECONDS = 1;
 // vocabulary, the sampler's clone), the checkpoints, the target's seq_rm, the accepted tokens' output, and the rest
 struct spec_timing {
     bool on = getenv("LLAMA_SPEC_TIMING") != nullptr;
+    // a line every so many steps (LLAMA_SPEC_TIMING=n, 200 under 2), the mean of these steps
+    int every = on && atoi(getenv("LLAMA_SPEC_TIMING")) > 1 ? atoi(getenv("LLAMA_SPEC_TIMING")) : 200;
     // a step's phases are counted with its length at the next step's start, and dropped when the slot is released
     // (the time to the next request is not a step)
     // x: accept, checkpoints after the draft, the target's seq_rm, the accepted tokens' output (process_token)
@@ -69,11 +71,14 @@ struct spec_timing {
         for (int k = 0; k < 6; k++) { px[k] = 0; }
         for (int k = 0; k < 3; k++) { pw[k] = py[k] = 0; }
         t_last = t;
-        if (n && n % 200 == 0) {
+        if (n >= every) {
             const double f = 1e-3 / n;
             SRV_INF("spec timing: %d steps, %.2f ms/step: draft %.2f (+%.2f yield), decode %.2f (+%.2f), process %.2f (+%.2f), accept %.2f (sample %.2f, spec accept %.2f), ckpt %.2f, seq_rm %.2f, output %.2f, rest %.2f\n",
                     n, step*f, work[0]*f, yield[0]*f, work[1]*f, yield[1]*f, work[2]*f, yield[2]*f, x[0]*f, x[4]*f, x[5]*f, x[1]*f, x[2]*f, x[3]*f,
                     (step - work[0]-work[1]-work[2]-yield[0]-yield[1]-yield[2]-x[0]-x[1]-x[2]-x[3])*f);
+            for (int k = 0; k < 6; k++) { x[k] = 0; }
+            for (int k = 0; k < 3; k++) { work[k] = yield[k] = 0; }
+            step = 0; n = 0;
         }
     }
 };
@@ -5163,7 +5168,7 @@ private:
             }
             dw1 = ggml_time_us();
         });
-        if (g_spec_timing.on && batch.view.size() <= 8) g_spec_timing.add(1, dt0, dw0, dw1);
+        if (g_spec_timing.on && batch.view.size() <= 64) g_spec_timing.add(1, dt0, dw0, dw1);
 
         if (ret != 0) {
             snap_reqs.clear();
@@ -5230,7 +5235,7 @@ private:
                 ok = common_speculative_process(spec.get(), batch.view);
                 sw1 = ggml_time_us();
             });
-            if (g_spec_timing.on && batch.view.size() <= 8) g_spec_timing.add(2, st0, sw0, sw1);
+            if (g_spec_timing.on && batch.view.size() <= 64) g_spec_timing.add(2, st0, sw0, sw1);
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");

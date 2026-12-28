@@ -744,7 +744,7 @@ template <int NT, int TW> static void q4g_ring_wide(const vt::Args & a, const in
     }
     CUDA_CHECK(cudaGetLastError());
 }
-// the other products of 33 to 64 tokens (QEngine's shapes: down; Q, K, V and the gate; o), whose rounds would keep less than three stages
+// the other products of 33 to 64 tokens (QEngine's shapes: down and the head; Q, K, V and the gate; o), whose rounds would keep less than three stages
 template <int MR, int NT, int RW, int TW, class O> static void q4g_ring_any(const vt::Args & a, const int n_tiles, const int sms, char * mem, cudaStream_t stream) {
     typedef vt::Ring<MR, NT, RW, TW> R;
     static const cudaError_t set = cudaFuncSetAttribute(vt::vt_ring<MR, NT, RW, TW, false, O>, cudaFuncAttributeMaxDynamicSharedMemorySize, R::SMEM);   // one device (ggml_cuda_q4g_tiles_class)
@@ -760,7 +760,7 @@ template <class O> static bool q4g_ring_rows(const vt::Args & a, const int n_til
     GGML_ASSERT(a.T <= 64 && mem && sms < 1024);
     if (a.np > 1) {
         if (a.T <= 48) { q4g_ring_any<1, 6, 8, 1, O>(a, n_tiles, sms, mem, stream); } else { q4g_ring_any<2, 4, 4, 2, O>(a, n_tiles, sms, mem, stream); }
-    } else if (a.K > 16384) {
+    } else if (a.K > 16384 || n_tiles > 16*sms) {
         if (a.T <= 48) { q4g_ring_any<2, 3, 8, 2, O>(a, n_tiles, sms, mem, stream); } else { q4g_ring_any<2, 8, 8, 1, O>(a, n_tiles, sms, mem, stream); }
     } else {
         if (a.T <= 48) { q4g_ring_any<1, 3, 6, 2, O>(a, n_tiles, sms, mem, stream); } else { q4g_ring_any<1, 4, 6, 2, O>(a, n_tiles, sms, mem, stream); }

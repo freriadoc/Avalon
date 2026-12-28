@@ -4657,6 +4657,23 @@ static int ggml_cuda_readers_end(const ggml_cgraph * cgraph, const ggml_tensor *
 }
 
 #ifdef USE_CUDA_GRAPH
+// ggml_glob_attn, ggml_win_attn (modes 1 and 0): the pass set last has at most 32 tokens, or tables that a captured graph reads where they are
+static bool ggml_cuda_graph_chunk_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    if (node->op != GGML_OP_WIN_ATTN || ggml_get_op_params_i32(node, 0) > 1) {
+        return true;
+    }
+    const int64_t T = ggml_nelements(node->src[0])/(32*128);
+    return T <= 32 || ggml_cuda_chunk_fixed(ctx.device, T);
+}
+// for a graph already found compatible: its first attention tells (the first layer's)
+static bool ggml_cuda_graph_chunk_ok(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    for (int i = 0; i < std::min(cgraph->n_nodes, 64); i++) {
+        if (cgraph->nodes[i]->op == GGML_OP_WIN_ATTN) {
+            return ggml_cuda_graph_chunk_ok(ctx, cgraph->nodes[i]);
+        }
+    }
+    return true;
+}
 static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
 
     bool use_cuda_graph = true;
@@ -4674,7 +4691,7 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
         // records, which a captured graph would replay as they were for another pass
         // (GGML_CUDA_GA_CHUNK_GRAPH=1, a trial: captured all the same, to show the failure)
         static const bool ga_chunk_graph = getenv("GGML_CUDA_GA_CHUNK_GRAPH") && atoi(getenv("GGML_CUDA_GA_CHUNK_GRAPH")) != 0;
-        if (!ga_chunk_graph && node->op == GGML_OP_WIN_ATTN && ggml_get_op_params_i32(node, 0) <= 1 && ggml_nelements(node->src[0]) > 32*32*128) {
+        if (!ga_chunk_graph && !ggml_cuda_graph_chunk_ok(ctx, node)) {
             use_cuda_graph = false;
         }
 
@@ -10708,7 +10725,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         // a graph llama.cpp reused (same uid as the one captured) was found compatible then: its ~7000 nodes are not
         // walked again (~150 us of host time per verification step on an EPYC 7542, the GPU idle meanwhile)
         const bool same_graph = cgraph->uid != 0 && cgraph->uid == graph->uid;
-        const bool graph_compatible = same_graph || ggml_cuda_graph_check_compability(*cuda_ctx, cgraph);
+        const bool graph_compatible = same_graph ? ggml_cuda_graph_chunk_ok(*cuda_ctx, cgraph) : ggml_cuda_graph_check_compability(*cuda_ctx, cgraph);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 

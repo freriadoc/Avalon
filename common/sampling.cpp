@@ -6,6 +6,7 @@
 #include "fit.h"
 #include "log.h"
 #include "reasoning-budget.h"
+#include "../src/llama-ext.h"
 
 #include "ggml.h"
 
@@ -844,8 +845,11 @@ struct llama_sampler * common_sampler_get_backend(const struct common_sampler * 
     return gsmpl->chain_backend ? gsmpl->chain_backend : gsmpl->chain;
 }
 
-llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
-    llama_synchronize(ctx);
+// synced: the context was waited for since its last pass
+static llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first, bool synced) {
+    if (!synced) {
+        llama_synchronize(ctx);
+    }
 
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
     const auto tm = gsmpl->tm();
@@ -856,6 +860,16 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         gsmpl->cur[0] = llama_token_data{forced, 0.0f, 1.0f};
         gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
         return forced;
+    }
+
+    // a token sampled by the backend without its candidates (greedy): nothing to read. set_logits made a candidate of
+    // every vocabulary entry from the logits, which the backend's sampling had not copied (248,320 a row, ~50 us)
+    if (const llama_token id_be = llama_get_sampled_token_only_ith(ctx, idx); id_be != LLAMA_TOKEN_NULL) {
+        GGML_ASSERT(!gsmpl->grmr && "using grammar in combination with backend sampling is not supported");
+        gsmpl->cur.resize(1);
+        gsmpl->cur[0] = llama_token_data{id_be, 0.0f, 1.0f};
+        gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
+        return id_be;
     }
 
     // greedy: one scan of the (sparsely biased) logits, in index order, instead of a candidate per vocabulary entry
@@ -913,17 +927,6 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
-
-    // a token sampled by the backend without its candidates (greedy): nothing to read. set_logits made a candidate of
-    // every vocabulary entry from the logits, which the backend's sampling had not copied (248,320 a row, ~50 us)
-    if (const llama_token id_be = llama_get_sampled_token_ith(ctx, idx); id_be != LLAMA_TOKEN_NULL &&
-        llama_get_sampled_logits_ith(ctx, idx) == nullptr && llama_get_sampled_probs_ith(ctx, idx) == nullptr) {
-        GGML_ASSERT(!gsmpl->grmr && "using grammar in combination with backend sampling is not supported");
-        gsmpl->cur.resize(1);
-        gsmpl->cur[0] = llama_token_data{id_be, 0.0f, 1.0f};
-        gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
-        return id_be;
-    }
 
     gsmpl->set_logits(ctx, idx);
 
@@ -995,6 +998,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
+llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+    return common_sampler_sample(gsmpl, ctx, idx, grammar_first, false);
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
@@ -1005,7 +1012,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     size_t i = 0;
     for (; i < draft.size(); i++) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first, i > 0);
 
         common_sampler_accept(gsmpl, id, true);
 
@@ -1019,7 +1026,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     }
 
     if (i == draft.size()) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first, i > 0);
 
         common_sampler_accept(gsmpl, id, true);
 

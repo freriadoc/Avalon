@@ -85,6 +85,10 @@ struct llama_device_memory_data {
 // TODO: convert to C-style data structure
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
 
+// the token the backend sampled for output i, if it left neither logits nor probabilities of it (LLAMA_TOKEN_NULL otherwise). Does not synchronize:
+// for many outputs of a pass already waited for (llama_get_sampled_token_ith waits for every backend at each call, ~1 us)
+LLAMA_API llama_token llama_get_sampled_token_only_ith(struct llama_context * ctx, int32_t i);
+
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
