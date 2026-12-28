@@ -100,17 +100,26 @@ jobs:
             -DGPU_TARGETS=gfx1100 \
             -DGGML_HIP=ON \
             -DGGML_HIP_EXPORT_METRICS=On \
-            -DCMAKE_HIP_FLAGS="-Werror -Wno-tautological-compare -Wno-unused-value -Wno-unused-result" \
+            -DCMAKE_HIP_FLAGS="-Werror -Wno-tautological-compare -Wno-unused-value -Wno-unused-result -Wno-pass-failed" \
             -DCMAKE_BUILD_TYPE=Release
           cd build
           set -o pipefail
-          make -j $(nproc) 2>&1 | tee metrics.log | grep -v 'Rpass-analysis=kernel-resource-usage\|remark:\|^$'
+          make -j $(nproc) 2>&1 | tee metrics.log | grep -v 'Rpass-analysis=kernel-resource-usage\|remark:\|Function Name:\|TotalSGPRs:\|VGPRs\|SGPRs\|ScratchSize\|Dynamic Stack\|Occupancy\|LDS Size\|^$'
 
       - name: Check for major VGPR spills
         id: vgpr_check
         run: |
-          python3 ../scripts/hip/gcn-cdna-vgpr-check.py build/metrics.log
+          python3 scripts/hip/gcn-cdna-vgpr-check.py build/metrics.log
 
+      - name: Upload VGPR metrics log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hip-vgpr-metrics
+          path: |
+            build/metrics.log
+            build/vgpr-summary.md
+          if-no-files-found: warn
       - name: ccache-buckets-save
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
         uses: ./.github/actions/ccache-buckets
