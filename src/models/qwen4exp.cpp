@@ -775,6 +775,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                     ggml_build_forward_expand(gf, res_hc);
                 }
             }
+            if (n_tokens <= 64) {
+                ggml_build_forward_expand(gf, res_hc);   // the layer before ends first: the key's product inside its experts' nodes kept them from being fused
+            }
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
 

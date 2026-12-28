@@ -1,0 +1,14 @@
+#pragma once
+#include "common.cuh"
+#include "mmvq.cuh"
+
+// Qwen4-35B-A3B's MoE block for 1 to 8 tokens with routed experts in GGML_TYPE_KF4, by QEngine's kernels (moe-kf.cu). The experts' rows give
+// their place to tiles (the same bytes), put back for every other reader. All experts on the card; NVIDIA from Ampere on.
+// GGML_CUDA_MOE_KF=0: the generic kernels
+bool ggml_cuda_moe_kf_ok(const ggml_cuda_moe4_args & a, int device);
+// tiles (want) or rows, before the graph runs, never inside a capture; true: something was converted
+bool ggml_cuda_moe_kf_tiles(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a);
+bool ggml_cuda_moe_kf_rows(ggml_backend_cuda_context & ctx, const void * weight);
+bool ggml_cuda_moe_kf_is_tiled(const void * weight);
+void ggml_cuda_moe_kf(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a);
+void ggml_cuda_moe_kf_release(const void * base, size_t size);

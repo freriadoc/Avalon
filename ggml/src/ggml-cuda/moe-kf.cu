@@ -1,0 +1,622 @@
+// The MoE block of a verification pass as QEngine runs it (k_moe_gu<1, 5>, k_moe_dn<1, false, false, 5>, xh_*: kernels/moe.cuh and
+// gemv_h16.cuh; MIT, Copyright (c) Krzysztof Jagus, licenses/LICENSE-qengine): the union of the tokens' experts in groups of 128 of the
+// intermediate rows, a job a group, the tokens the 8 columns of an FP16 MMA, a job's activations weighted by the routing before one down over all
+// jobs. Here: our router and top-k, our tensors' places, the shared expert re-quantized with a scale per 128 (INT8, a copy: 3.2 MB a layer).
+#include "moe-kf.cuh"
+#include <mutex>
+#include <vector>
+
+#ifndef GGML_USE_HIP
+
+namespace {
+
+constexpr int KH = 2048, KF = 512, KE = 256, KU = 8, KG = 128, KNG = KF/KG, KT = 8;
+constexpr size_t GU_Q = (size_t) 2*KG*KH/2, GU_S = (size_t) 2*KG*(KH/128)*2, GU_B = GU_Q + GU_S;   // a group of gate + up: 256 rows of 2048
+constexpr size_t DN_Q = (size_t) KH*KG/2,   DN_S = (size_t) KH*2,            DN_B = DN_Q + DN_S;     // a group of down: 2048 rows of 128
+constexpr size_t SGU_Q = 2*GU_Q, SGU_B = SGU_Q + GU_S, SDN_Q = 2*DN_Q, SDN_B = SDN_Q + DN_S;          // the shared expert's, INT8
+constexpr size_t EXP_B = (size_t) KF*(KH/128)*sizeof(block_kf4);                                     // an expert's gate, up or down
+static_assert(2*GU_B == EXP_B && KNG*DN_B == EXP_B, "the tiles take the rows' place");
+constexpr float XH_SCALE = 16.0f, XH_CLAMP = 2047.0f;
+
+struct kf_job { const uint4 * gq; const __half * gs; const uint4 * dq; const __half * ds; };   // gq's bit 0: the shared expert (INT8, bf16 scales)
+struct kf_base { const char * gate, * up, * down, * sgu, * sdn; };
+// job j: the group j % 4 of the plan's expert j / 4 (KE: the shared one)
+__device__ __forceinline__ kf_job kf_job_at(const int * ex, const int j, const kf_base & b) {
+    const int e = ex[j >> 2], g = j & 3;
+    if (e == KE) {
+        const char * gu = b.sgu + (size_t) g*SGU_B, * dn = b.sdn + (size_t) g*SDN_B;
+        return { (const uint4 *) ((uintptr_t) gu | 1), (const __half *) (gu + SGU_Q), (const uint4 *) dn, (const __half *) (dn + SDN_Q) };
+    }
+    const char * gu = (g < 2 ? b.gate : b.up) + (size_t) e*EXP_B + (size_t) (g & 1)*GU_B, * dn = b.down + (size_t) e*EXP_B + (size_t) g*DN_B;
+    return { (const uint4 *) gu, (const __half *) (gu + GU_Q), (const uint4 *) dn, (const __half *) (dn + DN_Q) };
+}
+
+// ---- QEngine's helpers
+__device__ __forceinline__ int xh_pos(int k) { return (k & ~63) | (k & 1) | ((k >> 2) & 14) | ((k & 6) << 3); }
+__device__ __forceinline__ void store_xh(__half * row, int k, float v) {
+    row[xh_pos(k)] = __float2half_rn(fminf(fmaxf(v, -XH_CLAMP), XH_CLAMP)*(1.0f/XH_SCALE));
+}
+__device__ __forceinline__ float kf_silu(float x) { return x/(1.0f + __expf(-x)); }
+__device__ __forceinline__ void xh_mma(uint32_t c[2], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+        : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+__device__ __forceinline__ uint32_t kf_prmt(uint32_t a, uint32_t b, uint32_t s) {
+    uint32_t r;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s));
+    return r;
+}
+constexpr uint32_t kKfLo0 = 0x7a9978e3u, kKfLo1 = 0x0010bb54u, kKfHi0 = 0x413f3c35u, kKfHi1 = 0x48464443u;
+__device__ __forceinline__ void xh_dequant_kf(uint32_t q, uint32_t a[4]) {
+    const uint32_t s0 = q & 0x7777u, s1 = (q >> 16) & 0x7777u;
+    const uint32_t lo0 = kf_prmt(kKfLo0, kKfLo1, s0), hi0 = kf_prmt(kKfHi0, kKfHi1, s0) | (q & 0x80808080u);
+    const uint32_t lo1 = kf_prmt(kKfLo0, kKfLo1, s1), hi1 = kf_prmt(kKfHi0, kKfHi1, s1) | ((q << 4) & 0x80808080u);
+    a[0] = kf_prmt(lo0, hi0, 0x5140u);
+    a[1] = kf_prmt(lo0, hi0, 0x7362u);
+    a[2] = kf_prmt(lo1, hi1, 0x5140u);
+    a[3] = kf_prmt(lo1, hi1, 0x7362u);
+}
+__device__ __forceinline__ uint32_t s8x2_h16(uint32_t t) {
+    uint32_t v = ((t ^ 0x00800080u) & 0x00FF00FFu) | 0x64006400u;
+    const __half2 h = __hfma2(*reinterpret_cast<__half2 *>(&v), __float2half2_rn(0.0625f), __float2half2_rn(-72.f));
+    return *reinterpret_cast<const uint32_t *>(&h);
+}
+__device__ __forceinline__ void xh_dequant_w8(uint32_t lo, uint32_t hi, uint32_t a[4]) {
+    a[0] = s8x2_h16(__byte_perm(lo, 0, 0x4140));
+    a[1] = s8x2_h16(__byte_perm(lo, 0, 0x4342));
+    a[2] = s8x2_h16(__byte_perm(hi, 0, 0x4140));
+    a[3] = s8x2_h16(__byte_perm(hi, 0, 0x4342));
+}
+__device__ __forceinline__ void xh_flush(float acc[4], uint32_t h[2], float sg, float sg8) {
+    const float2 lo = __half22float2(*reinterpret_cast<__half2 *>(&h[0]));
+    const float2 hi = __half22float2(*reinterpret_cast<__half2 *>(&h[1]));
+    acc[0] = __fmaf_rn(lo.x, sg, acc[0]);
+    acc[1] = __fmaf_rn(lo.y, sg, acc[1]);
+    acc[2] = __fmaf_rn(hi.x, sg8, acc[2]);
+    acc[3] = __fmaf_rn(hi.y, sg8, acc[3]);
+}
+__device__ __forceinline__ float bf(const uint16_t v) { return __uint_as_float((uint32_t) v << 16); }
+__device__ __forceinline__ bool job_s8(const uint4 * p) { return ((uintptr_t) p & 1) != 0; }
+
+// ---- the tiles: 16 rows (row g and g + 8 of an MMA fragment), 64 columns a chunk, a uint4 a lane
+// slot n of a word: row half n & 1, columns + 8 ((n >> 1) & 1) + (n >> 2)
+__device__ __forceinline__ uint32_t row_code(const block_kf4 * row, int k) {
+    const int j = k & 127;
+    return (row[k >> 7].qs[16*(j >> 5) + (j & 15)] >> (4*((j >> 4) & 1))) & 15u;
+}
+__device__ __forceinline__ uint32_t kf_put(uint32_t c, int n) {   // k_kf_order: codes ascending -> sign and magnitude index
+    const uint32_t neg = c < 8, m = neg ? 7u - c : c - 8u;
+    const int kg = (n >> 1) & 1, kk = 2*(n & 1) + (n >> 2);
+    return (m << (16*kg + 4*kk)) | (neg << (8*kk + (kg ? 3 : 7)));
+}
+__device__ __forceinline__ uint32_t kf_get(uint32_t w, int n) {
+    const int kg = (n >> 1) & 1, kk = 2*(n & 1) + (n >> 2);
+    const uint32_t m = (w >> (16*kg + 4*kk)) & 7u, neg = (w >> (8*kk + (kg ? 3 : 7))) & 1u;
+    return neg ? 7u - m : m + 8u;
+}
+__device__ __forceinline__ char * gu_group(char * gate, char * up, int e, int g) { return (g < 2 ? gate : up) + (size_t) e*EXP_B + (size_t) (g & 1)*GU_B; }
+__device__ __forceinline__ char * dn_group(char * down, int e, int g) { return down + (size_t) e*EXP_B + (size_t) g*DN_B; }
+
+// n experts from the copies of their rows; block (expert, i): 512 threads
+template <bool down>
+__global__ void k_kf_pack(const char * __restrict__ s0, const char * __restrict__ s1, char * d0, char * d1) {
+    const int e = blockIdx.y, u = blockIdx.x*512 + threadIdx.x;
+    constexpr int W = down ? KH*KF/8 : 2*KF*KH/8, WG = W/KNG, chunks = down ? 2 : KH/64, S = down ? KH*KNG : 2*KF*(KH/128), SG = S/KNG;
+    const auto row = [&](int g, int r, int half, int gl) -> const block_kf4 * {
+        const char * b = down ? s0 : half ? s1 : s0;
+        const int i = down ? 16*r + 8*half + gl : KG*g + 8*r + gl;
+        return (const block_kf4 *) (b + (size_t) e*EXP_B) + (size_t) i*(down ? KF/128 : KH/128) + (down ? g : 0);
+    };
+    if (u < W) {
+        const int g = u / WG, i = u % WG, j = i & 3, lane = (i >> 2) & 31, rc = i >> 7, r = rc / chunks, c = rc % chunks;
+        uint32_t w = 0;
+        for (int n = 0; n < 8; n++) {
+            w |= kf_put(row_code(row(g, r, n & 1, lane >> 2), 64*c + 16*j + 2*(lane & 3) + 8*((n >> 1) & 1) + (n >> 2)), n);
+        }
+        ((uint32_t *) (down ? dn_group(d0, e, g) : gu_group(d0, d1, e, g)))[i] = w;
+    } else if (u < W + S) {
+        const int g = (u - W) / SG, i = (u - W) % SG, x = i & 15, rg = i >> 4, gc = down ? 1 : KH/128;
+        const block_kf4 * b = row(g, rg / gc, x >> 3, x & 7) + rg % gc;
+        ((ggml_half *) ((down ? dn_group(d0, e, g) + DN_Q : gu_group(d0, d1, e, g) + GU_Q)))[i] = *(const ggml_half *) b;
+    }
+}
+// the rows again, from copies of the tiles; a thread 4 bytes of codes
+template <bool down>
+__global__ void k_kf_unpack(char * s0, char * s1, char * __restrict__ d0, char * __restrict__ d1) {
+    const int e = blockIdx.y, u = blockIdx.x*512 + threadIdx.x, nb = down ? KF/128 : KH/128, rows = down ? KH : KF;
+    const int which = u / (rows*nb*16), v = u % (rows*nb*16), q4 = v % 16, bk = (v / 16) % nb, row = v / 16 / nb;
+    if (which >= (down ? 1 : 2)) {
+        return;
+    }
+    const int g = down ? bk : row / KG, r = down ? row / 16 : (row % KG) / 8, half = down ? (row >> 3) & 1 : which, gl = row & 7, chunks = down ? 2 : KH/64;
+    char * t = down ? dn_group(s0, e, g) : gu_group(s0, s1, e, g);
+    block_kf4 * o = (block_kf4 *) ((which ? d1 : d0) + (size_t) e*EXP_B) + (size_t) row*nb + bk;
+    for (int i = 4*q4; i < 4*q4 + 4; i++) {
+        uint32_t byte = 0;
+        for (int h = 0; h < 2; h++) {
+            const int k = (down ? 0 : 128*bk) + 32*(i >> 4) + (i & 15) + 16*h, x = k & 15;
+            const uint32_t w = ((const uint32_t *) t)[128*(r*chunks + (k >> 6)) + 4*(4*gl + ((x & 7) >> 1)) + ((k >> 4) & 3)];
+            byte |= kf_get(w, half + 2*(x >> 3) + 4*(x & 1)) << (4*h);
+        }
+        o->qs[i] = (uint8_t) byte;
+    }
+    if (q4 == 0) {
+        *(ggml_half *) o = ((const ggml_half *) (t + (down ? DN_Q : GU_Q)))[(down ? r : r*(KH/128) + bk)*16 + 8*half + gl];
+    }
+}
+
+// the shared expert's record from its Q8_0 rows: a bf16 scale per 128, words lo / hi of an MMA fragment (row g: bytes 0 1, row g + 8: 2 3)
+template <bool down>
+__global__ void k_kf_shared(const char * __restrict__ s0, const char * __restrict__ s1, char * __restrict__ dst) {   // a block (group, tile, 128 columns): 32 threads x 16 words
+    constexpr int cols = down ? 1 : KH/128, tiles = down ? KH/16 : 2*KG/16, nb = (down ? KF : KH)/32;
+    const int g = blockIdx.y, r = blockIdx.x / cols, c = blockIdx.x % cols;
+    __shared__ int8_t v[16][128];
+    __shared__ float amax[16];
+    const int row = threadIdx.x / 32, l = threadIdx.x % 32, half = row >> 3, gl = row & 7;
+    const block_q8_0 * b = (const block_q8_0 *) (down || !half ? s0 : s1) + (size_t) (down ? 16*r + row : KG*g + 8*r + gl)*nb + (down ? 4*g : 4*c);
+    float w[4], m = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        w[i] = (float) b[i].d*b[i].qs[l];
+        m = fmaxf(m, fabsf(w[i]));
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFF, m, o, 32));
+    }
+    const uint32_t sb = (__float_as_uint(m/127.0f) + 0xFFFFu) >> 16;   // rounded up: no code past 127
+    const float s = bf((uint16_t) sb), is = s > 0.0f ? 1.0f/s : 0.0f;
+    for (int i = 0; i < 4; i++) {
+        v[row][32*i + l] = (int8_t) max(-127, min(127, (int) rintf(w[i]*is)));
+    }
+    char * t = dst + (size_t) g*(down ? SDN_B : SGU_B);
+    if (l == 0) {
+        ((uint16_t *) (t + (down ? SDN_Q : SGU_Q)))[(r*cols + c)*16 + row] = (uint16_t) sb;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, wd = threadIdx.x >> 5, step = wd >> 1, hi = wd & 1, k = 16*step + 8*hi + 2*(lane & 3);   // 16 words a lane: 8 steps of 16 columns
+    uint32_t o = 0;
+    for (int i = 0; i < 4; i++) {
+        o |= (uint32_t) (uint8_t) v[(lane >> 2) + 8*(i >> 1)][k + (i & 1)] << (8*i);
+    }
+    ((uint32_t *) t)[((size_t) (r*cols + c)*4 + (wd >> 2))*128 + 4*lane + (wd & 3)] = o;
+}
+
+// ---- the pass
+// grid (257 + 16, ceil(T / 4)), 128 threads: k_moe4_input's router; the other blocks write the activations as FP16 in XH order
+template <bool bf16_router>
+__global__ void __launch_bounds__(128) k_kf_input(const float * __restrict__ x, const void * __restrict__ router, const float * __restrict__ shared_router,
+        float * __restrict__ logits, __half * __restrict__ xh, const int T) {
+    const int row = blockIdx.x, lane = threadIdx.x % 32, t = 4*blockIdx.y + threadIdx.x/32;
+    if (t >= T) {
+        return;
+    }
+    const float * xt = x + (size_t) t*KH;
+    if (row > KE) {
+        for (int i = 128*(row - KE - 1) + lane; i < 128*(row - KE); i += 32) {
+            store_xh(xh + (size_t) t*KH, i, xt[i]);
+        }
+        return;
+    }
+    float s = 0.0f;
+    if (row == KE || !bf16_router) {
+        const float * r = row == KE ? shared_router : (const float *) router + (size_t) row*KH;
+#pragma unroll 8
+        for (int i = lane; i < KH; i += 32) {
+            s += r[i]*xt[i];
+        }
+    } else {
+        const uint32_t * r = (const uint32_t *) router + (size_t) row*(KH/2);
+#pragma unroll 8
+        for (int k = 0; k < KH/64; k++) {
+            const uint32_t u = r[32*k + lane];
+            const float2 xv = *(const float2 *) (xt + 64*k + 2*lane);
+            s += __uint_as_float(u << 16)*xv.x + __uint_as_float(u & 0xFFFF0000u)*xv.y;
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        s += __shfl_xor_sync(0xFFFFFFFF, s, o, 32);
+    }
+    if (lane == 0) {
+        logits[t*(KE + 1) + row] = s;
+    }
+}
+
+// one block, a warp a token: top-8 (lowest index on ties) and softmax as moe4_plan_body, then the jobs: the experts any token chose in ascending
+// order, their 4 groups each, the shared expert's groups last (k_moe_dn reads the list's tail as INT8)
+__global__ void __launch_bounds__(256) k_kf_plan(const float * __restrict__ logits, int * __restrict__ ex, float * __restrict__ jw, int * __restrict__ njobs, const int T) {
+    __shared__ uint32_t slots[KE];   // expert e: 4 bits a token, 1 + its rank among the token's (as moe4_plan_body's)
+    __shared__ float wgt[KT][KU];
+    __shared__ int   cnt[8];
+    const int e = threadIdx.x, warp = e / 32, lane = e % 32;
+    slots[e] = 0;
+    __syncthreads();
+    if (warp < T) {
+        float sc[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            sc[j] = logits[warp*(KE + 1) + 32*j + lane];
+        }
+        float peak = 0.0f, weight = 0.0f;
+        int   mine = 0;
+#pragma unroll
+        for (int k = 0; k < KU; k++) {
+            float v = sc[0];
+#pragma unroll
+            for (int j = 1; j < 8; j++) {
+                v = fmaxf(v, sc[j]);
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFF, v, o, 32));
+            }
+            uint32_t cand = 0xFFFFFFFFu;
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                if (sc[j] == v) {
+                    cand = min(cand, (uint32_t) (32*j + lane));
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                cand = min(cand, (uint32_t) __shfl_xor_sync(0xFFFFFFFF, (int) cand, o, 32));
+            }
+            if (k == 0) {
+                peak = v;
+            }
+            if (lane == k) {
+                mine   = cand < KE ? (int) cand : k;        // NaN logits: a valid expert, a NaN weight: the output says so
+                weight = cand < KE ? __expf(v - peak) : NAN;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                if (cand == (uint32_t) (32*j + lane)) {
+                    sc[j] = -INFINITY;
+                }
+            }
+        }
+        float total = weight;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            total += __shfl_xor_sync(0xFFFFFFFF, total, o, 32);
+        }
+        if (lane < KU) {
+            atomicOr(&slots[mine], (uint32_t) (lane + 1) << (4*warp));
+            wgt[warp][lane] = weight/total;
+        }
+    }
+    __syncthreads();
+    const uint32_t mark = slots[e];
+    const bool hit = mark != 0;
+    const uint32_t bits = __ballot_sync(0xFFFFFFFF, hit);
+    if (lane == 0) {
+        cnt[warp] = __popc(bits);
+    }
+    __syncthreads();
+    int base = 0, total = 0;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        base  += i < warp ? cnt[i] : 0;
+        total += cnt[i];
+    }
+    if (hit) {
+        const int j = base + __popc(bits & ((1u << lane) - 1));
+        ex[j] = e;
+        for (int t = 0; t < T; t++) {
+            const uint32_t k = (mark >> (4*t)) & 15;
+            jw[j*KT + t] = k ? wgt[t][k - 1] : 0.0f;
+        }
+    }
+    if (e < T) {
+        jw[total*KT + e] = 1.0f/(1.0f + __expf(-logits[e*(KE + 1) + KE]));
+    }
+    if (e == 0) {
+        ex[total] = KE;
+        *njobs = KNG*(total + 1);
+    }
+}
+
+// k_moe_gu<1, 5>: a block (16-row tile of the group, job), 4 warps split the 2048 columns; silu(gate) up weight -> acth[job][t][128]
+__global__ void __launch_bounds__(128, 8) k_kf_gate_up(const int * __restrict__ ex, const kf_base base, const int * __restrict__ njobs, const float * __restrict__ jw,
+        const __half * __restrict__ x, __half * __restrict__ acth, const int m) {
+    const int job = blockIdx.y;
+    if (job >= *njobs) {
+        return;
+    }
+    const kf_job jb = kf_job_at(ex, job, base);
+    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+    constexpr int nwarps = 4, groups = KH >> 7, chunks = KH >> 6, GW = groups/nwarps;
+    const int gb = warp*GW, ge = gb + GW;
+    const uint4 * xr = (const uint4 *) (x + (size_t) (g < m ? g : 0)*KH + t4*16);
+    float acc[4] = { 0.f, 0.f, 0.f, 0.f };
+    if (job_s8(jb.gq)) {
+        const uint4 * q8 = (const uint4 *) ((uintptr_t) jb.gq & ~(uintptr_t) 1) + (size_t) r*(KH/32)*32 + lane;
+        const uint16_t * s8 = (const uint16_t *) jb.gs + (size_t) r*groups*16;
+        uint4 nw[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) nw[i] = __ldg(q8 + (size_t) (4*gb + i)*32);
+        float ns0 = bf(s8[gb*16 + g]), ns8 = bf(s8[gb*16 + g + 8]);
+        for (int gi = gb; gi < ge; gi++) {
+            const uint4 cw[4] = { nw[0], nw[1], nw[2], nw[3] };
+            const float sg = ns0*(16.f*XH_SCALE), sg8 = ns8*(16.f*XH_SCALE);
+            if (gi + 1 < ge) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) nw[i] = __ldg(q8 + (size_t) (4*(gi + 1) + i)*32);
+                ns0 = bf(s8[(gi + 1)*16 + g]); ns8 = bf(s8[(gi + 1)*16 + g + 8]);
+            }
+#pragma unroll
+            for (int c = 0; c < 2; c++) {
+                const int ch = 2*gi + c;
+                const uint4 wa = cw[2*c], wb = cw[2*c + 1], b0 = xr[(size_t) ch*8], b1 = xr[(size_t) ch*8 + 1];
+                uint32_t h[2] = { 0u, 0u };
+                const uint32_t w8[8] = { wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w };
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    uint32_t a[4];
+                    xh_dequant_w8(w8[2*q], w8[2*q + 1], a);
+                    const uint4 & bb = (q >> 1) ? b1 : b0;
+                    xh_mma(h, a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
+                }
+                xh_flush(acc, h, sg, sg8);
+            }
+        }
+    } else {
+        // all of the warp's weights and scales first: one round trip to the memory
+        const uint4 * qp = jb.gq + (size_t) r*chunks*32 + lane;
+        const __half * sp = jb.gs + (size_t) r*groups*16;
+        uint4 wv[GW][2];
+        float sgv[GW][2];
+#pragma unroll
+        for (int i = 0; i < GW; i++) {
+            const int gi = gb + i;
+            wv[i][0] = __ldg(qp + (size_t) (2*gi)*32);
+            wv[i][1] = __ldg(qp + (size_t) (2*gi + 1)*32);
+            sgv[i][0] = __half2float(sp[gi*16 + g])*XH_SCALE;
+            sgv[i][1] = __half2float(sp[gi*16 + g + 8])*XH_SCALE;
+        }
+#pragma unroll
+        for (int i = 0; i < GW; i++) {
+#pragma unroll
+            for (int c = 0; c < 2; c++) {
+                const int ch = 2*(gb + i) + c;
+                const uint4 wc = wv[i][c], b0 = xr[(size_t) ch*8], b1 = xr[(size_t) ch*8 + 1];
+                uint32_t h[2] = { 0u, 0u };
+                const uint32_t words[4] = { wc.x, wc.y, wc.z, wc.w };
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    uint32_t a[4];
+                    xh_dequant_kf(words[q], a);
+                    const uint4 & bb = (q >> 1) ? b1 : b0;
+                    xh_mma(h, a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
+                }
+                xh_flush(acc, h, sgv[i][0], sgv[i][1]);
+            }
+        }
+    }
+    __shared__ float red[4][32][4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) red[warp][lane][i] = acc[i];
+    __syncthreads();
+    if (warp != 0) {
+        return;
+    }
+    for (int w2 = 1; w2 < nwarps; w2++)
+#pragma unroll
+        for (int i = 0; i < 4; i++) acc[i] += red[w2][lane][i];
+    __half * ab = acth + (size_t) job*KT*KG;
+    const int col = r*8 + g, n0 = 2*t4, n1 = n0 + 1;
+    if (n0 < m) store_xh(ab + (size_t) n0*KG, col, kf_silu(acc[0])*acc[2]*jw[(job >> 2)*KT + n0]);
+    if (n1 < m) store_xh(ab + (size_t) n1*KG, col, kf_silu(acc[1])*acc[3]*jw[(job >> 2)*KT + n1]);
+}
+
+// k_moe_dn<1, false, false, 5>: one product over all jobs, a block a 16-row tile, 8 warps split the jobs
+__global__ void __launch_bounds__(256, 2) k_kf_down(const int * __restrict__ ex, const kf_base base, const int * __restrict__ njobs, const __half * __restrict__ acth,
+        float * __restrict__ out, const int m) {
+    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3, nj = *njobs;
+    constexpr int nwarps = 8;
+    const int jb0 = warp*nj/nwarps, jb1 = (warp + 1)*nj/nwarps, tok = g < m ? g : 0;
+    float acc[4] = { 0.f, 0.f, 0.f, 0.f };
+    int rs = jb1;
+    while (rs > jb0 && ex[(rs - 1) >> 2] == KE) rs--;
+    uint4 nw0 = make_uint4(0, 0, 0, 0), nw1 = nw0;
+    float ns0 = 0.f, ns8 = 0.f;
+    if (jb0 < rs) {
+        const kf_job jb = kf_job_at(ex, jb0, base);
+        const uint4 * qp = jb.dq + (size_t) r*2*32 + lane;
+        nw0 = __ldg(qp); nw1 = __ldg(qp + 32);
+        ns0 = __half2float(jb.ds[r*16 + g])*XH_SCALE; ns8 = __half2float(jb.ds[r*16 + g + 8])*XH_SCALE;
+    }
+    for (int jj = jb0; jj < rs; jj++) {
+        const uint4 w0 = nw0, w1 = nw1;
+        const float sg = ns0, sg8 = ns8;
+        if (jj + 1 < rs) {
+            const kf_job jn = kf_job_at(ex, jj + 1, base);
+            const uint4 * qn = jn.dq + (size_t) r*2*32 + lane;
+            nw0 = __ldg(qn); nw1 = __ldg(qn + 32);
+            ns0 = __half2float(jn.ds[r*16 + g])*XH_SCALE; ns8 = __half2float(jn.ds[r*16 + g + 8])*XH_SCALE;
+        }
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            const uint4 wc = c ? w1 : w0;
+            const uint4 * xr = (const uint4 *) (acth + ((size_t) jj*KT + tok)*KG + t4*16);
+            uint32_t h[2] = { 0u, 0u };
+            const uint4 b0 = xr[c*8], b1 = xr[c*8 + 1];
+            const uint32_t words[4] = { wc.x, wc.y, wc.z, wc.w };
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                uint32_t a[4];
+                xh_dequant_kf(words[q], a);
+                const uint4 & bb = (q >> 1) ? b1 : b0;
+                xh_mma(h, a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
+            }
+            xh_flush(acc, h, sg, sg8);
+        }
+    }
+    for (int jj = rs; jj < jb1; jj++) {
+        const kf_job jr = kf_job_at(ex, jj, base);
+        const uint4 * q8 = jr.dq + (size_t) r*4*32 + lane;
+        const uint4 cw[4] = { __ldg(q8), __ldg(q8 + 32), __ldg(q8 + 64), __ldg(q8 + 96) };
+        const uint16_t * s8 = (const uint16_t *) jr.ds;
+        const float tg = bf(s8[r*16 + g])*(16.f*XH_SCALE), tg8 = bf(s8[r*16 + g + 8])*(16.f*XH_SCALE);
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            const uint4 wa = cw[2*c], wb = cw[2*c + 1];
+            const uint4 * xr = (const uint4 *) (acth + ((size_t) jj*KT + tok)*KG + t4*16);
+            uint32_t h[2] = { 0u, 0u };
+            const uint4 b0 = xr[c*8], b1 = xr[c*8 + 1];
+            const uint32_t w8[8] = { wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w };
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                uint32_t a[4];
+                xh_dequant_w8(w8[2*q], w8[2*q + 1], a);
+                const uint4 & bb = (q >> 1) ? b1 : b0;
+                xh_mma(h, a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
+            }
+            xh_flush(acc, h, tg, tg8);
+        }
+    }
+    __shared__ float red[8][32][4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) red[warp][lane][i] = acc[i];
+    __syncthreads();
+    if (warp != 0) {
+        return;
+    }
+    for (int w2 = 1; w2 < nwarps; w2++)
+#pragma unroll
+        for (int i = 0; i < 4; i++) acc[i] += red[w2][lane][i];
+    const int n0 = 2*t4, n1 = n0 + 1, row = r*16 + g;
+    if (n0 < m) { out[(size_t) n0*KH + row] = acc[0]; out[(size_t) n0*KH + row + 8] = acc[2]; }
+    if (n1 < m) { out[(size_t) n1*KH + row] = acc[1]; out[(size_t) n1*KH + row + 8] = acc[3]; }
+}
+
+struct kf_layer { char * gate, * up, * down; const void * sgate; char * shared; bool tiled; };
+std::mutex g_mu;
+std::vector<kf_layer> g_layers;
+
+kf_layer * kf_find(const void * w) {
+    for (kf_layer & l : g_layers) {
+        if (l.gate == w || l.up == w || l.down == w) return &l;
+    }
+    return nullptr;
+}
+
+constexpr int KCH = 32;   // experts converted at a time, through a copy
+
+void kf_convert(ggml_backend_cuda_context & ctx, kf_layer & l, const bool tiles) {
+    cudaStream_t st = ctx.stream();
+    ggml_cuda_pool_alloc<char> tmp(ctx.pool(), 2*KCH*EXP_B);
+    char * c0 = tmp.get(), * c1 = c0 + KCH*EXP_B;
+    for (int e = 0; e < KE; e += KCH) {
+        const size_t o = (size_t) e*EXP_B, n = KCH*EXP_B;
+        CUDA_CHECK(cudaMemcpyAsync(c0, l.gate + o, n, cudaMemcpyDeviceToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(c1, l.up   + o, n, cudaMemcpyDeviceToDevice, st));
+        if (tiles) k_kf_pack<false><<<dim3((2*KF*KH/8 + 2*KF*(KH/128) + 511)/512, KCH), 512, 0, st>>>(c0, c1, l.gate + o, l.up + o);
+        else       k_kf_unpack<false><<<dim3(2*KF*(KH/128)*16/512, KCH), 512, 0, st>>>(c0, c1, l.gate + o, l.up + o);
+        CUDA_CHECK(cudaMemcpyAsync(c0, l.down + o, n, cudaMemcpyDeviceToDevice, st));
+        if (tiles) k_kf_pack<true><<<dim3((KH*KF/8 + KH*KNG + 511)/512, KCH), 512, 0, st>>>(c0, nullptr, l.down + o, nullptr);
+        else       k_kf_unpack<true><<<dim3(KH*(KF/128)*16/512, KCH), 512, 0, st>>>(c0, nullptr, l.down + o, nullptr);
+    }
+    l.tiled = tiles;
+}
+
+} // namespace
+
+bool ggml_cuda_moe_kf_ok(const ggml_cuda_moe4_args & a, const int device) {
+    static const bool on = !getenv("GGML_CUDA_MOE_KF") || atoi(getenv("GGML_CUDA_MOE_KF")) != 0;
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return on && a.gu_type == GGML_TYPE_KF4 && a.down_type == GGML_TYPE_KF4 && !a.table && !a.hplan && a.T <= KT && GGML_CUDA_CC_IS_NVIDIA(cc) &&
+        ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && a.gate_nb2 == EXP_B && a.up_nb2 == EXP_B && a.down_nb2 == EXP_B &&
+        (((uintptr_t) a.gate | (uintptr_t) a.up | (uintptr_t) a.down) & 15) == 0;
+}
+
+bool ggml_cuda_moe_kf_is_tiled(const void * weight) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const kf_layer * l = kf_find(weight);
+    return l && l->tiled;
+}
+
+bool ggml_cuda_moe_kf_tiles(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    kf_layer * l = kf_find(a.gate);
+    if (l && l->tiled) {
+        return false;
+    }
+    cudaStream_t st = ctx.stream();
+    if (!l) {
+        char * sh = nullptr;
+        CUDA_CHECK(cudaMalloc((void **) &sh, KNG*(SGU_B + SDN_B)));
+        k_kf_shared<false><<<dim3(2*KG/16*(KH/128), KNG), 512, 0, st>>>((const char *) a.sgate, (const char *) a.sup, sh);
+        k_kf_shared<true><<<dim3(KH/16, KNG), 512, 0, st>>>((const char *) a.sdown, nullptr, sh + KNG*SGU_B);
+        g_layers.push_back({ (char *) a.gate, (char *) a.up, (char *) a.down, a.sgate, sh, false });
+        l = &g_layers.back();
+        if (g_layers.size() == 1) {
+            GGML_LOG_INFO("%s: routed experts in KF4 tiles (QEngine's MoE kernels)\n", __func__);
+        }
+    }
+    kf_convert(ctx, *l, true);
+    return true;
+}
+
+bool ggml_cuda_moe_kf_rows(ggml_backend_cuda_context & ctx, const void * weight) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    kf_layer * l = kf_find(weight);
+    if (!l || !l->tiled) {
+        return false;
+    }
+    kf_convert(ctx, *l, false);
+    return true;
+}
+
+void ggml_cuda_moe_kf(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a) {
+    const char * sh = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        const kf_layer * l = kf_find(a.gate);
+        GGML_ASSERT(l && l->tiled);
+        sh = l->shared;
+    }
+    const int T = a.T, maxj = KNG*(T*KU + 1);
+    cudaStream_t st = ctx.stream();
+    const size_t n_xh = GGML_PAD((size_t) T*KH*2, 256), n_act = GGML_PAD((size_t) maxj*KT*KG*2, 256), n_jobs = GGML_PAD((size_t) maxj/KNG*sizeof(int), 256),
+        n_jw = GGML_PAD((size_t) maxj/KNG*KT*4, 256), n_lg = GGML_PAD((size_t) T*(KE + 1)*4, 256);
+    ggml_cuda_pool_alloc<char> mem(ctx.pool(), n_xh + n_act + n_jobs + n_jw + n_lg + 256);
+    char * p = mem.get();
+    __half * xh = (__half *) p; p += n_xh;
+    __half * act = (__half *) p; p += n_act;
+    int * ex = (int *) p; p += n_jobs;
+    float * jw = (float *) p; p += n_jw;
+    float * lg = (float *) p; p += n_lg;
+    int * nj = (int *) p;
+    const dim3 g1(KE + 1 + KH/128, (T + 3)/4);
+    if (a.router_bf16) k_kf_input<true><<<g1, 128, 0, st>>>(a.x, a.router, a.shared_router, lg, xh, T);
+    else               k_kf_input<false><<<g1, 128, 0, st>>>(a.x, a.router, a.shared_router, lg, xh, T);
+    k_kf_plan<<<1, 256, 0, st>>>(lg, ex, jw, nj, T);
+    const kf_base base = { (const char *) a.gate, (const char *) a.up, (const char *) a.down, sh, sh + KNG*SGU_B };
+    k_kf_gate_up<<<dim3(2*KG/16, maxj), 128, 0, st>>>(ex, base, nj, jw, xh, act, T);
+    k_kf_down<<<KH/16, 256, 0, st>>>(ex, base, nj, act, a.out, T);
+}
+
+void ggml_cuda_moe_kf_release(const void * base, const size_t size) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (size_t i = 0; i < g_layers.size();) {
+        const char * w = g_layers[i].gate;
+        if (w >= (const char *) base && w < (const char *) base + size) {
+            CUDA_CHECK(cudaFree(g_layers[i].shared));
+            g_layers.erase(g_layers.begin() + i);
+        } else {
+            i++;
+        }
+    }
+}
+
+#else
+
+bool ggml_cuda_moe_kf_ok(const ggml_cuda_moe4_args &, int) { return false; }
+bool ggml_cuda_moe_kf_tiles(ggml_backend_cuda_context &, const ggml_cuda_moe4_args &) { return false; }
+bool ggml_cuda_moe_kf_rows(ggml_backend_cuda_context &, const void *) { return false; }
+bool ggml_cuda_moe_kf_is_tiled(const void *) { return false; }
+void ggml_cuda_moe_kf(ggml_backend_cuda_context &, const ggml_cuda_moe4_args &) { GGML_ABORT("moe-kf"); }
+void ggml_cuda_moe_kf_release(const void *, size_t) {}
+
+#endif // GGML_USE_HIP

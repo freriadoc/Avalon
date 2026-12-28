@@ -355,6 +355,18 @@ typedef struct {
 } block_kv4;
 static_assert(sizeof(block_kv4) == 80, "wrong kv4 block size/padding");
 
+// GGML_TYPE_KF4: the routed experts' format of QEngine (bpx03, MIT, licenses/LICENSE-qengine; its "kf" checkpoints, GPTQ, groups of 128):
+// x = d * level[code], 16 levels, symmetric and the same for every tensor (its kf_levels), codes ascending, laid out
+// as IQ4_XS's (16 bytes per 32 values: the low halves the first 16, the high halves the next 16). 4.125 bits per weight.
+#define QK_KF4 128
+typedef struct {
+    ggml_half d;
+    uint8_t   qs[QK_KF4/2];
+} block_kf4;
+static_assert(sizeof(block_kf4) == 66, "wrong kf4 block size/padding");
+#define GGML_KF4_LEVELS { -8.0f, -6.0625f, -4.73046875f, -3.6640625f, -2.73828125f, -1.8994140625f, -1.1171875f, -0.367919921875f, \
+    0.367919921875f, 1.1171875f, 1.8994140625f, 2.73828125f, 3.6640625f, 4.73046875f, 6.0625f, 8.0f }
+
 // 5-bit quantization
 // 8 blocks of 32 elements each
 // weight is represented as x = a * q + b

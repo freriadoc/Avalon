@@ -6622,6 +6622,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             } break;
         case GGML_TYPE_KV4:
             break;
+        case GGML_TYPE_KF4:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_kf4, data, nb);
+            } break;
         case GGML_TYPE_Q4_G:
             {
                 const block_q4_g * q = (const block_q4_g *) data;
@@ -6816,6 +6820,41 @@ void dequantize_row_kv4(const block_kv4 * GGML_RESTRICT x, float * GGML_RESTRICT
                 const int q = (x[b].qs[((i >> 2) & 3)*16 + G*4 + (i & 3)] >> (i & 16 ? 4 : 0)) & 15;
                 y[b*128 + 32*G + i] = (float) (q*m + c)*u;
             }
+        }
+    }
+}
+
+// ---- GGML_TYPE_KF4 (ggml-common.h)
+
+static const float ggml_kf4_levels[16] = GGML_KF4_LEVELS;
+
+void quantize_row_kf4_ref(const float * GGML_RESTRICT x, block_kf4 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_KF4 == 0);
+    for (int64_t i = 0; i < k/QK_KF4; ++i, x += QK_KF4) {
+        float amax = 0.0f;
+        for (int j = 0; j < QK_KF4; ++j) {
+            amax = MAX(amax, fabsf(x[j]));
+        }
+        y[i].d = GGML_FP32_TO_FP16(amax/8.0f);
+        const float d = GGML_FP16_TO_FP32(y[i].d), id = d > 0.0f ? 1.0f/d : 0.0f;
+        memset(y[i].qs, 0, sizeof(y[i].qs));
+        for (int j = 0; j < QK_KF4; ++j) {
+            const float v = x[j]*id;
+            int c = 0;
+            for (int l = 1; l < 16; ++l) {
+                c = fabsf(v - ggml_kf4_levels[l]) < fabsf(v - ggml_kf4_levels[c]) ? l : c;
+            }
+            y[i].qs[16*(j/32) + j%16] |= (uint8_t) (c << (4*((j/16) & 1)));
+        }
+    }
+}
+
+void dequantize_row_kf4(const block_kf4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_KF4 == 0);
+    for (int64_t i = 0; i < k/QK_KF4; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int j = 0; j < QK_KF4; ++j) {
+            *y++ = d*ggml_kf4_levels[(x[i].qs[16*(j/32) + j%16] >> (4*((j/16) & 1))) & 15];
         }
     }
 }

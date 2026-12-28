@@ -373,6 +373,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = (ggml_from_float_t) quantize_row_kv4_ref,
         .nrows                    = 1,
     },
+    [GGML_TYPE_KF4] = {
+        .from_float               = quantize_row_kf4,
+        .vec_dot                  = ggml_vec_dot_kf4_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_Q4_G] = {
         .from_float               = quantize_row_q4_g,
         .vec_dot                  = ggml_vec_dot_q4_g_q8_K,

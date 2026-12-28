@@ -472,6 +472,22 @@ static __device__ __forceinline__ void dequantize_iq4_xs(const void * vx, const 
     }
 }
 
+// two blocks of 128 (tid 0..31, ibs in units of 256), the exact levels
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_kf4(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
+    static const __device__ float levels[16] = GGML_KF4_LEVELS;
+    const int64_t il = tid/8; // 0...3
+    const int64_t ib = tid%8; // 0...7
+    const block_kf4 * x = (const block_kf4 *) vx + 2*ibs + ib/4;
+    dst_t * y = yy + 32*ib + 4*il;
+    const uint8_t * q4 = x->qs + 16*(ib%4) + 4*il;
+    const float d = (float) x->d;
+    for (int j = 0; j < 4; ++j) {
+        y[j+ 0] = ggml_cuda_cast<dst_t>(d * levels[q4[j] & 0xf]);
+        y[j+16] = ggml_cuda_cast<dst_t>(d * levels[q4[j] >>  4]);
+    }
+}
+
 template<typename dst_t>
 static __device__ __forceinline__ void dequantize_iq3_k(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
     const block_iq3_k * x = (const block_iq3_k *)vx + ibs;

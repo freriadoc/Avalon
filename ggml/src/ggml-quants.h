@@ -39,6 +39,9 @@ GGML_API void quantize_row_q4_K_ref(const float * GGML_RESTRICT x, block_q4_K * 
 // Read back: value = (code m + c - 128) S / 256, the values QEngine computes with
 GGML_API void quantize_row_kv4_ref(const float * GGML_RESTRICT x, block_kv4 * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_kv4(const block_kv4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+// nearest level at the scale max |x| / 8 (no search: the files hold QEngine's calibrated codes)
+GGML_API void quantize_row_kf4_ref(const float * GGML_RESTRICT x, block_kf4 * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_kf4(const block_kf4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_q4_g_ref(const float * GGML_RESTRICT x, block_q4_g * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_q5_K_ref(const float * GGML_RESTRICT x, block_q5_K * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_q6_K_ref(const float * GGML_RESTRICT x, block_q6_K * GGML_RESTRICT y, int64_t k);

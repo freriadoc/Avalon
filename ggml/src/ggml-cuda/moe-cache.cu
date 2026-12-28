@@ -1638,6 +1638,7 @@ static bool moe_cache_type_supported(ggml_type type) {
         case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_KF4:
             return true;
         default:
             return false;

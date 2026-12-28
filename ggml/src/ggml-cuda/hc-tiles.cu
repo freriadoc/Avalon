@@ -581,7 +581,8 @@ static bool hct_shape(const ggml_tensor * t, const int device, hct_copy & c) {
     const int dense = ggml_cuda_dense_tiles_on();
     const bool in  = (dense & 1) && t->ne[0] == 2048 && (     // (attn_qkv_gate and ssm_beta_alpha in the file: the loader gives their halves)
         (t->ne[1] == 8192 && strstr(t->name, "attn_qkv.weight")) || (t->ne[1] == 4096 && strstr(t->name, "attn_gate.weight")) ||
-        (t->ne[1] == 32 && (strstr(t->name, "ssm_beta.weight") || strstr(t->name, "ssm_alpha.weight"))));
+        (t->ne[1] == 32 && (strstr(t->name, "ssm_beta.weight") || strstr(t->name, "ssm_alpha.weight"))) ||
+        (t->ne[1] == 8192 && strstr(t->name, "ple_key.weight")) || (t->ne[1] == 2048 && strstr(t->name, "ple_value.weight")));   // (Q8_0 only)
     const bool out = (dense & 2) && t->ne[0] == 4096 && t->ne[1] == 2048 && (strstr(t->name, "ssm_out.weight") || strstr(t->name, "attn_output.weight"));
     if (!in && !out) {
         return false;

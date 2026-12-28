@@ -438,7 +438,8 @@ extern "C" {
         GGML_TYPE_IQ6_K   = 47, // ik_llama.cpp's IQ6_K (141 there) (212 B / 256)
         GGML_TYPE_Q4_G    = 48, // 4-bit, one fp32 scale and one fp32 min per 256 (Q4_K with all sub-scales 1 and equal mins, 136 B / 256)
         GGML_TYPE_KV4     = 49, // Muse Glimmer's trained 4-bit K/V rows: 128 values = 80 B, groups of 32 with an fp16 scale and offset (ggml-quants.h)
-        GGML_TYPE_COUNT   = 50,
+        GGML_TYPE_KF4     = 50, // QEngine's "kf" expert format: 128 values = 66 B, an fp16 scale and 4-bit codes into 16 fixed levels (ggml-common.h)
+        GGML_TYPE_COUNT   = 51,
     };
 
     // [TAG_GGML_PREC]

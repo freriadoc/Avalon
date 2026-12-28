@@ -1557,6 +1557,26 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     return d * sumi;
 }
 
+// kf4 (QEngine's "kf" levels, ggml-common.h) through int8: levels x 14.215 rounded (rms error 0.0124 for levels to 8); its FP16 kernels
+// (moe-kf.cu) read the exact levels. One scale per 128, blocks of 66 bytes: codes read by halves of a word
+static const __device__ int8_t kvalues_kf4[16] = { -114, -86, -67, -52, -39, -27, -16, -5, 5, 16, 27, 39, 52, 67, 86, 114 };
+#define KF4_I8_SCALE (1.0f/14.215f)
+#define VDR_KF4_Q8_1_MMVQ 4
+#define VDR_KF4_Q8_1_MMQ  4
+
+static __device__ __forceinline__ float vec_dot_kf4_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_kf4 * b = (const block_kf4 *) vbq + kbx;
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int2 v = get_int_from_table_16(get_int_b2(b->qs, iqs + j), kvalues_kf4);
+        sumi = ggml_cuda_dp4a(v.x, get_int_b4(bq8_1[iqs/4].qs, j + 0), sumi);
+        sumi = ggml_cuda_dp4a(v.y, get_int_b4(bq8_1[iqs/4].qs, j + 4), sumi);
+    }
+    return (__half2float(b->d)*KF4_I8_SCALE)*__low2float(bq8_1[iqs/4].ds)*sumi;
+}
+
 // a byte of lo (selector 0-3) or hi (4-7) per byte of sel (each byte of sel at most 7)
 static __device__ __forceinline__ int ggml_cuda_perm8(const uint32_t hi, const uint32_t lo, const uint32_t sel) {
 #if defined(GGML_USE_HIP)

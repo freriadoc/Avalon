@@ -39,6 +39,7 @@
 #include "ggml-cuda/dense-kx.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/moe-kf.cuh"
 #include "ggml-cuda/head-tiles.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/qwen4-hc.cuh"
@@ -1212,6 +1213,7 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_cuda_head_tiles_release(ctx->dev_ptr, buffer->size);   // GGML_CUDA_HEAD_TILES
     ggml_cuda_hc_tiles_release(buffer);   // GGML_CUDA_HC_TILES: the copies of the hc weights in this buffer
     ggml_cuda_q4g_tiles_release(ctx->dev_ptr, buffer->size);   // GGML_CUDA_Q4G_TILES
+    ggml_cuda_moe_kf_release(ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -10591,8 +10593,24 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_gdn_precommit(*cuda_ctx, cgraph);
             ggml_cuda_audit_begin(cuda_ctx, cgraph);
             int side_end = -1;
+#ifdef USE_CUDA_GRAPH
+            // GGML_CUDA_GRAPH_HEAD=N (trial): the first 1/N of the nodes in a graph of their own
+            static const int graph_head = getenv("GGML_CUDA_GRAPH_HEAD") ? atoi(getenv("GGML_CUDA_GRAPH_HEAD")) : 0;
+            int head_end = graph_head > 1 && use_cuda_graph && cuda_graph_update_required && cgraph->n_nodes >= 1024 ? cgraph->n_nodes/graph_head : -1;
+#endif // USE_CUDA_GRAPH
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+#ifdef USE_CUDA_GRAPH
+                if (head_end >= 0 && i >= head_end && cuda_ctx->curr_stream_no == 0 && side_end < 0 && !is_concurrent_event_active &&
+                        stream_ctx.concurrent_events.empty() && !cuda_ctx->router_pending) {
+                    head_end = -1;
+                    if (cuda_ctx->mk) {
+                        ggml_cuda_mk_flush(cuda_ctx->mk, cuda_ctx->stream());
+                    }
+                    CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_ctx->cuda_graph(graph_key)->head));
+                    CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+                }
+#endif // USE_CUDA_GRAPH
                 ggml_cuda_audit_step(cuda_ctx, cgraph, i);
                 // GGML_CUDA_SIDE (trial): the small products of a layer's input and what follows them up to its big
                 // product run on a second stream, beside the big products (ggml_cuda_side_group)
@@ -10780,7 +10798,11 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         if (cuda_ctx->mk) {
                             ggml_cuda_mk_flush(cuda_ctx->mk, cuda_ctx->stream());
                         }
-                        ggml_cuda_moe4(*cuda_ctx, m4);
+                        if (ggml_cuda_moe_kf_ok(m4, cuda_ctx->device)) {
+                            ggml_cuda_moe_kf(*cuda_ctx, m4);
+                        } else {
+                            ggml_cuda_moe4(*cuda_ctx, m4);
+                        }
                         written(i, end);
                         i = end;
                         continue;
@@ -11043,7 +11065,25 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         ggml_cuda_moe_split_graph_launch(cuda_ctx->device, graph);
         // its hosted MoE blocks served by the server thread (before the launch: it may itself wait for the device)
         ggml_cuda_moe_hosted_graph_launch(graph);
+        static const bool launch_us = getenv("GGML_CUDA_GRAPH_LAUNCH_US") != nullptr;   // trial: host time of the launches
+        const int64_t t0 = launch_us ? ggml_time_us() : 0;
+        if (graph->head != nullptr) {
+            if (graph->head_instance == nullptr) {
+                CUDA_CHECK(cudaGraphInstantiate(&graph->head_instance, graph->head, NULL, NULL, 0));
+            }
+            CUDA_CHECK(cudaGraphLaunch(graph->head_instance, cuda_ctx->stream()));
+        }
+        const int64_t t1 = launch_us ? ggml_time_us() : 0;
         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+        if (launch_us && cgraph->n_nodes >= 1024) {
+            static std::vector<int64_t> a, b;
+            a.push_back(t1 - t0); b.push_back(ggml_time_us() - t1);
+            if (a.size() == 100) {
+                std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
+                fprintf(stderr, "GRAPH_LAUNCH_US: median head %lld, rest %lld us (head %s)\n", (long long) a[50], (long long) b[50], graph->head ? "apart" : "none");
+                a.clear(); b.clear();
+            }
+        }
         cuda_ctx->split_wait_queued |= graph->split_wait;
 #else
         GGML_UNUSED(graph_key);
@@ -11070,6 +11110,33 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
+// routed experts in KF4: tiles for the layers MOE4 takes in this graph, rows for the others (moe-kf.cu), outside any capture. Looked at once per graph
+static void ggml_cuda_moe_kf_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    static uint64_t last_uid = 0;
+    if (cgraph->uid != 0 && cgraph->uid == last_uid) {
+        return;
+    }
+    bool any = false;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op == GGML_OP_MUL_MAT && strncmp(n->name, "ffn_moe_logits-", 15) == 0) {
+            ggml_cuda_moe4_args a;
+            const int end = ggml_cuda_moe4_match(ctx, cgraph, i, a);
+            if (end > i && ggml_cuda_moe_kf_ok(a, ctx.device)) {
+                ggml_cuda_moe_kf_tiles(ctx, a);
+                any = true;
+                i = end;
+            }
+        } else if (n->op == GGML_OP_MUL_MAT_ID && n->src[0]->type == GGML_TYPE_KF4) {
+            ggml_cuda_moe_kf_rows(ctx, n->src[0]->data);
+            any = true;
+        }
+    }
+    if (any) {
+        last_uid = cgraph->uid;
+    }
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -11080,6 +11147,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_gdn_commit_join(cuda_ctx->device, cuda_ctx->stream(), cgraph);
 
     ggml_cuda_hc_tiles_prepare(cuda_ctx->device, cuda_ctx->stream());   // GGML_CUDA_HC_TILES: the copies, once
+    ggml_cuda_moe_kf_prepare(*cuda_ctx, cgraph);
 
     // the q8_1 reuse buffer (ggml_cuda_q8_1_reuse): allocated here, never inside a graph capture;
     // 1 MiB holds the activations of up to 64 rows of 10240 (larger ones are not reused)
@@ -11164,6 +11232,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
         }
 
+        cuda_ctx->cuda_graph(graph_key)->head_drop();
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
         cuda_ctx->cuda_graph(graph_key)->q4g_epoch = ggml_cuda_q4g_tiles_epoch();
         ggml_cuda_moe_split_capture_begin(cuda_ctx->device, cuda_ctx->cuda_graph(graph_key));
@@ -13409,6 +13478,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ3_XXS:
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_IQ4_XS:
+                    case GGML_TYPE_KF4:
                     case GGML_TYPE_BF16:
                         return true;
                     default:
@@ -13454,6 +13524,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ1_S:
                     case GGML_TYPE_IQ1_M:
                     case GGML_TYPE_IQ4_XS:
+                    case GGML_TYPE_KF4:
                         return true;
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_MXFP4:

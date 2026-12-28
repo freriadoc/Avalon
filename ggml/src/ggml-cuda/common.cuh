@@ -1224,6 +1224,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ4_NL> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_KF4> {
+    static constexpr int qk = QK_KF4;
+    static constexpr int qr = 2;
+    static constexpr int qi = QK_KF4/8;
+    static constexpr int bs = sizeof(block_kf4);
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ4_XS> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR4_XS;
@@ -1384,10 +1392,24 @@ struct ggml_cuda_graph {
         if (graph != nullptr) {
             CUDA_CHECK(cudaGraphDestroy(graph));
         }
+        head_drop();
         for (auto & m : rescue_mem) {
             CUDA_CHECK(cudaFree(m.first));
         }
     }
+    // GGML_CUDA_GRAPH_HEAD (trial): the graph's first nodes captured and launched apart, the card busy during the rest's launch
+    void head_drop() {
+        if (head_instance != nullptr) {
+            CUDA_CHECK(cudaGraphExecDestroy(head_instance));
+            head_instance = nullptr;
+        }
+        if (head != nullptr) {
+            CUDA_CHECK(cudaGraphDestroy(head));
+            head = nullptr;
+        }
+    }
+    cudaGraph_t head = nullptr;
+    cudaGraphExec_t head_instance = nullptr;
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
     size_t num_nodes = 0;
