@@ -3489,6 +3489,20 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
             return;
         case GGML_CUDA_MM_MMQ:
+            // RDNA3, a prompt batch against Q4_K/Q4_G weights: the FP16 product (dense-f16.cu), its FP16 weight
+            // in the MMQ scratch (or pool memory), in place of MMQ's q8_1 activation and int8 WMMA
+            if (ggml_cuda_dense_f16_applies(ggml_cuda_info().devices[ctx.device].cc, src0, src1, dst)) {
+                const ggml_tensor * scratch_t = dst->src[GGML_SCHED_SCRATCH_SRC];
+                const size_t w16_min = ggml_cuda_dense_f16_min_bytes(src0);
+                const bool   in_scratch = scratch_t && scratch_t->data && ggml_nbytes(scratch_t) >= w16_min &&
+                    (uintptr_t) scratch_t->data % 16 == 0;
+                ggml_cuda_pool_alloc<char> w16_pool(ctx.pool());
+                const size_t w16_bytes = in_scratch ? ggml_nbytes(scratch_t) : w16_min;
+                char * w16 = in_scratch ? (char *) scratch_t->data : w16_pool.alloc(w16_bytes);
+                ctx.mmq_scratch_last = nullptr;
+                ggml_cuda_dense_f16(src0, src1, dst, w16, w16_bytes, ctx.stream());
+                return;
+            }
             ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
             return;
         case GGML_CUDA_MM_CUBLAS:
