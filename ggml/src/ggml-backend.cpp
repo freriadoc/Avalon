@@ -1682,9 +1682,10 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
         // copied the whole layer into pool memory: out of memory, #49)
         const bool ring_block = ring_prefill && ids->ne[1] >= 128 && ggml_sched_ring_layer(gate->src[0]);
         // a block the cache does not hold (a tensor under its floor: the IQ3_S GGUF's Q2_0 down, 450 KiB an expert
-        // under 512): ggml-cuda cannot host it, it runs on the CPU (before: an abort in ggml-cuda at the first graph)
-        if (ggml_moe_cache.hosts &&
-                !ggml_moe_cache.hosts(sched->moe_cache_session, gate->src[0]->data, up->src[0]->data, down->src[0]->data)) {
+        // under 512), or whose gate and up differ in type (llama-quantize's Q4_K_M of Qwen4: 6 layers Q4_K + Q5_K):
+        // ggml-cuda cannot host it, it runs on the CPU (before: an abort in ggml-cuda at the first graph)
+        if (gate->src[0]->type != up->src[0]->type || (ggml_moe_cache.hosts &&
+                !ggml_moe_cache.hosts(sched->moe_cache_session, gate->src[0]->data, up->src[0]->data, down->src[0]->data))) {
             i += 3;
             continue;
         }
