@@ -191,7 +191,10 @@ struct Plan { int grid, full, parts, total, rgrp; };
 template <int MR, int NT, int RW, int TW> struct Ring {
     static constexpr int VT = RW * MR, TOK = TW * NT * 8, TH = RW * TW * 32, W = RW * TW, WB = VT * 512, ST = WB + TOK * 64;      // a stage: 64 columns of the tiles and the tokens
     static constexpr int HB = 64, HR = VT * HB, RB = HR + TOK * 4, TAIL = 4 * RB + 16 + 16 * 8;                      // a record: a group's heads and {d, sum}; 4 of them
-    static constexpr int S = (101376 - TAIL) / ST > 7 ? 7 : (101376 - TAIL) / ST, SMEM = S * ST + TAIL, PART = TH * MR * NT;
+    // above 32 tokens: 4 stages, and at 64 the next one is asked for before the products (1; 2: the slot alone given back before), 3090: Q, K, V and the gate
+    // 61.7 -> 55.1 us, down 122.5 -> 115.5, gate + up 196.3 -> 193.7, o 37.9 -> 35.6; at 48 tokens 0 to -4.5 % with 4 stages, nothing more with EARLY
+    static constexpr int SMAX = TOK > 32 ? 4 : 7, EARLY = TOK != 64 ? 0 : MR == 1 ? 2 : 1;
+    static constexpr int S = (101376 - TAIL) / ST > SMAX ? SMAX : (101376 - TAIL) / ST, SMEM = S * ST + TAIL, PART = TH * MR * NT;
     static_assert(S >= 4, "at least four stages");
 };
 VT_DI void ld16f(const float * p, float (&u)[16]);
@@ -290,6 +293,16 @@ template <int MR, int NT, int RW, int TW, bool GLU, class O = float> __global__ 
                 for (int r = 0; r < MR; ++r) w[r] = lds4(wl + so + r * 512);
 #pragma unroll
                 for (int n = 0; n < NT; ++n) v[n] = lds4(xl + so + n * 512);
+                float2 u[NT];
+                if (h == 3)
+#pragma unroll
+                    for (int n = 0; n < NT; ++n) asm volatile("ld.shared.v2.f32 {%0,%1}, [%2];" : "=f"(u[n].x), "=f"(u[n].y) : "r"(dl + ro + n * 32) : "memory");
+                auto back = [&]() {
+                    if (lane == 0) { unsigned long long z; asm volatile("mbarrier.arrive.shared.b64 %0, [%1];" : "=l"(z) : "r"(b0 + (S + ci) * 8) : "memory"); }
+                    if (++ci == S) ci = 0, ++cs;
+                };
+                if (R::EARLY) back();
+                if (R::EARLY == 1 && k + S - 1 < NK) issue(k + S - 1);
 #pragma unroll
                 for (int b = 0; b < 2; ++b) {
 #pragma unroll
@@ -303,14 +316,11 @@ template <int MR, int NT, int RW, int TW, bool GLU, class O = float> __global__ 
                 }
                 if (h == 3)
 #pragma unroll
-                    for (int n = 0; n < NT; ++n) {
-                        float2 u; asm volatile("ld.shared.v2.f32 {%0,%1}, [%2];" : "=f"(u.x), "=f"(u.y) : "r"(dl + ro + n * 32) : "memory");
+                    for (int n = 0; n < NT; ++n)
 #pragma unroll
-                        for (int r = 0; r < MR; ++r) add_tok(f[r][n], cc[r][n], hd[r][0].at(), hd[r][1].at(), u);
-                    }
-                if (lane == 0) { unsigned long long z; asm volatile("mbarrier.arrive.shared.b64 %0, [%1];" : "=l"(z) : "r"(b0 + (S + ci) * 8) : "memory"); }
-                if (++ci == S) ci = 0, ++cs;
-                if (k + S - 1 < NK) issue(k + S - 1);
+                        for (int r = 0; r < MR; ++r) add_tok(f[r][n], cc[r][n], hd[r][0].at(), hd[r][1].at(), u[n]);
+                if (!R::EARLY) back();
+                if (R::EARLY != 1 && k + S - 1 < NK) issue(k + S - 1);
             }
         }
         if (!whole && pl.parts > 1) {                        // a piece: its sums wait in ws, the last to come adds them in their order (the result does not depend on who is last)
