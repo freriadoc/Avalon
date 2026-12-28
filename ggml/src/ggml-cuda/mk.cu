@@ -1134,7 +1134,11 @@ void ggml_cuda_mk_flush(ggml_cuda_mk * mk, cudaStream_t stream) {
 
 bool ggml_cuda_side_enabled() {
     // HRX only: under ROCm the second stream shares a hardware queue (a Qwen3.8 server hung, Qwen4's step +10 %)
-    static const bool on = getenv("GGML_CUDA_SIDE") && atoi(getenv("GGML_CUDA_SIDE")) != 0 && ggml_cuda_runtime_is_hrx();
+    static const bool on = getenv("GGML_CUDA_SIDE") && atoi(getenv("GGML_CUDA_SIDE")) != 0 && (ggml_cuda_runtime_is_hrx()
+#if !defined(GGML_USE_HIP)
+        || (getenv("GGML_CUDA_SIDE_NV") && atoi(getenv("GGML_CUDA_SIDE_NV")) != 0)   // trial
+#endif
+        );
     return on;
 }
 

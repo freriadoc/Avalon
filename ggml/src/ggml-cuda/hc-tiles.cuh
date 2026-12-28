@@ -41,7 +41,7 @@ void   ggml_cuda_hc_tiles_release(const void * buffer);
 // ---- the readers of a matrix whose rows gave their place to its tiles
 
 // 0: t is in its own format (or a view), 1: a down matrix in tiles, 2: an up matrix
-int ggml_cuda_hc_tiles_kind(const ggml_tensor * t);
+int ggml_cuda_hc_tiles_kind(const ggml_tensor * t);   // 4: a dense matrix with a scale per 128 columns, that only hc-tiles.cu reads
 // t, or the matrix it is a view of
 bool ggml_cuda_hc_tiles_any(const ggml_tensor * t);
 // the tile of the inject matrix w_inject beside the down matrix w_down in tiles; nullptr: none, or another inject
@@ -76,6 +76,7 @@ bool ggml_cuda_dense_tiles_noted(const ggml_tensor * w);   // w (or what it is a
 // dst = w x for 1 to 8 tokens; false: not a dense matrix in tiles, or not this product
 // the product mm would be served by the tiles
 bool ggml_cuda_dense_tiles_ready(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm);
+const char * ggml_cuda_dense_tiles_codes(const ggml_backend_cuda_context & ctx, const ggml_tensor * w, size_t & bytes);   // its codes, nullptr when not in tiles
 bool ggml_cuda_dense_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * dst);
 // a linear attention's four products of one activation, the causal convolution (silu, its state's slots written too) and the gates, in one launch
 struct ggml_cuda_dense_tiles_gdn_args {

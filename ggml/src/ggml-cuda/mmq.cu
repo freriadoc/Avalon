@@ -602,6 +602,11 @@ void ggml_cuda_mul_mat_q(
     // place of the quantized activation, which a next product of the group would then quantize again. Not when the
     // quantized activation is already there: it costs nothing more, and its producer may have written nothing else
     // (the normalized streams of the hyper-connections, ggml_cuda_hc_xn_lazy_ok)
+    if (!ids && ggml_cuda_hc_tiles_kind(src0) == 4) {   // a dense matrix with a scale per 128: its rows back (~5 us)
+        const ggml_cuda_hc_tiles_plain w0(ctx, src0);
+        ggml_cuda_mul_mat_q(ctx, w0.w, src1, ids, dst);
+        return;
+    }
     const int hct = ids ? 0 : ggml_cuda_hc_tiles_kind(src0);   // GGML_CUDA_HC_TILES: a matrix in tiles (0 out of NVIDIA)
     if (!ids && !scratch_reuse && !hct && ggml_cuda_dense_f16_applies(cc, src0, src1, dst)) {
         const size_t w16_min = ggml_cuda_dense_f16_min_bytes(src0);

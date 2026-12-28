@@ -44,6 +44,7 @@
 #include "ggml-cuda/qwen4-hc.cuh"
 #include "ggml-cuda/hc-tiles.cuh"
 #include "ggml-cuda/gdn-head.cuh"
+#include "ggml-cuda/gdn-block.cuh"
 #include "ggml-cuda/q4g-tiles.cuh"
 #include "ggml-cuda/dflash-screen.cuh"
 #include "ggml-cuda/mk.cuh"
@@ -5648,6 +5649,8 @@ static bool ggml_cuda_gdn_head_run(ggml_backend_cuda_context * cuda_ctx, ggml_cg
     }
     d.eps   = h.eps;
     d.scale = h.scale;
+    d.ng = {};
+    d.alive[0] = h.conv.out; d.alive[1] = h.g; d.alive[2] = h.sig;
     ggml_cuda_dense_tiles_gdn_args ta = {};
     ta.qkv = qkv; ta.z = h.z; ta.alpha = h.alpha; ta.beta = h.beta;
     ta.state = d.state; ta.ids = d.ids; ta.state_row = d.state_row; ta.w = (const float *) h.conv.w->data; ta.out = (float *) h.conv.out->data;
@@ -7513,6 +7516,62 @@ static bool ggml_cuda_norm_gate_alias_ok(const ggml_tensor * out, const ggml_ten
     return true;
 }
 
+// GGML_CUDA_GDN_BLOCK: the gated norm of a delta rule's output, the next node after it (last: the last node its kernel covers), written by its kernel
+static void ggml_cuda_gdn_norm_plan(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i, const int last) {
+    const ggml_tensor * gdn = cgraph->nodes[i], * v = gdn->src[2];
+    auto & heads = ggml_cuda_gdn_heads(ctx);
+    const auto it = gdn->src[0]->view_src ? heads.find(gdn->src[0]->view_src) : heads.end();
+    if (it == heads.end() || it->second.n_slots != 0 || !(ggml_cuda_gdn_block_on() & 4) || !ggml_cuda_gdn_block_usable(v->ne[1], v->ne[2], v->ne[3])) {
+        return;
+    }
+    int k = last + 1, idx[3];
+    while (k < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
+        k++;
+    }
+    if (k >= cgraph->n_nodes || !ggml_cuda_norm_gate_match(cgraph, k, idx)) {
+        return;
+    }
+    const ggml_tensor * rms = cgraph->nodes[k], * x = rms->src[0], * mul_w = cgraph->nodes[idx[0]], * gate = cgraph->nodes[idx[1]]->src[0], * out = cgraph->nodes[idx[2]];
+    const ggml_tensor * w = mul_w->src[0] == rms ? mul_w->src[1] : mul_w->src[0];
+    if (ggml_cuda_view_root(x) != gdn || x->data != gdn->data || !ggml_is_contiguous(x) || x->ne[0] != 128 || x->ne[1] != v->ne[1] || x->ne[2] != v->ne[2] || x->ne[3] != 1 ||
+            !ggml_cuda_norm_gate_alias_ok(out, x, gate, w)) {
+        return;
+    }
+    // the last block of a head writes while other heads still read: nothing of the delta rule's inputs under it
+    const char * lo = (const char *) out->data, * hi = lo + ggml_nbytes(out);
+    for (const ggml_tensor * t : it->second.alive) {
+        const char * tl = (const char *) t->data;
+        if (tl < hi && lo < tl + ggml_nbytes(t)) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                GGML_LOG_INFO("%s: %s over %s\n", __func__, out->name, t->name);
+            }
+            return;
+        }
+    }
+    int j = idx[2] + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        j++;
+    }
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL_MAT || !ggml_cuda_dense_tiles_ready(*ctx, cgraph->nodes[j])) {
+        return;     // its product takes the norm's quantized output
+    }
+    float eps;
+    memcpy(&eps, rms->op_params, sizeof(float));
+    ggml_cuda_gdn_norm_gate & g = it->second.ng;
+    g.w = (const float *) w->data; g.gate = (const float *) gate->data; g.out = (float *) out->data;
+    g.sg1 = (int64_t) (gate->nb[1]/sizeof(float)); g.sg2 = (int64_t) (gate->nb[2]/sizeof(float)); g.eps = eps;
+    g.o16 = ggml_cuda_dense_x16_plan(*ctx, cgraph, idx[2], out);
+    size_t bytes = 0;
+    g.pf  = ggml_cuda_dense_tiles_codes(*ctx, cgraph->nodes[j]->src[0], bytes);
+    g.pfb = std::min(bytes, (size_t) 3 << 20);
+    ctx->absorbed.insert(rms);
+    for (const int q : idx) {
+        ctx->absorbed.insert(cgraph->nodes[q]);
+    }
+}
+
 // GGML_CUDA_NORM_GATE_SKIP_DST (NVIDIA, on by default; 0: off): a prompt batch's gated norm leaves its FP32 output unwritten
 // when the product that reads its image is its only reader (ggml_cuda_only_image_reader); never under
 // GGML_CUDA_F16_IMAGE_CHECK, which compares the image with it
@@ -8351,6 +8410,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             GGML_LOG_INFO("%s: fused gated_delta_net snapshot copies for %s (skipped %d nodes)\n",
                           __func__, node->name, nodes_to_skip);
 #endif
+            ggml_cuda_gdn_norm_plan(cuda_ctx, cgraph, i, i + nodes_to_skip);
             ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, node, fused_state_cpy);
             return nodes_to_skip;
         }
@@ -11989,7 +12049,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
             return false;
         };
-        for (int i = 0; i < cgraph->n_nodes; i++) {
+        // (the GDN block runs alpha and beta on a stream of its own: ggml_cuda_dense_tiles_gdn)
+        for (int i = 0; i < cgraph->n_nodes && !(ggml_cuda_dense_tiles_on() & 1); i++) {
             const ggml_tensor * p = cgraph->nodes[i];
             const ggml_tensor * x = p->src[1];
             if (p->op != GGML_OP_MUL_MAT || !x || x->type != GGML_TYPE_F32 || x->ne[1] > 8 || x->ne[2] != 1 || p->ne[0] < 2048) {
@@ -12598,6 +12659,17 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 params->add_alloc_dep(params->user_data, act->view_src ? act->view_src : act, h.gdn);
                 if (h.gather >= 0) {
                     params->add_alloc_dep(params->user_data, cgraph->nodes[h.gather]->src[1], h.gdn);
+                }
+                // GGML_CUDA_GDN_BLOCK: the delta rule's kernel writes the gated norm after it (ggml_cuda_gdn_norm_plan)
+                for (int k = h.gdn_idx + 1, idx[3]; (ggml_cuda_gdn_block_on() & 4) && k < cgraph->n_nodes && k < h.gdn_idx + 16; k++) {
+                    if (cgraph->nodes[k]->op == GGML_OP_RMS_NORM) {
+                        if (ggml_cuda_norm_gate_match(cgraph, k, idx)) {
+                            for (const ggml_tensor * t : { (const ggml_tensor *) h.conv.out, (const ggml_tensor *) h.g, (const ggml_tensor *) h.sig }) {
+                                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), cgraph->nodes[idx[2]]);
+                            }
+                        }
+                        break;
+                    }
                 }
             }
         }

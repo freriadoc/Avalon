@@ -5,6 +5,7 @@
 #include "ggml-cuda/common.cuh"
 
 #include "gdn-body.cuh"
+#include "gdn-block.cuh"
 #include "mk.cuh"
 #include "gdn-wmma.cuh"
 #include "ggml-backend-impl.h"
@@ -113,6 +114,12 @@ static void launch_gated_delta_net(
     if (head != nullptr) {
         GGML_ASSERT(S_v == 128 && !KDA && !keep_rs_t && replay && cols_per_warp == gdn_cols_per_warp && num_warps == 4 && warp_size == 32);
         a.qk_eps = head->eps; a.qk_scale = head->scale;
+        if (head->n_slots == 0 && rp.ctl != nullptr && ggml_cuda_gdn_block_usable(H, n_tokens, n_seqs)) {
+            ggml_cuda_mk_direct(mk, stream);
+            ggml_cuda_gdn_block_launch(a, head->ng, stream);
+            return;
+        }
+        GGML_ASSERT(head->ng.out == nullptr);
         gdn_head_args c;
         c.x = head->x; c.state = head->state; c.ids = head->ids; c.state_row = head->state_row;
         c.n_ch = (int) head->n_ch; c.n_t = (int) n_tokens; c.n_slots = head->n_slots; c.gz = (int) grid_dims.z;
