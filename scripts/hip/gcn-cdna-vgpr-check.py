@@ -87,6 +87,10 @@ def main():
     }
 
     functions = parse_log_file(log_file)
+    if not functions:
+        print(f"Error: no kernel resource remarks parsed from {log_file}", file=sys.stderr)  # noqa: NP100
+        sys.exit(1)
+    print(f"Checked {len(functions)} kernels")  # noqa: NP100
     found_issues = False
 
     # First print all ignored functions (deduplicated)
