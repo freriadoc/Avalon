@@ -14,9 +14,9 @@
 #define GGML_CUDA_FWHT_BLOCK_NT 256
 
 template <int N, typename T>
-__launch_bounds__(4*ggml_cuda_get_physical_warp_size(), 1)
+__launch_bounds__(4*32, 1)
 __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, const float scale) {
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int warp_size = 32;
 
     const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
 
@@ -76,7 +76,7 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
 template <int N, int NT, typename T>
 __launch_bounds__(NT, 1)
 __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows, const float scale) {
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int warp_size = 32;
     constexpr int NE        = N / NT;
     static_assert(NE >= 1 && N % NT == 0 && NT % warp_size == 0, "bad FWHT block shape");
 
@@ -158,8 +158,7 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_t
 
     const T *     src_d = (const T *) src->data;
     float *       dst_d = (float *) dst->data;
-
-    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    const int warp_size = 32;
     const int rows_per_block = 4;
 
     const int64_t num_blocks = (rows + rows_per_block - 1) / rows_per_block;
@@ -255,7 +254,7 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
 // sigmoid of its gate (unary_gated_op_kernel's op_sigmoid(g) * x), and the q8_1 blocks of the product as
 // quantize_q8_1 writes them (N % 32 == 0: a register index of the warp is a block).
 template <int N>
-__launch_bounds__(4*ggml_cuda_get_physical_warp_size(), 1)
+__launch_bounds__(4*32, 1)
 __global__ void fwht_gate_cuda(const float * src, const fwht_gate_args a, const int64_t n_rows) {
     const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
     if (r >= n_rows) {
@@ -331,7 +330,7 @@ static fwht_gate_args fwht_gate_args_of(const ggml_tensor * gate, ggml_tensor * 
 void ggml_cuda_fwht_gate_launch(const float * rows, int64_t n_rows, const fwht_gate_args & a, cudaStream_t stream) {
     const int rows_per_block = 4;
     const dim3 grid((n_rows + rows_per_block - 1) / rows_per_block, 1, 1);
-    const dim3 block(ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size, rows_per_block, 1);
+    const dim3 block(32, rows_per_block, 1);
     fwht_gate_cuda<64><<<grid, block, 0, stream>>>(rows, a, n_rows);
 }
 
@@ -390,7 +389,7 @@ int ggml_cuda_try_fuse_fwht_gate(ggml_backend_cuda_context & ctx, ggml_cgraph * 
 // rr = r % rows_per_set of the set_rows row r / rows_per_set, which goes to destination row idx[r / rows_per_set].
 // The body: fwht-sr.cuh.
 template <int N, typename B>
-__launch_bounds__(4*ggml_cuda_get_physical_warp_size(), 1)
+__launch_bounds__(4*32, 1)
 __global__ void fwht_set_rows_cuda(const fwht_set_rows_args a) {
     fwht_set_rows_body<N, B>(a, (int64_t) blockIdx.x * blockDim.y + threadIdx.y, threadIdx.x);
 }
@@ -471,7 +470,7 @@ int ggml_cuda_try_fuse_fwht_set_rows(ggml_backend_cuda_context & ctx, ggml_cgrap
     const int64_t dst_row_blocks = sr->nb[1] / ggml_type_size(sr->type);
     const int rows_per_block = 4;
     const dim3 grid((n_rows + rows_per_block - 1) / rows_per_block, 1, 1);
-    const dim3 block(ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size, rows_per_block, 1);
+    const dim3 block(32, rows_per_block, 1);
     fwht_set_rows_args a;
     a.src = (const float *) rows->data; a.idx = (const int64_t *) sr->src[1]->data; a.dst = sr->data;
     a.rows_per_set = rows_per_set; a.dst_row_blocks = dst_row_blocks; a.n_rows = n_rows; a.scale = 1.0f / sqrtf(64.0f);

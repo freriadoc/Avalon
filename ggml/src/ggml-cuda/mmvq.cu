@@ -2643,8 +2643,10 @@ struct mmvq_gu_down_args {
     unsigned * chunk_cnt; uint32_t gx, dx, gy, target_gu, target_dn;
 };
 
-#if defined(GGML_USE_HIP)
+#if defined(GGML_USE_HIP) && HIP_VERSION < 10020000
 #define MMVQ_GU_DOWN_VGPR __attribute__((amdgpu_num_vgpr(144)))   // 10 waves per SIMD, as the separate up / gate kernel
+#elif defined(GGML_USE_HIP)
+#define MMVQ_GU_DOWN_VGPR
 #else
 #define MMVQ_GU_DOWN_VGPR
 #endif
