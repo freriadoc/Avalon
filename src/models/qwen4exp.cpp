@@ -1125,6 +1125,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
 }
 
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
+static bool qsa_decode_on() {
+    static const bool on = !getenv("LLAMA_QSA_DECODE") || atoi(getenv("LLAMA_QSA_DECODE")) != 0;
+    return on;
+}
+
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
     llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
@@ -1156,6 +1161,7 @@ public:
         }
 
         res &= fixed == (params.cparams.flash_attn && mctx->kpool_fixed(params.ubatch));
+        res &= all == (fixed && qsa_decode_on() && mctx->kpool_all_selected());
         if (fixed) {
             // every size is the cache's, the live counts are read on the device (layout_meta)
             res &= k_idxs->ne[0]    == params.ubatch.n_tokens;
@@ -1205,6 +1211,7 @@ public:
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
+    bool all = false;   // a fixed graph whose live blocks are all selected (kpool_all_selected): it changes once, at the top-k
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
@@ -1297,6 +1304,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     }
 
     inp->n_kv       = fixed ? (uint32_t) inp->cell_pos->ne[0] : mctx_idx->get_n_kv();
+    inp->all        = fixed && qsa_decode_on() && mctx_hyb->kpool_all_selected();
     add_new_pool_inputs(inp.get(), mctx_hyb, kpool);
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
@@ -1371,7 +1379,8 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
     // the query's projection next to the key's when the selection needs it (below): a backend can run the two products of
     // the same input in one launch
     ggml_tensor * q_proj = nullptr;
-    if (!store_only && !(std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool) == n_pool && !inp_kpool->fixed)) {
+    const bool all = !store_only && inp_kpool->all && inp_kpool->cache_safe && inp_kpool->pos_mode;   // no scores, no top-k
+    if (!store_only && !all && !(std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool) == n_pool && !inp_kpool->fixed)) {
         q_proj = build_lora_mm(model.layers[il].index_q_proj, cur);
         ggml_build_forward_expand(gf, k_raw);
         ggml_build_forward_expand(gf, q_proj);
@@ -1444,13 +1453,16 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
         return res_all;
     }
 
-    ggml_tensor * q = q_proj ? q_proj : build_lora_mm(model.layers[il].index_q_proj, cur);
-    q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
-    q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
-    q = ggml_rope_multi(ctx0, q, inp_pos, nullptr,
-            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow);
-    cb(q, "indexer_q", il);
+    ggml_tensor * q = nullptr;
+    if (!all) {
+        q = q_proj ? q_proj : build_lora_mm(model.layers[il].index_q_proj, cur);
+        q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
+        q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
+        q = ggml_rope_multi(ctx0, q, inp_pos, nullptr,
+                n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+                ext_factor, attn_factor, beta_fast, beta_slow);
+        cb(q, "indexer_q", il);
+    }
 
     const int64_t n_kv     = inp_kpool->n_kv;
     const int64_t n_sel    = inp_kpool->n_sel;
@@ -1551,8 +1563,7 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
     // a fixed graph's selection and attention in one op (ggml_qsa_decode; LLAMA_QSA_DECODE=0: the nodes below), every
     // size the cache's and the live counts read on the device: the indexer, top-k, gathers, mask and flash attention
     // nodes of the selection below in one, each step working on the live pools and cells only
-    static const bool qsa_decode = !getenv("LLAMA_QSA_DECODE") || atoi(getenv("LLAMA_QSA_DECODE")) != 0;
-    if (qsa_decode && cparams.flash_attn && inp_kpool->fixed && inp_kpool->cache_safe && pos_mode) {
+    if (qsa_decode_on() && cparams.flash_attn && inp_kpool->fixed && inp_kpool->cache_safe && pos_mode) {
         qsa_sel res_d;
         res_d.decode    = true;
         res_d.all_cells = true;

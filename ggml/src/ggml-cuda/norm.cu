@@ -1615,6 +1615,9 @@ void ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, con
     a.nrows = (int) x->ne[1]; a.nchannels = (int) x->ne[2]; a.nsamples = (int) x->ne[3];
     a.dst_unused = img.p && dst_unused;
     a.x16 = x16;
+#if !defined(GGML_USE_HIP)
+    a.o16 = ctx.x16_mm != nullptr && ctx.x16_p == dst->data && !img.p && !dst_q8_1 && ncols <= 32*block_size && ncols % 64 == 0;   // ggml_cuda_dense_x16_plan
+#endif
     if (img.p) {
         ggml_cuda_mk_direct(ctx.mk, ctx.stream());   // the image's variant is not recorded: the pending tasks first
 #if !defined(GGML_USE_HIP)

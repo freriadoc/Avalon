@@ -4392,7 +4392,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--spec-draft-ubatch-size", "-ubd", "--ubatch-size-draft"}, "N",
-        string_format("physical batch size of the draft context (default: %d, 0 = the target's -ub); "
+        string_format("physical batch size of the draft context (default: %d, 0 = the target's -ub, 1024 at most); "
             "the draft compute buffer scales with it", params.speculative.draft.n_ubatch),
         [](common_params & params, int value) {
             params.speculative.draft.n_ubatch = value;

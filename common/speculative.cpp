@@ -4304,9 +4304,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
         }
         result.model                 = params_spec.mparams;
         result.n_gpu_layers          = params_spec.n_gpu_layers;
-        if (params_spec.n_ubatch > 0) {
-            result.n_ubatch          = params_spec.n_ubatch;
-        }
+        // 0: at most 1024. With the target's (32768), a draft's graph reserved up to 10 GiB, which the expert cache kept
+        // free for it: the target's first prompts were read by batches of 512 (RTX 3090, 131k: 1 745 t/s against 8 182)
+        result.n_ubatch              = params_spec.n_ubatch > 0 ? params_spec.n_ubatch : std::min(result.n_ubatch, 1024);
         result.tensor_buft_overrides = params_spec.tensor_buft_overrides;
 
         // a draft pinned to a single device doesn't need the meta wrapper an inherited -sm tensor would give it

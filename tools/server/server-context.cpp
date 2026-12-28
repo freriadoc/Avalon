@@ -1878,8 +1878,8 @@ private:
                 }
                 ckpt_spare.trim();
                 ckpt_spare_dft.trim();
-                ckpt_spare.prepare();
-                ckpt_spare_dft.prepare();
+                ckpt_spare.prepare(true);
+                ckpt_spare_dft.prepare(true);
                 // the prompt cache's staging for this slot's next save (server_prompt_cache::stage_reserve)
                 if (prompt_cache && slot.task && slot.task->type == SERVER_TASK_TYPE_COMPLETION && !slot.task->is_child() &&
                         slot.prompt.n_tokens() > 0 && !server_prompt_cache::sync_mode()) {
@@ -3218,7 +3218,8 @@ private:
             ckpt_pending_size_dft = llama_state_seq_capture(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         }
         if (n_captured == 0 || ckpt_pending_size_dft == 0) {
-            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            static const bool dft_spare = getenv("CKPT_SPARES") == nullptr;
+            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, dft_spare ? &ckpt_spare_dft : nullptr);
         }
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -4848,6 +4849,27 @@ private:
                         }
                     }
 
+                    // TEST (LLAMA_SHORT_READ=N, 0: off): a new part of at most N tokens after a cached prefix (a chat turn) is read by pieces of 32,
+                    // 16, 8, 4, 2 and 1 tokens: the graphs kept for small ubatches are one per token count, and a turn's count is new nearly
+                    // every time (graph built, placed and launched by the host); these six serve every length
+                    static const int32_t short_read = getenv("LLAMA_SHORT_READ") ? atoi(getenv("LLAMA_SHORT_READ")) : 0;
+                    static const int32_t short_max  = getenv("LLAMA_SHORT_READ_W") ? atoi(getenv("LLAMA_SHORT_READ_W")) : 32;
+                    const bool short_win = short_read > 0 && slot.stats.n_prompt_cached > 0 && params_base.n_parallel == 1 && !has_mtmd &&
+                        slot.task->n_tokens() - slot.stats.n_prompt_cached <= short_read;
+                    if (short_win) {
+                        const int32_t pos = slot.prompt.n_tokens();
+                        int32_t r = slot.task->n_tokens() - pos;
+                        r = r > 4 ? r - 4 : r;
+                        if (last_user_pos > pos && last_user_pos < pos + r) {
+                            r = last_user_pos - pos;
+                        }
+                        int32_t w = short_max;
+                        while (w > r) {
+                            w /= 2;
+                        }
+                        n_batch_cur = std::min<int32_t>(n_batch_cur, (int32_t) batch.size() + std::max(1, w));
+                    }
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_cur) {
                         // get next token to process
@@ -4943,7 +4965,10 @@ private:
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    if (short_win && slot.task->n_tokens() - n_tokens_start > 4) {
+                        near_prompt_end = false;   // no checkpoint per piece: the last user message's and the one 4 tokens before the end
+                    }
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;

@@ -19,6 +19,7 @@
 // back in the pool first (ggml_cuda_hc_tiles_plain), the host by ggml_cuda_hc_tiles_read.
 
 #include "hc-tiles.cuh"
+#include "gdn-gates-body.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -40,6 +41,16 @@ int ggml_cuda_hc_tiles_min() {
         const int n = e ? atoi(e) : 3;
         return n <= 0 ? 0 : std::max(n, 2);
     }();
+    return v;
+#endif
+}
+
+// GGML_CUDA_DENSE_TILES: 1 the in-projections of the linear attentions, 2 the out-projections
+int ggml_cuda_dense_tiles_on() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return 0;
+#else
+    static const int v = ggml_cuda_hc_tiles_min() == 0 ? 0 : getenv("GGML_CUDA_DENSE_TILES") ? atoi(getenv("GGML_CUDA_DENSE_TILES")) : 3;
     return v;
 #endif
 }
@@ -437,12 +448,14 @@ struct hct_copy {
     std::string name;
     int n_embd, n_lo;
     bool up;
+    bool dense = false;      // a dense matrix (GGML_CUDA_DENSE_TILES), no inject matrix: d_rows rows of d_nb blocks
+    int d_rows = 0, d_nb = 0;
     size_t q_bytes, w_bytes, i_bytes, bytes;   // the codes, codes + scales, inject's tile (down), the bytes added in VRAM
     char * mem = nullptr;                      // the bytes added: inject's tile (none for an up matrix)
     const char * tiles() const { return (const char *) data; }
     const char * inj() const { return mem; }
-    int nrows() const { return up ? HCT_HC*n_embd : n_lo; }
-    int nb() const { return (up ? n_lo : HCT_HC*n_embd)/QK8_0; }
+    int nrows() const { return dense ? d_rows : up ? HCT_HC*n_embd : n_lo; }
+    int nb() const { return dense ? d_nb : (up ? n_lo : HCT_HC*n_embd)/QK8_0; }
     int chunk = -1;
     bool placed = false, failed = false, written = false;
 };
@@ -495,7 +508,24 @@ static bool hct_shape(const ggml_tensor * t, const int device, hct_copy & c) {
         c.bytes = c.i_bytes;
         return true;
     };
-    return take(hct_q4::NE, hct_q4::NLO) || take(hct_fn::NE, hct_fn::NLO);
+    if (take(hct_q4::NE, hct_q4::NLO) || take(hct_fn::NE, hct_fn::NLO)) {
+        return true;
+    }
+    // the products of the linear and full attentions of Qwen4: in (12288 x 2048 with its gates) and out (2048 x 4096)
+    const int dense = ggml_cuda_dense_tiles_on();
+    const bool in  = (dense & 1) && t->ne[0] == 2048 && (     // (attn_qkv_gate and ssm_beta_alpha in the file: the loader gives their halves)
+        (t->ne[1] == 8192 && strstr(t->name, "attn_qkv.weight")) || (t->ne[1] == 4096 && strstr(t->name, "attn_gate.weight")) ||
+        (t->ne[1] == 32 && (strstr(t->name, "ssm_beta.weight") || strstr(t->name, "ssm_alpha.weight"))));
+    const bool out = (dense & 2) && t->ne[0] == 4096 && t->ne[1] == 2048 && (strstr(t->name, "ssm_out.weight") || strstr(t->name, "attn_output.weight"));
+    if (!in && !out) {
+        return false;
+    }
+    c.dense = true; c.up = false; c.n_embd = 0; c.n_lo = 0;
+    c.d_rows = (int) t->ne[1]; c.d_nb = (int) (t->ne[0]/QK8_0);
+    c.q_bytes = (size_t) c.d_rows*c.d_nb*QK8_0;
+    c.w_bytes = (c.q_bytes + (size_t) c.d_rows*c.d_nb*sizeof(half) + 255) & ~(size_t) 255;
+    c.i_bytes = c.bytes = 0;
+    return true;
 }
 
 size_t ggml_cuda_hc_tiles_weight_bytes(const ggml_tensor * t, int device) {
@@ -582,7 +612,7 @@ static void hct_write(const hct_copy & c, void * tmp, cudaStream_t stream) {
     hct_pack<<<nrows/16, 256, 0, stream>>>((const block_q8_0 *) c.data, nrows, c.up, c.n_embd, nb, (uint4 *) to, (half *) (to + c.q_bytes));
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpyAsync(const_cast<void *>(c.data), to, c.q_bytes/QK8_0*sizeof(block_q8_0), cudaMemcpyDeviceToDevice, stream));
-    if (!c.up) {
+    if (!c.up && !c.dense) {
         hct_write_inject(c, stream);
     }
 }
@@ -619,7 +649,7 @@ void ggml_cuda_hc_tiles_prepare(int device, cudaStream_t stream) {
         if (c.device != device || !c.placed || c.written) {
             continue;
         }
-        if (!c.up) {
+        if (!c.up && !c.dense) {
             const auto it = g_hct_inject.find(hct_key(c.buffer, c.name, "_down"));
             if (it == g_hct_inject.end()) {
                 GGML_LOG_WARN("%s: %s: no Q8_0 inject matrix beside it, its boundary keeps the other kernels\n", __func__, c.name.c_str());
@@ -896,6 +926,248 @@ void ggml_cuda_hc_tiles_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_
     }
 }
 
+// ---------------------------------------------------------------- dense products
+
+// Products of 1 to 8 tokens over Q8_0 matrices in tiles, the epilogue of a linear attention's in-projection in the same launch.
+// Adapted from QEngine (bpx03, MIT, licenses/LICENSE-qengine; gemv_w8v_kernel and gemv_w8_conv, src/common/kernels): a block a tile of 16 rows, a few warps along
+// the columns, all the tokens at once on the FP16 tensor cores, the causal convolution of the tile's channels after the sums.
+// Two blocks of 32 columns at a time, the next two in flight. RTX 3090, Qwen4's in-projection (12288 x 2048) at 3 tokens, launches in a row: 34.0 us
+// with the convolution, against 33.5 for mul_mat_vec_q and 4.4 for the convolution and the gates
+enum { DNT_PLAIN, DNT_CONV, DNT_ALPHA, DNT_BETA };
+struct dnt_part { const uint4 * q; const half * s; float * y; int ldy, first, kind; };
+struct dnt_kargs {
+    dnt_part p[4]; int np;
+    const float * x; int ldx, nb, m;
+    // conv: channel c of the state's row (3 values a channel), the weights [c][4], silu(sum) in out [t][n_ch]; the state after token tail_col in each slot
+    const float * state; const int32_t * ids; int64_t state_row; const float * w; float * out; int n_ch, n_slots;
+    float * slot[8]; int tail_col[8];
+    const float * dt, * a; float * g, * beta; int H;           // gates: softplus(alpha + dt) a, sigmoid(beta)
+};
+static __device__ __forceinline__ uint4 hct_ld(const uint4 * p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+// X16: the activation in FP16, every 64 values in the first half of their place in FP32 (its writers work on parts of a row, and may write over what they read)
+template <bool X16>
+static __global__ void dnt_mul(const dnt_kargs a) {
+    __shared__ float red[8][32][4];
+    __shared__ float val[16][8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, npw = blockDim.x >> 5, g = lane >> 2, t4 = lane & 3, nu = a.nb/2, m = a.m;
+    int ip = 0;
+    while (ip + 1 < a.np && (int) blockIdx.x >= a.p[ip + 1].first) {
+        ++ip;
+    }
+    const dnt_part & P = a.p[ip];
+    const int r = blockIdx.x - P.first, ub = warp*nu/npw, ue = (warp + 1)*nu/npw;
+    const uint4 * qp = P.q + (size_t) r*a.nb*32 + lane;
+    const half  * sp = P.s + (size_t) r*a.nb*16 + g;
+    const bool act = g < m;
+    const float * xr = a.x + (size_t) (act ? g : 0)*a.ldx + (X16 ? 0 : 2*t4);
+    uint4 n0 = {}, n1 = {};
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (ub < ue) {
+        n0 = hct_ld(qp + (size_t) ub*64); n1 = hct_ld(qp + (size_t) ub*64 + 32);
+    }
+    for (int u = ub; u < ue; ++u) {
+        const uint4 w[2] = { n0, n1 };
+        if (u + 1 < ue) {
+            n0 = hct_ld(qp + (size_t) (u + 1)*64); n1 = hct_ld(qp + (size_t) (u + 1)*64 + 32);
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int b = u*2 + i;
+            const uint32_t ws[4] = { w[i].x, w[i].y, w[i].z, w[i].w };
+            float c[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t aa[4] = { hct_s8x2(ws[2*h], 0), hct_s8x2(ws[2*h], 1), hct_s8x2(ws[2*h + 1], 0), hct_s8x2(ws[2*h + 1], 1) };
+                uint32_t b0 = 0, b1 = 0;
+                if (X16) {
+                    if (act) {
+                        const half * xh = (const half *) xr + 2*t4 + b*32 + (b >> 1)*64 + h*16;
+                        b0 = *(const uint32_t *) xh; b1 = *(const uint32_t *) (xh + 8);
+                    }
+                } else if (act) {
+                    const float2 f0 = *(const float2 *) (xr + b*32 + h*16), f1 = *(const float2 *) (xr + b*32 + h*16 + 8);
+                    b0 = hct_h2(f0.x, f0.y); b1 = hct_h2(f1.x, f1.y);
+                }
+                hct_mma(c, aa, b0, b1);
+            }
+            const float s0 = __half2float(sp[(size_t) b*16]), s1 = __half2float(sp[(size_t) b*16 + 8]);
+            acc[0] += c[0]*s0; acc[1] += c[1]*s0; acc[2] += c[2]*s1; acc[3] += c[3]*s1;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        red[warp][lane][i] = acc[i];
+    }
+    __syncthreads();
+    if (warp != 0) {
+        return;
+    }
+    for (int k = 1; k < npw; ++k) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            acc[i] += red[k][lane][i];
+        }
+    }
+    const int row = r*16;
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const int tok = 2*t4 + n;
+        if (P.kind == DNT_PLAIN) {
+            if (tok < m) {
+                P.y[(size_t) tok*P.ldy + row + g] = acc[n]; P.y[(size_t) tok*P.ldy + row + g + 8] = acc[2 + n];
+            }
+        } else {
+            val[g][tok] = acc[n]; val[g + 8][tok] = acc[2 + n];
+        }
+    }
+    if (P.kind == DNT_PLAIN) {
+        return;
+    }
+    __syncwarp();
+    if (lane >= 16) {
+        return;
+    }
+    const int c = row + lane;
+    if (P.kind != DNT_CONV) {
+        for (int t = 0; t < m; ++t) {
+            const float v = val[lane][t];
+            if (P.kind == DNT_ALPHA) {
+                a.g[t*a.H + c] = gdn_gates_softplus(v + a.dt[c])*a.a[c];
+            } else {
+                a.beta[t*a.H + c] = gdn_gates_sigmoid(v);
+            }
+        }
+        return;
+    }
+    const float * st = a.state + (a.ids ? (int64_t) a.ids[0]*a.state_row : 0) + (int64_t) c*3;
+    float win[3 + HCT_MAX_T], wc[4];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        win[k] = st[k];
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        wc[k] = a.w[c*4 + k];
+    }
+#pragma unroll
+    for (int t = 0; t < HCT_MAX_T; ++t) {
+        win[3 + t] = t < m ? val[lane][t] : 0.0f;
+    }
+#pragma unroll
+    for (int t = 0; t < HCT_MAX_T; ++t) {
+        if (t < m) {
+            const float s = win[t]*wc[0] + win[t + 1]*wc[1] + win[t + 2]*wc[2] + win[t + 3]*wc[3];
+            a.out[(size_t) t*a.n_ch + c] = s/(1.0f + expf(-s));
+        }
+    }
+    for (int k = 0; k < a.n_slots; ++k) {
+        float * o = a.slot[k] + (int64_t) c*3;
+        const int tc = a.tail_col[k];
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            o[j] = win[tc + j];
+        }
+    }
+}
+
+// the tiles of w, or of the whole tiles of rows it is a view of
+static bool dnt_get(const ggml_tensor * w, const int device, dnt_part & p, int & tiles) {
+    hct_copy c;
+    if (ggml_cuda_dense_tiles_on() == 0 || !hct_replaced(w, c) || !c.dense || c.device != device || w->ne[0] != (int64_t) c.d_nb*QK8_0 || !ggml_is_contiguous(w)) {
+        return false;
+    }
+    const size_t off = (const char *) w->data - (const char *) c.data, row = c.d_nb*sizeof(block_q8_0);
+    if (off % (16*row) != 0 || w->ne[1] % 16 != 0) {
+        return false;
+    }
+    const size_t r0 = off/row;
+    p.q = (const uint4 *) ((const char *) c.data + r0*c.d_nb*QK8_0);
+    p.s = (const half *) ((const char *) c.data + c.q_bytes) + r0*c.d_nb;
+    tiles = (int) (w->ne[1]/16);
+    return true;
+}
+static bool dnt_act(const ggml_tensor * x) {
+    return x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->nb[1] % 8 == 0 && (uintptr_t) x->data % 8 == 0 && x->ne[1] >= 1 && x->ne[1] <= HCT_MAX_T &&
+        x->ne[2] == 1 && x->ne[3] == 1;
+}
+static void dnt_launch(ggml_backend_cuda_context & ctx, dnt_kargs & k, const ggml_tensor * x, const int blocks, const bool x16 = false) {
+    k.x = (const float *) x->data; k.ldx = (int) (x->nb[1]/sizeof(float)); k.nb = (int) (x->ne[0]/QK8_0); k.m = (int) x->ne[1];
+    if (x16) {
+        dnt_mul<true><<<blocks, blocks > 200 ? 128 : 256, 0, ctx.stream()>>>(k);
+    } else {
+        dnt_mul<false><<<blocks, blocks > 200 ? 128 : 256, 0, ctx.stream()>>>(k);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool ggml_cuda_dense_tiles_noted(const ggml_tensor * w) {
+    if (ggml_cuda_dense_tiles_on() == 0 || !w) {
+        return false;
+    }
+    while (w->view_src) {
+        w = w->view_src;
+    }
+    std::lock_guard<std::mutex> lock(g_hct_mutex);
+    return std::any_of(g_hct_copies.begin(), g_hct_copies.end(), [&](const hct_copy & c) { return c.dense && !c.failed && c.data == w->data; });
+}
+
+bool ggml_cuda_dense_tiles_ready(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm) {
+    dnt_part p;
+    int tiles = 0;
+    return dnt_get(mm->src[0], ctx.device, p, tiles) && dnt_act(mm->src[1]) && mm->type == GGML_TYPE_F32 && mm->nb[0] == sizeof(float);
+}
+
+bool ggml_cuda_dense_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * dst) {
+    dnt_kargs k = {};
+    int tiles = 0;
+    if (!dnt_get(w, ctx.device, k.p[0], tiles) || !dnt_act(x) || dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    k.np = 1;
+    k.p[0].y = (float *) dst->data; k.p[0].ldy = (int) (dst->nb[1]/sizeof(float));
+    const bool x16 = ctx.x16_mm == dst;     // ggml_cuda_dense_x16_plan
+    if (x16) {
+        ctx.x16_mm = nullptr;
+    }
+    dnt_launch(ctx, k, x, tiles, x16);
+    return true;
+}
+
+bool ggml_cuda_dense_tiles_gdn(ggml_backend_cuda_context & ctx, const ggml_cuda_dense_tiles_gdn_args & a) {
+    dnt_kargs k = {};
+    const ggml_tensor * mm[4] = { a.qkv, a.z, a.alpha, a.beta };
+    const int kind[4] = { DNT_CONV, DNT_PLAIN, DNT_ALPHA, DNT_BETA };
+    int blocks = 0;
+    for (int i = 0; i < 4; ++i) {
+        int tiles = 0;
+        if (!mm[i] || !dnt_get(mm[i]->src[0], ctx.device, k.p[i], tiles)) {
+            return false;
+        }
+        k.p[i].first = blocks; k.p[i].kind = kind[i];
+        blocks += tiles;
+    }
+    if (!dnt_act(a.qkv->src[1]) || a.n_slots > 8 || a.alpha->src[0]->ne[1] != a.beta->src[0]->ne[1]) {
+        return false;
+    }
+    k.np = 4;
+    k.p[1].y = (float *) a.z->data; k.p[1].ldy = (int) (a.z->nb[1]/sizeof(float));
+    k.state = a.state; k.ids = a.ids; k.state_row = a.state_row; k.w = a.w; k.out = a.out; k.n_ch = (int) a.qkv->src[0]->ne[1]; k.n_slots = a.n_slots;
+    for (int i = 0; i < a.n_slots; ++i) {
+        k.slot[i] = a.slot[i]; k.tail_col[i] = a.tail_col[i];
+    }
+    k.dt = a.dt; k.a = a.a; k.g = a.g; k.beta = a.beta_out; k.H = (int) a.alpha->src[0]->ne[1];
+    dnt_launch(ctx, k, a.qkv->src[1], blocks);
+    return true;
+}
+
 #else // no FP16 tensor cores
 
 bool   ggml_cuda_hc_tiles_ready(int, const ggml_cuda_hc_tiles_args &) { return false; }
@@ -915,4 +1187,8 @@ bool   ggml_cuda_hc_tiles_tracks(const ggml_tensor *) { return false; }
 void   ggml_cuda_hc_tiles_open(const ggml_tensor *) {}
 void   ggml_cuda_hc_tiles_close(const ggml_tensor *) {}
 
+bool   ggml_cuda_dense_tiles_noted(const ggml_tensor *) { return false; }
+bool   ggml_cuda_dense_tiles_ready(const ggml_backend_cuda_context &, const ggml_tensor *) { return false; }
+bool   ggml_cuda_dense_tiles_mul(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *) { return false; }
+bool   ggml_cuda_dense_tiles_gdn(ggml_backend_cuda_context &, const ggml_cuda_dense_tiles_gdn_args &) { return false; }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

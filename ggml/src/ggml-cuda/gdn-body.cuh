@@ -30,7 +30,19 @@ struct gated_delta_net_args {
     gdn_replay_args rp;
     int gz, nwarps;   // the grid's z (column blocks) and the warps of a block
     int st_slc;       // GGML_CUDA_GDN_STORE_SLC: the state written slc dlc (RDNA3)
+    float qk_eps = 0.0f, qk_scale = 1.0f;   // qk_norm: the l2 norm of q and k, left to this kernel
 };
+
+// lane ^ off for off < 16: a DPP move, no trip through shared memory (RDNA, wave32)
+template <int off>
+static __device__ __forceinline__ float gdn_shfl_xor(const float x) {
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+    const int i = __float_as_int(x);
+    return __int_as_float(__builtin_amdgcn_update_dpp(0, i, 0x160 + off, 0xf, 0xf, false));
+#else
+    return __shfl_xor_sync(0xffffffff, x, off, WARP_SIZE);
+#endif
+}
 
 // TEST (16 Dec.): the state written just before the FFN of the layer leaves dirty L2 lines the gate's reads write back
 // (bench: gate 37.2 -> 40.8 us after 2 MiB written; slc dlc 39.4)
@@ -46,7 +58,7 @@ static __device__ __forceinline__ void gdn_store_state(float * p, const float x,
 }
 
 // head h_idx, sequence, column block bz, warp ty of nwarps, lane
-template <int S_v, bool KDA, bool keep_rs_t, int cols_per_warp, bool replay>
+template <int S_v, bool KDA, bool keep_rs_t, int cols_per_warp, bool replay, bool qk_norm = false>
 static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_net_args & a, const uint32_t h_idx,
         const uint32_t sequence, const uint32_t bz, const int ty, const int nwarps, const int lane_) {
     auto q = a.q;
@@ -206,6 +218,23 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
             k_reg[r] = k_t[i];
             q_reg[r] = q_t[i];
         }
+        // qk_norm: q and k are left as the convolution gave them; the scales of their l2 norm (a head is these 8 lanes'
+        // values) go to the products they enter
+        [[maybe_unused]] float fk = 1.0f, fq = 1.0f;
+        if constexpr (qk_norm) {
+            static_assert(S_v == 128 && lanes_per_col == 8 && !KDA, "qk_norm: heads of 128 in segments of 8 lanes");
+            float nk = 0.0f, nq = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                nk += k_reg[r] * k_reg[r];
+                nq += q_reg[r] * q_reg[r];
+            }
+            nk += gdn_shfl_xor<4>(nk); nq += gdn_shfl_xor<4>(nq);
+            nk += gdn_shfl_xor<2>(nk); nq += gdn_shfl_xor<2>(nq);
+            nk += gdn_shfl_xor<1>(nk); nq += gdn_shfl_xor<1>(nq);
+            fk = a.qk_scale * rsqrtf(nk * (1.0f / S_v) + a.qk_eps);
+            fq = a.qk_scale * rsqrtf(nq * (1.0f / S_v) + a.qk_eps);
+        }
 
         if constexpr (replay) {
             if (defer) {
@@ -216,7 +245,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
                 if (first && (int64_t) h_idx < rp.n_k_heads) {
 #pragma unroll
                     for (int r = 0; r < rows_per_lane; r++) {
-                        row[h_idx * S_v + r * lanes_per_col + lane_in_col] = k_reg[r];
+                        row[h_idx * S_v + r * lanes_per_col + lane_in_col] = qk_norm ? fk * k_reg[r] : k_reg[r];
                     }
                 }
                 if (lane_in_col == 0) {
@@ -249,9 +278,15 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
                 kv_shard += s_shard[r] * k_reg[r];
             }
             float kv_col = warp_reduce_sum<lanes_per_col>(kv_shard);
+            if constexpr (qk_norm) {
+                kv_col *= fk;
+            }
 
             // delta[col] = (v[col] - g * kv[col]) * beta
             float delta_col = (v_t[col] - g_val * kv_col) * beta_val;
+            if constexpr (qk_norm) {
+                delta_col *= fk;
+            }
 
             // fused: S[i][col] = g * S[i][col] + k[i] * delta[col]
             // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
@@ -263,6 +298,9 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
             }
 
             float attn_col = warp_reduce_sum<lanes_per_col>(attn_partial);
+            if constexpr (qk_norm) {
+                attn_col *= fq;
+            }
 
             if (lane_in_col == 0) {
                 attn_data[col] = attn_col * scale;

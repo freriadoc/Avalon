@@ -70,6 +70,22 @@ struct ggml_cuda_hc_tiles_write {   // around a write of t's bytes
     const ggml_tensor * t;
 };
 
+// ---- dense Q8_0 matrices in the same tiles (GGML_CUDA_DENSE_TILES: 0 off, 1 the linear attentions' in-projections, 2 the attentions' out-projections)
+int  ggml_cuda_dense_tiles_on();
+bool ggml_cuda_dense_tiles_noted(const ggml_tensor * w);   // w (or what it is a view of) will be in these tiles, or is: for graph_optimize, before the first graph
+// dst = w x for 1 to 8 tokens; false: not a dense matrix in tiles, or not this product
+// the product mm would be served by the tiles
+bool ggml_cuda_dense_tiles_ready(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm);
+bool ggml_cuda_dense_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * dst);
+// a linear attention's four products of one activation, the causal convolution (silu, its state's slots written too) and the gates, in one launch
+struct ggml_cuda_dense_tiles_gdn_args {
+    const ggml_tensor * qkv, * z, * alpha, * beta;             // the products' nodes; qkv's own output is not written
+    const float * state; const int32_t * ids; int64_t state_row; const float * w; float * out;
+    int n_slots; float * slot[8]; int tail_col[8];
+    const float * dt, * a; float * g, * beta_out;
+};
+bool ggml_cuda_dense_tiles_gdn(ggml_backend_cuda_context & ctx, const ggml_cuda_dense_tiles_gdn_args & a);
+
 // Line j (0 - 15) of tile r of a matrix in tiles: n_rows rows (a multiple of 16) of nb blocks of 32 codes, the codes
 // [r][block][32] uint4 then the scales [r][block][16]. codes(i, p): the codes 2p and 2p + 1 of block i (p 0 - 15) in the
 // low half of the word; a block's sixteen pairs are in four neighbouring uint4 (q4)

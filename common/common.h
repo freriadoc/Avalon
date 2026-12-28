@@ -351,7 +351,7 @@ struct common_params_speculative_draft {
     llama_context * ctx_dft = nullptr;
 
     int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
-    int32_t n_ubatch     = 0;  // physical batch size of the draft context (0 - the target's)
+    int32_t n_ubatch     = 0;  // physical batch size of the draft context (0 - the target's, 1024 at most)
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
@@ -1332,8 +1332,9 @@ struct common_checkpoint_spare {
     void resize(std::vector<uint8_t> & data, size_t size);
 
     // the next spare prepared by a thread, if none is there or on its way: called when an answer is done, so that the
-    // ~50 ms of page faults do not run beside its steps. A request that comes before it is done waits for it
-    void prepare();
+    // ~50 ms of page faults do not run beside its steps. A request that comes before it is done waits for it.
+    // answer_done: as many as that request took (2 at most: a turn's checkpoints before its last message and at its end)
+    void prepare(bool answer_done = false);
 
     // the buffer of a checkpoint that goes (its pages already there) kept as the spare, or behind it for the request's next
     // checkpoints (data left empty): freeing two states of 118 MiB before a request's first batch held it 17 ms, by a thread
@@ -1344,13 +1345,15 @@ struct common_checkpoint_spare {
     void trim();
 
 private:
-    static constexpr size_t floor_bytes = (size_t) 16 << 20;   // small states: nothing to gain
+    static constexpr size_t floor_bytes = (size_t) 1 << 20;   // small states: nothing to gain
     std::mutex mu;
     std::vector<uint8_t> buf;
     std::vector<std::vector<uint8_t>> more;   // behind buf, each of at least largest bytes when it came
     std::thread worker;
     bool busy = false;
     size_t largest = 0;
+    size_t taken = 0;    // buffers asked for since the last answer
+    size_t want  = 1;    // to keep ready between two requests
 };
 
 struct common_prompt_checkpoint {
@@ -1400,7 +1403,8 @@ struct common_prompt_checkpoint {
     void update_dft(
             llama_context * ctx,
             llama_seq_id seq_id,
-            llama_state_seq_flags flags);
+            llama_state_seq_flags flags,
+            common_checkpoint_spare * spare = nullptr);
 
     // return false if the state could not be restored
     bool load_tgt(

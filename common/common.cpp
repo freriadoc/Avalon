@@ -2535,7 +2535,8 @@ void common_checkpoint_spare::resize(std::vector<uint8_t> & data, size_t size) {
     }
     {
         std::unique_lock<std::mutex> lock(mu);
-        if (busy) {
+        ++taken;
+        if (busy && buf.capacity() < size) {
             // a request right behind the previous one: the rest of the spare's preparation is shorter than a fresh
             // buffer's
             lock.unlock();
@@ -2560,9 +2561,11 @@ void common_checkpoint_spare::resize(std::vector<uint8_t> & data, size_t size) {
     data.resize(size);
 }
 
-void common_checkpoint_spare::prepare() {
+void common_checkpoint_spare::prepare(bool answer_done) {
     std::lock_guard<std::mutex> lock(mu);
-    if (busy || largest == 0 || buf.capacity() > 0 || !more.empty()) {
+    const size_t ready = (buf.capacity() > 0) + more.size();
+    const size_t need  = answer_done ? want : 1;
+    if (busy || largest == 0 || ready >= need) {
         return;
     }
     if (worker.joinable()) {
@@ -2570,11 +2573,17 @@ void common_checkpoint_spare::prepare() {
     }
     busy = true;
     const size_t n = largest + ((size_t) 1 << 20);
-    worker = std::thread([this, n] {
-        std::vector<uint8_t> fresh(n);
-        std::lock_guard<std::mutex> l(mu);
-        buf.swap(fresh);
-        busy = false;
+    worker = std::thread([this, n, k = need - ready] {
+        for (size_t i = 0; i < k; ++i) {
+            std::vector<uint8_t> fresh(n);
+            std::lock_guard<std::mutex> l(mu);
+            if (buf.capacity() == 0) {
+                buf.swap(fresh);
+            } else {
+                more.push_back(std::move(fresh));
+            }
+            busy = i + 1 < k;
+        }
     });
 }
 
@@ -2598,13 +2607,19 @@ void common_checkpoint_spare::recycle(std::vector<uint8_t> & data) {
 
 void common_checkpoint_spare::trim() {
     std::lock_guard<std::mutex> lock(mu);
+    static const size_t max_ready = getenv("CKPT_SPARES") ? atoi(getenv("CKPT_SPARES")) : 2;
+    if (taken > 0) {
+        want  = std::min(taken, max_ready);
+        taken = 0;
+    }
     if (!busy && buf.capacity() == 0 && !more.empty()) {
         buf.swap(more.back());
         more.pop_back();
     }
-    if (!more.empty()) {
-        std::thread([gone = std::move(more)]() mutable { gone.clear(); }).detach();
-        more.clear();
+    if (more.size() + 1 > want) {
+        std::vector<std::vector<uint8_t>> gone(std::make_move_iterator(more.begin() + (want - 1)), std::make_move_iterator(more.end()));
+        more.resize(want - 1);
+        std::thread([gone = std::move(gone)]() mutable { gone.clear(); }).detach();
     }
 }
 
@@ -2666,14 +2681,19 @@ bool common_prompt_checkpoint::update_dft_captured(
 void common_prompt_checkpoint::update_dft(
         llama_context * ctx,
         llama_seq_id seq_id,
-        llama_state_seq_flags flags) {
+        llama_state_seq_flags flags,
+        common_checkpoint_spare * spare) {
     if (ctx == nullptr) {
         return;
     }
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
-    data_dft.resize(ckpt_size);
+    if (spare) {
+        spare->resize(data_dft, ckpt_size);
+    } else {
+        data_dft.resize(ckpt_size);
+    }
 
     const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {

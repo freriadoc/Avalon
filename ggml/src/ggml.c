@@ -6873,7 +6873,8 @@ struct ggml_tensor * ggml_qsa_decode(
         int32_t               n_top) {
     const int64_t n_t = q->ne[2];
     GGML_ASSERT(q->type == GGML_TYPE_F32 && q->ne[3] == 1);
-    GGML_ASSERT(idx_q->type == GGML_TYPE_F32 && idx_q->ne[2] == n_t && idx_q->ne[3] == 1 && idx_q->ne[0] == idx_k->ne[0]);
+    // idx_q NULL: every live block is selected (at most n_top of them), nothing is scored
+    GGML_ASSERT(!idx_q || (idx_q->type == GGML_TYPE_F32 && idx_q->ne[2] == n_t && idx_q->ne[3] == 1 && idx_q->ne[0] == idx_k->ne[0]));
     GGML_ASSERT(members->type == GGML_TYPE_I32 && ggml_is_contiguous(members) && members->ne[2] == 1);
     GGML_ASSERT(tail->type == GGML_TYPE_I32 && tail->ne[1] == n_t);
     GGML_ASSERT(cell_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(cell_pos) && ggml_nelements(cell_pos) >= k->ne[2]);

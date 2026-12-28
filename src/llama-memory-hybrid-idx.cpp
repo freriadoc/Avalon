@@ -1282,7 +1282,8 @@ bool llama_memory_hybrid_idx_context::kpool_fixed(const llama_ubatch & ubatch) c
     // reads max(live, k) columns, the dead ones score -inf and are masked), which is the same attention
     static const bool fixed_short = !getenv("LLAMA_QSA_FIXED_SHORT") || atoi(getenv("LLAMA_QSA_FIXED_SHORT")) != 0;
     const uint32_t kpool = mem->get_kpool();
-    if (!enabled || ubatch.n_tokens > LLAMA_QSA_FIXED_MAX_TOKENS || get_cell_pos_dev() == nullptr ||
+    static const uint32_t fixed_max = getenv("LLAMA_QSA_FIXED_MAX") ? atoi(getenv("LLAMA_QSA_FIXED_MAX")) : LLAMA_QSA_FIXED_MAX_TOKENS;   // TEST
+    if (!enabled || ubatch.n_tokens > fixed_max || get_cell_pos_dev() == nullptr ||
         kpool == 0 || !kpool_layout_on_device(ubatch)) {
         return false;
     }
@@ -1305,6 +1306,11 @@ bool llama_memory_hybrid_idx_context::kpool_fixed(const llama_ubatch & ubatch) c
         }
     }
     return true;
+}
+
+bool llama_memory_hybrid_idx_context::kpool_all_selected() const {
+    static const bool enabled = !getenv("LLAMA_QSA_ALL") || atoi(getenv("LLAMA_QSA_ALL")) != 0;
+    return enabled && mem->get_kpool() > 0 && kpool_cur().n_pool_real <= mem->get_indexer_top_k() / mem->get_kpool();
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_fixed() const {

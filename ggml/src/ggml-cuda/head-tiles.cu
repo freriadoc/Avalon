@@ -23,12 +23,15 @@
 //   words  [kb][sb][lane]            token g's 4 codes of columns 16 sb + 4 t ..  (the B fragment)
 //   floats [kb][2 blk + (tok & 1)][tok >> 1]   the q8_1 scale of the token's block of 32
 #include "head-tiles.cuh"
+#include "ggml-impl.h"
 
 #include <atomic>
 #include <mutex>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+#include <cuda_bf16.h>
 
 namespace {
 
@@ -154,9 +157,12 @@ __global__ void k_head_tiles(const uint4 * __restrict__ w, const uint4 * __restr
 // quantize_q8_1's arithmetic (d = amax / 127, roundf(x / d), d kept as a half), written in the fragment's order.
 // grid (K / 32, 8) blocks of 32 threads: a q8_1 block of a token
 __global__ void k_head_tiles_act(const float * __restrict__ x, const int64_t stride_col_x, uint4 * __restrict__ act,
-        const int nkb, const int T) {
+        const int nkb, const int T, __nv_bfloat16 * __restrict__ xb) {
     const int ib = blockIdx.x, j = blockIdx.y, i = threadIdx.x;
     const float xi = j < T ? x[(size_t) j*stride_col_x + 32*ib + i] : 0.0f;
+    if (xb != nullptr) {
+        xb[(size_t) j*nkb*256 + 32*ib + i] = __float2bfloat16(xi);   // the 4-bit screen's activation
+    }
     float amax = fabsf(xi);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -251,12 +257,323 @@ __global__ void k_head_tiles_unpack(const uint4 * __restrict__ in_all, char * __
     }
 }
 
+// ---- GGML_CUDA_HEAD_SCREEN4: a 4-bit copy of the head screens the vocabulary, the HS_K best rows of a token are computed
+// again on the q6_K tiles, and the best of these is the token. Not exact: the head's best row is missed when it is not among
+// the screen's HS_K best. For a graph whose logits are read by greedy choices only (op_params[4] == 1).
+// The copy, its product and the scheme are QEngine's (quantize_w4_rtn, repack_w4, gemv_w4_kernel, head4r.cu:
+// github.com/bpx03/qengine -- MIT License, Copyright (c) 2026 Krzysztof Jagus, licenses/LICENSE-qengine). Here: three launches
+// in all (activation, screen, choice), the choice reading a maximum a tile of 16 rows that the screen leaves; and the rows are
+// computed again with k_head_tiles' arithmetic in its order, so a token whose row is kept is the one the whole head gives.
+//   codes  [tile][K / 64][lane] uint4: word j = columns 64 c + 16 j + .., nibbles (row g, g + 8) x (2t, 2t + 8, 2t + 1, 2t + 9)
+//   scales [tile][K / 128][row] bf16
+constexpr int HS_K = 16;
+
+// q6_K tiles -> the 4-bit copy: symmetric, a scale a row and 128 columns. grid n_tiles * nkb blocks of 256 threads
+__global__ void k_head_screen_build(const uint4 * __restrict__ w, uint4 * __restrict__ q_all, __nv_bfloat16 * __restrict__ s_all, const int nkb) {
+    __shared__ float v[16][256];
+    __shared__ float sc[32];
+    const int tile = blockIdx.x / nkb, kb = blockIdx.x % nkb, tid = threadIdx.x, lane = tid & 31;
+    const uint4 * in = w + (size_t) blockIdx.x*HT_TG;
+    for (int i = tid; i < 4096; i += 256) {
+        const int r = i >> 8, e = i & 255, ln = 4*(r & 7) + ((e >> 2) & 3);
+        const int lo = (((const uint32_t *) (in + 18 + 6*ln))[e >> 4] >> (4*(e & 3) + 16*(r >> 3))) & 15;
+        const int hi = (((const uint16_t *) (in + 18 + 6*ln + 4))[e >> 4] >> (2*(e & 3) + 8*(r >> 3))) & 3;
+        const half d = ((const half *) (in + 16))[2*(r & 7) + (r >> 3)];
+        v[r][e] = __half2float(d) * (float) (((const int8_t *) (in + r))[e >> 4] * ((lo | (hi << 4)) - 32));
+    }
+    __syncthreads();
+    for (int c = tid >> 5; c < 32; c += 8) {     // row c >> 1, columns 128 (c & 1) ..
+        float m = 0.0f;
+        for (int i = lane; i < 128; i += 32) {
+            m = fmaxf(m, fabsf(v[c >> 1][128*(c & 1) + i]));
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+        }
+        if (lane == 0) {
+            const __nv_bfloat16 b = __float2bfloat16(m / 7.0f);
+            sc[c] = __bfloat162float(b);
+            s_all[((size_t) tile*nkb*2 + 2*kb + (c & 1))*16 + (c >> 1)] = b;
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < 512; i += 256) {
+        const int c = i >> 7, ln = (i >> 2) & 31, j = i & 3, g = ln >> 2, t = ln & 3;
+        uint32_t o = 0;
+        for (int n = 0; n < 8; ++n) {
+            const int r = g + 8*(n & 1), e = 64*c + 16*j + 2*t + 8*((n >> 1) & 1) + (n >> 2);
+            const float d = sc[2*r + (e >> 7)];
+            o |= (uint32_t) (max(-8, min(7, __float2int_rn(d > 0.0f ? v[r][e] / d : 0.0f))) + 8) << (4*n);
+        }
+        ((uint32_t *) (q_all + ((size_t) (tile*nkb + kb)*4 + c)*32 + ln))[j] = o;
+    }
+}
+
+__device__ __forceinline__ uint4 hs_ldg_stream(const uint4 * p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t hs_key(const float x) {     // the order of the floats, as integers
+    const uint32_t b = __float_as_uint(x);
+    return b ^ ((uint32_t) (-(int32_t) (b >> 31)) | 0x80000000u);
+}
+
+// QEngine's gemv_w4_kernel for up to 8 tokens: a block a tile, its warps split the columns. gmax [token][tile]: the tile's largest
+__global__ void k_head_screen(const uint4 * __restrict__ q, const __nv_bfloat16 * __restrict__ s, const int K, const __nv_bfloat16 * __restrict__ x,
+        float * __restrict__ y, const int64_t ldy, float * __restrict__ gmax, const int n_tiles, const int T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ float red[8][32][4];
+    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = blockDim.x >> 5, g = lane >> 2, t = lane & 3;
+    const int groups = K >> 7, gb = warp*groups/nwarps, ge = (warp + 1)*groups/nwarps;
+    const uint4 * qp = q + (size_t) r*(K >> 6)*32 + lane;
+    const __nv_bfloat16 * sp = s + (size_t) r*groups*16;
+    const __nv_bfloat16 * xr = x + (size_t) g*K + 2*t;          // (zeros past the last token)
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint4 w0 = hs_ldg_stream(qp + (size_t) (2*gb)*32), w1 = hs_ldg_stream(qp + (size_t) (2*gb + 1)*32);
+    __nv_bfloat16 s0 = sp[gb*16 + g], s8 = sp[gb*16 + g + 8];
+    const __nv_bfloat162 bias = __halves2bfloat162(__float2bfloat16(136.0f), __float2bfloat16(136.0f));
+    for (int gi = gb; gi < ge; ++gi) {
+        uint4 n0 = w0, n1 = w1;
+        __nv_bfloat16 ns0 = s0, ns8 = s8;
+        if (gi + 1 < ge) {      // the next group in flight
+            n0 = hs_ldg_stream(qp + (size_t) (2*gi + 2)*32); n1 = hs_ldg_stream(qp + (size_t) (2*gi + 3)*32);
+            ns0 = sp[(gi + 1)*16 + g]; ns8 = sp[(gi + 1)*16 + g + 8];
+        }
+        const __nv_bfloat162 sg0 = __halves2bfloat162(s0, s0), sg8 = __halves2bfloat162(s8, s8);
+        const uint32_t words[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int k0 = gi*128 + j*16;
+            uint32_t a[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t v = ((words[j] >> (4*i)) & 0x000F000Fu) | 0x43004300u;
+                __nv_bfloat162 h;
+                memcpy(&h, &v, 4);
+                h = __hmul2(__hsub2(h, bias), (i & 1) ? sg8 : sg0);
+                memcpy(&a[i], &h, 4);
+            }
+            const uint32_t b0 = *(const uint32_t *) (xr + k0), b1 = *(const uint32_t *) (xr + k0 + 8);
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+        }
+        w0 = n0; w1 = n1; s0 = ns0; s8 = ns8;
+    }
+    if (nwarps > 1) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            red[warp][lane][i] = acc[i];
+        }
+        __syncthreads();
+        if (warp != 0) {
+            return;
+        }
+        for (int w = 1; w < nwarps; ++w) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                acc[i] += red[w][lane][i];
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int tok = 2*t + i;
+        float m = fmaxf(acc[i], acc[2 + i]);
+#pragma unroll
+        for (int o = 16; o > 2; o >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+        }
+        if (tok < T) {
+            y[(size_t) tok*ldy + r*16 + g]     = acc[i];
+            y[(size_t) tok*ldy + r*16 + g + 8] = acc[2 + i];
+            if (g == 0) {
+                gmax[(size_t) tok*n_tiles + r] = m;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(q, s, K, x, y, ldy, gmax, n_tiles, T);
+    NO_DEVICE_CODE;
+#endif // __CUDA_ARCH__ >= 800
+}
+
+__device__ __forceinline__ uint64_t hs_max(uint64_t v, uint64_t * sm) {     // the largest of the block's 512 threads, to all
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v = max(v, (uint64_t) __shfl_xor_sync(0xffffffff, (unsigned long long) v, o));
+    }
+    if ((threadIdx.x & 31) == 0) {
+        sm[threadIdx.x >> 5] = v;
+    }
+    __syncthreads();
+    v = 0;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        v = max(v, sm[i]);
+    }
+    __syncthreads();
+    return v;
+}
+
+constexpr int HS_DST = 64;
+struct hs_dst { int32_t * p[HS_DST]; int row[HS_DST]; int n; };
+
+// a token a block: its HS_K best rows of the screen (they are in the HS_K tiles of largest maximum), each computed on the q6_K
+// tiles by a warp, and the best (the lowest row of equals) to every choice that reads the token
+__launch_bounds__(512, 1)
+__global__ void k_head_screen_choose(const uint4 * __restrict__ w, const uint4 * __restrict__ act, const float * __restrict__ y, const int64_t ldy,
+        const float * __restrict__ gmax, const int n_tiles, const int row0, const hs_dst dst) {
+    constexpr int nkb = 8;
+    __shared__ uint64_t sm[16];
+    __shared__ int   s_id[HS_K];
+    __shared__ float s_val[HS_K];
+    const int tok = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float * gm = gmax + (size_t) tok*n_tiles;
+    const auto best_below = [&](const uint64_t top) {
+        uint64_t b = 0;
+        for (int i = tid; i < n_tiles; i += 512) {
+            const uint64_t v = (uint64_t) hs_key(gm[i]) << 32 | (uint32_t) ~i;
+            b = v < top && v > b ? v : b;
+        }
+        return b;
+    };
+    uint64_t mine = best_below(~0ull);
+#pragma unroll 1
+    for (int k = 0; k < HS_K; ++k) {
+        const uint64_t v = hs_max(mine, sm);
+        if (tid == 0) {
+            s_id[k] = v ? (int) ~(uint32_t) v : -1;
+        }
+        if (v && mine == v) {
+            mine = best_below(v);
+        }
+    }
+    __syncthreads();
+    uint64_t e = 0;
+    if (tid < HS_K*16 && s_id[tid >> 4] >= 0) {
+        const int c = s_id[tid >> 4]*16 + (tid & 15);
+        e = (uint64_t) hs_key(y[(size_t) tok*ldy + c]) << 32 | (uint32_t) ~c;
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int k = 0; k < HS_K; ++k) {
+        const uint64_t v = hs_max(e, sm);
+        if (tid == 0) {
+            s_id[k] = v ? (int) ~(uint32_t) v : -1;
+        }
+        e = e == v ? 0 : e;
+    }
+    __syncthreads();
+    const int id = s_id[warp];
+    float val = 0.0f;
+    if (id >= 0) {      // k_head_tiles' sums: lane = a group of 256 columns and a quarter of its fragment
+        const int kb = lane >> 2, t = lane & 3, r = id & 15, sh = r >> 3;
+        const uint4 * b = w + ((size_t) (id >> 4)*nkb + kb)*HT_TG;
+        const uint32_t * lo = (const uint32_t *) (b + 18 + 6*(4*(r & 7) + t));
+        const unsigned short * hi = (const unsigned short *) (b + 18 + 6*(4*(r & 7) + t) + 4);
+        const signed char * sc = (const signed char *) (b + r);
+        const float dw = __half2float(((const half *) (b + 16))[2*(r & 7) + sh]);
+        const uint32_t * xa = (const uint32_t *) act + kb*16*32 + 4*tok + t;
+        const float * xe = (const float *) ((const uint32_t *) act + nkb*16*32) + kb*16*4 + (tok >> 1);
+        float acc = 0.0f;
+#pragma unroll
+        for (int blk = 0; blk < 8; ++blk) {
+            int j0 = 0;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int sb = 2*blk + h;
+                const uint32_t l = lo[sb] >> (16*sh), q = hi[sb] >> (8*sh);
+                const int a = (int) __vsub4(ht_nib4(l & 0xFFFFu) | (ht_pair4(q & 0xFFu) << 4), 0x20202020);
+                int i0 = ggml_cuda_dp4a(a, (int) xa[sb*32], 0);
+                i0 += __shfl_xor_sync(0xffffffff, i0, 1);
+                i0 += __shfl_xor_sync(0xffffffff, i0, 2);
+                j0 += sc[sb]*i0;
+            }
+            acc += dw*xe[(2*blk + (tok & 1))*4]*(float) j0;
+        }
+#pragma unroll
+        for (int q = 0; q < nkb; ++q) {
+            val += __shfl_sync(0xffffffff, acc, 4*q);
+        }
+    }
+    if (lane == 0) {
+        s_val[warp] = val;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = -INFINITY;
+        int   bi = -1;
+        for (int k = 0; k < HS_K; ++k) {
+            const int c = s_id[k];
+            if (c >= 0 && (bi < 0 || s_val[k] > bv || (s_val[k] == bv && c < bi))) {
+                bv = s_val[k]; bi = c;
+            }
+        }
+        for (int i = 0; i < dst.n; ++i) {
+            if (dst.row[i] == row0 + tok) {
+                *dst.p[i] = bi;
+            }
+        }
+    }
+}
+
+// GGML_CUDA_HEAD_SCREEN4=2: the whole head's best row of every token against the one chosen. stats: tokens, misses, misses whose
+// logit differs from the chosen row's by more than 0.1
+__global__ void k_head_screen_check(const float * __restrict__ full, const int64_t ldy, const int n, const int row0, const hs_dst dst, uint64_t * stats) {
+    __shared__ float sv[8];
+    __shared__ int   si[8];
+    const int tok = blockIdx.x, tid = threadIdx.x, lane = tid & 31;
+    const float * y = full + (size_t) tok*ldy;
+    float bv = -INFINITY;
+    int   bi = INT_MAX;
+    const auto pick = [&](const float v, const int i) {
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v; bi = i;
+        }
+    };
+    for (int i = tid; i < n; i += 256) {
+        pick(y[i], i);
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float v = __shfl_xor_sync(0xffffffff, bv, o);
+        const int   i = __shfl_xor_sync(0xffffffff, bi, o);
+        pick(v, i);
+    }
+    if (lane == 0) {
+        sv[tid >> 5] = bv; si[tid >> 5] = bi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int i = 1; i < 8; ++i) {
+            pick(sv[i], si[i]);
+        }
+        for (int i = 0; i < dst.n; ++i) {
+            if (dst.row[i] == row0 + tok) {
+                const int c = *dst.p[i];
+                atomicAdd((unsigned long long *) stats, 1ull);
+                if (c != bi) {
+                    atomicAdd((unsigned long long *) stats + 1, 1ull);
+                    if (c < 0 || bv - y[c] > 0.1f) {
+                        atomicAdd((unsigned long long *) stats + 2, 1ull);
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
 struct ht_state {
     int          device;
     const char * w;
     size_t       nbytes;
     int64_t      n_rows;
     int          nkb;
+    uint4         * sq    = nullptr;   // GGML_CUDA_HEAD_SCREEN4: the 4-bit copy
+    __nv_bfloat16 * ss    = nullptr;
+    uint64_t      * stats = nullptr;
 };
 
 std::mutex            g_ht_mutex;
@@ -267,6 +584,12 @@ std::atomic<uint64_t> g_ht_epoch{0};   // a weight put in tiles: the graphs capt
 bool ht_on() {
     static const bool on = !getenv("GGML_CUDA_HEAD_TILES") || atoi(getenv("GGML_CUDA_HEAD_TILES")) > 0;
     return on;
+}
+
+// GGML_CUDA_HEAD_SCREEN4 (on by default; =0 off, =2 counts the tokens it misses, told when the model is freed)
+int hs_mode() {
+    static const int mode = getenv("GGML_CUDA_HEAD_SCREEN4") ? atoi(getenv("GGML_CUDA_HEAD_SCREEN4")) : 1;
+    return mode;
 }
 
 // the weight in tiles whose memory holds p (the tensor itself or a view of it). under g_ht_mutex
@@ -303,6 +626,13 @@ void ht_rewrite(const ht_state & s, const bool to_tiles, char * scratch, cudaStr
     }
 }
 
+void hs_build(const ht_state & s, cudaStream_t stream) {
+    if (s.sq != nullptr) {
+        k_head_screen_build<<<(unsigned) (s.n_rows/16*s.nkb), 256, 0, stream>>>((const uint4 *) s.w, s.sq, s.ss, s.nkb);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
 // with a scratch and a stream of its own (outside a graph's computation; nothing kept). under g_ht_mutex
 void ht_rewrite_alone(const ht_state & s, const bool to_tiles) {
     ggml_cuda_set_device(s.device);
@@ -312,6 +642,9 @@ void ht_rewrite_alone(const ht_state & s, const bool to_tiles) {
     CUDA_CHECK(cudaStreamCreate(&stream));
     CUDA_CHECK(cudaMalloc((void **) &scratch, (size_t) HT_CHUNK*s.nkb*HT_TG*sizeof(uint4)));
     ht_rewrite(s, to_tiles, scratch, stream);
+    if (to_tiles) {
+        hs_build(s, stream);
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     CUDA_CHECK(cudaFree(scratch));
     CUDA_CHECK(cudaStreamDestroy(stream));
@@ -325,6 +658,21 @@ void ht_place(const ggml_tensor * w, const int device) {
     n.nbytes = ggml_nbytes(w);
     n.n_rows = w->ne[1];
     n.nkb    = (int) (w->ne[0] / 256);
+    if (hs_mode() > 0 && n.nkb == 8) {
+        ggml_cuda_set_device(device);
+        const size_t qb = (size_t) n.n_rows*w->ne[0]/2, sb = (size_t) n.n_rows*(w->ne[0]/128)*sizeof(__nv_bfloat16);
+        char * p = nullptr;
+        if (cudaMalloc((void **) &p, qb + sb + 64) == cudaSuccess) {
+            n.sq    = (uint4 *) p;
+            n.ss    = (__nv_bfloat16 *) (p + qb);
+            n.stats = (uint64_t *) (p + qb + sb);
+            CUDA_CHECK(cudaMemset(p + qb + sb, 0, 64));
+            GGML_LOG_INFO("%s: a 4-bit copy of %s (%.1f MiB) screens the greedy choices (GGML_CUDA_HEAD_SCREEN4=0: none)\n", __func__, w->name, (qb + sb) / 1048576.0);
+        } else {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: no VRAM for a 4-bit copy of %s: every token reads the whole head\n", __func__, w->name);
+        }
+    }
     ht_rewrite_alone(n, true);
     g_ht_states.push_back(n);
     g_ht_n.store((int) g_ht_states.size());
@@ -376,6 +724,17 @@ void ggml_cuda_head_tiles_release(const void * base, const size_t size) {
     for (size_t i = 0; i < g_ht_states.size();) {
         const char * p = g_ht_states[i].w;
         if (p >= (const char *) base && p < (const char *) base + size) {
+            const ht_state & s = g_ht_states[i];
+            if (s.sq != nullptr) {
+                ggml_cuda_set_device(s.device);
+                if (hs_mode() == 2) {
+                    uint64_t n[3] = {0, 0, 0};
+                    CUDA_CHECK(cudaMemcpy(n, s.stats, sizeof(n), cudaMemcpyDeviceToHost));
+                    GGML_LOG_WARN("%s: HEAD_SCREEN4 check: %llu tokens, %llu missed, %llu of them by more than 0.1\n", __func__,
+                            (unsigned long long) n[0], (unsigned long long) n[1], (unsigned long long) n[2]);
+                }
+                CUDA_CHECK(cudaFree(s.sq));
+            }
             g_ht_states.erase(g_ht_states.begin() + i);
         } else {
             i++;
@@ -493,7 +852,7 @@ bool ggml_cuda_head_tiles_mul_mat(ggml_backend_cuda_context & ctx, const ggml_te
     for (int64_t j0 = 0; j0 < ne11; j0 += 8) {
         const int T = (int) std::min<int64_t>(8, ne11 - j0);
         k_head_tiles_act<<<dim3(s.nkb*8, 8, 1), 32, 0, stream>>>((const float *) ((const char *) src1->data + j0*src1->nb[1]),
-                (int64_t) (src1->nb[1] / sizeof(float)), (uint4 *) act.get(), s.nkb, T);
+                (int64_t) (src1->nb[1] / sizeof(float)), (uint4 *) act.get(), s.nkb, T, nullptr);
         k_head_tiles<<<(n_tiles + HT_TB - 1) / HT_TB, 256, smem, stream>>>((const uint4 *) s.w, (const uint4 *) act.get(),
                 (float *) ((char *) dst->data + j0*dst->nb[1]), n_tiles, s.nkb, T, (int64_t) (dst->nb[1] / sizeof(float)));
     }
@@ -501,8 +860,90 @@ bool ggml_cuda_head_tiles_mul_mat(ggml_backend_cuda_context & ctx, const ggml_te
     return true;
 }
 
+int ggml_cuda_head_tiles_choose(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    const ggml_tensor * y = cgraph->nodes[i], * w = y->src[0], * x = y->src[1];
+    // (the logits always carry the output flag; op_params[4] == 1 says that only backend greedy chains read them: build_sampling)
+    if (g_ht_n.load(std::memory_order_relaxed) == 0 || w->type != GGML_TYPE_Q6_K || ggml_get_op_params_i32(y, 4) != 1 ||
+            x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) ||
+            x->ne[2] != 1 || x->ne[3] != 1 || y->ne[1] > HS_DST) {
+        return 0;
+    }
+    ht_state s;
+    {
+        std::lock_guard<std::mutex> lock(g_ht_mutex);
+        const ht_state * f = ht_find(w->data);
+        if (f == nullptr || f->sq == nullptr || (const char *) w->data != f->w || w->ne[1] != f->n_rows || w->ne[0] != (int64_t) f->nkb*256) {
+            return 0;
+        }
+        s = *f;
+    }
+    // every row's greedy choices, right after the product
+    const int64_t ncols = y->ne[0], nrows = y->ne[1];
+    hs_dst dst = {};
+    uint64_t seen = 0;
+    int last = 0;
+    for (int j = i + 1; j < cgraph->n_nodes && dst.n < HS_DST; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        if (n->op != GGML_OP_ARGMAX) {
+            break;
+        }
+        const ggml_tensor * a = n->src[0];
+        const int64_t off = (const char *) a->data - (const char *) y->data, nb = ncols*sizeof(float);
+        if ((a->view_src != y && a != y) || off < 0 || off % nb != 0 || off / nb >= nrows || a->ne[0] != ncols || ggml_nrows(a) != 1) {
+            break;
+        }
+        dst.p[dst.n]     = (int32_t *) n->data;
+        dst.row[dst.n++] = (int) (off / nb);
+        seen |= 1ull << (off / nb);
+        last = j;
+    }
+    if (last == 0 || seen != (nrows == 64 ? ~0ull : (1ull << nrows) - 1)) {
+        return 0;
+    }
+    static bool said = false;
+    if (!said) {
+        said = true;
+        GGML_LOG_INFO("%s: %lld greedy choices from the 4-bit screen of %s\n", __func__, (long long) nrows, w->name);
+    }
+    static const int nw = getenv("GGML_CUDA_HEAD_SCREEN4_WARPS") ? std::max(1, std::min(8, atoi(getenv("GGML_CUDA_HEAD_SCREEN4_WARPS")))) : 1;
+    cudaStream_t stream = ctx.stream();
+    const int K = s.nkb*256, n_tiles = (int) (s.n_rows / 16);
+    ggml_cuda_pool_alloc<char>          act(ctx.pool(), (size_t) s.nkb*144*sizeof(uint4));
+    ggml_cuda_pool_alloc<__nv_bfloat16> xb(ctx.pool(), (size_t) 8*K);
+    ggml_cuda_pool_alloc<float>         gmax(ctx.pool(), (size_t) 8*n_tiles);
+    if (hs_mode() == 2) {
+        ggml_cuda_pool_alloc<float> full(ctx.pool(), (size_t) nrows*ncols);
+        ggml_tensor d = *y;
+        d.data = full.get();
+        GGML_ASSERT(ggml_cuda_head_tiles_mul_mat(ctx, w, x, &d));
+        for (int64_t j0 = 0; j0 < nrows; j0 += 8) {
+            const int T = (int) std::min<int64_t>(8, nrows - j0);
+            float * yj = (float *) y->data + j0*ncols;
+            k_head_tiles_act<<<dim3(s.nkb*8, 8, 1), 32, 0, stream>>>((const float *) x->data + j0*K, K, (uint4 *) act.get(), s.nkb, T, xb.get());
+            k_head_screen<<<n_tiles, 32*nw, 0, stream>>>(s.sq, s.ss, K, xb.get(), yj, ncols, gmax.get(), n_tiles, T);
+            k_head_screen_choose<<<T, 512, 0, stream>>>((const uint4 *) s.w, (const uint4 *) act.get(), yj, ncols, gmax.get(), n_tiles, (int) j0, dst);
+            k_head_screen_check<<<T, 256, 0, stream>>>(full.get() + j0*ncols, ncols, (int) ncols, (int) j0, dst, s.stats);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return last - i;
+    }
+    for (int64_t j0 = 0; j0 < nrows; j0 += 8) {
+        const int T = (int) std::min<int64_t>(8, nrows - j0);
+        float * yj = (float *) y->data + j0*ncols;
+        k_head_tiles_act<<<dim3(s.nkb*8, 8, 1), 32, 0, stream>>>((const float *) x->data + j0*K, K, (uint4 *) act.get(), s.nkb, T, xb.get());
+        k_head_screen<<<n_tiles, 32*nw, 0, stream>>>(s.sq, s.ss, K, xb.get(), yj, ncols, gmax.get(), n_tiles, T);
+        k_head_screen_choose<<<T, 512, 0, stream>>>((const uint4 *) s.w, (const uint4 *) act.get(), yj, ncols, gmax.get(), n_tiles, (int) j0, dst);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return last - i;
+}
+
 #else
 
+int ggml_cuda_head_tiles_choose(ggml_backend_cuda_context &, const ggml_cgraph *, int) { return 0; }
 bool ggml_cuda_head_tiles_prepare(const ggml_tensor *, int) { return false; }
 bool ggml_cuda_head_tiles_placed(const ggml_tensor *) { return false; }
 uint64_t ggml_cuda_head_tiles_epoch() { return 0; }

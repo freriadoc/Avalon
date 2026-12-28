@@ -1576,6 +1576,39 @@ static __device__ __forceinline__ int ggml_cuda_perm8(const uint32_t hi, const u
 #define VDR_IQ6_K_Q8_1_MMVQ 4
 #define VDR_IQ6_K_Q8_1_MMQ  4
 
+// four int8 values from a table of N = 32 or 64 entries (4-byte aligned) at the indices 0..N-1 in the four bytes of idx.
+// HIP: byte permutations over the table's words (N/8 on the 3 low bits of the indices, then one level a further bit)
+template <int N> static __device__ __forceinline__ int ggml_cuda_lookup_n(const int idx, const int8_t * table) {
+    static_assert(N == 32 || N == 64, "bad table size");
+#if defined(GGML_USE_HIP)
+    const uint32_t * t = (const uint32_t *) table;
+    const uint32_t i3 = idx & 0x07070707;
+    uint32_t v[N/8];
+#pragma unroll
+    for (int k = 0; k < N/8; ++k) {
+        v[k] = __builtin_amdgcn_perm(t[2*k + 1], t[2*k], i3);
+    }
+#pragma unroll
+    for (int b = 3, n = N/8; n > 1; ++b, n /= 2) {
+        const uint32_t sel = 0x03020100 | (((uint32_t) idx >> (b - 2)) & 0x04040404);   // bit b of each index
+#pragma unroll
+        for (int k = 0; k < n/2; ++k) {
+            v[k] = __builtin_amdgcn_perm(v[2*k + 1], v[2*k], sel);
+        }
+    }
+    return (int) v[0];
+#else
+    const uint32_t u = idx;
+    return (int) ((uint32_t) (uint8_t) table[u & 0xff] | ((uint32_t) (uint8_t) table[(u >> 8) & 0xff] << 8) |
+        ((uint32_t) (uint8_t) table[(u >> 16) & 0xff] << 16) | ((uint32_t) (uint8_t) table[u >> 24] << 24));
+#endif // defined(GGML_USE_HIP)
+}
+
+// a + b per byte, modulo 256 (no carry into the next byte), for b's bytes below 0x80
+static __device__ __forceinline__ int ggml_cuda_add_bytes(const int a, const int b) {
+    return ((a & 0x7f7f7f7f) + b) ^ (a & 0x80808080);
+}
+
 static __device__ __forceinline__ int iqk_lookup16(const uint32_t q, const int8_t * table) {
     return get_int_from_table_16((int) q, table).x;
 }
@@ -1615,6 +1648,18 @@ static __device__ __forceinline__ float vec_dot_iq5_k_q8_1(
     const int hshift = 2*(ib64%4) + hi;
     const int * q8 = (const int *) bq8_1[ib32].qs;
     int sumi1 = 0, sumi2 = 0;
+#if defined(GGML_USE_HIP)
+    // the first grid for all the threads (one address: scalar loads), the shifted one (+ 2 on every entry) as a second dot product.
+    // IQ5_K only: in the whole chain (7900 XT, 3 rows, a pass) down 712 -> 699 us, but IQ4_K and IQ6_K lose with it
+    GGML_UNUSED(values1); GGML_UNUSED(values2);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t idx = (((uint32_t) qs[j] >> 4*hi) & 0x0f0f0f0f) | ((((uint32_t) qh[j] >> hshift) & 0x01010101) << 4);
+        const int add = ((extra >> (j/4)) & 1) * 0x02020202;
+        int & sumi = j < 4 ? sumi1 : sumi2;
+        sumi = ggml_cuda_dp4a(add, q8[j], ggml_cuda_dp4a(ggml_cuda_lookup_n<32>((int) idx, iq5nl_values), q8[j], sumi));
+    }
+#else
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int8_t * values = j < 4 ? values1 : values2;
@@ -1627,6 +1672,7 @@ static __device__ __forceinline__ float vec_dot_iq5_k_q8_1(
             sumi2 = ggml_cuda_dp4a((int) v, q8[j], sumi2);
         }
     }
+#endif // defined(GGML_USE_HIP)
     const int ib  = 2*ib32;
     const int ls1 = (((bq5->scales_l[ib32]     ) & 0xf) | (((bq5->scales_h[ib/4] >> 2*((ib+0)%4)) & 3) << 4)) - 32;
     const int ls2 = (((bq5->scales_l[ib32] >> 4) & 0xf) | (((bq5->scales_h[ib/4] >> 2*((ib+1)%4)) & 3) << 4)) - 32;

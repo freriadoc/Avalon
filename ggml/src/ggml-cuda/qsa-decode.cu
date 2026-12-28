@@ -246,7 +246,7 @@ static __device__ __forceinline__ int32_t qsa_dec_cell(const qsa_dec_args & a, c
     const int n_pooled = a.n_top*a.kpool;
     int32_t c;
     if (j < n_pooled) {
-        const int p = a.top[(size_t) t*a.n_top + j / a.kpool];
+        const int p = a.top ? a.top[(size_t) t*a.n_top + j / a.kpool] : j / a.kpool;   // no top-k: every live block, in order
         const int32_t pool_base = a.meta[0] < 0 ? 0 : a.meta[0];
         if (p < 0 || p >= n_real || pool_base + (p + 1)*a.kpool - 1 > a.tok_rank[t]) {
             return -1;
@@ -354,7 +354,7 @@ static __device__ __forceinline__ int32_t qsa_dec_cell_direct(const qsa_dec_args
         const int n_p) {
     int32_t c;
     if (j < n_p) {
-        const int p = a.top[(size_t) t*a.n_top + j / a.kpool];
+        const int p = a.top ? a.top[(size_t) t*a.n_top + j / a.kpool] : j / a.kpool;   // no top-k: every live block, in order
         const int32_t pool_base = a.meta[0] < 0 ? 0 : a.meta[0];
         if (p < 0 || p >= n_real || pool_base + (p + 1)*a.kpool - 1 > a.tok_rank[t]) {
             return -1;
@@ -604,9 +604,36 @@ static __global__ void __launch_bounds__(QSA_ATTN_WARPS*WARP_SIZE, 3) k_qsa_dec_
 // QSA_ATTN_MERGE_SPLIT-th chunk (more loads in flight), then the groups summed
 static constexpr int QSA_ATTN_MERGE_SPLIT = 4;
 
+#ifndef GGML_USE_HIP
+// fwht_gate_row<64>, its values in FP16, in the first half of their place (GGML_CUDA_DENSE_X16)
+static __device__ __forceinline__ void qsa_gate_row_h16(const float * row, const int64_t r, const int lane, const fwht_gate_args & a) {
+    float v0 = row[lane]*a.scale, v1 = row[32 + lane]*a.scale;
+#pragma unroll
+    for (int h = 1; h < 32; h *= 2) {
+        const float p0 = __shfl_xor_sync(0xFFFFFFFF, v0, h), p1 = __shfl_xor_sync(0xFFFFFFFF, v1, h);
+        v0 = (lane & h) == 0 ? v0 + p0 : p0 - v0;
+        v1 = (lane & h) == 0 ? v1 + p1 : p1 - v1;
+    }
+    const float o[2] = { v0 + v1, v0 - v1 };
+    half z[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int64_t t = r*64 + i*32 + lane;
+        const int64_t i0 = t % a.g_ne0; t /= a.g_ne0;
+        const int64_t i1 = t % a.g_ne1; t /= a.g_ne1;
+        const int64_t i2 = t % a.g_ne2; t /= a.g_ne2;
+        const float g = *(const float *) (a.gate + i0*a.g_nb0 + i1*a.g_nb1 + i2*a.g_nb2 + t*a.g_nb3);
+        z[i] = __float2half((1.0f / (1.0f + expf(-g)))*o[i]);
+    }
+    __syncwarp();   // dst may be the gate: the 64 values read before any is written
+    half * d = (half *) (a.dst + r*64);
+    d[lane] = z[0]; d[32 + lane] = z[1];
+}
+#endif
+
 // GATED: the head rotated back and gated in the same block (QEngine's k_attn_mcomb1, bpx03, MIT), g its arguments
 template <bool GATED>
-static __global__ void __launch_bounds__(QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D) k_qsa_dec_attn_merge(const qsa_attn_args b, const fwht_gate_args g) {
+static __global__ void __launch_bounds__(QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D) k_qsa_dec_attn_merge(const qsa_attn_args b, const fwht_gate_args g, const int64_t o16) {
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x % QSA_ATTN_D, grp = threadIdx.x / QSA_ATTN_D;
     const size_t mo = ((size_t) t*b.n_head + h)*b.n_chunks;
     __shared__ float s_mx[QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D / WARP_SIZE];
@@ -660,6 +687,11 @@ static __global__ void __launch_bounds__(QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D) k_qsa_
         __syncthreads();
         const int w = threadIdx.x / WARP_SIZE;   // a warp per group of 64
         if (w < QSA_ATTN_D / 64) {
+#ifndef GGML_USE_HIP
+            if (o16 > 0) {
+                qsa_gate_row_h16(s_acc[0] + w*64, ((int64_t) t*b.n_head + h)*(QSA_ATTN_D / 64) + w, threadIdx.x % WARP_SIZE, g);
+            } else
+#endif
             fwht_gate_row<64>(s_acc[0] + w*64, ((int64_t) t*b.n_head + h)*(QSA_ATTN_D / 64) + w, threadIdx.x % WARP_SIZE, g);
         }
     }
@@ -961,12 +993,12 @@ static void qsa_dec_shape(const ggml_tensor * dst, qsa_dec_args & a) {
     const ggml_tensor * q = dst->src[0], * idx_q = dst->src[1], * idx_k = dst->src[2], * members = dst->src[3];
     const ggml_tensor * tail = dst->src[4], * k = dst->src[8], * v = dst->src[9];
     a.idx_scale = ggml_get_op_params_f32(dst, 1);
-    a.idx_dim = (int) idx_q->ne[0]; a.n_idx_h = (int) idx_q->ne[1]; a.kpool = (int) members->ne[0]; a.n_pool = (int) members->ne[1];
+    a.idx_dim = (int) idx_k->ne[0]; a.n_idx_h = idx_q ? (int) idx_q->ne[1] : 0; a.kpool = (int) members->ne[0]; a.n_pool = (int) members->ne[1];
     a.n_top = std::min<int>(ggml_get_op_params_i32(dst, 2), a.n_pool); a.n_tail = (int) tail->ne[0];
     a.n_cells = (int) k->ne[2]; a.n_t = (int) q->ne[2]; a.n_kvh = (int) k->ne[1]; a.D = (int) q->ne[0];
     a.n_sel = GGML_PAD(a.n_top*a.kpool + a.n_tail, FATTN_KQ_STRIDE);
     a.idx_type = idx_k->type; a.k_type = k->type; a.v_type = v->type;
-    a.s_idx_q1 = idx_q->nb[1]; a.s_idx_q2 = idx_q->nb[2]; a.s_idx_k = idx_k->nb[1]; a.s_tail = tail->nb[1];
+    a.s_idx_q1 = idx_q ? idx_q->nb[1] : 0; a.s_idx_q2 = idx_q ? idx_q->nb[2] : 0; a.s_idx_k = idx_k->nb[1]; a.s_tail = tail->nb[1];
     a.k_nb1 = k->nb[1]; a.k_nb2 = k->nb[2]; a.v_nb1 = v->nb[1]; a.v_nb2 = v->nb[2];
 }
 
@@ -1049,7 +1081,7 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 
     qsa_dec_args a = {};
     qsa_dec_shape(dst, a);
-    a.idx_q = (const float *) idx_q->data; a.idx_k = (const char *) idx_k->data; a.members = (const int32_t *) members->data;
+    a.idx_q = idx_q ? (const float *) idx_q->data : nullptr; a.idx_k = (const char *) idx_k->data; a.members = (const int32_t *) members->data;
     a.tail = (const int32_t *) tail->data; a.cell_pos = (const int32_t *) cell_pos->data;
     a.tok_pos = (const int32_t *) tok_pos->data;
     a.tok_rank = tok_pos->ne[1] >= 2 ? (const int32_t *) ((const char *) tok_pos->data + tok_pos->nb[1]) : a.tok_pos;
@@ -1083,25 +1115,29 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     // 1, 2
     // TEST (16 Dec.): GGML_CUDA_QSA_IDENTITY=0 reads members even when the layout is by order (the identity)
     static const bool qsa_identity = !getenv("GGML_CUDA_QSA_IDENTITY") || atoi(getenv("GGML_CUDA_QSA_IDENTITY")) != 0;
-    static const bool score_cit = [] { const char * e = getenv("GGML_CUDA_QSA_SCORE_CIT"); return !e || atoi(e) != 0; }();
-    if (score_cit && idx_k->type == GGML_TYPE_Q8_0 && a.idx_dim == 128 && a.n_idx_h == 4) {
-        const int n_cols = a.n_pool;   // an upper bound: the kernel reads the live count on the device
-        const dim3 g(std::min(QSA_DEC_SC_GROUPS, (n_cols + 15) / 16), a.n_t);
-        if (qsa_identity) {
-            k_qsa_dec_score_q8_rows<true><<<g, 256, 0, stream>>>(a);
-        } else {
-            k_qsa_dec_score_q8_rows<false><<<g, 256, 0, stream>>>(a);
-        }
-    } else if (idx_k->type == GGML_TYPE_Q8_0 && a.idx_dim == 128 && a.n_t <= QSA_DEC_SQ_MAX_T) {
-        const size_t smem = (size_t) a.n_t*a.n_idx_h*128*sizeof(float);
-        k_qsa_dec_score_q8<<<(a.n_pool + QSA_DEC_SQ_POOLS - 1) / QSA_DEC_SQ_POOLS, 8*QSA_DEC_SQ_POOLS, smem, stream>>>(a);
+    if (!idx_q) {
+        a.top = nullptr;   // every live block selected (the graph's choice: no more of them than n_top): no score, no top-k
     } else {
-        const size_t smem = (size_t) a.n_idx_h*a.idx_dim*sizeof(float);
-        k_qsa_dec_score<<<dim3((a.n_pool + QSA_DEC_SCORE_WARPS - 1) / QSA_DEC_SCORE_WARPS, a.n_t), QSA_DEC_SCORE_WARPS*WARP_SIZE, smem, stream>>>(a);
+        static const bool score_cit = [] { const char * e = getenv("GGML_CUDA_QSA_SCORE_CIT"); return !e || atoi(e) != 0; }();
+        if (score_cit && idx_k->type == GGML_TYPE_Q8_0 && a.idx_dim == 128 && a.n_idx_h == 4) {
+            const int n_cols = a.n_pool;   // an upper bound: the kernel reads the live count on the device
+            const dim3 g(std::min(QSA_DEC_SC_GROUPS, (n_cols + 15) / 16), a.n_t);
+            if (qsa_identity) {
+                k_qsa_dec_score_q8_rows<true><<<g, 256, 0, stream>>>(a);
+            } else {
+                k_qsa_dec_score_q8_rows<false><<<g, 256, 0, stream>>>(a);
+            }
+        } else if (idx_k->type == GGML_TYPE_Q8_0 && a.idx_dim == 128 && a.n_t <= QSA_DEC_SQ_MAX_T) {
+            const size_t smem = (size_t) a.n_t*a.n_idx_h*128*sizeof(float);
+            k_qsa_dec_score_q8<<<(a.n_pool + QSA_DEC_SQ_POOLS - 1) / QSA_DEC_SQ_POOLS, 8*QSA_DEC_SQ_POOLS, smem, stream>>>(a);
+        } else {
+            const size_t smem = (size_t) a.n_idx_h*a.idx_dim*sizeof(float);
+            k_qsa_dec_score<<<dim3((a.n_pool + QSA_DEC_SCORE_WARPS - 1) / QSA_DEC_SCORE_WARPS, a.n_t), QSA_DEC_SCORE_WARPS*WARP_SIZE, smem, stream>>>(a);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        const bool topk_scratch = scratch && scratch_bytes >= l.fa && ggml_cuda_top_k_live_scratch_size(a.n_pool, a.n_t) > 0;
+        ggml_cuda_top_k_live(pool, a.score, a.top, a.n_pool, a.n_t, a.n_top, a.meta + 1, stream, topk_scratch ? scratch + l.topk : nullptr);
     }
-    CUDA_CHECK(cudaGetLastError());
-    const bool topk_scratch = scratch && scratch_bytes >= l.fa && ggml_cuda_top_k_live_scratch_size(a.n_pool, a.n_t) > 0;
-    ggml_cuda_top_k_live(pool, a.score, a.top, a.n_pool, a.n_t, a.n_top, a.meta + 1, stream, topk_scratch ? scratch + l.topk : nullptr);
     // 3 to 5, GGML_CUDA_QSA_ATTN (on by default on CUDA, off on HIP; 0 for the path below): the attention by the entries (k_qsa_dec_attn), its chunks' parts in the K copy's
     // memory (unused on this path)
     {
@@ -1191,10 +1227,10 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
                 }
             }
             if (ga) {
-                k_qsa_dec_attn_merge<true><<<dim3(n_head, a.n_t), QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D, 0, stream>>>(b, *ga);
+                k_qsa_dec_attn_merge<true><<<dim3(n_head, a.n_t), QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D, 0, stream>>>(b, *ga, ctx.x16_mm != nullptr && ctx.x16_p == ga->dst ? ctx.x16_mm->src[1]->ne[0] : 0);
                 ctx.fattn_gate_done = true;
             } else {
-                k_qsa_dec_attn_merge<false><<<dim3(n_head, a.n_t), QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D, 0, stream>>>(b, fwht_gate_args {});
+                k_qsa_dec_attn_merge<false><<<dim3(n_head, a.n_t), QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D, 0, stream>>>(b, fwht_gate_args {}, 0);
             }
             CUDA_CHECK(cudaGetLastError());
             return;
@@ -1257,6 +1293,6 @@ bool ggml_cuda_qsa_decode_supported(const ggml_tensor * op) {
     const ggml_tensor * v = op->src[9];
     const auto kv_ok = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0; };
     return (idx_k->type == GGML_TYPE_F32 || idx_k->type == GGML_TYPE_F16 || idx_k->type == GGML_TYPE_Q8_0) &&
-           kv_ok(k->type) && kv_ok(v->type) && op->src[0]->ne[0] % WARP_SIZE == 0 && op->src[1]->ne[0] <= 8*WARP_SIZE &&
-           (int64_t) op->src[1]->ne[0]*op->src[1]->ne[1]*sizeof(float) <= 48*1024;
+           kv_ok(k->type) && kv_ok(v->type) && op->src[0]->ne[0] % WARP_SIZE == 0 && (!op->src[1] || (op->src[1]->ne[0] <= 8*WARP_SIZE &&
+           (int64_t) op->src[1]->ne[0]*op->src[1]->ne[1]*sizeof(float) <= 48*1024));
 }

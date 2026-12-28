@@ -5330,6 +5330,15 @@ static __device__ __forceinline__ void moe4_decode(const void * __restrict__ vbq
         const int * qs = (const int *) (b->qs + 32*ib64);
         const int * qh = (const int *) (b->qh + 32*(ib64/4));
         const int hshift = 2*(ib64%4) + hi;
+#if defined(GGML_USE_HIP)
+        // one grid for all the threads (scalar loads) + 2 per byte for the shifted one (7900 XT, 3 rows, a pass: 508 -> 479 us)
+        GGML_UNUSED(values1); GGML_UNUSED(values2);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t idx = (((uint32_t) qs[j] >> 4*hi) & 0x0f0f0f0f) | ((((uint32_t) qh[j] >> hshift) & 0x01010101) << 4);
+            o.g[j] = ggml_cuda_add_bytes(ggml_cuda_lookup_n<32>((int) idx, iq5nl_values), ((extra >> (j/4)) & 1) * 0x02020202);
+        }
+#else
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int8_t * values = j < 4 ? values1 : values2;
@@ -5337,6 +5346,7 @@ static __device__ __forceinline__ void moe4_decode(const void * __restrict__ vbq
             const uint32_t m = (((uint32_t) qh[j] >> hshift) & 0x01010101) * 0xff;
             o.g[j] = (int) ((iqk_lookup16(q, values + 16) & m) | (iqk_lookup16(q, values) & ~m));
         }
+#endif // defined(GGML_USE_HIP)
         const int ib = 2*ib32;
         o.ls0 = (((b->scales_l[ib32]     ) & 0xf) | (((b->scales_h[ib/4] >> 2*((ib+0)%4)) & 3) << 4)) - 32;
         o.ls1 = (((b->scales_l[ib32] >> 4) & 0xf) | (((b->scales_h[ib/4] >> 2*((ib+1)%4)) & 3) << 4)) - 32;

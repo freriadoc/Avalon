@@ -1641,39 +1641,6 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-// four int8 values from a table of N = 32 or 64 entries (4-byte aligned) at the indices 0..N-1 in the four bytes of idx.
-// HIP: byte permutations over the table's words (N/8 on the 3 low bits of the indices, then one level a further bit)
-template <int N> static __device__ __forceinline__ int ggml_cuda_lookup_n(const int idx, const int8_t * table) {
-    static_assert(N == 32 || N == 64, "bad table size");
-#if defined(GGML_USE_HIP)
-    const uint32_t * t = (const uint32_t *) table;
-    const uint32_t i3 = idx & 0x07070707;
-    uint32_t v[N/8];
-#pragma unroll
-    for (int k = 0; k < N/8; ++k) {
-        v[k] = __builtin_amdgcn_perm(t[2*k + 1], t[2*k], i3);
-    }
-#pragma unroll
-    for (int b = 3, n = N/8; n > 1; ++b, n /= 2) {
-        const uint32_t sel = 0x03020100 | (((uint32_t) idx >> (b - 2)) & 0x04040404);   // bit b of each index
-#pragma unroll
-        for (int k = 0; k < n/2; ++k) {
-            v[k] = __builtin_amdgcn_perm(v[2*k + 1], v[2*k], sel);
-        }
-    }
-    return (int) v[0];
-#else
-    const uint32_t u = idx;
-    return (int) ((uint32_t) (uint8_t) table[u & 0xff] | ((uint32_t) (uint8_t) table[(u >> 8) & 0xff] << 8) |
-        ((uint32_t) (uint8_t) table[(u >> 16) & 0xff] << 16) | ((uint32_t) (uint8_t) table[u >> 24] << 24));
-#endif // defined(GGML_USE_HIP)
-}
-
-// a + b per byte, modulo 256 (no carry into the next byte), for b's bytes below 0x80
-static __device__ __forceinline__ int ggml_cuda_add_bytes(const int a, const int b) {
-    return ((a & 0x7f7f7f7f) + b) ^ (a & 0x80808080);
-}
-
 // IQ4_K, IQ5_K, IQ6_K: as IQ3_K, a thread per block of 32 weights (ib32), its 8 ints of int8 values in natural order and
 // the scales of its two blocks of 16 (the q8_0_16 layout). Their shifted grids (a bit of 'extra' per block of 16) are the
 // base grid + 4, + 2 and + 1 exactly (iq4k_values, iq5nl_values, iq6nl_values: every entry), added per byte to the
