@@ -688,6 +688,39 @@ static void common_params_fit_impl(
                 __func__, -global_surplus_cpu_moe/MiB);
         }
 
+        // the compute buffers of a large ubatch may be what does not fit. With the MoE expert cache the context falls back by
+        // itself to an ubatch whose buffers fit (sched_reserve), so dense layers in system memory would cost far more than a
+        // smaller ubatch: the surplus is taken at the first half, quarter... of the ubatch that leaves one
+        if (global_surplus_cpu_moe <= 0 && cparams->moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF) {
+            llama_context_params cparams_ub = *cparams;
+            const uint32_t n_ubatch_extra = extra ? extra->cparams->n_ubatch : 0; // the extra model's context falls back too
+            while (global_surplus_cpu_moe <= 0 && cparams_ub.n_ubatch >= 1024) {
+                cparams_ub.n_ubatch /= 2;
+                if (extra && extra->cparams->n_ubatch > cparams_ub.n_ubatch) {
+                    extra->cparams->n_ubatch = cparams_ub.n_ubatch;
+                    dmds_extra.clear();
+                }
+                dmds_cpu_moe = common_get_device_memory_data_impl(
+                    path_model, mparams, &cparams_ub, devs, hp_ngl, hp_nct, hp_nex, log_level);
+                add_extra_memory(dmds_cpu_moe);
+                int64_t surplus = 0;
+                for (size_t id = 0; id < nd; id++) {
+                    surplus += dmds_cpu_moe[id].free - int64_t(dmds_cpu_moe[id].mb.total()) - margins[id];
+                }
+                global_surplus_cpu_moe = surplus;
+            }
+            if (extra && extra->cparams->n_ubatch != n_ubatch_extra) {
+                extra->cparams->n_ubatch = n_ubatch_extra;
+                if (global_surplus_cpu_moe <= 0) {
+                    dmds_extra.clear();
+                }
+            }
+            if (global_surplus_cpu_moe > 0) {
+                LOG_INF("%s: MoE expert cache: the dense weights fit with an ubatch of %u at most, %u asked for\n",
+                    __func__, cparams_ub.n_ubatch, cparams->n_ubatch);
+            }
+        }
+
         // with the MoE expert cache, the dense weights go to the devices and the experts stay in system memory: the
         // device memory left after the dense weights is the cache's (it serves the experts better than whole expert
         // layers would), so no MoE layer is moved to a device

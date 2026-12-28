@@ -3914,7 +3914,22 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, const lla
     // verification's rows on the target's stream, before the event the draft's injection waits for);
     // LLAMA_DFLASH_HOST_ROWS=1: copied anyway
     static const bool host_rows = getenv("LLAMA_DFLASH_HOST_ROWS") && atoi(getenv("LLAMA_DFLASH_HOST_ROWS")) != 0;
-    const bool dev_only = cparams.embeddings_layer_inp_dev_only && whole && !host_rows;
+    // read on the device only when one device computes every layer asked for: with layers in system memory (--fit short of
+    // VRAM), a layer input can be on the CPU, whose backend has no events to order the draft's copies; the rows then go
+    // through the host
+    bool on_dev = whole;
+    ggml_backend_t dev_backend = nullptr;
+    for (uint32_t il = 0; on_dev && il < cparams.embeddings_layer_inp.size(); ++il) {
+        ggml_tensor * t = cparams.embeddings_layer_inp[il] ? res->get_layer_inp((int) il) : nullptr;
+        if (!t) {
+            continue;
+        }
+        ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+        on_dev = b && ggml_backend_dev_type(ggml_backend_get_device(b)) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+            (!dev_backend || b == dev_backend);
+        dev_backend = b;
+    }
+    const bool dev_only = cparams.embeddings_layer_inp_dev_only && on_dev && !host_rows;
     if (token_offset == 0) {
         embd_layer_inp_host_ok = true;
     }
@@ -3974,7 +3989,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, const lla
             }
         }
         // the whole batch in one ubatch: its rows stay on the device for a DFlash draft (llama_set_dflash_feat_from)
-        if (whole && ggml_is_contiguous(t) && il < layer_inp_dev.size()) {
+        if (on_dev && ggml_is_contiguous(t) && il < layer_inp_dev.size()) {
             layer_inp_dev[il]     = t;
             layer_inp_dev_backend = backend;
             layer_inp_dev_row0    = j0;
