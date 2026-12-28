@@ -10357,6 +10357,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (flush) {
                         ggml_cuda_mk_flush(cuda_ctx->mk, cuda_ctx->stream());
                     }
+                    ggml_cuda_mk_held_check(cuda_ctx->mk, cgraph, unit, n_unit,
+                                            kind == MK_FWHT_SR || kind == MK_ROPE || kind == MK_SELECT || kind == MK_FILL, cuda_ctx->stream());
                 }
                 if (cuda_ctx->mk && side_end < 0 && !is_concurrent_event_active && ggml_cuda_side_enabled()) {
                     const int q = ggml_cuda_side_group(cgraph, i);
@@ -10632,6 +10634,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             if (cuda_ctx->mk) {
                 ggml_cuda_mk_side_join(cuda_ctx->mk, cuda_ctx->stream());
                 ggml_cuda_mk_flush(cuda_ctx->mk, cuda_ctx->stream());
+                ggml_cuda_mk_held_launch(cuda_ctx->mk, cuda_ctx->stream());
                 cuda_ctx->mk = nullptr;
             }
             ggml_cuda_moe_hosted_flush(*cuda_ctx, nullptr);

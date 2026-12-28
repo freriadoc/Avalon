@@ -243,7 +243,7 @@ struct idx_pool_args {
     const int64_t * row_idx; block_q8_0 * dst_q8; int dst_stride;            // the pooled keys' cache rows (blocks)
 };
 
-static __global__ void __launch_bounds__(256, 1) k_idx_pool(const idx_pool_args a) {
+static __device__ __forceinline__ void idx_pool_body(const idx_pool_args & a) {
     const int lane = threadIdx.x % WARP_SIZE;
     const int w    = threadIdx.x / WARP_SIZE;
     float   raw[4];
@@ -318,6 +318,10 @@ static __global__ void __launch_bounds__(256, 1) k_idx_pool(const idx_pool_args 
     v[0] = x0*c - x1*s;
     v[1] = x0*s + x1*c;
     quantize_warp_q8_0_n<4>(v, a.dst_q8 + prow*a.dst_stride, lane, 4);
+}
+
+static __global__ void __launch_bounds__(256, 1) k_idx_pool(const idx_pool_args a) {
+    idx_pool_body(a);
 }
 
 // the chain of tasks k_idx_pool computes, read into its arguments, or false
@@ -668,15 +672,23 @@ struct ggml_cuda_mk_tasks4 {
     ggml_cuda_mk_task t[4];
 };
 
-template <int sel_mode, bool sel_by_pos>
+// HELD: the first block runs the indexer's key (k_idx_pool), held for this launch
+template <int sel_mode, bool sel_by_pos, bool HELD>
 __launch_bounds__(GGML_CUDA_MK_THREADS, 1)
-static __global__ void k_mk_qsa(const ggml_cuda_mk_tasks4 T) {
+static __global__ void k_mk_qsa(const ggml_cuda_mk_tasks4 T, const idx_pool_args ip) {
+    const int bid = (int) blockIdx.x - (HELD ? 1 : 0);
+    if constexpr (HELD) {
+        if (bid < 0) {
+            idx_pool_body(ip);
+            return;
+        }
+    }
     int i = 0;
-    while (i + 1 < T.n && (int) blockIdx.x >= T.t[i + 1].first_block) {
+    while (i + 1 < T.n && bid >= T.t[i + 1].first_block) {
         i++;
     }
     const ggml_cuda_mk_task & t = T.t[i];
-    const int vb = blockIdx.x - t.first_block;
+    const int vb = bid - t.first_block;
     if (t.kind == GGML_CUDA_MK_ROPE) {
         const rms_norm_mul_rope_args & a = t.p.rope;
         rms_norm_mul_rope_f32_body<GGML_CUDA_MK_THREADS, false, float>(a, vb % a.n_rows, (vb / a.n_rows) % a.n_channels,
@@ -722,7 +734,7 @@ static __global__ void k_mk_gather(const ggml_cuda_mk_tasks4 T) {
 }
 
 // a specialised kernel for the pending tasks, if there is one for them
-static bool mk_launch_special(const ggml_cuda_mk_tasks & T, int n, cudaStream_t stream) {
+static bool mk_launch_special(ggml_cuda_mk * mk, const ggml_cuda_mk_tasks & T, int n, cudaStream_t stream) {
     // the attention's gathers and at most one selection (not the causal one)
     if (n <= 4) {
         int n_sel = 0, mode = -1;
@@ -779,13 +791,20 @@ static bool mk_launch_special(const ggml_cuda_mk_tasks & T, int n, cudaStream_t 
             for (int i = 0; i < n; i++) {
                 smem = std::max(smem, T.t[i].kind == GGML_CUDA_MK_ROPE ? (32 + 256) * sizeof(float) : (size_t) 0);
             }
-#define MK_QSA(M, B) k_mk_qsa<M, B><<<n_blocks, GGML_CUDA_MK_THREADS, smem, stream>>>(t4)
+            idx_pool_args ip = {};
+            const bool held = mk && mk->held;
+            if (held) {
+                memcpy(&ip, mk->held_args.data(), sizeof(ip));
+                mk->held = false;
+            }
+#define MK_QSA(M, B) if (held) { k_mk_qsa<M, B, true><<<n_blocks + 1, GGML_CUDA_MK_THREADS, smem, stream>>>(t4, ip); } \
+                     else { k_mk_qsa<M, B, false><<<n_blocks, GGML_CUDA_MK_THREADS, smem, stream>>>(t4, ip); }
             if (mode == GGML_QSA_SELECT_ROWS) {
-                if (by_pos) MK_QSA(GGML_QSA_SELECT_ROWS, true); else MK_QSA(GGML_QSA_SELECT_ROWS, false);
+                if (by_pos) { MK_QSA(GGML_QSA_SELECT_ROWS, true) } else { MK_QSA(GGML_QSA_SELECT_ROWS, false) }
             } else if (mode == GGML_QSA_SELECT_MASK) {
-                if (by_pos) MK_QSA(GGML_QSA_SELECT_MASK, true); else MK_QSA(GGML_QSA_SELECT_MASK, false);
+                if (by_pos) { MK_QSA(GGML_QSA_SELECT_MASK, true) } else { MK_QSA(GGML_QSA_SELECT_MASK, false) }
             } else {
-                if (by_pos) MK_QSA(GGML_QSA_SELECT_CAUSAL, true); else MK_QSA(GGML_QSA_SELECT_CAUSAL, false);
+                if (by_pos) { MK_QSA(GGML_QSA_SELECT_CAUSAL, true) } else { MK_QSA(GGML_QSA_SELECT_CAUSAL, false) }
             }
 #undef MK_QSA
             CUDA_CHECK(cudaGetLastError());
@@ -815,7 +834,7 @@ static bool mk_launch_special(const ggml_cuda_mk_tasks & T, int n, cudaStream_t 
 
 // tasks launched: one alone with its own kernel; stages, or tasks of class B, by the chain kernel; else a specialised
 // kernel if there is one, else the generic one
-static void mk_launch(const ggml_cuda_mk_tasks & T, int n_blocks, size_t smem, cudaStream_t stream) {
+static void mk_launch(ggml_cuda_mk * mk, const ggml_cuda_mk_tasks & T, int n_blocks, size_t smem, cudaStream_t stream) {
     int n_stages = 1;
     bool chain = false;
     for (int i = 0; i < T.n; i++) {
@@ -828,7 +847,7 @@ static void mk_launch(const ggml_cuda_mk_tasks & T, int n_blocks, size_t smem, c
         mk_launch_chain256(T, n_stages, stream);
     } else if (n_stages > 1 || chain) {
         mk_launch_chain128(T, n_stages, stream);
-    } else if (!mk_launch_special(T, T.n, stream)) {
+    } else if (!mk_launch_special(mk, T, T.n, stream)) {
         k_mk<<<n_blocks, GGML_CUDA_MK_THREADS, smem, stream>>>(T);
         CUDA_CHECK(cudaGetLastError());
     }
@@ -842,7 +861,7 @@ static void mk_flush_first(ggml_cuda_mk * mk, int n, cudaStream_t stream) {
     ggml_cuda_mk_tasks first = mk->tasks;
     first.n = n;
     const int n_blocks = n < mk->tasks.n ? mk->tasks.t[n].first_block : mk->n_blocks;
-    mk_launch(first, n_blocks, mk->smem, stream);
+    mk_launch(mk, first, n_blocks, mk->smem, stream);
     mk->launches++;
     mk->merged += n;
     int k = 0;
@@ -1062,11 +1081,43 @@ static bool mk_node_conflicts(const ggml_cuda_mk * mk, const ggml_tensor * node)
     return false;
 }
 
+void ggml_cuda_mk_held_launch(ggml_cuda_mk * mk, cudaStream_t stream) {
+    if (!mk->held) {
+        return;
+    }
+    mk->held = false;
+    idx_pool_args ip;
+    memcpy(&ip, mk->held_args.data(), sizeof(ip));
+    k_idx_pool<<<1, 256, 0, stream>>>(ip);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_mk_held_check(ggml_cuda_mk * mk, const ggml_cgraph * cgraph, const int * idx, int n, bool attn_task, cudaStream_t stream) {
+    if (!mk->held) {
+        return;
+    }
+    const bool product = !attn_task && cgraph->nodes[idx[0]]->op == GGML_OP_MUL_MAT && mk->held_products++ == 0;
+    if ((!attn_task && !product) || mk_unit_conflicts_with(mk, cgraph, idx, n, mk->held_reads, mk->held_writes)) {
+        ggml_cuda_mk_held_launch(mk, stream);
+    }
+}
+
 void ggml_cuda_mk_flush(ggml_cuda_mk * mk, cudaStream_t stream) {
     if (mk->tasks.n == 0) {
         return;
     }
-    mk_launch(mk->tasks, mk->n_blocks, mk->smem, stream);
+    idx_pool_args ip;
+    static const bool hold = !getenv("GGML_CUDA_IDX_HOLD") || atoi(getenv("GGML_CUDA_IDX_HOLD")) != 0;
+    if (hold && !mk->held && !mk->side_pending && mk->ranged == mk->tasks.n && mk->n_stages == 3 && mk_idx_pool_args(mk->tasks, ip)) {
+        mk->held = true;
+        mk->held_products = 0;
+        mk->held_args.resize(sizeof(ip));
+        memcpy(mk->held_args.data(), &ip, sizeof(ip));
+        mk->held_reads  = mk->reads;
+        mk->held_writes = mk->writes;
+    } else {
+        mk_launch(mk, mk->tasks, mk->n_blocks, mk->smem, stream);
+    }
     mk->launches++;
     mk->merged += mk->tasks.n;
     mk->tasks.n  = 0;

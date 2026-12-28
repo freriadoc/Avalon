@@ -100,6 +100,13 @@ struct ggml_cuda_mk {
     cudaEvent_t side_fork = nullptr, side_join = nullptr;
     int64_t side_forks = 0;
 
+    // the indexer's key (k_idx_pool) held past the attention's projection, for the launch of the attention's tasks
+    // (k_mk_qsa), one launch less (ggml_cuda_mk_held_check)
+    bool held = false;
+    int  held_products = 0;
+    std::vector<char>  held_args;
+    std::vector<range> held_reads, held_writes;
+
     ggml_cuda_mk() { tasks.n = 0; }
 };
 
@@ -128,6 +135,10 @@ bool ggml_cuda_mk_unit_done(ggml_cuda_mk * mk, const ggml_cgraph * cgraph, int f
 bool ggml_cuda_mk_conflicts(const ggml_cuda_mk * mk, const ggml_tensor * node);
 bool ggml_cuda_mk_unit_conflicts(const ggml_cuda_mk * mk, const ggml_cgraph * cgraph, const int * idx, int n);
 void ggml_cuda_mk_flush(ggml_cuda_mk * mk, cudaStream_t stream);
+// the held kernel launched now, unless the unit (indices into the graph) can run before it: one plain product, then tasks
+// of the attention's launch, none reading or writing what it writes, none writing what it reads
+void ggml_cuda_mk_held_check(ggml_cuda_mk * mk, const ggml_cgraph * cgraph, const int * idx, int n, bool attn_task, cudaStream_t stream);
+void ggml_cuda_mk_held_launch(ggml_cuda_mk * mk, cudaStream_t stream);
 // GGML_CUDA_SIDE=1 (trial)
 bool ggml_cuda_side_enabled();
 // the end (exclusive) of a side group starting at node i, or -1: small products (bf16 / f16 / f32 weights, at most 512 rows)

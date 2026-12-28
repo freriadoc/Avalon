@@ -13,6 +13,7 @@
 #include "mk.cuh"
 #include "top-k.cuh"
 #include "getrows-body.cuh"
+#include "fwht-gate-body.cuh"
 
 #include <cstdint>
 
@@ -603,7 +604,9 @@ static __global__ void __launch_bounds__(QSA_ATTN_WARPS*WARP_SIZE, 3) k_qsa_dec_
 // QSA_ATTN_MERGE_SPLIT-th chunk (more loads in flight), then the groups summed
 static constexpr int QSA_ATTN_MERGE_SPLIT = 4;
 
-static __global__ void __launch_bounds__(QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D) k_qsa_dec_attn_merge(const qsa_attn_args b) {
+// GATED: the head rotated back and gated in the same block (QEngine's k_attn_mcomb1, bpx03, MIT), g its arguments
+template <bool GATED>
+static __global__ void __launch_bounds__(QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D) k_qsa_dec_attn_merge(const qsa_attn_args b, const fwht_gate_args g) {
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x % QSA_ATTN_D, grp = threadIdx.x / QSA_ATTN_D;
     const size_t mo = ((size_t) t*b.n_head + h)*b.n_chunks;
     __shared__ float s_mx[QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D / WARP_SIZE];
@@ -646,7 +649,19 @@ static __global__ void __launch_bounds__(QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D) k_qsa_
             acc += s_acc[q][d];
             sum += s_sum[q];
         }
-        b.dst[(size_t) t*b.d_s3 + (size_t) h*b.d_s1 + d] = sum > 0.0f ? acc/sum : 0.0f;
+        const float r = sum > 0.0f ? acc/sum : 0.0f;
+        if constexpr (GATED) {
+            s_acc[0][d] = r;
+        } else {
+            b.dst[(size_t) t*b.d_s3 + (size_t) h*b.d_s1 + d] = r;
+        }
+    }
+    if constexpr (GATED) {
+        __syncthreads();
+        const int w = threadIdx.x / WARP_SIZE;   // a warp per group of 64
+        if (w < QSA_ATTN_D / 64) {
+            fwht_gate_row<64>(s_acc[0] + w*64, ((int64_t) t*b.n_head + h)*(QSA_ATTN_D / 64) + w, threadIdx.x % WARP_SIZE, g);
+        }
     }
 }
 
@@ -1164,7 +1179,23 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
                 else k_qsa_dec_attn<12, false><<<grid, QSA_ATTN_WARPS*WARP_SIZE, 0, stream>>>(a, b);
             }
             CUDA_CHECK(cudaGetLastError());
-            k_qsa_dec_attn_merge<<<dim3(n_head, a.n_t), QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D, 0, stream>>>(b);
+            // the output rotated back and gated by the merge itself, unless ggml-alloc placed the product over the parts
+            // that other blocks still read (the scratch is free after this node)
+            static const bool merge_gate = !getenv("GGML_CUDA_QSA_MERGE_GATE") || atoi(getenv("GGML_CUDA_QSA_MERGE_GATE")) != 0;
+            const fwht_gate_args * ga = merge_gate ? ctx.fattn_gate : nullptr;
+            if (ga) {
+                const char * gl = (const char *) ga->dst, * gh = gl + ga->n_dst*sizeof(float);
+                const char * pl = (const char *) b.ml, * ph = pl + part_bytes;
+                if (gl < ph && pl < gh) {
+                    ga = nullptr;
+                }
+            }
+            if (ga) {
+                k_qsa_dec_attn_merge<true><<<dim3(n_head, a.n_t), QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D, 0, stream>>>(b, *ga);
+                ctx.fattn_gate_done = true;
+            } else {
+                k_qsa_dec_attn_merge<false><<<dim3(n_head, a.n_t), QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D, 0, stream>>>(b, fwht_gate_args {});
+            }
             CUDA_CHECK(cudaGetLastError());
             return;
         }
