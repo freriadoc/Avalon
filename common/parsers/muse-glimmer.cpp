@@ -145,7 +145,12 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
             return p.zero_or_more(start + analysis) + start + (tool_calls | (final_msg + trailing_calls));
         }
 
-        return p.zero_or_more(start + analysis) + start + final_msg;
+        // No tools offered: the model may still write to another recipient (" to=commentary", " to=<tool>"), in several messages. Their text is
+        // the answer's content; refused by the parser, the request ended in an error.
+        auto any_msg = p.rule("message", p.optional(p.literal(" to=") + p.until("<|message|>")) + p.literal("<|message|>") +
+                                             p.content(p.until_one_of({ "<|eot|>", "<|eom|>" })) + p.optional(p.literal("<|eom|>")));
+
+        return p.one_or_more(start + (analysis | any_msg));
     });
 
     if (include_grammar) {
