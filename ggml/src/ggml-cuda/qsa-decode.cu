@@ -1803,6 +1803,7 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         const bool tc = score_tc != 0 && idx_k->type == GGML_TYPE_Q8_0 && a.idx_dim == 128 && a.n_idx_h == 4 && a.n_t <= 8 && a.s_idx_k % 4 == 0 &&
             (uintptr_t) a.idx_k % 4 == 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
         const auto launch_tc = [&](const qsa_dec_args & b) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             const int g = std::min(328, (b.n_pool + (b.n_t <= 4 ? qsa_tc_keys<1> : qsa_tc_keys<2>) - 1)/(b.n_t <= 4 ? qsa_tc_keys<1> : qsa_tc_keys<2>));
             if (b.n_t <= 4) {
                 if (qsa_identity) k_qsa_dec_score_tc<1, true ><<<g, QSA_TC_WARPS*32, qsa_tc_smem<1>, stream>>>(b);
@@ -1811,6 +1812,9 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
                 if (qsa_identity) k_qsa_dec_score_tc<2, true ><<<g, QSA_TC_WARPS*32, qsa_tc_smem<2>, stream>>>(b);
                 else              k_qsa_dec_score_tc<2, false><<<g, QSA_TC_WARPS*32, qsa_tc_smem<2>, stream>>>(b);
             }
+#else
+            GGML_UNUSED(b);
+#endif
         };
         if (tc) {
             launch_tc(a);
