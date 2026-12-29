@@ -6735,8 +6735,7 @@ static void moe_cache_profile_save_heat(moe_cache_session & session) {
 // GGML_CUDA_MOE_CACHE_PRELOAD=FILE: the pools are filled before the first graph from a ranking of the experts, hottest
 // first (moe_cache_ranking_read). Nothing runs yet: each pair takes a free entry of its layer's pool and is copied in
 // place, without the admission and the fill thread; the LRU follows the ranking (the coldest are evicted first, by the
-// prefill's loans too). The prefetch zone and the KV's rows are left empty (a prefill or a long context takes them
-// before they serve); the ranking is kept, with each pair's share of the demands (version 2 heats): after each prefill
+// prefill's loans too); the ranking is kept, with each pair's share of the demands (version 2 heats): after each prefill
 // the restoration merges its pairs not in the cache with the evicted entries (moe_cache_rewarm_start_locked). Each
 // preloaded entry starts with an LFU count of 1, not where demand at its share would hold it (2 q P, capped): on
 // another text those counts held the ranking's experts in the cache too long (simulator, fresh servers on the hybrid's
@@ -6822,6 +6821,15 @@ static void moe_cache_arena_seed(moe_cache_device & device) {
 // GGML_CUDA_MOE_CACHE_PRELOAD_ZONES=0: the preload leaves the prefetch zones empty (as before)
 static bool moe_cache_preload_zones() {
     static const bool on = !getenv("GGML_CUDA_MOE_CACHE_PRELOAD_ZONES") || atoi(getenv("GGML_CUDA_MOE_CACHE_PRELOAD_ZONES")) != 0;
+    return on;
+}
+
+// GGML_CUDA_MOE_CACHE_PRELOAD_KV=0: the KV's rows left empty (as before). They are the last taken, by the ranking's coldest
+// experts, from the cells a context reaches last: a short context has the VRAM of the whole KV for the experts from the first
+// pass, where it filled with those the text asked for, each read in RAM first (Qwen4 at a 512K context on a 24 GB card: 8 100
+// experts of 10 240 preloaded, 26 a pass missed in the first 40)
+static bool moe_cache_preload_kv() {
+    static const bool on = !getenv("GGML_CUDA_MOE_CACHE_PRELOAD_KV") || atoi(getenv("GGML_CUDA_MOE_CACHE_PRELOAD_KV")) != 0;
     return on;
 }
 
@@ -6931,7 +6939,7 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
                     kv_row = kv_row || (c >= kv.first && c < kv.first + kv.count);
                 }
                 const bool zone = c >= pool.zone_begin && c < pool.zone_end;
-                usable += !kv_row && (!zone || moe_cache_preload_zones());
+                usable += kv_row ? moe_cache_preload_kv() : !zone || moe_cache_preload_zones();
             }
             const int reserve = (int) ((int64_t) preload_free * pool.n_slots / std::max<int64_t>(total, 1));
             pool_left[p] = std::max(0, usable - reserve);
@@ -6961,16 +6969,26 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
         }
         // first the entries no loan takes (the hottest experts there), then the prefetch zone: a short prompt's
         // answers (no prefetch, nothing lent) find a full cache, the first long prompt lends the zone (its experts,
-        // the ranking's least demanded, moved or evicted, then restored as any lent entry); never the KV's rows, which
+        // the ranking's least demanded, moved or evicted, then restored as any lent entry), last the KV's rows, which
         // a long context takes back
-        int s = -1, zone_slot = -1;
-        size_t zone_f = 0;
+        int s = -1, zone_slot = -1, kv_slot = -1;
+        size_t zone_f = 0, kv_f = 0;
+        float kv_late = -1.0f;
         for (size_t f = pool.free_slots.size(); f-- > 0;) {
             const int c = pool.free_slots[f];
             const bool zone = c >= pool.zone_begin && c < pool.zone_end;
             bool kv_row = false;
+            float late = 0.0f;   // how far in the KV's cells
             for (const auto & kv : pool.kv) {
-                kv_row = kv_row || (c >= kv.first && c < kv.first + kv.count);
+                if (c >= kv.first && c < kv.first + kv.count) {
+                    kv_row = true;
+                    late = (float) (c - kv.first)/kv.count;
+                }
+            }
+            if (kv_row && late > kv_late) {
+                kv_late = late;
+                kv_slot = c;
+                kv_f = f;
             }
             if (!zone && !kv_row) {
                 s = c;
@@ -6985,6 +7003,10 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
         if (s < 0 && zone_slot >= 0 && moe_cache_preload_zones()) {
             s = zone_slot;
             pool.free_slots.erase(pool.free_slots.begin() + zone_f);
+        }
+        if (s < 0 && kv_slot >= 0 && moe_cache_preload_kv()) {
+            s = kv_slot;
+            pool.free_slots.erase(pool.free_slots.begin() + kv_f);
         }
         if (s < 0) {
             continue;
