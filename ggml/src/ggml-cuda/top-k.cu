@@ -1477,13 +1477,321 @@ size_t ggml_cuda_top_k_scratch_size(const ggml_tensor * dst) {
 #endif
 }
 
+#if !defined(GGML_USE_HIP)
+// The top-k of a verification step's few rows in segments (after QEngine's k_idx_local_seg1, MIT, licenses/LICENSE-qengine;
+// here the columns are kept, in the order of the fused kernel): each block reads its segment of the row once into shared
+// memory, takes the segment's top-k there and leaves the columns that can still be among the row's (at least the largest
+// k-th key any segment has found so far); the last block of the row to finish merges them. No grid barrier: the fused
+// kernel had 5 and read the row 6 times. The same columns at the same places.
+#define TOP_K_SEG_COLS   4096   // columns of a segment, more past TOP_K_SEG_MAX segments
+#define TOP_K_SEG_MAX    32
+#define TOP_K_SEG_THR    512    // threads of a block
+#define TOP_K_SEG_RUNS   512    // runs of 32 entries
+static __device__ uint32_t g_top_k_seg_done[top_k_radix_fused_max_rows];   // a row's finished segments; back to 0 by its last block
+static __device__ uint32_t g_top_k_seg_thr[top_k_radix_fused_max_rows];    // the largest k-th key of its segments; the same
+
+// the rank-th largest of n keys (4 passes of 8 bits); rank: what is left to take among those equal to it
+template <typename F>
+static __device__ __forceinline__ uint32_t top_k_seg_kth(const F & key, const int n, int & rank, uint32_t * hist, uint32_t * sel) {
+    const int tid = threadIdx.x;
+    uint32_t prefix = 0, mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256) {
+            hist[tid] = 0;
+        }
+        __syncthreads();
+        for (int i = tid; i < n; i += TOP_K_SEG_THR) {
+            const uint32_t x = key(i);
+            if ((x & mask) == prefix) {
+                atomicAdd(&hist[(x >> shift) & 255], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid < 32) {   // lane l: bins 255 - 8 l down to 248 - 8 l
+            uint32_t c = 0;
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                c += hist[255 - 8*tid - i];
+            }
+            uint32_t incl = c;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const uint32_t v = __shfl_up_sync(0xffffffffu, incl, o);
+                incl += tid >= o ? v : 0;
+            }
+            const uint32_t reached = __ballot_sync(0xffffffffu, incl >= (uint32_t) rank);
+            if (tid == (reached ? __ffs(reached) - 1 : 31)) {
+                uint32_t acc = incl - c;
+                int d = 255 - 8*tid;
+                for (int i = 0; i < 7 && acc + hist[d] < (uint32_t) rank; i++) {
+                    acc += hist[d];
+                    d--;
+                }
+                sel[0] = d;
+                sel[1] = acc;
+            }
+        }
+        __syncthreads();
+        prefix |= sel[0] << shift;
+        mask   |= 255u << shift;
+        rank   -= sel[1];
+        __syncthreads();
+    }
+    return prefix;
+}
+
+// for each run of 32 entries, how many are above (high 16 bits) and at (low 16) the threshold before it
+static __device__ __forceinline__ void top_k_seg_scan(const uint32_t * gm, const uint32_t * em, const int n_runs, uint32_t * offs, uint32_t * warp_tot) {
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const uint32_t v = tid < n_runs ? (uint32_t) __popc(gm[tid]) << 16 | __popc(em[tid]) : 0;
+    uint32_t incl = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const uint32_t t = __shfl_up_sync(0xffffffffu, incl, o);
+        incl += lane >= o ? t : 0;
+    }
+    if (lane == 31) {
+        warp_tot[warp] = incl;
+    }
+    __syncthreads();
+    uint32_t ex = incl - v;
+#pragma unroll
+    for (int w = 0; w < TOP_K_SEG_THR/32; w++) {
+        ex += w < warp ? warp_tot[w] : 0;
+    }
+    offs[tid] = ex;
+    __syncthreads();
+}
+
+static __global__ void __launch_bounds__(TOP_K_SEG_THR) k_top_k_seg(const float * src, int * dst, int * cand, uint32_t * cand_key, int * cnt,
+        const int ncols, const int k, const int chunk, const int S, const int cap, const int * n_live) {
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+    extern __shared__ uint32_t keys[];   // cap
+    __shared__ uint32_t hist[256], gm[TOP_K_SEG_RUNS], em[TOP_K_SEG_RUNS], offs[TOP_K_SEG_RUNS], warp_tot[TOP_K_SEG_THR/32], sel[2];
+    __shared__ int first[TOP_K_SEG_MAX + 1];
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, s = blockIdx.x, row = blockIdx.y;
+    const uint32_t below = (1u << lane) - 1;
+    const float * row_src = src + (size_t) row*ncols;
+    int * row_dst = dst + (size_t) row*k;
+    if (*n_live <= k) {   // top_k_qsa_tail::all_live
+        for (int c = tid; s == 0 && c < k; c += TOP_K_SEG_THR) {
+            row_dst[c] = c;
+        }
+        return;
+    }
+    const int live = min(*n_live, ncols);
+    const bool one = live <= cap;   // a short row: its first block alone, no candidates
+    const int used = one ? 1 : (live + chunk - 1)/chunk;
+    if (s >= used) {
+        return;
+    }
+    const int lo = s*chunk, n = one ? live : min(live - lo, chunk);
+    {
+        uint32_t x[8];
+        for (int base = tid; base < n; base += 8*TOP_K_SEG_THR) {
+#pragma unroll
+            for (int u = 0; u < 8; u++) {
+                const int i = base + u*TOP_K_SEG_THR;
+                x[u] = i < n ? top_k_float_to_ordered(row_src[lo + i]) : 0;
+            }
+#pragma unroll
+            for (int u = 0; u < 8; u++) {
+                const int i = base + u*TOP_K_SEG_THR;
+                if (i < n) {
+                    keys[i] = x[u];
+                }
+            }
+        }
+    }
+    __syncthreads();
+    int rank = n;
+    uint32_t kth = 0;
+    if (n > k) {
+        rank = k;
+        kth  = top_k_seg_kth([&](const int i) { return keys[i]; }, n, rank, hist, sel);
+        if (tid == 0 && one) {
+            sel[0] = kth;
+        } else if (tid == 0) {
+            const uint32_t t = max(atomicMax(&g_top_k_seg_thr[row], kth), kth);
+            sel[0] = t;
+        }
+    } else if (tid == 0) {
+        sel[0] = *(volatile uint32_t *) &g_top_k_seg_thr[row];
+    }
+    __syncthreads();
+    if (sel[0] > kth) {   // another segment's: every key at it or above stays (fewer than k here)
+        kth  = sel[0];
+        rank = n;
+    }
+    const auto masks = [&](const int m) {
+        for (int base = 0; base < m; base += TOP_K_SEG_THR) {
+            const int i = base + tid;
+            const uint32_t x = i < m ? keys[i] : 0;
+            const uint32_t g = __ballot_sync(0xffffffffu, i < m && x > kth), e = __ballot_sync(0xffffffffu, i < m && x == kth);
+            const int run = base/32 + warp;
+            if (lane == 0 && run*32 < m) {
+                gm[run] = g;
+                em[run] = e;
+            }
+        }
+        __syncthreads();
+        top_k_seg_scan(gm, em, (m + 31)/32, offs, warp_tot);
+    };
+    // the row's columns: those above the k-th key in their order, then the first ones at it
+    const auto write = [&](const int m, const auto & col) {
+        for (int run = warp; run*32 < m; run += TOP_K_SEG_THR/32) {
+            const uint32_t g = gm[run], e = em[run], off = offs[run];
+            if ((g >> lane) & 1) {
+                row_dst[(off >> 16) + __popc(g & below)] = col(run*32 + lane);
+            } else if ((e >> lane) & 1) {
+                const int eb = (int) (off & 0xffff) + __popc(e & below);
+                if (eb < rank) {
+                    row_dst[k - rank + eb] = col(run*32 + lane);
+                }
+            }
+        }
+    };
+    masks(n);
+    if (one) {
+        write(n, [&](const int i) { return i; });
+        return;
+    }
+    const size_t at = ((size_t) row*S + s)*k;
+    for (int run = warp; run*32 < n; run += TOP_K_SEG_THR/32) {
+        const uint32_t g = gm[run], e = em[run], off = offs[run];
+        const int gb = (int) (off >> 16) + __popc(g & below), eb = (int) (off & 0xffff) + __popc(e & below), i = run*32 + lane;
+        if (((g >> lane) & 1) || (((e >> lane) & 1) && eb < rank)) {
+            const int p = gb + min(eb, rank);
+            cand[at + p]     = lo + i;
+            cand_key[at + p] = keys[i];
+        }
+    }
+    if (tid == 0) {
+        const int last = (n + 31)/32 - 1;
+        const uint32_t off = offs[last];
+        cnt[row*S + s] = (int) (off >> 16) + __popc(gm[last]) + min((int) (off & 0xffff) + __popc(em[last]), rank);
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        sel[0] = atomicAdd(&g_top_k_seg_done[row], 1u) == (uint32_t) used - 1;
+        __threadfence();
+    }
+    __syncthreads();
+    if (!sel[0]) {
+        return;
+    }
+    __syncthreads();
+
+    // the row's last block: the segments' candidates, in order
+    if (tid == 0) {
+        g_top_k_seg_done[row] = 0;
+        g_top_k_seg_thr[row]  = 0;
+        int acc = 0;
+        for (int j = 0; j < used; j++) {
+            first[j] = acc;
+            acc += __ldcg(cnt + row*S + j);
+        }
+        first[used] = acc;
+    }
+    __syncthreads();
+    const int m = first[used];
+    int j = 0;   // the segment of entry i, walked upwards
+    const auto place = [&](const int i) {
+        while (i >= first[j + 1]) {
+            j++;
+        }
+        return ((size_t) row*S + j)*k + i - first[j];
+    };
+    {
+        uint32_t x[8];
+        for (int base = tid; base < m; base += 8*TOP_K_SEG_THR) {
+#pragma unroll
+            for (int u = 0; u < 8; u++) {
+                const int i = base + u*TOP_K_SEG_THR;
+                x[u] = i < m ? __ldcg(cand_key + place(i)) : 0;
+            }
+#pragma unroll
+            for (int u = 0; u < 8; u++) {
+                const int i = base + u*TOP_K_SEG_THR;
+                if (i < m) {
+                    keys[i] = x[u];
+                }
+            }
+        }
+    }
+    __syncthreads();
+    rank = k;
+    kth  = top_k_seg_kth([&](const int i) { return keys[i]; }, m, rank, hist, sel);
+    masks(m);
+    j = 0;
+    write(m, [&](const int i) { return __ldcg(cand + place(i)); });
+}
+
+static int top_k_seg_chunk(const int ncols) { return std::max(TOP_K_SEG_COLS, GGML_PAD((ncols + TOP_K_SEG_MAX - 1)/TOP_K_SEG_MAX, 32)); }
+static int top_k_seg_count(const int ncols) { return (ncols + top_k_seg_chunk(ncols) - 1)/top_k_seg_chunk(ncols); }
+
+// false if not launched (GGML_CUDA_TOPK_SEG=0: never)
+static bool top_k_seg_cuda(char * scratch, const size_t scratch_bytes, const float * src, int * dst, const int ncols, const int nrows,
+        const int k, const int * n_live, cudaStream_t stream) {
+    static const bool on = !getenv("GGML_CUDA_TOPK_SEG") || atoi(getenv("GGML_CUDA_TOPK_SEG")) != 0;
+    const int chunk = top_k_seg_chunk(ncols), S = top_k_seg_count(ncols);
+    if (!on || !n_live || nrows > top_k_radix_fused_max_rows || chunk > 8192 || k > 512 || k >= ncols ||
+            (size_t) nrows*S*(2*k + 1)*sizeof(int) > scratch_bytes) {
+        return false;
+    }
+    const int    cap  = std::max(chunk, S*k);   // entries in shared memory: a segment, or a row's candidates
+    const size_t smem = cap*sizeof(uint32_t);
+    static size_t smem_max = 0;
+    if (smem > smem_max) {   // past the 48 KB a kernel gets by default
+        if (smem + 12*1024 > 48*1024 && cudaFuncSetAttribute(k_top_k_seg, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        smem_max = smem;
+    }
+    int * cand = (int *) scratch;
+    k_top_k_seg<<<dim3(S, nrows), TOP_K_SEG_THR, smem, stream>>>(src, dst, cand, (uint32_t *) cand + (size_t) nrows*S*k, cand + (size_t) nrows*S*2*k,
+            ncols, k, chunk, S, cap, n_live);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif // !defined(GGML_USE_HIP)
+
+static size_t top_k_live_scratch_bytes(const int ncols, const int nrows) {
+    size_t n = top_k_radix_scratch_bytes(ncols, nrows);
+#if !defined(GGML_USE_HIP)
+    if (nrows <= top_k_radix_fused_max_rows) {   // top_k_seg_cuda, k 512
+        n = std::max(n, (size_t) nrows*top_k_seg_count(ncols)*(2*512 + 1)*sizeof(int));
+    }
+#endif // !defined(GGML_USE_HIP)
+    return n;
+}
+
 void ggml_cuda_top_k_live(ggml_cuda_pool & pool, const float * src, int * dst, int ncols, int nrows, int k, const int * n_live,
         cudaStream_t stream, char * scratch) {
+#if !defined(GGML_USE_HIP)
+    if (nrows <= top_k_radix_fused_max_rows) {
+        const size_t need = top_k_live_scratch_bytes(ncols, nrows);
+        ggml_cuda_pool_alloc<char> tmp(pool);
+        if (!scratch) {
+            scratch = tmp.alloc(need);
+        }
+        if (top_k_seg_cuda(scratch, need, src, dst, ncols, nrows, k, n_live, stream)) {
+            return;
+        }
+        g_top_k_all_live = true;
+        top_k_radix_cuda(pool, scratch, src, dst, ncols, nrows, k, stream, n_live);
+        g_top_k_all_live = false;
+        return;
+    }
+#endif // !defined(GGML_USE_HIP)
     g_top_k_all_live = true;
     top_k_radix_cuda(pool, scratch, src, dst, ncols, nrows, k, stream, n_live);
     g_top_k_all_live = false;
 }
 
 size_t ggml_cuda_top_k_live_scratch_size(int ncols, int nrows) {
-    return top_k_row_min_rows() > 0 && nrows >= top_k_row_min_rows() ? 0 : top_k_radix_scratch_bytes(ncols, nrows);
+    return top_k_row_min_rows() > 0 && nrows >= top_k_row_min_rows() ? 0 : top_k_live_scratch_bytes(ncols, nrows);
 }
