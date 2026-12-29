@@ -1024,6 +1024,118 @@ static __device__ __forceinline__ uint32_t qsa_h2(const float a, const float b) 
     memcpy(&r, &h, 4);
     return r;
 }
+// The scores on tensor cores (after QEngine's k_idx_score_tcb, MIT, licenses/LICENSE-qengine; here q8_0 keys): a chunk of keys is
+// read once for all the rows, k_qsa_dec_score_q8_rows reads it for each. A warp: 4 rows x 4 heads (m16) by 16 keys; the
+// queries split into fp16 high and low parts, the keys' int8 exact in fp16, their scale applied a block of 32 at a time. The
+// sums in another order: scores within 5e-6 for a maximum of 14. NT: tiles of 4 rows. GGML_CUDA_QSA_SCORE_TC=0: off
+static constexpr int QSA_TC_WARPS = 4, QSA_TC_ROW = 136;   // (halves a key in shared memory: 128 and a pad, the banks)
+template <int NT> static constexpr int    qsa_tc_keys = 16*QSA_TC_WARPS/NT;
+template <int NT> static constexpr size_t qsa_tc_smem = qsa_tc_keys<NT>*(QSA_TC_ROW*sizeof(half) + 4*sizeof(float));
+
+template <int NT, bool identity>
+static __global__ void __launch_bounds__(QSA_TC_WARPS*32) k_qsa_dec_score_tc(const qsa_dec_args a) {
+    constexpr int CH = qsa_tc_keys<NT>, WPT = QSA_TC_WARPS/NT;
+    extern __shared__ __align__(16) half tc_sm[];
+    half  * Ks = tc_sm;                                  // [CH][QSA_TC_ROW]
+    float * Ds = (float *) (tc_sm + CH*QSA_TC_ROW);      // [CH][4]
+    const int n_real = min(a.n_pool, max(a.meta[1], 0));
+    const int n_cols = min(max(n_real, a.n_top), a.n_pool);
+    const bool all = n_real <= a.n_top;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3, h = g & 3;
+    const int ra = 4*(warp/WPT) + (g >> 2), rb = ra + 2, kw = (warp % WPT)*16;
+    uint32_t ah[8][4], al[8][4];
+    if (!all) {
+#pragma unroll
+        for (int kk = 0; kk < 8; kk++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int r = (e & 1) ? rb : ra;
+                const float2 v = r < a.n_t ? *(const float2 *) ((const char *) a.idx_q + r*a.s_idx_q2 + h*a.s_idx_q1 + (kk*16 + 2*t4 + ((e & 2) ? 8 : 0))*sizeof(float)) : make_float2(0.0f, 0.0f);
+                ah[kk][e] = qsa_h2(v.x, v.y);
+                al[kk][e] = qsa_h2(v.x - __half2float(__float2half(v.x)), v.y - __half2float(__float2half(v.y)));
+            }
+        }
+    }
+    const int32_t pool_base = a.meta[0] < 0 ? 0 : a.meta[0];
+    const int32_t rank_a = ra < a.n_t ? a.tok_rank[ra] : -1, rank_b = rb < a.n_t ? a.tok_rank[rb] : -1;
+    for (int first = CH*blockIdx.x; first < n_cols; first += CH*gridDim.x) {
+        if (!all) {
+            // an item: 8 values of a key's block of 32 (34 bytes: a scale, then the values, 2 bytes off a word in the even blocks)
+            for (int i = threadIdx.x; i < CH*16; i += QSA_TC_WARPS*32) {
+                const int b = i >> 4, k = (i >> 2) & 3, c = i & 3, p = first + b;
+                uint2 w = make_uint2(0u, 0u);
+                float d = 0.0f;
+                if (p < n_real) {
+                    const int32_t cell = identity && a.meta[0] < 0 ? p*a.kpool + a.kpool - 1 : a.members[(size_t) p*a.kpool + a.kpool - 1];
+                    const char * bl = a.idx_k + (size_t) cell*a.s_idx_k + k*sizeof(block_q8_0);
+                    if (k & 1) {
+                        w = make_uint2(*(const uint32_t *) (bl + 2 + 8*c), *(const uint32_t *) (bl + 6 + 8*c));
+                    } else {
+                        const uint32_t w0 = *(const uint32_t *) (bl + 8*c), w1 = *(const uint32_t *) (bl + 4 + 8*c), w2 = *(const uint16_t *) (bl + 8 + 8*c);
+                        w = make_uint2(w0 >> 16 | w1 << 16, w1 >> 16 | w2 << 16);
+                    }
+                    d = c == 0 ? __half2float(*(const half *) bl) : 0.0f;
+                }
+                half * to = Ks + b*QSA_TC_ROW + k*32 + c*8;
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    to[j]     = __float2half((float) (int8_t) (w.x >> (8*j)));
+                    to[4 + j] = __float2half((float) (int8_t) (w.y >> (8*j)));
+                }
+                if (c == 0) {
+                    Ds[b*4 + k] = d;
+                }
+            }
+            __syncthreads();
+        }
+        float c[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+        if (!all) {
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                float s[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+                for (int kk = 2*k; kk < 2*k + 2; kk++) {
+                    uint32_t b[4];
+                    qsa_ldsm4<false>(b, Ks + (kw + (lane & 7) + ((lane >> 4) << 3))*QSA_TC_ROW + kk*16 + ((lane >> 3) & 1)*8);
+                    qsa_mma16(s[0], ah[kk], b[0], b[1]);
+                    qsa_mma16(s[1], ah[kk], b[2], b[3]);
+                    qsa_mma16(s[0], al[kk], b[0], b[1]);
+                    qsa_mma16(s[1], al[kk], b[2], b[3]);
+                }
+#pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    const float d0 = Ds[(kw + 8*j + 2*t4)*4 + k], d1 = Ds[(kw + 8*j + 2*t4 + 1)*4 + k];
+                    c[j][0] += d0*s[j][0]; c[j][1] += d1*s[j][1]; c[j][2] += d0*s[j][2]; c[j][3] += d1*s[j][3];
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    float v = fmaxf(c[j][e], 0.0f);
+                    v += __shfl_xor_sync(0xffffffff, v, 4);
+                    v += __shfl_xor_sync(0xffffffff, v, 8);
+                    c[j][e] = v*a.idx_scale;
+                }
+            }
+        }
+        if (h == 0) {
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const int p = first + kw + 8*j + 2*t4 + (e & 1), r = e < 2 ? ra : rb;
+                    if (r < a.n_t && p < n_cols) {
+                        const bool vis = p < n_real && pool_base + (p + 1)*a.kpool - 1 <= (e < 2 ? rank_a : rank_b);
+                        a.score[(size_t) r*a.n_pool + p] = vis ? c[j][e] : -INFINITY;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // 2 codes (bytes i of x: 4140 or 4342) as FP16, exact (1024 + code, less the bias), times the block's scale
 static __device__ __forceinline__ uint32_t qsa_code2(const uint32_t x, const unsigned sel, const half2 bias, const half2 d) {
     const uint32_t w = __byte_perm(x, 0x64u, sel);
@@ -1686,7 +1798,23 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         a.top = nullptr;   // every live block selected (the graph's choice: no more of them than n_top): no score, no top-k
     } else {
         static const bool score_cit = [] { const char * e = getenv("GGML_CUDA_QSA_SCORE_CIT"); return !e || atoi(e) != 0; }();
-        if (score_cit && idx_k->type == GGML_TYPE_Q8_0 && a.idx_dim == 128 && a.n_idx_h == 4) {
+        static const int score_tc = getenv("GGML_CUDA_QSA_SCORE_TC") ? atoi(getenv("GGML_CUDA_QSA_SCORE_TC")) : 1;
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        const bool tc = score_tc != 0 && idx_k->type == GGML_TYPE_Q8_0 && a.idx_dim == 128 && a.n_idx_h == 4 && a.n_t <= 8 && a.s_idx_k % 4 == 0 &&
+            (uintptr_t) a.idx_k % 4 == 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
+        const auto launch_tc = [&](const qsa_dec_args & b) {
+            const int g = std::min(328, (b.n_pool + (b.n_t <= 4 ? qsa_tc_keys<1> : qsa_tc_keys<2>) - 1)/(b.n_t <= 4 ? qsa_tc_keys<1> : qsa_tc_keys<2>));
+            if (b.n_t <= 4) {
+                if (qsa_identity) k_qsa_dec_score_tc<1, true ><<<g, QSA_TC_WARPS*32, qsa_tc_smem<1>, stream>>>(b);
+                else              k_qsa_dec_score_tc<1, false><<<g, QSA_TC_WARPS*32, qsa_tc_smem<1>, stream>>>(b);
+            } else {
+                if (qsa_identity) k_qsa_dec_score_tc<2, true ><<<g, QSA_TC_WARPS*32, qsa_tc_smem<2>, stream>>>(b);
+                else              k_qsa_dec_score_tc<2, false><<<g, QSA_TC_WARPS*32, qsa_tc_smem<2>, stream>>>(b);
+            }
+        };
+        if (tc) {
+            launch_tc(a);
+        } else if (score_cit && idx_k->type == GGML_TYPE_Q8_0 && a.idx_dim == 128 && a.n_idx_h == 4) {
             const int n_cols = a.n_pool;   // an upper bound: the kernel reads the live count on the device
             const dim3 g(std::min(QSA_DEC_SC_GROUPS, (n_cols + 15) / 16), a.n_t);
             if (qsa_identity) {
