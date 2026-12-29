@@ -14953,6 +14953,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int n : {1, 8, 9, 15, 16}) {
         test_cases.emplace_back(new test_dflash_conv_mul_mat(6656, n));
     }
+    // q4_K / q4_g dense-f16 prompt gate (MIN_ROWS / MIN_TOKENS = 512): value-checked at m, n >= 512
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_G, GGML_TYPE_F32, 1024, 512, 6656, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,  512, 512, 6656, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_IQ4_NL, 256, 1, {24, 16, 7, 0}));
     // mmvf: float matrices (qwen4exp's indexer key and query projections: 128 and 512 rows of 2560)
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_F32, 2560, 3, {128, 512, 0, 0}));
