@@ -1772,6 +1772,7 @@ struct ggml_backend_cuda_context {
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
     std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    std::shared_ptr<void> graph_parts;   // ggml_cuda_graph_parts
     // the INT8 rows of q4g_act, written with it by ggml_cuda_q4g_tiles_residual (q4g-tiles.cu); freed with the context
     const ggml_tensor * q4g_act = nullptr;
     void * q4g_chunk_buf = nullptr;   // a prompt's products on tiles: counters and partial sums (q4g-tiles.cu)

@@ -4805,11 +4805,66 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
     return use_cuda_graph;
 }
 
+// A small graph computed in two parts, cut before the model's output product: the steps with a greedy and with a sampled chain have the
+// same model before it, and a captured kernel takes ~7 KiB of VRAM whatever it is (gmem.cu, driver 610). A part is known by its content,
+// the operations, the shapes and the places: the same content is the same capture. NVIDIA only. GGML_CUDA_GRAPH_CUT=0: one part
+static constexpr uint64_t GGML_CUDA_PART_UID = 1ull << 63;
+
+struct ggml_cuda_graph_parts {
+    struct part { uint64_t shape, place, id; };
+    std::vector<part> known;                                             // the latest last
+    std::unordered_map<uint64_t, std::array<uint64_t, 3>> graphs;        // uid of a graph: its cut, its parts' ids
+    uint64_t next = 0;
+};
+
+static uint64_t ggml_cuda_graph_part(ggml_backend_cuda_context * ctx, ggml_cuda_graph_parts & ps, const ggml_cgraph * cgraph) {
+    uint64_t h = 0x9E3779B97F4A7C15ull, p = 0xC2B2AE3D27D4EB4Full;
+    const auto mix = [](uint64_t & x, uint64_t v) { x = (x ^ v) * 0xff51afd7ed558ccdull; x ^= x >> 32; };
+    const auto shape = [&](const ggml_tensor * t) {
+        mix(h, ((uint64_t) t->op << 40) ^ ((uint64_t) t->type << 32) ^ (uint32_t) t->flags);
+        for (int d = 0; d < GGML_MAX_DIMS; d++) { mix(h, (uint64_t) t->ne[d]); mix(h, (uint64_t) t->nb[d]); }
+        mix(p, (uint64_t) (uintptr_t) t->data);
+        mix(p, (uint64_t) (uintptr_t) t->buffer);
+    };
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * t = cgraph->nodes[i];
+        shape(t);
+        uint64_t w[GGML_MAX_OP_PARAMS / sizeof(uint64_t)];
+        memcpy(w, t->op_params, sizeof(w));
+        for (const uint64_t v : w) { mix(h, v); }
+        mix(h, (uint64_t) ggml_node_get_use_count(cgraph, i));
+        uint64_t name = 0;
+        for (const char * c = t->name; *c; c++) { name = name * 131 + (uint8_t) *c; }
+        if (strncmp(t->name, "node_", 5) != 0) { mix(h, name); }   // node_N counts the nodes of the context
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (t->src[j]) { mix(h, j + 1); shape(t->src[j]); }
+        }
+    }
+    int same = 0;
+    for (const auto & k : ps.known) {
+        if (k.shape == h && k.place == p) {
+            return k.id;
+        }
+        same += k.shape == h;
+    }
+    if (same >= 2) {   // the same part at two other places already: the oldest, of a compute buffer that moved, goes
+        const auto it = std::find_if(ps.known.begin(), ps.known.end(), [&](const auto & k) { return k.shape == h; });
+        CUDA_CHECK(cudaStreamSynchronize(ctx->stream()));
+        ctx->cuda_graphs.erase((const void *) (uintptr_t) it->id);
+        ps.known.erase(it);
+    }
+    ps.known.push_back({ h, p, GGML_CUDA_PART_UID | ++ps.next });
+    return ps.known.back().id;
+}
+
 // one graph per shape: the first node alone gave the verification batches of a speculative decoder (2, 3 or 4
 // tokens, built in the same memory by llama.cpp) one shared entry, each change of draft length reset it (a step
 // run kernel by kernel, then a new capture); the node count and the first node's shape tell them apart, and a
 // collision only costs a capture (the properties of every node are compared before a replay)
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+    if (cgraph->uid & GGML_CUDA_PART_UID) {
+        return (const void *) (uintptr_t) cgraph->uid;   // a part of a graph, known by its content (ggml_cuda_graph_part)
+    }
     const ggml_tensor * n0 = cgraph->nodes[0];
     uintptr_t key = (uintptr_t) n0;
     key ^= (uintptr_t) cgraph->n_nodes * 0x9E3779B97F4A7C15ull;
@@ -11396,6 +11451,44 @@ static void ggml_cuda_moe_kf_prepare(ggml_backend_cuda_context & ctx, const ggml
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool cut_on = !getenv("GGML_CUDA_GRAPH_CUT") || atoi(getenv("GGML_CUDA_GRAPH_CUT")) != 0;
+    if (cut_on && cgraph->uid != 0 && !(cgraph->uid & GGML_CUDA_PART_UID) && cgraph->n_nodes > 500) {
+        if (!cuda_ctx->graph_parts) {
+            cuda_ctx->graph_parts = std::make_shared<ggml_cuda_graph_parts>();
+        }
+        auto & ps = *std::static_pointer_cast<ggml_cuda_graph_parts>(cuda_ctx->graph_parts);
+        auto it = ps.graphs.find(cgraph->uid);
+        if (it == ps.graphs.end()) {
+            int cut = 0;
+            for (int i = cgraph->n_nodes - 2; i >= 500 && i > cgraph->n_nodes - 1000 && cut == 0; i--) {
+                const ggml_tensor * n = cgraph->nodes[i];
+                if (n->op == GGML_OP_MUL_MAT && n->ne[1] <= 64 && strcmp(n->name, "result_output") == 0) {
+                    cut = i;
+                }
+            }
+            std::array<uint64_t, 3> e = { (uint64_t) cut, 0, 0 };
+            if (cut > 0) {
+                const ggml_cgraph a = ggml_graph_view(cgraph, 0, cut), b = ggml_graph_view(cgraph, cut, cgraph->n_nodes);
+                e[1] = ggml_cuda_graph_part(cuda_ctx, ps, &a);
+                e[2] = ggml_cuda_graph_part(cuda_ctx, ps, &b);
+            }
+            if (ps.graphs.size() >= 1024) {
+                ps.graphs.clear();
+            }
+            it = ps.graphs.emplace(cgraph->uid, e).first;
+        }
+        if (it->second[0] > 0) {
+            const auto e = it->second;
+            ggml_cgraph a = ggml_graph_view(cgraph, 0, (int) e[0]), b = ggml_graph_view(cgraph, (int) e[0], cgraph->n_nodes);
+            a.uid = e[1];
+            b.uid = e[2];
+            const ggml_status st = ggml_backend_cuda_graph_compute(backend, &a);
+            return st == GGML_STATUS_SUCCESS ? ggml_backend_cuda_graph_compute(backend, &b) : st;
+        }
+    }
+#endif
 
     ggml_cuda_set_device(cuda_ctx->device);
 

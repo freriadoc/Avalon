@@ -1274,8 +1274,9 @@ static size_t moe_cache_recommended_reserve_bytes(size_t total_vram) {
 #else
     // the captured graphs: 4 to 8 MiB each for a verification step (484 to 760 kernels), one a shape, 33 for Qwen4 with DFlash2
     // (greedy and sampled, short and long context); under 1 MiB for a draft's. At 300 MiB 31 were refused for want of memory,
-    // each run kernel by kernel ever after: 16 ms a step against 8. 360 MiB used of 600 (29 Dec.), and 48 kept free
-    constexpr size_t reserve = 450 * MiB;
+    // each run kernel by kernel ever after: 16 ms a step against 8. 360 MiB used of 600 (29 Dec.), and 48 kept free; 76 MiB less
+    // since greedy and sampled steps share the model's graph (ggml_cuda_graph_part): 375, 450 before
+    constexpr size_t reserve = 375 * MiB;
 #endif // defined(GGML_USE_HIP)
     return std::min<size_t>(reserve, total_vram / 4);
 }
