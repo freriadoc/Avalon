@@ -36,6 +36,7 @@ struct llama_dflash_feat_src {
     int64_t  row_base = 0;            // src row of batch row 0
     int64_t  row0     = 0;            // batch row of the ubatch whose inputs are being set
     ggml_backend_t backend_dst = nullptr;
+    bool     reserve  = false;        // graph_reserve: the graph of features on the device, before any is known
 };
 
 struct llama_cparams {

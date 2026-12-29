@@ -4330,8 +4330,10 @@ ggml_cgraph * llama_context::graph_reserve(
     static const bool by_kind = !getenv("LLAMA_DFLASH_RESERVE") || atoi(getenv("LLAMA_DFLASH_RESERVE")) != 0;
     if (by_kind && !reserve_embd && n_block_max >= n_seqs && n_tokens > n_block_max) {
         reserve_embd = true;
+        dflash_src.reserve = dflash_src.n_src == 0;
         const auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs, mctx, split_only, sizes);
         reserve_embd = false;
+        dflash_src.reserve = false;
         if (!gf) {
             return nullptr;
         }

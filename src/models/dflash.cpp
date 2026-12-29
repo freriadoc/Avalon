@@ -642,6 +642,15 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
                 inp->dflash_feats.push_back(f);
                 inp_target = inp_target ? ggml_concat(ctx0, inp_target, f, 0) : f;
             }
+        } else if (fsrc && fsrc->reserve && model.fc && model.fc->buffer && !ggml_backend_buffer_is_host(model.fc->buffer) &&
+                ggml_backend_buffer_get_size(model.fc->buffer) >= (size_t) n_tokens*n_embd*sizeof(float)) {
+            // the graph above, reserved (never computed): its rows stand in the weights' buffer. Reserved with one input instead, the
+            // concatenations were missing: 193 MiB for 234 (Glimmer, 1024 tokens), out of memory at a full card's first prompt
+            for (int64_t k = 0; k < n_embd_inp/n_embd; ++k) {
+                ggml_tensor * f = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+                ggml_backend_tensor_alloc(model.fc->buffer, f, ggml_backend_buffer_get_base(model.fc->buffer));
+                inp_target = inp_target ? ggml_concat(ctx0, inp_target, f, 0) : f;
+            }
         } else {
             inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
             ggml_set_input(inp->embd);
