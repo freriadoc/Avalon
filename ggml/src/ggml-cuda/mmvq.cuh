@@ -64,6 +64,10 @@ struct ggml_cuda_moe4_args {
     const uint8_t * fp; unsigned int * fp_bad;
     const uint32_t * defer_wait;
     const uint64_t * hplan; const uint32_t * hflag;   // the host's plan (cache, default)
+    const uint64_t * tab;   // KF4 tiles: the address of every expert's up, gate and down (256 each), on the card, brought up to date between passes: no plan is waited for
+    int32_t * tab_ids, * tab_ids_h; int tab_last;   // with it: the layers' ids (64 each) on the card, and on the host, where the pass's last layer (tab_last: how many they are) puts them all
+    bool direct;   // KF4 tiles in the file: the host's plan gives every row an address (the cache's entry, or the expert's registered RAM), no CPU row
+    bool staged;   // a prompt (T > 8) with the cache: the experts' addresses from ggml_cuda_moe_kf_stage
     const uint64_t * hplan2; const uint32_t * split_flag;   // SPLIT with the host's plan (2 tokens or more)
     unsigned long long * tl;   // DIAGNOSTIC: GGML_CUDA_MOE_TIMELINE's stamps (host plan only)   // the pass's first layer (cache): the previous pass's admissions landed when 0
 };

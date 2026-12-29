@@ -1270,6 +1270,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 
     if (ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         ggml_cuda_hc_tiles_note(tensor, buffer, ctx->device);   // GGML_CUDA_HC_TILES
+        ggml_cuda_moe_kf_note(tensor);
     }
 
     if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
@@ -4781,7 +4782,9 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
             // a prompt's MoE block by groups reads its experts' rows back to the host (GGML_CUDA_MOE_GROUPED, and
             // the blocks the prefill ring takes: GGML_CUDA_MOE_RING_PREFILL)
             static const bool moe_grouped = getenv("GGML_CUDA_MOE_GROUPED") && atoi(getenv("GGML_CUDA_MOE_GROUPED")) > 0;
-            if ((moe_grouped && node->src[2] && node->src[2]->ne[1] >= 128) || ggml_cuda_moe_ring_takes(ctx, node)) {
+            if ((moe_grouped && node->src[2] && node->src[2]->ne[1] >= 128) || ggml_cuda_moe_ring_takes(ctx, node) ||
+                    (node->src[0]->type == GGML_TYPE_KF4 && ggml_cuda_moe_kf_file_tiled() && node->src[2]->ne[1] > 8 && node->src[0]->buffer &&
+                     ggml_backend_buffer_is_host(node->src[0]->buffer))) {   // its experts' addresses change (ggml_cuda_moe_kf_stage)
                 use_cuda_graph = false;
             }
             if (ggml_cuda_mul_mat_id_needs_sync(node, cc)) {
@@ -10642,7 +10645,12 @@ static int ggml_cuda_moe4_match(ggml_backend_cuda_context & ctx, const ggml_cgra
     a.down = down->data; a.down_type = down->type; a.down_nb2 = down->nb[2];
     a.sgate = sg->data; a.sup = su->data; a.sdown = sd->data;
     a.out = (float *) out->data; a.T = (int) T;
-    if (cached && (T > 8 || !ggml_cuda_moe4_cache_args(ctx, gate, up, down, (int) T, a))) {
+    if (cached && T > 8) {
+        if (!ggml_cuda_moe_kf_file_tiled() || gate->type != GGML_TYPE_KF4 || down->type != GGML_TYPE_KF4) {
+            return -1;
+        }
+        a.staged = true;
+    } else if (cached && !ggml_cuda_moe4_cache_args(ctx, gate, up, down, (int) T, a)) {
         return -1;
     }
     if (T > 8) {
@@ -11395,6 +11403,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_hc_tiles_prepare(cuda_ctx->device, cuda_ctx->stream());   // GGML_CUDA_HC_TILES: the copies, once
     ggml_cuda_moe_kf_prepare(*cuda_ctx, cgraph);
+    ggml_cuda_moe_tab_upload(cuda_ctx->device, cuda_ctx->stream());
 
     // the q8_1 reuse buffer (ggml_cuda_q8_1_reuse): allocated here, never inside a graph capture;
     // 1 MiB holds the activations of up to 64 rows of 10240 (larger ones are not reused)

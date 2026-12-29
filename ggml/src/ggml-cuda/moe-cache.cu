@@ -44,6 +44,9 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     return 0;
 }
 
+bool ggml_cuda_moe_kf_stage(ggml_backend_cuda_context &, const void *, const void *, const void *, size_t, int, int, uint64_t *) { return false; }
+void ggml_cuda_moe_kf_staged(ggml_backend_cuda_context &) {}
+
 bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
                                const ggml_tensor * down, int n_tokens, ggml_cuda_moe4_args & a) {
     (void) ctx; (void) gate; (void) up; (void) down; (void) n_tokens; (void) a;
@@ -52,6 +55,10 @@ bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tenso
 
 void ggml_cuda_moe_hosted_flush(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
     (void) ctx; (void) node;
+}
+
+void ggml_cuda_moe_tab_upload(int device, cudaStream_t stream) {
+    (void) device; (void) stream;
 }
 
 bool ggml_cuda_moe_hosted_wait(void * stream, void * event, int device) {
@@ -86,6 +93,7 @@ bool ggml_cuda_host_rows_node(ggml_backend_cuda_context & ctx, ggml_tensor * nod
 #include "lightning-indexer.cuh"
 #include "topk-moe.cuh"
 #include "mmvq.cuh"
+#include "moe-kf.cuh"
 #include "quantize.cuh"
 #include "convert.cuh"
 #include "fattn.cuh"
@@ -273,6 +281,9 @@ struct moe_cache_pool {
     // the map again, as an array per host tensor indexed by the expert (-1: no entry), kept with it
     // (moe_cache_direct_set); the hosted plan reads it: one load per row instead of a hash chain
     std::unordered_map<const void *, std::vector<int32_t>> direct;
+    // KF4 tiles: per gate tensor, the table the card reads (moe_cache_tab_set), up, gate and down addresses of every expert
+    struct addr_tab { uint64_t * h; std::atomic<uint64_t> * dirty; uint64_t bit; uint64_t ram[MOE_ROLES]; size_t step; int n; };
+    std::unordered_map<const void *, addr_tab> tabs;
     int lru_head = -1;
     int lru_tail = -1;
 
@@ -592,6 +603,7 @@ struct moe_cache_device {
     // GGML_CUDA_MOE4 with the cache: the hosted layers run the MOE4 kernels (moe_hosted_serve_one); passes whose end
     // admitted nothing (moe_hosted_admit_deferred)
     bool moe4 = false;
+    bool tab_boundary = false;   // no pass of the main model reads the pools' tables but its last layer, pinned (moe_cache_tab_set)
     long long moe4_throttled = 0;
     // the largest piece the device lends while the prefetch holds its zones, set once with the zones (the bands: all of their
     // free room; pools apart: one pool's, 1 GiB at most), the compute buffers' chunk (moe_cache_largest_lend)
@@ -1685,7 +1697,27 @@ static void moe_cache_lru_push_front(moe_cache_pool & pool, int index) {
     pool.lru_head = index;
 }
 
+// The card's table: expert key.expert at the pool's entry index, or in registered RAM (-1). An entry is written there once
+// its copy is done, at any time; it is taken back before the entry is reused, and that only between two passes of the main
+// model (moe_cache_device::tab_boundary): a pass reads the table without waiting for the host
+static void moe_cache_tab_set(moe_cache_pool & pool, const moe_cache_key & key, int index) {
+    if (pool.tabs.empty()) {
+        return;
+    }
+    const auto it = pool.tabs.find(key.tensor);
+    if (it == pool.tabs.end() || key.expert < 0 || key.expert >= it->second.n) {
+        return;
+    }
+    const moe_cache_pool::addr_tab & t = it->second;
+    const uint64_t entry = index >= 0 ? moe_cache_entry_addr(pool, index) : 0;
+    for (int k = 0; k < MOE_ROLES; k++) {
+        __atomic_store_n(t.h + (size_t) k*t.n + key.expert, index >= 0 ? entry + pool.role_offset[k] : t.ram[k] + (size_t) key.expert*t.step, __ATOMIC_RELEASE);
+    }
+    t.dirty->fetch_or(t.bit, std::memory_order_release);
+}
+
 static void moe_cache_direct_set(moe_cache_pool & pool, const moe_cache_key & key, int index) {
+    moe_cache_tab_set(pool, key, -1);   // (an entry being filled is not for the card yet)
     std::vector<int32_t> & d = pool.direct[key.tensor];
     if ((int) d.size() <= key.expert) {
         d.resize(key.expert + 1, -1);
@@ -2099,6 +2131,7 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
             if (slot.state == moe_cache_slot_state::copying && slot.generation == j.generation && slot.key == j.key) {
                 if (error == cudaSuccess) {
                     slot.state = moe_cache_slot_state::valid;
+                    moe_cache_tab_set(*pool, slot.key, j.slot);
                     moe_cache_lru_push_back(*pool, j.slot);
                     device->fills++;
                 } else {
@@ -2396,6 +2429,7 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
                     slot.generation == job.generation && slot.key == job.key) {
                     if (error == cudaSuccess) {
                         slot.state = moe_cache_slot_state::valid;
+                        moe_cache_tab_set(*pool, slot.key, job.slot);
                         if (job.rewarm) {
                             // restored hottest first, each one colder than the last: at the
                             // cold end they take back their place in the LRU
@@ -2677,6 +2711,7 @@ static bool moe_cache_prepare_budget(
     }
 #endif
     ggml_cuda_hc_tiles_reserve(device.logical);   // GGML_CUDA_HC_TILES: its VRAM taken before the free memory is read
+    ggml_cuda_moe_kf_reserve();
     size_t free_memory = 0;
     size_t total_memory = 0;
     cudaError_t error = cudaMemGetInfo(&free_memory, &total_memory);
@@ -5473,7 +5508,7 @@ static bool moe_cache_enqueue_locked(
     if (!pool.free_slots.empty()) {
         slot_index = pool.free_slots.back();
         pool.free_slots.pop_back();
-    } else if (allow_eviction) {
+    } else if (allow_eviction && (pool.tabs.empty() || device.tab_boundary)) {
         int candidate = pool.lru_head;
         while (candidate >= 0 && pool.slots[candidate].readers > 0) {
             candidate = pool.slots[candidate].next;
@@ -5792,6 +5827,7 @@ static void moe_cache_rewarm_bulk_locked(moe_cache_session & session, moe_cache_
         }
         if (err == cudaSuccess) {
             slot.state = moe_cache_slot_state::valid;
+            moe_cache_tab_set(pool, slot.key, j.slot);
             moe_cache_lru_push_front(pool, j.slot);   // hottest first: each one colder than the last
             device.demand_count.erase(j.key);
             device.fills++;
@@ -5975,6 +6011,7 @@ static void moe_cache_invalidate_session(
                         }
                     }
                     pool.direct.erase(key);
+                    pool.tabs.erase(key);
                 }
                 shape.n_entries = (uint64_t) layer.n_expert <= shape.n_entries ? shape.n_entries - (uint64_t) layer.n_expert : 0;
                 shape.n_layers = std::max<int64_t>(shape.n_layers - 1, 0);
@@ -6495,6 +6532,7 @@ static void moe_cache_evacuate(
         GGML_ASSERT(it != pool.map.end() && it->second == source);
         it->second = destination;
         moe_cache_direct_set(pool, dst.key, destination);
+        moe_cache_tab_set(pool, dst.key, destination);   // (between two passes, the copy waited for by the caller)
 
         src.key = {};
         src.generation++;
@@ -6987,6 +7025,7 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
         slot.state = moe_cache_slot_state::valid;
         pool.map.emplace(key, s);
         moe_cache_direct_set(pool, key, s);
+        moe_cache_tab_set(pool, key, s);
         installed.push_back(s);
         installed_pool.push_back(&pool);
         pool_left[(size_t) pool_index] -= pool_left[(size_t) pool_index] != INT_MAX;
@@ -8274,6 +8313,11 @@ struct moe_hosted_layer {
     uint64_t * d_sx_plan = nullptr;
     const void * sx_w[3] = {};
     const ggml_tensor * gate_w = nullptr;
+    uint64_t * h_tab = nullptr;      // KF4 tiles: every expert's addresses (moe_cache_tab_set), in moe_hosted_state::h_tabs
+    int32_t * h_tids = nullptr;      // and the layer's own ids
+    bool tab_up = false;             // the table is on the card
+    uint64_t direct[3] = {};         // KF4 tiles: the registered RAM's addresses on the card (up, gate, down), 0: not looked up
+    size_t direct_b = 0;             // an expert's bytes there
     int layer_number = -2;           // its layer (moe_cache_device::layer_of), -2 until looked up
     const ggml_tensor * up_w = nullptr;
     const ggml_tensor * down_w = nullptr;
@@ -8438,6 +8482,11 @@ struct moe_hosted_state {
     uint32_t server_pending = 0;   // blocks launched outside a capture whose publication is not served yet
     std::atomic<bool> server_stop{false};
     uint32_t last_seq = 0;
+    // KF4 tiles: 64 layers' tables (moe_cache_tab_set) and ids, host and card, and the layers changed since the last upload
+    uint64_t * h_tabs = nullptr, * d_tabs = nullptr;
+    int32_t * h_tids = nullptr, * m_tids = nullptr, * d_tids = nullptr;
+    std::atomic<uint64_t> tab_dirty{0};
+    uint32_t tab_seq = 0;          // the last publication moe_hosted_serve_one went through
     std::vector<int32_t> cpu_rows, experts;
     std::vector<float> out, act;
     std::vector<const void *> arena_src;   // ARENA: per CPU row, its expert's gate, up and down in the arena (or null)
@@ -9732,6 +9781,7 @@ static void moe_hosted_unpin_locked(moe_hosted_state & st) {
         moe_cache_slot & slot = pool.slots[job.slot];
         if (slot.state == moe_cache_slot_state::copying && slot.generation == job.generation && slot.key == job.key) {
             slot.state = moe_cache_slot_state::valid;
+            moe_cache_tab_set(pool, slot.key, job.slot);
             moe_cache_lru_push_back(pool, job.slot);
             device.demand_count.erase(job.key);
             device.fills++;
@@ -9781,6 +9831,11 @@ static void moe_hosted_admit_deferred(moe_hosted_state & st, moe_hosted_layer & 
     if (device.main_first < 0 || layer.layer_number < device.main_first || layer.layer_number > device.main_last) {
         return;
     }
+    if (layer.h_tab && layer.layer_number != device.main_last) {
+        return;   // the card reads the table on its own: nothing is evicted before the last layer's plan, whose rows are pinned
+    }
+    device.tab_boundary = layer.h_tab != nullptr;
+    struct boundary_end { moe_cache_device & d; ~boundary_end() { d.tab_boundary = false; } } at_end{device};
     auto & c = device.deferred;
     bool wake = false;
     const auto admit = [&](const moe_cache_device::deferred_candidate & k) -> bool {
@@ -10277,6 +10332,15 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
                 }
             }
         }
+        // KF4 tiles (mailbox dev 3): an absent expert read by the card where it is, in registered RAM
+        const bool direct_ram = __atomic_load_n(&st.h_mail->dev, __ATOMIC_RELAXED) >= 3;
+        for (int row = 0; direct_ram && row < rows; row++) {
+            if (slots[row] < 0) {
+                for (int k = 0; k < MOE_ROLES; k++) {
+                    out[k * rows + row] = layer.direct[k] + (size_t) ids[row] * layer.direct_b;
+                }
+            }
+        }
         // EXPERT SPLIT: the rows not resident here, looked up in the other cards' caches
         const bool split = moe_cache_expert_split() && session.devices.size() > 1;
         int remote[moe_hosted_rows_max];
@@ -10313,7 +10377,7 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
             }
         }
         // the chunk list after the plan (the GPU copies both once it sees the flag)
-        if (moe_host_list() && rows <= MOE_GROUP_MAX_ROWS && layer.n_used > 0 && rows / layer.n_used >= 2) {
+        if (!direct_ram && moe_host_list() && rows <= MOE_GROUP_MAX_ROWS && layer.n_used > 0 && rows / layer.n_used >= 2) {
             moe_group_list_host(out, rows, (int32_t *) (out + 3 * rows));
         }
         __atomic_store_n(flag, seq, __ATOMIC_RELEASE);
@@ -10327,7 +10391,7 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
         // the path to the CPU work (~1.7 us a layer)
         for (int row = 0; row < rows; row++) {
             const int32_t expert = ids[row];
-            if (!pool || expert < 0 || expert >= n_expert || (slots[row] < 0 && !remote_run[row])) {
+            if (!direct_ram && (!pool || expert < 0 || expert >= n_expert || (slots[row] < 0 && !remote_run[row]))) {
                 cpu_rows[n_cpu++] = row;
             }
         }
@@ -11283,6 +11347,106 @@ static int moe_hosted_tail_skip(moe_hosted_state & st, moe_hosted_layer & layer,
     return keep;
 }
 
+// KF4 tiles, the card's table: a pass whose layers did not wait for the host. What the plan does for the cache (the demands, the
+// pins of the last layer, the admissions at the pass's end), for this publication and those the host did not see
+static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq);
+static bool moe_hosted_serve_tab(moe_hosted_state * st, moe_hosted_layer * layer, uint32_t slot, int n_tokens, uint32_t seq) {
+    const uint32_t behind = std::min<uint32_t>(seq - st->tab_seq, slot + 1);
+    st->tab_seq = seq;
+    if (__atomic_load_n(&st->h_mail->dev, __ATOMIC_RELAXED) != 4) {
+        return false;
+    }
+    st->device->moe4 = true;
+    st->cpu_rows.resize(moe_hosted_rows_max);
+    for (uint32_t k = behind > 0 ? behind : 1; k-- > 0; ) {   // (the layers of a pass are registered in its order)
+        moe_hosted_layer * l;
+        {
+            std::lock_guard<std::mutex> lock(st->mu);
+            l = st->layers[slot - k].get();
+        }
+        if (!l || !l->h_tab) {
+            continue;
+        }
+        const int rows = l->n_used*n_tokens;
+        l->last_tokens = n_tokens;
+        int32_t ids[64];
+        for (int r = 0; r < rows; r++) {
+            ids[r] = __atomic_load_n(&l->h_tids[r], __ATOMIC_RELAXED);
+            GGML_ASSERT((uint32_t) ids[r] < 256);
+        }
+        moe_hosted_plan(*st, *l, ids, rows, l->h_plan, st->cpu_rows.data(), &l->h_flags[0], seq - k);
+        {   // DIAGNOSTIC GGML_CUDA_KF_TAB_STATS=N: every N passes, the distinct experts read in RAM, per pass
+            static const int every = getenv("GGML_CUDA_KF_TAB_STATS") ? atoi(getenv("GGML_CUDA_KF_TAB_STATS")) : 0;
+            static long n_ram = 0, n_all = 0, n_pass = 0;
+            for (int r = 0; every > 0 && r < rows; r++) {
+                if (std::find(ids, ids + r, ids[r]) == ids + r) {
+                    n_all++;
+                    n_ram += st->tail.slots[r] < 0;
+                }
+            }
+            if (every > 0 && k == 0 && ++n_pass % every == 0) {
+                fprintf(stderr, "KF4 table: %ld passes, per pass %.1f distinct experts, %.2f of them read in RAM\n", n_pass, (double) n_all/n_pass, (double) n_ram/n_pass);
+                n_ram = n_all = n_pass = 0;
+            }
+        }
+        moe_hosted_plan_tail(*st);
+        moe_hosted_admit_deferred(*st, *l);
+    }
+    return true;
+}
+
+// the publications not served yet, before the host goes on to the next pass: the entries that pass will read are settled
+static void moe_hosted_tab_drain(int device) {
+    moe_hosted_state * sts[8];
+    int n = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_hosted_mu);
+        for (auto & entry : g_hosted) {
+            if (entry.second && entry.second->device->logical == device && n < 8) {
+                sts[n++] = entry.second.get();
+            }
+        }
+    }
+    for (int k = 0; k < n; k++) {
+        std::lock_guard<std::mutex> serving(sts[k]->serve_mu);
+        const uint32_t seq = __atomic_load_n(&sts[k]->h_mail->seq, __ATOMIC_ACQUIRE);
+        if (seq != sts[k]->last_seq && __atomic_load_n(&sts[k]->h_mail->dev, __ATOMIC_RELAXED) == 4) {
+            sts[k]->last_seq = seq;
+            moe_hosted_serve_one(sts[k], seq);
+        }
+    }
+}
+
+void ggml_cuda_moe_tab_upload(int device, cudaStream_t stream) {
+    std::lock_guard<std::mutex> lock(g_hosted_mu);
+    for (auto & entry : g_hosted) {
+        moe_hosted_state * st = entry.second.get();
+        if (!st || !st->d_tids || st->device->logical != device) {
+            continue;
+        }
+        // the bits first, the words after: an address written meanwhile goes up now or at the next graph
+        const uint64_t m = st->tab_dirty.exchange(0, std::memory_order_acq_rel);
+        for (int a = 0; a < 64; ) {
+            if (!(m >> a & 1)) {
+                a++;
+                continue;
+            }
+            int b = a;
+            while (b < 64 && (m >> b & 1)) {
+                b++;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(st->d_tabs + (size_t) a*3*256, st->h_tabs + (size_t) a*3*256, (size_t) (b - a)*3*256*sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+            a = b;
+        }
+        if (m) {
+            std::lock_guard<std::mutex> lock_l(st->mu);
+            for (auto & l : st->layers) {
+                l->tab_up = l->tab_up || l->h_tab != nullptr;
+            }
+        }
+    }
+}
+
 static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
     if (st->h_split_diag && !st->split_diag_logged && __atomic_load_n(&st->h_split_diag[0], __ATOMIC_ACQUIRE)) {
         st->split_diag_logged = true;
@@ -11319,6 +11483,9 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
     }
     if (!layer) {
         return;   // cannot happen: the stream publishes registered slots only
+    }
+    if (moe_hosted_serve_tab(st, layer, slot, n_tokens, seq)) {
+        return;
     }
     std::vector<int32_t> & cpu_rows = st->cpu_rows;
     std::vector<int32_t> & ids = st->experts;
@@ -11720,6 +11887,7 @@ bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) 
             if (done != cudaErrorNotReady) {
                 g_srv_waiters.fetch_sub(1, std::memory_order_acq_rel);
                 CUDA_CHECK(done);
+                moe_hosted_tab_drain(device);
                 if (!event) {
                     // as below: the stream's device's rows, once its stream is done
                     std::lock_guard<std::mutex> lock(g_hosted_mu);
@@ -11771,6 +11939,12 @@ bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) 
         }
         if (done != cudaErrorNotReady) {
             CUDA_CHECK(done);
+            for (int k = 0; k < n_st; k++) {
+                if (serving[k].owns_lock()) {
+                    serving[k].unlock();
+                }
+            }
+            moe_hosted_tab_drain(device);
             if (!event) {
                 // the stream is done, the last hosted layer's rows too: unpin them (a plan unpins the
                 // previous layer's; left pinned after a graph, they made the cache refuse to lend its
@@ -15128,6 +15302,136 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
 
 // GGML_CUDA_MOE4 with the cache: the MOE4 kernels publish the layer's ids in the hosted mailbox and wait for the host's
 // plan (moe_hosted_serve_one, mailbox dev 2), compute the resident rows and add the CPU rows. One device
+
+// the card's address of registered expert memory, 0: not registered (the session's lock held)
+static uint64_t moe_registered_addr(const moe_cache_device & device, const void * p, const size_t bytes) {
+    const uintptr_t b = (uintptr_t) p;
+    for (const auto & r : device.pinned) {
+        if (b >= r.first && b + bytes <= r.second) {
+            const char * d = moe_hosted_device_ptr((char *) r.first);
+            return d ? (uint64_t) (uintptr_t) d + (b - r.first) : 0;
+        }
+    }
+    return 0;
+}
+
+static moe_cache_device * moe_kf_stage_device(ggml_backend_cuda_context & ctx) {
+    if (g_session_stack.empty() || !g_session_stack.back().active) {
+        return nullptr;
+    }
+    for (auto & d : g_session_stack.back().active->devices) {
+        if (d->logical == ctx.device) {
+            return d.get();
+        }
+    }
+    return nullptr;
+}
+
+static bool g_kf_staged = false;   // the block in progress copied experts into the ring
+
+bool ggml_cuda_moe_kf_stage(ggml_backend_cuda_context & ctx, const void * gate, const void * up, const void * down, const size_t bytes,
+                            const int n_expert, const int n_tokens, uint64_t * at) {
+    moe_cache_device * device = moe_kf_stage_device(ctx);
+    if (!device) {
+        return false;
+    }
+    moe_cache_session & session = *g_session_stack.back().active;
+    const void * w[3] = { gate, up, down };
+    std::fill(at, at + 3*n_expert, (uint64_t) 0);
+    uint64_t ram[3];
+    {
+        std::lock_guard<std::mutex> lock(session.mu);
+        for (int k = 0; k < 3; k++) {
+            ram[k] = moe_registered_addr(*device, w[k], bytes*n_expert);
+        }
+        const moe_cache_layer * layer = moe_cache_layer_of(*device, gate);
+        const int pi = moe_cache_pool_of(*device, gate);
+        if (!session.stopping && !session.dormant && !device->dead.load() && device->budget_ready && layer && pi >= 0 &&
+                pi < (int) device->pools.size() && layer->n_expert == n_expert && device->pools[pi]->slab) {
+            moe_cache_pool & pool = *device->pools[pi];
+            const size_t ro[3] = { pool.role_offset[MOE_ROLE_GATE], pool.role_offset[MOE_ROLE_UP], pool.role_offset[MOE_ROLE_DOWN] };
+            const auto d = pool.direct.find(gate);
+            for (int e = 0; d != pool.direct.end() && e < n_expert && e < (int) d->second.size(); e++) {
+                const int sl = d->second[e];
+                if (sl >= 0 && pool.slots[sl].state == moe_cache_slot_state::valid) {
+                    pool.slots[sl].readers++;
+                    session.prefill_pins.push_back({&pool, sl});   // released by prefill_unpin
+                    for (int k = 0; k < 3; k++) {
+                        at[3*e + k] = moe_cache_entry_addr(pool, sl) + ro[k];
+                    }
+                }
+            }
+        }
+    }
+    int absent = 0;
+    for (int e = 0; e < n_expert; e++) {
+        absent += !at[3*e];
+    }
+    if (!absent) {
+        return true;
+    }
+    static const int ring_min = getenv("GGML_CUDA_KF_RING_MIN") ? atoi(getenv("GGML_CUDA_KF_RING_MIN")) : 128;
+    const size_t eb = 3*bytes;
+    if (n_tokens >= ring_min && device->ring && device->ring->base && device->ring->owner == (const void *) &ctx && device->ring->ring.fits(absent, eb)) {
+        moe_ring_state & r = *device->ring;
+        const int64_t seq = r.seq;
+        for (int e = 0; e < n_expert;) {
+            if (at[3*e]) {
+                e++;
+                continue;
+            }
+            int n = 1;
+            while (e + n < n_expert && !at[3*(e + n)] && r.ring.head + (size_t) (n + 1)*eb <= r.ring.cap) {
+                n++;
+            }
+            int64_t off0 = -1, wait = -1;
+            for (int j = 0; j < n; j++) {
+                int64_t w1 = -1;
+                const int64_t off = r.ring.take(moe_cache_key{gate, (int32_t) (e + j)}, seq, eb, &w1);
+                off0 = j ? off0 : off;
+                GGML_ASSERT(off >= 0 && off == off0 + (int64_t) (j*eb) && w1 < seq);
+                wait = std::max(wait, w1);
+                for (int k = 0; k < 3; k++) {
+                    at[3*(e + j) + k] = (uint64_t) (uintptr_t) (r.base + off + k*bytes);
+                }
+            }
+            if (wait > r.waited) {
+                CUDA_CHECK(cudaStreamWaitEvent(r.copy, r.done[wait % moe_ring_state::P], 0));
+                r.waited = wait;
+            }
+            for (int k = 0; k < 3; k++) {
+                CUDA_CHECK(cudaMemcpy2DAsync(r.base + off0 + k*bytes, eb, (const char *) w[k] + (size_t) e*bytes, bytes, bytes, n, cudaMemcpyHostToDevice, r.copy));
+            }
+            r.copies += n;
+            r.calls += 3;
+            e += n;
+        }
+        CUDA_CHECK(cudaEventRecord(r.copied[seq % moe_ring_state::P], r.copy));
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), r.copied[seq % moe_ring_state::P], 0));
+        g_kf_staged = true;
+        return true;
+    }
+    for (int e = 0; e < n_expert; e++) {
+        for (int k = 0; k < 3 && !at[3*e + 2]; k++) {
+            if (!ram[k]) {
+                return false;
+            }
+            at[3*e + k] = ram[k] + (size_t) e*bytes;
+        }
+    }
+    return true;
+}
+
+void ggml_cuda_moe_kf_staged(ggml_backend_cuda_context & ctx) {
+    if (!g_kf_staged) {
+        return;
+    }
+    g_kf_staged = false;
+    moe_ring_state & r = *moe_kf_stage_device(ctx)->ring;
+    CUDA_CHECK(cudaEventRecord(r.done[r.seq % moe_ring_state::P], ctx.stream()));
+    r.seq++;
+}
+
 bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
                                const ggml_tensor * down, int n_tokens, ggml_cuda_moe4_args & a) {
     if (g_session_stack.empty() || !g_session_stack.back().active || n_tokens < 1 || n_tokens > 8) {
@@ -15162,6 +15466,50 @@ bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tenso
             a.hplan2 = layer->m_plan2;
             a.split_flag = layer->m_flags + 24;
         }
+        if (gate->type == GGML_TYPE_KF4 && ggml_cuda_moe_kf_file_tiled()) {
+            if (!layer->direct_b) {
+                const ggml_tensor * w[3] = { up, gate, down };   // MOE_ROLE_UP, GATE, DOWN
+                static_assert(MOE_ROLE_UP == 0 && MOE_ROLE_GATE == 1 && MOE_ROLE_DOWN == 2, "the plan's order");
+                for (int k = 0; k < 3; k++) {
+                    layer->direct[k] = moe_registered_addr(device, w[k]->data, w[k]->nb[2]*w[k]->ne[2]);
+                    GGML_ASSERT(layer->direct[k] && w[k]->nb[2] == gate->nb[2] && "KF4 tiles above the expert cache: experts not in registered RAM");
+                }
+                layer->direct_b = gate->nb[2];
+            }
+            a.direct = true;
+            if (layer->layer_number == -2) {
+                const auto it = device.layer_of.find(gate->data);
+                layer->layer_number = it != device.layer_of.end() ? it->second : -1;
+            }
+            // GGML_CUDA_KF_TAB=0: the host's plan waited for at every layer
+            static const bool tab_on = !getenv("GGML_CUDA_KF_TAB") || atoi(getenv("GGML_CUDA_KF_TAB")) != 0;
+            const int n = (int) gate->ne[2];
+            if (tab_on && !pool.tabs.count(gate->data) && n == 256 && session.config.defer && session.devices.size() == 1 && device.arenas.empty()) {
+                static_assert(MOE_ROLES == 3, "up, gate, down");
+                constexpr int W = 3*256, L = 64;
+                if (!st->d_tids && slot < L) {
+                    if (!moe_hosted_host_alloc((void **) &st->h_tabs, L*W*sizeof(uint64_t)) || !moe_hosted_host_alloc((void **) &st->h_tids, L*64*sizeof(int32_t)) ||
+                            !(st->m_tids = moe_hosted_device_ptr(st->h_tids)) || cudaMalloc((void **) &st->d_tabs, L*W*sizeof(uint64_t) + L*64*sizeof(int32_t)) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        st->d_tabs = nullptr;
+                    } else {
+                        memset(st->h_tids, 0, L*64*sizeof(int32_t));
+                        st->d_tids = (int32_t *) (st->d_tabs + L*W);
+                    }
+                }
+                if (st->d_tids && slot < L) {
+                    uint64_t * tab = st->h_tabs + (size_t) slot*W;
+                    pool.tabs[gate->data] = { tab, &st->tab_dirty, 1ull << slot, { layer->direct[0], layer->direct[1], layer->direct[2] }, layer->direct_b, n };
+                    const auto d = pool.direct.find(gate->data);
+                    for (int e = 0; e < n; e++) {
+                        const int s = d != pool.direct.end() && e < (int) d->second.size() ? d->second[e] : -1;
+                        moe_cache_tab_set(pool, { gate->data, e }, s >= 0 && pool.slots[s].state == moe_cache_slot_state::valid ? s : -1);
+                    }
+                    layer->h_tab = tab;
+                    layer->h_tids = st->h_tids + (size_t) slot*64;
+                }
+            }
+        }
         a.hplan = layer->m_plan;
         a.hflag = layer->m_flags;
         a.tl = g_tl_m;
@@ -15170,7 +15518,13 @@ bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tenso
         a.roff[2] = pool.role_offset[MOE_ROLE_DOWN];
     }
     a.h_act8 = layer->m_act8;
-    a.h_ids = layer->m_ids;
+    // (the first graph launched with a table still waits for the plan: the table goes up before the next one)
+    GGML_ASSERT(!layer->h_tab || (layer->layer_number >= device.main_first && layer->layer_number <= device.main_last));   // (the last one publishes the pass)
+    a.tab = n_tokens <= 8 && layer->h_tab && layer->tab_up ? st->d_tabs + (size_t) slot*3*256 : nullptr;
+    a.h_ids = a.tab ? st->d_tids + (size_t) slot*64 : layer->m_ids;
+    a.tab_ids = st->d_tids;
+    a.tab_ids_h = st->m_tids;
+    a.tab_last = layer->layer_number >= 0 && layer->layer_number == device.main_last ? slot + 1 : 0;
     a.h_res = layer->m_res;
     a.h_flag = layer->m_flags + 16;
     a.d_seq = st->d_seq;

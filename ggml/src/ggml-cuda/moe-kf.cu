@@ -32,6 +32,9 @@ __device__ __forceinline__ kf_job kf_job_of(const int e, const int g, const kf_b
     return { (const uint4 *) gu, (const __half *) (gu + GU_Q), (const uint4 *) dn, (const __half *) (dn + DN_Q) };
 }
 __device__ __forceinline__ kf_job kf_job_at(const int * ex, const int j, const kf_base & b) { return kf_job_of(ex[j >> 2], j & 3, b); }
+// the expert cache: the plan's rows (token x 8 + rank) handed to the host, which answers with their addresses (up, gate, down: moe_hosted_plan)
+struct kf_host { const uint64_t * hplan; const uint32_t * hflag; uint32_t * d_seq, * d_expect, * mail; int32_t * h_ids; uint32_t slot;
+    const uint64_t * tab; const int32_t * ids; int32_t * ids_h; int n_ids; };   // tab: every expert's three addresses, kept by the host (moe_cache_tab_set): no wait for its plan
 
 // ---- QEngine's helpers
 __device__ __forceinline__ int xh_pos(int k) { return (k & ~63) | (k & 1) | ((k >> 2) & 14) | ((k & 6) << 3); }
@@ -232,11 +235,13 @@ __global__ void __launch_bounds__(128) k_kf_input(const float * __restrict__ x, 
 
 // one block, a warp a token: top-8 (lowest index on ties) and softmax as moe4_plan_body, then the jobs: the experts any token chose in ascending
 // order, their 4 groups each, the shared expert's groups last (k_moe_dn reads the list's tail as INT8)
+template <bool HOST>
 __device__ __forceinline__ void kf_plan_body(const float * __restrict__ logits, int * __restrict__ ex, float * __restrict__ jw, int * __restrict__ njobs, const int T,
-        const kf_base base, kf_job * __restrict__ jobs) {
+        const kf_base base, kf_job * __restrict__ jobs, const kf_host & h) {
     __shared__ uint32_t slots[KE];   // expert e: 4 bits a token, 1 + its rank among the token's (as moe4_plan_body's)
     __shared__ float wgt[KT][KU];
     __shared__ int   cnt[8];
+    __shared__ uint64_t ad[3][HOST ? KT*KU : 1];
     const int e = threadIdx.x, warp = e / 32, lane = e % 32;
     slots[e] = 0;
     __syncthreads();
@@ -292,9 +297,40 @@ __device__ __forceinline__ void kf_plan_body(const float * __restrict__ logits, 
         if (lane < KU) {
             atomicOr(&slots[mine], (uint32_t) (lane + 1) << (4*warp));
             wgt[warp][lane] = weight/total;
+            if (HOST) {
+                h.h_ids[warp*KU + lane] = mine;
+            }
         }
     }
+    if (HOST && !h.tab) {
+        __threadfence_system();   // the ids before the publication
+    }
     __syncthreads();
+    if (HOST && h.tab && h.n_ids > 0) {   // the pass's last layer: the ids of all of them, in one go
+        for (int i = e; i < h.n_ids*64; i += 256) {
+            if ((i & 63) < T*KU) {
+                h.ids_h[i] = h.ids[i];
+            }
+        }
+        __threadfence_system();
+        __syncthreads();
+    }
+    uint32_t value = 0;
+    if (HOST && e == 0) {   // moe4_plan_body's protocol, dev = 3: an address for every row
+        value = h.d_seq[0] + 1;
+        h.d_seq[0] = value;
+        *h.d_expect = value;
+        if (!h.tab || h.n_ids > 0) {
+            h.mail[1] = h.slot;
+            h.mail[2] = (uint32_t) T;
+            h.mail[3] = h.tab ? 4 : 3;   // 4: nothing waits for the host
+            h.mail[4] = 0;
+            h.mail[5] = 0;
+            __threadfence_system();
+            h.mail[0] = value;
+            __threadfence_system();
+        }
+    }
     const uint32_t mark = slots[e];
     const bool hit = mark != 0;
     const uint32_t bits = __ballot_sync(0xFFFFFFFF, hit);
@@ -325,7 +361,35 @@ __device__ __forceinline__ void kf_plan_body(const float * __restrict__ logits, 
         *njobs = KNG*(total + 1);
     }
     // the jobs' addresses ready for k_kf_gate_up: worked out there, they cost it registers it does not have (4 stores and 6 loads of spills)
-    if (hit) {
+    if (HOST) {
+        if (e == 0 && !h.tab) {
+            while ((int32_t) (*(const volatile uint32_t *) h.hflag - value) < 0) {
+                ggml_cuda_poll_pause();
+            }
+            __threadfence_system();
+        }
+        __syncthreads();
+        if (warp < T && lane < KU && !h.tab) {
+            const int r = warp*KU + lane;
+#pragma unroll
+            for (int k = 0; k < 3; k++) {
+                ad[k][r] = *(const volatile uint64_t *) (h.hplan + (size_t) k*KU*T + r);
+            }
+        }
+        __syncthreads();
+        if (hit) {
+            const int t = (__ffs((int) mark) - 1) >> 2, r = t*KU + (int) ((mark >> (4*t)) & 15) - 1;
+            uint64_t at[3];
+#pragma unroll
+            for (int k = 0; k < 3; k++) {
+                at[k] = h.tab ? *(const volatile uint64_t *) (h.tab + (size_t) k*KE + e) : ad[k][r];
+            }
+            for (int g = 0; g < KNG; g++) {
+                const char * gu = (const char *) (uintptr_t) at[g < 2 ? 1 : 0] + (size_t) (g & 1)*GU_B, * dn = (const char *) (uintptr_t) at[2] + (size_t) g*DN_B;
+                jobs[KNG*rank + g] = { (const uint4 *) gu, (const __half *) (gu + GU_Q), (const uint4 *) dn, (const __half *) (dn + DN_Q) };
+            }
+        }
+    } else if (hit) {
         for (int g = 0; g < KNG; g++) {
             jobs[KNG*rank + g] = kf_job_of(e, g, base);
         }
@@ -335,9 +399,10 @@ __device__ __forceinline__ void kf_plan_body(const float * __restrict__ logits, 
     }
 }
 
+template <bool HOST>
 __global__ void __launch_bounds__(256) k_kf_plan(const float * __restrict__ logits, int * __restrict__ ex, float * __restrict__ jw, int * __restrict__ njobs, const int T,
-        const kf_base base, kf_job * __restrict__ jobs) {
-    kf_plan_body(logits, ex, jw, njobs, T, base, jobs);
+        const kf_base base, kf_job * __restrict__ jobs, const kf_host h) {
+    kf_plan_body<HOST>(logits, ex, jw, njobs, T, base, jobs, h);
 }
 
 // k_kf_input and k_kf_plan in one launch, two of k_kf_input's blocks in one of 256 threads; the last block is the plan's and waits for the others
@@ -345,10 +410,10 @@ __global__ void __launch_bounds__(256) k_kf_plan(const float * __restrict__ logi
 __device__ unsigned g_kf_cnt[GGML_CUDA_WAIT_SLOTS][32];
 // SHARED: the shared expert's gate and up too, over the router's time and the plan's: its weights asked for at once, the activations' blocks waited
 // for, then the router's for its weight. Its rows go to the places after the longest list of jobs. The order: activations, router, shared, plan
-template <bool bf16_router, bool SHARED>
+template <bool bf16_router, bool SHARED, bool HOST>
 __global__ void __launch_bounds__(256) k_kf_route(const float * __restrict__ x, const void * __restrict__ router, const float * __restrict__ shared_router,
         float * __restrict__ logits, __half * __restrict__ xh, int * __restrict__ ex, float * __restrict__ jw, int * __restrict__ njobs, const int T,
-        const kf_base base, kf_job * __restrict__ jobs, __half * __restrict__ acth, const int slot) {
+        const kf_base base, kf_job * __restrict__ jobs, __half * __restrict__ acth, const int slot, const kf_host h) {
     constexpr int NS = SHARED ? KNG*(2*KG/16)/2 : 0;   // two tiles a block
     unsigned * cnt_x = g_kf_cnt[slot], * cnt_r = cnt_x + 8;
     const int G = (T + 3)/4, nx = KH/128*G/2, nr = ((KE + 1)*G + 1)/2, b = blockIdx.x, half_ = threadIdx.x/128, w4 = (threadIdx.x % 128)/32;
@@ -370,7 +435,7 @@ __global__ void __launch_bounds__(256) k_kf_route(const float * __restrict__ x, 
     }
     if (b == nx + nr + NS) {
         block_wait(cnt_r, nr, NS + 1);
-        kf_plan_body(logits, ex, jw, njobs, T, base, jobs);
+        kf_plan_body<HOST>(logits, ex, jw, njobs, T, base, jobs, h);
         return;
     }
     if constexpr (SHARED) {
@@ -524,8 +589,9 @@ __global__ void __launch_bounds__(128, 8) k_kf_gate_up(const kf_job * __restrict
 }
 
 // k_moe_dn<1, false, false, 5>: one product over all jobs, a block a 16-row tile, 8 warps split the jobs
+template <bool TAB>   // TAB: the experts' addresses from the plan's table (the expert cache)
 __global__ void __launch_bounds__(256, 2) k_kf_down(const int * __restrict__ ex, const kf_base base, const int * __restrict__ njobs, const __half * __restrict__ acth,
-        float * __restrict__ out, const int m, const int shared_at) {   // shared_at: the shared expert's rows, -1: at its jobs' places
+        float * __restrict__ out, const int m, const int shared_at, const kf_job * __restrict__ jobs) {   // shared_at: the shared expert's rows, -1: at its jobs' places
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3, nj = *njobs;
     constexpr int nwarps = 8;
     const int jb0 = warp*nj/nwarps, jb1 = (warp + 1)*nj/nwarps, tok = g < m ? g : 0;
@@ -535,7 +601,7 @@ __global__ void __launch_bounds__(256, 2) k_kf_down(const int * __restrict__ ex,
     uint4 nw0 = make_uint4(0, 0, 0, 0), nw1 = nw0;
     float ns0 = 0.f, ns8 = 0.f;
     if (jb0 < rs) {
-        const kf_job jb = kf_job_at(ex, jb0, base);
+        const kf_job jb = TAB ? jobs[jb0] : kf_job_at(ex, jb0, base);
         const uint4 * qp = jb.dq + (size_t) r*2*32 + lane;
         nw0 = __ldg(qp); nw1 = __ldg(qp + 32);
         ns0 = __half2float(jb.ds[r*16 + g])*XH_SCALE; ns8 = __half2float(jb.ds[r*16 + g + 8])*XH_SCALE;
@@ -544,7 +610,7 @@ __global__ void __launch_bounds__(256, 2) k_kf_down(const int * __restrict__ ex,
         const uint4 w0 = nw0, w1 = nw1;
         const float sg = ns0, sg8 = ns8;
         if (jj + 1 < rs) {
-            const kf_job jn = kf_job_at(ex, jj + 1, base);
+            const kf_job jn = TAB ? jobs[jj + 1] : kf_job_at(ex, jj + 1, base);
             const uint4 * qn = jn.dq + (size_t) r*2*32 + lane;
             nw0 = __ldg(qn); nw1 = __ldg(qn + 32);
             ns0 = __half2float(jn.ds[r*16 + g])*XH_SCALE; ns8 = __half2float(jn.ds[r*16 + g + 8])*XH_SCALE;
@@ -567,7 +633,7 @@ __global__ void __launch_bounds__(256, 2) k_kf_down(const int * __restrict__ ex,
         }
     }
     for (int jj = rs; jj < jb1; jj++) {
-        const kf_job jr = kf_job_at(ex, jj, base);
+        const kf_job jr = TAB ? jobs[jj] : kf_job_at(ex, jj, base);
         const uint4 * q8 = jr.dq + (size_t) r*4*32 + lane;
         const uint4 cw[4] = { __ldg(q8), __ldg(q8 + 32), __ldg(q8 + 64), __ldg(q8 + 96) };
         const uint16_t * s8 = (const uint16_t *) jr.ds;
@@ -607,6 +673,9 @@ __global__ void __launch_bounds__(256, 2) k_kf_down(const int * __restrict__ ex,
 struct kf_layer { char * gate, * up, * down; const void * sgate; char * shared; bool tiled; };
 std::mutex g_mu;
 std::vector<kf_layer> g_layers;
+constexpr size_t SHARED_B = KNG*(SGU_B + SDN_B);
+char * g_slab = nullptr;   // ggml_cuda_moe_kf_reserve
+int g_slab_n = 0, g_slab_used = 0, g_shared_n = 0;
 
 kf_layer * kf_find(const void * w) {
     for (kf_layer & l : g_layers) {
@@ -639,7 +708,7 @@ void kf_convert(ggml_backend_cuda_context & ctx, kf_layer & l, const bool tiles)
 bool ggml_cuda_moe_kf_ok(const ggml_cuda_moe4_args & a, const int device) {
     static const bool on = !getenv("GGML_CUDA_MOE_KF") || atoi(getenv("GGML_CUDA_MOE_KF")) != 0;
     const int cc = ggml_cuda_info().devices[device].cc;
-    return on && a.gu_type == GGML_TYPE_KF4 && a.down_type == GGML_TYPE_KF4 && !a.table && !a.hplan && (a.T <= KT || (ggml_cuda_moe_kf_prompt_on() && a.router_bf16)) && GGML_CUDA_CC_IS_NVIDIA(cc) &&
+    return on && a.gu_type == GGML_TYPE_KF4 && a.down_type == GGML_TYPE_KF4 && !a.table && (!a.hplan || a.direct) && (a.T <= KT || (ggml_cuda_moe_kf_prompt_on() && a.router_bf16)) && GGML_CUDA_CC_IS_NVIDIA(cc) &&
         ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && a.gate_nb2 == EXP_B && a.up_nb2 == EXP_B && a.down_nb2 == EXP_B &&
         (((uintptr_t) a.gate | (uintptr_t) a.up | (uintptr_t) a.down) & 15) == 0;
 }
@@ -647,6 +716,27 @@ bool ggml_cuda_moe_kf_ok(const ggml_cuda_moe4_args & a, const int device) {
 bool ggml_cuda_moe_kf_prompt_on() {
     static const bool on = !getenv("GGML_CUDA_KF_PROMPT") || atoi(getenv("GGML_CUDA_KF_PROMPT")) != 0;
     return on;
+}
+
+bool ggml_cuda_moe_kf_file_tiled() {
+    static const bool on = getenv("GGML_KF4_FILE_TILES") && atoi(getenv("GGML_KF4_FILE_TILES")) != 0;
+    return on;
+}
+
+void ggml_cuda_moe_kf_note(const ggml_tensor * t) {
+    if (ggml_cuda_moe_kf_file_tiled() && t->type == GGML_TYPE_Q8_0 && t->ne[0] == KH && t->ne[1] == KF && strstr(t->name, ".ffn_gate_shexp.weight")) {
+        std::lock_guard<std::mutex> lock(g_mu);
+        g_shared_n++;
+    }
+}
+
+void ggml_cuda_moe_kf_reserve() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (!g_slab && g_shared_n > 0) {
+        CUDA_CHECK(cudaMalloc((void **) &g_slab, g_shared_n*SHARED_B));
+        g_slab_n = g_shared_n;
+        GGML_LOG_INFO("%s: %.1f MiB for %d shared experts in tiles\n", __func__, g_slab_n*SHARED_B/1048576.0, g_slab_n);
+    }
 }
 
 bool ggml_cuda_moe_kf_is_tiled(const void * weight) {
@@ -664,7 +754,11 @@ bool ggml_cuda_moe_kf_tiles(ggml_backend_cuda_context & ctx, const ggml_cuda_moe
     cudaStream_t st = ctx.stream();
     if (!l) {
         char * sh = nullptr;
-        CUDA_CHECK(cudaMalloc((void **) &sh, KNG*(SGU_B + SDN_B)));
+        if (g_slab_used < g_slab_n) {
+            sh = g_slab + (size_t) g_slab_used++*SHARED_B;
+        } else {
+            CUDA_CHECK(cudaMalloc((void **) &sh, SHARED_B));
+        }
         k_kf_shared<false><<<dim3(2*KG/16*(KH/128), KNG), 512, 0, st>>>((const char *) a.sgate, (const char *) a.sup, sh);
         k_kf_shared<true><<<dim3(KH/16, KNG), 512, 0, st>>>((const char *) a.sdown, nullptr, sh + KNG*SGU_B);
         g_layers.push_back({ (char *) a.gate, (char *) a.up, (char *) a.down, a.sgate, sh, false });
@@ -673,12 +767,17 @@ bool ggml_cuda_moe_kf_tiles(ggml_backend_cuda_context & ctx, const ggml_cuda_moe
             GGML_LOG_INFO("%s: routed experts in KF4 tiles (QEngine's MoE kernels)\n", __func__);
         }
     }
+    if (ggml_cuda_moe_kf_file_tiled()) {
+        l->tiled = true;
+        return true;
+    }
     kf_convert(ctx, *l, true);
     return true;
 }
 
 bool ggml_cuda_moe_kf_rows(ggml_backend_cuda_context & ctx, const void * weight) {
     std::lock_guard<std::mutex> lock(g_mu);
+    GGML_ASSERT(!ggml_cuda_moe_kf_file_tiled() && "a KF4 file in tiles: a MoE block the tiles' kernels do not take");
     kf_layer * l = kf_find(weight);
     if (!l || !l->tiled) {
         return false;
@@ -714,30 +813,36 @@ void ggml_cuda_moe_kf(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args
     kf_job * jobs = (kf_job *) p; p += n_tab;
     int * nj = (int *) p;
     const kf_base base = { (const char *) a.gate, (const char *) a.up, (const char *) a.down, sh, sh + KNG*SGU_B };
+    const kf_host host = { a.hplan, a.hflag, a.d_seq, a.d_expect, a.mail, a.h_ids, a.slot, a.tab, a.tab_ids, a.tab_ids_h, a.tab_last };
     const dim3 g1(KE + 1 + KH/128, (T + 3)/4);
     static const int join = getenv("GGML_CUDA_KF_JOIN") ? atoi(getenv("GGML_CUDA_KF_JOIN")) : 2;
     const int slot = join > 0 ? ggml_cuda_wait_slot(&ctx) : -1;
     if (slot >= 0) {
         const int G = (T + 3)/4, nb = KH/128*G/2 + ((KE + 1)*G + 1)/2 + (join == 2 ? KNG*(2*KG/16)/2 : 0) + 1;
-        const auto route = join == 2 ? (a.router_bf16 ? k_kf_route<true, true> : k_kf_route<false, true>) : (a.router_bf16 ? k_kf_route<true, false> : k_kf_route<false, false>);
-        route<<<nb, 256, 0, st>>>(a.x, a.router, a.shared_router, lg, xh, ex, jw, nj, T, base, jobs, act, slot);
+        const auto route = a.direct ? (join == 2 ? (a.router_bf16 ? k_kf_route<true, true, true> : k_kf_route<false, true, true>) : (a.router_bf16 ? k_kf_route<true, false, true> : k_kf_route<false, false, true>)) :
+                                      (join == 2 ? (a.router_bf16 ? k_kf_route<true, true, false> : k_kf_route<false, true, false>) : (a.router_bf16 ? k_kf_route<true, false, false> : k_kf_route<false, false, false>));
+        route<<<nb, 256, 0, st>>>(a.x, a.router, a.shared_router, lg, xh, ex, jw, nj, T, base, jobs, act, slot, host);
     } else {
     if (a.router_bf16) k_kf_input<true><<<g1, 128, 0, st>>>(a.x, a.router, a.shared_router, lg, xh, T);
     else               k_kf_input<false><<<g1, 128, 0, st>>>(a.x, a.router, a.shared_router, lg, xh, T);
-    k_kf_plan<<<1, 256, 0, st>>>(lg, ex, jw, nj, T, base, jobs);
+    (a.direct ? k_kf_plan<true> : k_kf_plan<false>)<<<1, 256, 0, st>>>(lg, ex, jw, nj, T, base, jobs, host);
     }
     const bool ahead = slot >= 0 && join == 2;   // the shared expert's gate and up are done
     (ahead ? k_kf_gate_up<false> : k_kf_gate_up<true>)<<<dim3(2*KG/16, ahead ? maxj - KNG : maxj), 128, 0, st>>>(jobs, nj, jw, xh, act, T);
-    k_kf_down<<<KH/16, 256, 0, st>>>(ex, base, nj, act, a.out, T, ahead ? KNG*KU*T : -1);
+    (a.direct ? k_kf_down<true> : k_kf_down<false>)<<<KH/16, 256, 0, st>>>(ex, base, nj, act, a.out, T, ahead ? KNG*KU*T : -1, jobs);
 }
 
 void ggml_cuda_moe_kf_release(const void * base, const size_t size) {
     std::lock_guard<std::mutex> lock(g_mu);
     for (size_t i = 0; i < g_layers.size();) {
-        const char * w = g_layers[i].gate;
-        if (w >= (const char *) base && w < (const char *) base + size) {
-            CUDA_CHECK(cudaFree(g_layers[i].shared));
+        const char * w = g_layers[i].gate, * s = (const char *) g_layers[i].sgate;   // the cache: the routed experts in RAM, the shared one on the card
+        if ((w >= (const char *) base && w < (const char *) base + size) || (s >= (const char *) base && s < (const char *) base + size)) {
+            const char * sh = g_layers[i].shared;
+            if (!g_slab || sh < g_slab || sh >= g_slab + (size_t) g_slab_n*SHARED_B) {
+                CUDA_CHECK(cudaFree(g_layers[i].shared));
+            }
             g_layers.erase(g_layers.begin() + i);
+            g_slab_used = g_layers.empty() ? 0 : g_slab_used;
         } else {
             i++;
         }
@@ -750,6 +855,9 @@ bool ggml_cuda_moe_kf_ok(const ggml_cuda_moe4_args &, int) { return false; }
 bool ggml_cuda_moe_kf_tiles(ggml_backend_cuda_context &, const ggml_cuda_moe4_args &) { return false; }
 bool ggml_cuda_moe_kf_rows(ggml_backend_cuda_context &, const void *) { return false; }
 bool ggml_cuda_moe_kf_is_tiled(const void *) { return false; }
+bool ggml_cuda_moe_kf_file_tiled() { return false; }
+void ggml_cuda_moe_kf_note(const ggml_tensor *) {}
+void ggml_cuda_moe_kf_reserve() {}
 bool ggml_cuda_moe_kf_prompt_on() { return false; }
 void ggml_cuda_moe_kf(ggml_backend_cuda_context &, const ggml_cuda_moe4_args &) { GGML_ABORT("moe-kf"); }
 void ggml_cuda_moe_kf_release(const void *, size_t) {}

@@ -4,6 +4,7 @@
 // in INT8, one pass over K for all the job's tokens; the products' outputs by (token, expert) slot, then summed in a fixed order.
 // Here: our router product (router-thin.cu), our tensors' places, F32 activations quantized directly, the scratch inside the down's unwritten output.
 #include "moe-kf.cuh"
+#include "moe-cache.cuh"
 #include "router-thin.cuh"
 
 #ifndef GGML_USE_HIP
@@ -17,7 +18,7 @@ constexpr float XH = 16.0f, XH_CLAMP = 2047.0f, MAGIC = 12582912.0f, KF_LV = 8.0
 constexpr int XQS = H/64;   // scales a row
 
 struct pf_job { const uint4 * gq; const __half * gs; const uint4 * dq; const __half * ds; int off, n, aoff, ng; };   // gq's bit 0: the shared expert
-struct pf_base { const char * gate, * up, * down, * sgu, * sdn; };
+struct pf_base { const char * gate, * up, * down, * sgu, * sdn; const uint64_t * tab; };   // tab: each expert's gate, up, down addresses (the expert cache)
 
 __device__ __forceinline__ uint32_t prm(uint32_t a, uint32_t b, uint32_t s) { uint32_t r; asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s)); return r; }
 __device__ __forceinline__ void q_mma(uint32_t c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
@@ -140,9 +141,13 @@ __global__ void __launch_bounds__(NE) k_kfp_jobs(const int C, const pf_base base
         tl[s] = i/K8; wl[s] = wt[i]; inv[i] = s;
     }
     for (int i = e; i < C; i += NE) { tl[ta + i] = i; wl[ta + i] = sh[i]; }
+    const char * eg = base.gate + (size_t) e*EXP_B, * eu = base.up + (size_t) e*EXP_B, * ed = base.down + (size_t) e*EXP_B;
+    if (base.tab) {
+        eg = (const char *) (uintptr_t) base.tab[3*e]; eu = (const char *) (uintptr_t) base.tab[3*e + 1]; ed = (const char *) (uintptr_t) base.tab[3*e + 2];
+    }
     for (int q = 0; q < nq; q++) {
         for (int g = 0; g < NG; g++) {
-            const char * gu = (g < 2 ? base.gate : base.up) + (size_t) e*EXP_B + (size_t) (g & 1)*GU_B, * dn = base.down + (size_t) e*EXP_B + (size_t) g*DN_B;
+            const char * gu = (g < 2 ? eg : eu) + (size_t) (g & 1)*GU_B, * dn = ed + (size_t) g*DN_B;
             pf_job j = { (const uint4 *) gu, (const __half *) (gu + GU_Q), (const uint4 *) dn, (const __half *) (dn + DN_Q),
                 of + q*SHJ, min(SHJ, c - q*SHJ), NG*of + g*c + q*SHJ, g == 0 ? NG : 0 };
             jobs[jb + q*NG + g] = j;
@@ -440,14 +445,14 @@ __global__ void __launch_bounds__(H/8) k_kfp_sum(const __half * __restrict__ slo
 }
 
 struct kfp_sizes {
-    size_t xq, xqs, act, slots, lg, sg, sel, wt, sh, tl, wl, inv, jobs, total;
+    size_t xq, xqs, act, slots, lg, sg, sel, wt, sh, tl, wl, inv, jobs, tab, total;
     int maxj;
     explicit kfp_sizes(const size_t C) {
         const auto p = [](size_t n) { return GGML_PAD(n, 256); };
         maxj = NG*(int) (C*K8/SHJ + NE + C/SHJ + 1);
         xq = p(C*H); xqs = p(C*XQS*8); act = p(C*(K8 + 1)*NG*GRP*2); slots = p(C*(K8 + 1)*H*2); lg = p(C*NE*4); sg = p(C*4);
-        sel = p(C*K8*4); wt = p(C*K8*4); sh = p(C*4); tl = p(C*(K8 + 1)*4); wl = p(C*(K8 + 1)*4); inv = p(C*K8*4); jobs = p(maxj*sizeof(pf_job));
-        total = xq + xqs + act + slots + lg + sg + sel + wt + sh + tl + wl + inv + jobs + 512;
+        sel = p(C*K8*4); wt = p(C*K8*4); sh = p(C*4); tl = p(C*(K8 + 1)*4); wl = p(C*(K8 + 1)*4); inv = p(C*K8*4); jobs = p(maxj*sizeof(pf_job)); tab = p(NE*3*8);
+        total = xq + xqs + act + slots + lg + sg + sel + wt + sh + tl + wl + inv + jobs + tab + 512;
     }
 };
 
@@ -455,7 +460,12 @@ struct kfp_sizes {
 
 void ggml_cuda_moe_kf_prompt(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a, const char * shared) {
     static const int rows = getenv("GGML_CUDA_KF_PROMPT_ROWS") ? std::max(64, atoi(getenv("GGML_CUDA_KF_PROMPT_ROWS"))) : 4096;   // tokens a pass over the block
-    const int cc = ggml_cuda_info().devices[ctx.device].cc, CM = std::min(a.T, rows);
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    int CM = std::min(a.T, rows);
+    // the summed down (ggml_mul_mat_id_sum) leaves an eighth of the products' memory: smaller passes rather than the pool's
+    while (a.staged && a.scratch && CM > 512 && kfp_sizes(CM).total + 256 > a.scratch_size) {
+        CM = std::max(512, CM - 256);
+    }
     const kfp_sizes z(CM);
     ggml_cuda_pool_alloc<char> own(ctx.pool());
     char * mem = a.scratch && a.scratch_size >= z.total + 256 ? (char *) GGML_PAD((uintptr_t) a.scratch, 256) : own.alloc(z.total);
@@ -468,9 +478,15 @@ void ggml_cuda_moe_kf_prompt(ggml_backend_cuda_context & ctx, const ggml_cuda_mo
     const auto take = [&](size_t n) { char * r = p; p += n; return r; };
     int8_t * xq = (int8_t *) take(z.xq); float2 * xqs = (float2 *) take(z.xqs); __half * act = (__half *) take(z.act), * slots = (__half *) take(z.slots);
     float * lg = (float *) take(z.lg), * sg = (float *) take(z.sg); int * sel = (int *) take(z.sel); float * wt = (float *) take(z.wt), * sh = (float *) take(z.sh);
-    int * tl = (int *) take(z.tl); float * wl = (float *) take(z.wl); int * inv = (int *) take(z.inv); pf_job * jobs = (pf_job *) take(z.jobs); int * nj = (int *) p;
+    int * tl = (int *) take(z.tl); float * wl = (float *) take(z.wl); int * inv = (int *) take(z.inv); pf_job * jobs = (pf_job *) take(z.jobs); uint64_t * tab = (uint64_t *) take(z.tab); int * nj = (int *) p;
     cudaStream_t st = ctx.stream();
-    const pf_base base = { (const char *) a.gate, (const char *) a.up, (const char *) a.down, shared, shared + NG*SGU_B };
+    const pf_base base = { (const char *) a.gate, (const char *) a.up, (const char *) a.down, shared, shared + NG*SGU_B, a.staged ? tab : nullptr };
+    if (a.staged) {
+        uint64_t at[NE*3];
+        const bool ok = ggml_cuda_moe_kf_stage(ctx, a.gate, a.up, a.down, EXP_B, NE, a.T, at);
+        GGML_ASSERT(ok && "KF4 tiles above the expert cache: an expert without an address");
+        CUDA_CHECK(cudaMemcpyAsync(tab, at, sizeof(at), cudaMemcpyHostToDevice, st));   // under 64 KiB: read before it returns
+    }
     for (int t0 = 0; t0 < a.T; t0 += CM) {
         const int C = std::min(CM, a.T - t0), maxj = kfp_sizes(C).maxj;
         const float * x = a.x + (size_t) t0*H;
@@ -485,6 +501,9 @@ void ggml_cuda_moe_kf_prompt(ggml_backend_cuda_context & ctx, const ggml_cuda_mo
         k_kfp_sum<<<C, H/8, 0, st>>>(slots, inv, C*K8, a.out + (size_t) t0*H);
     }
     CUDA_CHECK(cudaGetLastError());
+    if (a.staged) {
+        ggml_cuda_moe_kf_staged(ctx);
+    }
 }
 
 #endif // GGML_USE_HIP
