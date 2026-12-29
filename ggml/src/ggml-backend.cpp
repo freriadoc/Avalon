@@ -1603,7 +1603,8 @@ static ggml_tensor * ggml_backend_sched_split_head(const struct ggml_backend_sch
 }
 
 static int ggml_backend_sched_ring_backend(ggml_backend_sched_t sched, int split_id) {
-    if (sched->moe_cache_guest || !sched->prefetch_experts) {
+    // INT64_MAX: no block of this graph beyond the hosted limits, its nodes are not walked (once a split and a pass)
+    if (sched->moe_cache_guest || !sched->prefetch_experts || sched->moe_hosted_ring_rows == INT64_MAX) {
         return -1;
     }
     const ggml_backend_sched_split * split = &sched->splits[split_id];

@@ -2151,10 +2151,69 @@ struct args_set_input_kq_mask {
     int64_t n_kv;
     int64_t n_stream;
     int64_t n_tps;
+
+    uint32_t n_seq_max;   // sequences the cache may hold
 };
+
+// the causal mask of a few rows (a draft, a verification) of a cache with one sequence: every used cell is of it, a row's cells are
+// a range of positions, one compare a cell without a branch. The device waits for it: at 8 rows of a window of 2,048 with 2D
+// positions (Qwen4's DFlash2) the general loop below was the largest host cost between the verification and the draft
+template<typename T, bool swa, bool is_2d>
+static void set_input_kq_mask_rows(const args_set_input_kq_mask & args, T * data) {
+    const auto & ubatch = args.ubatch;
+    const auto & cells  = args.v_cells.at(args.seq_to_stream[ubatch->seq_id[0][0]]);
+
+    const llama_pos * pos  = cells.pos_data();
+    const int64_t     n_kv = args.n_kv;
+
+    const T mask_keep = llama_cast<T>(0.0f);
+    const T mask_drop = llama_cast<T>(-INFINITY);
+
+    // 2D positions: the cells at a row's own position are told apart by the other two
+    std::vector<uint32_t> last;
+    if (is_2d) {
+        const llama_pos p_min = *std::min_element(ubatch->pos, ubatch->pos + ubatch->n_tokens);
+        for (int64_t j0 = 0; j0 < n_kv; j0 += 64) {
+            const int64_t j1 = std::min(n_kv, j0 + 64);
+            llama_pos m = -1;
+            for (int64_t j = j0; j < j1; ++j) {
+                m = std::max(m, pos[j]);
+            }
+            for (int64_t j = j0; m >= p_min && j < j1; ++j) {
+                if (pos[j] >= p_min) {
+                    last.push_back((uint32_t) j);
+                }
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        const llama_pos p1 = ubatch->pos[i];
+        const llama_pos lo = swa ? std::max(0, p1 - (int32_t) args.n_swa + 1) : 0;
+        const uint32_t  n  = (uint32_t) (p1 - lo);
+
+        T * dst = data + n_kv*i;
+        for (int64_t j = 0; j < n_kv; ++j) {
+            dst[j] = (uint32_t) (pos[j] - lo) <= n ? mask_keep : mask_drop;   // (an empty cell is at -1)
+        }
+        for (const uint32_t j : last) {
+            if (pos[j] == p1 && cells.ext_get(j).is_2d_gt(ubatch->pos[i + ubatch->n_tokens*2], ubatch->pos[i + ubatch->n_tokens])) {
+                dst[j] = mask_drop;
+            }
+        }
+    }
+}
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
 static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data) {
+    // LLAMA_KQ_MASK_ROWS=0: the general loop
+    static const bool rows = !getenv("LLAMA_KQ_MASK_ROWS") || atoi(getenv("LLAMA_KQ_MASK_ROWS")) != 0;
+    if (rows && causal && !alibi && args.n_seq_max == 1 && args.n_stream == 1 && args.ubatch->n_tokens <= 64 &&
+            (!swa || (args.swa_type == LLAMA_SWA_TYPE_STANDARD && args.n_swa > 0))) {
+        set_input_kq_mask_rows<T, swa, is_2d>(args, data);
+        return;
+    }
+
   //const auto & hparams = args.hparams;
     const auto & ubatch  = args.ubatch;
 
@@ -2408,6 +2467,7 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         /*.n_kv             =*/ n_kv,
         /*.n_stream         =*/ n_stream,
         /*.n_tps            =*/ n_tps,
+        /*.n_seq_max        =*/ n_seq_max,
     };
 
     if (dst->type == GGML_TYPE_F16) {
