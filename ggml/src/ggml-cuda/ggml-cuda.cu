@@ -11365,30 +11365,32 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
-// routed experts in KF4: tiles for the layers MOE4 takes in this graph, rows for the others (moe-kf.cu), outside any capture. Looked at once per graph
+// routed experts in KF4: tiles for the layers MOE4 takes in this graph, rows for the others (moe-kf.cu), outside any capture. Looked at once per graph:
+// the graphs of every step length are kept, and walking one for its blocks takes ~0.9 ms of host time with the card idle
 static void ggml_cuda_moe_kf_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
-    static uint64_t last_uid = 0;
-    if (cgraph->uid != 0 && cgraph->uid == last_uid) {
+    static std::vector<uint64_t> seen;   // the graphs whose layers all have the form they read
+    if (cgraph->uid != 0 && std::find(seen.begin(), seen.end(), cgraph->uid) != seen.end()) {
         return;
     }
-    bool any = false;
+    bool changed = false;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * n = cgraph->nodes[i];
         if (n->op == GGML_OP_MUL_MAT && strncmp(n->name, "ffn_moe_logits-", 15) == 0) {
             ggml_cuda_moe4_args a;
             const int end = ggml_cuda_moe4_match(ctx, cgraph, i, a);
             if (end > i && ggml_cuda_moe_kf_ok(a, ctx.device)) {
-                ggml_cuda_moe_kf_tiles(ctx, a);
-                any = true;
+                changed |= ggml_cuda_moe_kf_tiles(ctx, a);
                 i = end;
             }
         } else if (n->op == GGML_OP_MUL_MAT_ID && n->src[0]->type == GGML_TYPE_KF4 && !ggml_is_empty(n)) {   // no row: a prompt batch's last layer
-            ggml_cuda_moe_kf_rows(ctx, n->src[0]->data);
-            any = true;
+            changed |= ggml_cuda_moe_kf_rows(ctx, n->src[0]->data);
         }
     }
-    if (any) {
-        last_uid = cgraph->uid;
+    if (changed || seen.size() >= 256) {
+        seen.clear();   // a layer changed form: the other graphs may read the former one
+    }
+    if (cgraph->uid != 0) {
+        seen.push_back(cgraph->uid);
     }
 }
 
