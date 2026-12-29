@@ -162,6 +162,8 @@ ga_state & ga_init(int device) {
     CUDA_CHECK(cudaFuncSetAttribute(gl::k_attention<true, true, 0, gl::KEYS_ALL>, cudaFuncAttributeMaxDynamicSharedMemorySize, gl::A_SMEM<true>));
     CUDA_CHECK(cudaFuncSetAttribute(gl::k_attention<true, false, 0, gl::KEYS_CHAIN>, cudaFuncAttributeMaxDynamicSharedMemorySize, gl::A_SMEM<true>));
     CUDA_CHECK(cudaFuncSetAttribute(gl::k_attention<false, false, 0, gl::KEYS_CHAIN>, cudaFuncAttributeMaxDynamicSharedMemorySize, gl::A_SMEM<false>));
+    CUDA_CHECK(cudaFuncSetAttribute(gl::k_attention<true, false, 0, gl::KEYS_ROWS16>, cudaFuncAttributeMaxDynamicSharedMemorySize, gl::A_SMEM<true>));
+    CUDA_CHECK(cudaFuncSetAttribute(gl::k_attention<false, false, 0, gl::KEYS_ROWS16>, cudaFuncAttributeMaxDynamicSharedMemorySize, gl::A_SMEM<false>));
     gl::att_switches(s.sms);
     s.ok = true;
     GGML_LOG_INFO("%s: full attention in one launch on 4-bit cache rows (QEngine's k_attention), %d blocks, %.1f MiB of buffers\n", __func__, s.sms,
@@ -507,6 +509,8 @@ void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     ctx.q4g_half4 = nullptr;
     const bool rows_only = ctx.wz_rows_only;
     ctx.wz_rows_only = false;
+    const bool att_next = ctx.q4g_att_next;
+    ctx.q4g_att_next = false;
     ga_state & s = ga_init(ctx.device);
     GGML_ASSERT(s.ok);
     {
@@ -554,8 +558,16 @@ void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             gf_args(s, 0, a);
         }
         a.q32 = (const float *) q->data; a.k32 = (const float *) k->data; a.v32 = (const float *) v->data; a.g32 = (const float *) g->data;
-        a.sq32 = sq; a.sk32 = sk; a.sv32 = sv; a.sg32 = sg;
+        const int pk = half && ggml_cuda_q4g_pack4() ? 2 : 1;
+        a.sq32 = sq/pk; a.sk32 = sk/pk; a.sv32 = sv/pk; a.sg32 = sg/pk;
         a.y32 = (float *) dst->data; a.x16 = half;
+        if (half && att_next) {
+            a.y = (gl::bf16 *) dst->data; a.y32 = nullptr;
+            ctx.q4g_att = dst; ctx.q4g_att_amax = s.c_amax;
+            gl::k_attention<true, false, 0, gl::KEYS_ROWS16><<<s.sms, gl::A_TH<true>, gl::A_SMEM<true>, stream>>>(a);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         gl::k_attention<true, false, 0, gl::KEYS_CHAIN><<<s.sms, gl::A_TH<true>, gl::A_SMEM<true>, stream>>>(a);
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -678,7 +690,7 @@ void ggml_cuda_win_chunk_step(int device, int pos0, int T) {
         CUDA_CHECK(cudaMallocHost((void **) &s.hw_buf, s.w_cap));
         CUDA_CHECK(cudaMalloc((void **) &s.w_rope, (size_t) T*32*sizeof(float4)));
     }
-    GGML_ASSERT(ga_chunk_rows(s, most) && "GGML_OP_WIN_ATTN: no memory for a prompt's rows");
+    GGML_ASSERT(ga_chunk_rows(s, std::max(most, std::min(T, 2048))) && "GGML_OP_WIN_ATTN: no memory for a prompt's rows");
     for (size_t j = 0; j < plans.size(); ++j) {
         const gl::AttPlan & p = plans[j];
         char * h = s.hw_buf + s.w[j].off;
@@ -714,16 +726,30 @@ void ggml_cuda_op_win_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     gl::AttP a = {};
     a.x16 = ctx.q4g_half4 == dst;
     ctx.q4g_half4 = nullptr;
+    const bool r16 = a.x16 && ctx.q4g_att_next && T <= s.c_cap;
+    ctx.q4g_att_next = false;
     a.ldx = GA_RAW; a.at = GA_AT; a.d = gl::AttDims{GA_NQ, GA_NK, GA_NQ/GA_NK}; a.kv0 = 0; a.nkv = GA_NK;
     a.layer = layer; a.pool = pool; a.q8 = s.c_q8; a.qs = s.c_qs; a.qcap = s.c_cap; a.amax = s.c_amax;
     a.part = s.part; a.fold = s.fold; a.sync = s.sync; a.ldy = GA_NQ*gl::HD;
     a.qscale = ggml_get_op_params_f32(dst, 2)*gl::A_LOG; a.gate = true;
     a.k16 = (__half *) kk->data; a.v16 = (__half *) kv->data; a.ld16 = GA_NK*gl::HD;
     a.sq32 = step(q, GA_NQ*gl::HD); a.sk32 = step(k, GA_NK*gl::HD); a.sv32 = step(v, GA_NK*gl::HD); a.sg32 = step(g, GA_NQ*gl::HD);
+    if (a.x16 && ggml_cuda_q4g_pack4()) {
+        a.sq32 /= 2; a.sk32 /= 2; a.sv32 /= 2; a.sg32 /= 2;
+    }
+    if (r16) {
+        ctx.q4g_att = dst; ctx.q4g_att_amax = s.c_amax;
+    }
     if (s.w_fixed) {
         gf_args(s, 1, a);
         a.rope = s.f_rope; a.cells = (const int64_t *) cells->data;
         a.q32 = (const float *) q->data; a.k32 = (const float *) k->data; a.v32 = (const float *) v->data; a.g32 = (const float *) g->data; a.y32 = (float *) dst->data;
+        if (r16) {
+            a.y = (gl::bf16 *) dst->data; a.y32 = nullptr;
+            gl::k_attention<false, false, 0, gl::KEYS_ROWS16><<<s.sms, gl::A_TH<false>, gl::A_SMEM<false>, stream>>>(a);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         gl::k_attention<false, false, 0, gl::KEYS_CHAIN><<<s.sms, gl::A_TH<false>, gl::A_SMEM<false>, stream>>>(a);
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -736,6 +762,11 @@ void ggml_cuda_op_win_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         a.q32 = (const float *) q->data + (size_t) w.tok*a.sq32; a.k32 = (const float *) k->data + (size_t) w.tok*a.sk32;
         a.v32 = (const float *) v->data + (size_t) w.tok*a.sv32; a.g32 = (const float *) g->data + (size_t) w.tok*a.sg32;
         a.y32 = (float *) dst->data + (size_t) w.tok*a.ldy;
+        if (r16) {
+            a.y = (gl::bf16 *) dst->data + (size_t) w.tok*a.ldy; a.y32 = nullptr; a.amax = s.c_amax + w.tok;
+            gl::k_attention<false, false, 0, gl::KEYS_ROWS16><<<s.sms, gl::A_TH<false>, gl::A_SMEM<false>, stream>>>(a);
+            continue;
+        }
         gl::k_attention<false, false, 0, gl::KEYS_CHAIN><<<s.sms, gl::A_TH<false>, gl::A_SMEM<false>, stream>>>(a);
     }
     CUDA_CHECK(cudaGetLastError());

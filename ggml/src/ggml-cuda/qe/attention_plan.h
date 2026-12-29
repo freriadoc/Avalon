@@ -104,7 +104,7 @@ struct AttRun {
     int front_pos = -1;                                      // a piece of a run: the position of the whole run, from which card 1 counts too. -1: pos
 };
 constexpr int FRONT_B = 256 * 16 + 8 * 16;                   // the front of a token's 16 query heads: fp16 rows in the order of the kernel's threads, {max, sum} of two rows by group
-enum { KEYS_ALL, KEYS_FRONT, KEYS_REST, KEYS_CHAIN };         // AVALON: KEYS_CHAIN, KEYS_ALL for a pass whose tokens' cells follow one another behind full ones: no masks; raw rows in fp32 (AttP::q32).                      // the keys that a plan covers: all; the fronts of its runs; what is behind them
+enum { KEYS_ALL, KEYS_FRONT, KEYS_REST, KEYS_CHAIN, KEYS_ROWS16 };         // AVALON: KEYS_CHAIN, KEYS_ALL for a pass whose tokens' cells follow one another behind full ones: no masks; raw rows in fp32 (AttP::q32).                      // the keys that a plan covers: all; the fronts of its runs; what is behind them
 struct AttPlan {
     std::vector<int> off;                                    // [grid + 1] segments of block b; then: splits, tokens, 0 (OFF_X)
     std::vector<AttSeg> seg;

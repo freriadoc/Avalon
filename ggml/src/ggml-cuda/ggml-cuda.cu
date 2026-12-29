@@ -7824,6 +7824,20 @@ static bool ggml_cuda_q4g_rows_only(const ggml_cgraph * cgraph, const int i) {
 }
 
 #if !defined(GGML_USE_HIP)
+// the output of a prompt's attention (node i) is read by one product alone, on tiles in the prompt's form: it can be bf16 rows. GGML_CUDA_ATTN_ROWS16=0: fp32
+static bool ggml_cuda_q4g_att_rows16(const ggml_cgraph * cgraph, const int i) {
+    static const bool on = !getenv("GGML_CUDA_ATTN_ROWS16") || atoi(getenv("GGML_CUDA_ATTN_ROWS16")) != 0;
+    const ggml_tensor * h = cgraph->nodes[i];
+    if (!on || ggml_node_get_use_count(cgraph, i) != 1 || h->ne[0] != 4096 || h->ne[1] <= ggml_cuda_q4g_tiles_tmax() || h->ne[2] != 1 || h->ne[3] != 1 || !ggml_is_contiguous(h)) {
+        return false;
+    }
+    int j = i + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        j++;
+    }
+    const ggml_tensor * n = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+    return n && n->op == GGML_OP_MUL_MAT && n->src[1] == h && ggml_cuda_q4g_tiles_chunk(n->src[0], h->ne[1]);
+}
 // Q, K, V and the gate of an attention in one launch (GGML_OP_WIN_ATTN, modes 0 and 1) that comes next and alone reads them: their products in tiles write its
 // bf16 raw rows, not the four tensors (a conversion or a read twice as wide less, and half the bytes left in the L2). GGML_CUDA_ATTN_RAW=0: the tensors
 static bool ggml_cuda_attn_raw_products(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int * idx, const int n, const ggml_tensor * src1) {
@@ -8047,6 +8061,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_WIN_ATTN) {   // the next thing launched: ggml_cuda_op_win_attn
         cuda_ctx->wz_rows_only = ggml_cuda_q4g_rows_only(cgraph, i);
+#if !defined(GGML_USE_HIP)
+        cuda_ctx->q4g_att_next = cuda_ctx->wz_rows_only && ggml_cuda_q4g_att_rows16(cgraph, i);
+#endif
         return 0;
     }
 

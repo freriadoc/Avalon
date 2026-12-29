@@ -1785,6 +1785,10 @@ struct ggml_backend_cuda_context {
     const ggml_tensor * q4g_half_next = nullptr, * q4g_half = nullptr;
     // likewise the attention (GGML_OP_WIN_ATTN) that alone reads a prompt's Q, K, V and gate, written so in one launch
     const ggml_tensor * q4g_half4_next = nullptr, * q4g_half4 = nullptr;
+    // a prompt's attention whose output is bf16 rows, packed, in its tensor's place (gl::KEYS_ROWS16), and their largest values: for the product that alone reads it
+    bool q4g_att_next = false;
+    const ggml_tensor * q4g_att = nullptr;
+    const float * q4g_att_amax = nullptr;
     uint64_t head_tiles_epoch = 0;   // GGML_CUDA_HEAD_TILES: ggml_cuda_head_tiles_epoch() the captured graphs were made under
 
     int64_t last_graph_eviction_sweep = 0;
