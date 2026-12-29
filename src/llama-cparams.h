@@ -122,6 +122,7 @@ struct llama_cparams {
 
     llama_mtp_h_src * mtp_h_src = nullptr; // the context's own, stable across the copies of these parameters
     llama_dflash_feat_src * dflash_src = nullptr; // the context's own too (llama_set_dflash_feat_from)
+    bool reserving = false;       // graph_reserve builds the graph: no batch to look at
 
     // a stage of a prefill pipeline over several devices: layers [stage_il0, stage_il1) only. A stage before the last
     // writes its layers' output (qwen4exp: the hc-wide residual) into stage_out; a stage after the first reads its input

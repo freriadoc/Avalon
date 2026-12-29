@@ -131,7 +131,10 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
         n_embd_head == 128 && n_head == 32 && n_head_kv == 2 &&
         mctx_iswa->get_base()->type_k() == GGML_TYPE_KV4 && mctx_iswa->get_base()->type_v() == GGML_TYPE_KV4 &&
         inp_attn->self_k_rot == nullptr && inp_attn->self_v_rot == nullptr;
-    if (ga_try && !mctx_iswa->get_base()->ga_ok(ubatch)) {
+    // (reserved as taken: the plain path's mask is 1 GiB of VRAM, and as much of RAM, for 256K of context at -ub 2048, and a pass this one
+    // refuses, more than 128 holes in the cache or positions that do not follow, asks for it then. LLAMA_GLIMMER_GA_RESERVE=0: the plain path's)
+    static const bool ga_reserve = !getenv("LLAMA_GLIMMER_GA_RESERVE") || atoi(getenv("LLAMA_GLIMMER_GA_RESERVE")) != 0;
+    if (ga_try && !(cparams.reserving && ga_reserve) && !mctx_iswa->get_base()->ga_ok(ubatch)) {
         auto inp = std::make_unique<llm_graph_input_ga>(mctx_iswa);
         inp->off = true;
         res->add_input(std::move(inp));
