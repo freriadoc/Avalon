@@ -4828,6 +4828,10 @@ private:
                         !slot.task->is_parent() && !slot.task->is_child() &&
                         ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
                         (!ctx_dft || ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+                    // a short prompt read from its start: one batch, no checkpoint before its last 4 tokens. Their batch cost 11 ms of a first token
+                    // of 60 (46 tokens, qwen4exp on an RTX 3090), and the prompt read again with the next turn costs less. LLAMA_SERVER_CKPT_SMALL=0: off
+                    static const int32_t ckpt_small = getenv("LLAMA_SERVER_CKPT_SMALL") ? atoi(getenv("LLAMA_SERVER_CKPT_SMALL")) : 128;
+                    const bool no_ckpt_4 = ckpt_end || (n_open == 0 && slot.task->n_tokens() <= ckpt_small);
                     std::vector<snapshot_req> snaps_cur;
                     int32_t n_batch_cur = n_batch;
                     // The checkpoint "one ubatch before the end" (llama.cpp#20288: 4 + n_ubatch tokens before it) is a forced
@@ -4866,7 +4870,7 @@ private:
                         int32_t       stop  = slot.task->n_tokens();
                         if (do_checkpoint) {
                             for (int offset : {4 + n_ckpt_tail, 4}) {
-                                if (ckpt_end && offset == 4) {
+                                if (no_ckpt_4 && offset == 4) {
                                     continue;
                                 }
                                 const int32_t s = slot.task->n_tokens() - std::min(n_batch, offset);
@@ -4974,7 +4978,7 @@ private:
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
-                                if (ckpt_end && offset == 4) {
+                                if (no_ckpt_4 && offset == 4) {
                                     continue;
                                 }
                                 const int n_last = std::min(n_batch, offset);

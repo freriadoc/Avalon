@@ -1,5 +1,5 @@
 // A prompt's product by a dense matrix in tiles (hc-tiles.cu, one scale per 128 columns), as QEngine runs it (k_x_to_r8, k_rows_qm: kernels/prefill_quant.cuh;
-// MIT, Copyright (c) Krzysztof Jagus, licenses/LICENSE-qengine): INT8 activations with a scale per 128, blocks of 128 rows x 128 tokens, the stages
+// MIT, Copyright (c) Krzysztof Jagus, licenses/LICENSE-qengine): INT8 activations with a scale per 128, blocks of 128 rows x 128 tokens (smaller ones and a deeper ring for few tokens), the stages
 // of 128 columns fetched by cp.async into a ring guarded by mbarriers. Here: F32 activations, FP16 scales of the weights.
 #include "hc-tiles.cuh"
 #include <mutex>
@@ -9,9 +9,7 @@
 namespace {
 
 constexpr float MAGIC = 12582912.0f;
-constexpr int TB = 128, NB = 128, NST = 3, TA = 4;
-constexpr unsigned STG = NB*128 + TB*128 + TB*4, WSS = NB*2, SMEM = NST*(STG + WSS) + 16*NST;   // weights, activations, their scales ; the weights' scales ; full[NST], empty[NST]
-static_assert(SMEM <= 99*1024, "above the shared memory of sm_86");
+template <int WN, int WT, int TA> constexpr unsigned dnp_stage = WN*TA*16*128 + 32*WT*128 + 32*WT*4;
 
 __device__ __forceinline__ void q_mma(uint32_t c[4], const uint32_t a[4], uint32_t b0, uint32_t b1, const bool first) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -67,43 +65,50 @@ __global__ void k_dnp_x_to_q(const float * __restrict__ x, const int ldx, const 
     if ((i & 7) == 0) xs[(size_t) r*(K >> 7) + (i >> 3)] = sc;
 }
 
-__global__ void __launch_bounds__(256, 1) k_dnp_mul(const uint4 * __restrict__ wq, const half * __restrict__ ws, const int K, const int N,
+// a block: WN x WT warps, a warp TA tiles of 16 outputs x 32 tokens, NST stages of 128 columns in the ring; shared memory: the stages, full[NST], empty[NST]
+template <int WN, int WT, int TA, int NST> __global__ void __launch_bounds__(32*WN*WT, 1) k_dnp_mul(const uint4 * __restrict__ wq, const half * __restrict__ ws, const int K, const int N,
         const int8_t * __restrict__ xq, const float * __restrict__ xs, float * __restrict__ y, const int ldy, const int m) {
+    constexpr int THR = 32*WN*WT, NB = WN*TA*16, TB = 32*WT, NW = NB*8/THR, NX = TB*8/THR, NSC = NB/8;
+    constexpr unsigned STG = dnp_stage<WN, WT, TA>, WSS = NB*2;   // weights, activations, their scales ; the weights' scales
     extern __shared__ __align__(16) unsigned char sm[];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3, wn = warp & 1, wt = warp >> 1;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3, wn = warp & (WN - 1), wt = warp >> (WN == 2);
     const int t0 = blockIdx.x*TB, nb0 = blockIdx.y*(NB/16), ntile = N >> 4, nks = K >> 7;
     const unsigned sm0 = (unsigned) __cvta_generic_to_shared(sm), wss0 = sm0 + NST*STG, bar0 = wss0 + NST*WSS;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if (tid == 0) {
         for (int b = 0; b < NST; b++) {
-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(bar0 + 8*b), "r"(256));
-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(bar0 + 8*(NST + b)), "r"(8));
+            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(bar0 + 8*b), "r"(THR));
+            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(bar0 + 8*(NST + b)), "r"(WN*WT));
         }
     }
 #endif
-    const uint4 * wsrc[4];
-    const int8_t * xsrc[4];
-    unsigned wdst[4], xdst[4];
+    const uint4 * wsrc[NW];
+    const int8_t * xsrc[NX];
+    unsigned wdst[NW], xdst[NX];
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        const int pc = tid + 256*i, T = min(nb0 + (pc >> 7), ntile - 1), r = pc >> 3, p = pc & 7, t = min(t0 + r, m - 1);
+    for (int i = 0; i < NW; i++) {
+        const int pc = tid + THR*i, T = min(nb0 + (pc >> 7), ntile - 1);
         wsrc[i] = wq + (size_t) T*(K >> 5)*32 + (pc & 127);
         wdst[i] = sm0 + pc*16;
+    }
+#pragma unroll
+    for (int i = 0; i < NX; i++) {
+        const int pc = tid + THR*i, r = pc >> 3, p = pc & 7, t = min(t0 + r, m - 1);
         xsrc[i] = xq + (size_t) t*K + p*16;
         xdst[i] = sm0 + NB*128 + r*128 + (p ^ ((r & 1) << 2))*16;
     }
-    const float * ssrc = xs + (size_t) min(t0 + (tid & 127), m - 1)*nks;
-    const unsigned sdst = sm0 + NB*128 + TB*128 + (tid & 127)*4;
-    const half * wssrc = ws + (size_t) min(nb0 + ((tid - 240) >> 1), ntile - 1)*nks*16 + 8*(tid & 1);
+    const float * ssrc = xs + (size_t) min(t0 + (tid & (TB - 1)), m - 1)*nks;
+    const unsigned sdst = sm0 + NB*128 + TB*128 + (tid & (TB - 1))*4;
+    const half * wssrc = ws + (size_t) min(nb0 + ((tid - (THR - NSC)) >> 1), ntile - 1)*nks*16 + 8*(tid & 1);
     __syncthreads();
     const auto stage = [&](const int ks) {
         const unsigned bo = (unsigned) (ks % NST)*STG;
 #pragma unroll
-        for (int i = 0; i < 4; i++) cpa<16>(wdst[i] + bo, wsrc[i] + ks*128);
+        for (int i = 0; i < NW; i++) cpa<16>(wdst[i] + bo, wsrc[i] + ks*128);
 #pragma unroll
-        for (int i = 0; i < 4; i++) cpa<16>(xdst[i] + bo, xsrc[i] + ks*128);
+        for (int i = 0; i < NX; i++) cpa<16>(xdst[i] + bo, xsrc[i] + ks*128);
         if (tid < TB) cpa4(sdst + bo, ssrc + ks);
-        if (tid >= 240) cpa<16>(wss0 + (unsigned) (ks % NST)*WSS + (tid - 240)*16, wssrc + ks*16);
+        if (tid >= THR - NSC) cpa<16>(wss0 + (unsigned) (ks % NST)*WSS + (tid - (THR - NSC))*16, wssrc + ks*16);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(bar0 + 8*(ks % NST)) : "memory");
 #endif
@@ -186,6 +191,18 @@ __global__ void __launch_bounds__(256, 1) k_dnp_mul(const uint4 * __restrict__ w
     }
 }
 
+template <int WN, int WT, int TA, int NST> constexpr unsigned dnp_smem() {
+    constexpr unsigned n = NST*(dnp_stage<WN, WT, TA> + WN*TA*32) + 16*NST;
+    static_assert(n <= 99*1024, "above the shared memory of sm_86");
+    return n;
+}
+template <int WN, int WT, int TA, int NST> bool dnp_init() {
+    return cudaFuncSetAttribute(k_dnp_mul<WN, WT, TA, NST>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) dnp_smem<WN, WT, TA, NST>()) == cudaSuccess;
+}
+template <int WN, int WT, int TA, int NST> void dnp_launch(cudaStream_t st, const uint4 * q, const half * s, const int K, const int N, const int8_t * xq, const float * xs, float * y, const int ldy, const int m) {
+    k_dnp_mul<WN, WT, TA, NST><<<dim3((m + 32*WT - 1)/(32*WT), (N + WN*TA*16 - 1)/(WN*TA*16)), 32*WN*WT, dnp_smem<WN, WT, TA, NST>(), st>>>(q, s, K, N, xq, xs, y, ldy, m);
+}
+
 } // namespace
 
 bool ggml_cuda_dense_prompt_ok(const int device, const int64_t K, const int64_t N) {
@@ -202,7 +219,7 @@ bool ggml_cuda_dense_prompt(ggml_backend_cuda_context & ctx, const uint4 * q, co
     static std::once_flag once[GGML_CUDA_MAX_DEVICES];
     static bool ok[GGML_CUDA_MAX_DEVICES];
     std::call_once(once[ctx.device], [&] {
-        ok[ctx.device] = cudaFuncSetAttribute(k_dnp_mul, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) SMEM) == cudaSuccess;
+        ok[ctx.device] = dnp_init<2, 4, 4, 3>() && dnp_init<2, 2, 2, 6>() && dnp_init<2, 1, 2, 7>();
         GGML_LOG_INFO("%s: a prompt's dense products on their tiles%s\n", __func__, ok[ctx.device] ? "" : ": shared memory refused, off");
     });
     GGML_ASSERT(ok[ctx.device]);
@@ -219,7 +236,13 @@ bool ggml_cuda_dense_prompt(ggml_backend_cuda_context & ctx, const uint4 * q, co
             ctx.dnp_scratch = scratch; ctx.dnp_x = x; ctx.dnp_m = m; ctx.dnp_k = K;
         }
     }
-    k_dnp_mul<<<dim3((m + TB - 1)/TB, (N + NB - 1)/NB), 256, SMEM, ctx.stream()>>>(q, (const half *) s, K, N, xq, xs, y, ldy, m);
+    // a block has an SM to itself and mostly waits for its next stage: with few blocks, smaller ones and more stages in flight. A wave of 64 x 64 takes
+    // less than half one of 128 x 128 (RTX 3090, K 2048 to 8192, 42 tokens: 26 - 106 us -> 12 - 45; 64 x 32 up to 32 tokens). Same bits
+    const int  sms = ggml_cuda_info().devices[ctx.device].nsm, rows = (N + 63)/64;
+    const half * ws = (const half *) s;
+    if      (m <= 32 && rows <= sms)          dnp_launch<2, 1, 2, 7>(ctx.stream(), q, ws, K, N, xq, xs, y, ldy, m);
+    else if ((m + 63)/64*rows <= 2*sms)       dnp_launch<2, 2, 2, 6>(ctx.stream(), q, ws, K, N, xq, xs, y, ldy, m);
+    else                                      dnp_launch<2, 4, 4, 3>(ctx.stream(), q, ws, K, N, xq, xs, y, ldy, m);
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
