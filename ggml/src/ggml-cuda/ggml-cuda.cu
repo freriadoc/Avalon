@@ -12800,6 +12800,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
             ggml_tensor * y = n1->src[0];
             params->add_alloc_dep(params->user_data, y->view_src ? y->view_src : y, k[1]);
+            // the residual's other term too: without a draft (no layer output kept) the norm was placed across it, the launch refused
+            // in three layers of four, a prompt 4 % slower (Muse Glimmer, 3090)
+            ggml_tensor * x = res->src[0] == m1 ? res->src[1] : res->src[0];
+            params->add_alloc_dep(params->user_data, x->view_src ? x->view_src : x, k[1]);
         }
     }
     // the q and k norms of a prompt batch before attention (rms_norm * w, rope, rotation: ggml_cuda_norm_rope_match): the
