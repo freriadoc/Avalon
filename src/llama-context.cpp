@@ -412,6 +412,7 @@ llama_context::llama_context(
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+    n_block_max = model.arch == LLM_ARCH_DFLASH ? params.n_outputs_max : 0;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 
@@ -4324,6 +4325,28 @@ ggml_cgraph * llama_context::graph_reserve(
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
+    // DFlash's draft block has n_block_max tokens at most; a prompt's batch carries the target's features and only fills the cache. Reserved as a
+    // block of n_ubatch tokens, head and logits included, the drafter of Qwen4-35B-A3B took 1241 MiB at -ubd 1024. LLAMA_DFLASH_RESERVE=0: as before
+    static const bool by_kind = !getenv("LLAMA_DFLASH_RESERVE") || atoi(getenv("LLAMA_DFLASH_RESERVE")) != 0;
+    if (by_kind && !reserve_embd && n_block_max >= n_seqs && n_tokens > n_block_max) {
+        reserve_embd = true;
+        const auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs, mctx, split_only, sizes);
+        reserve_embd = false;
+        if (!gf) {
+            return nullptr;
+        }
+        std::vector<size_t> sz(backend_ptrs.size(), 0);
+        if (sizes) {
+            std::copy(sizes, sizes + sz.size(), sz.begin());
+        }
+        const uint32_t n_block = n_block_max / n_seqs * n_seqs;
+        auto * res = graph_reserve(n_block, n_seqs, n_block, mctx, split_only, sizes);
+        for (size_t i = 0; res && sizes && i < sz.size(); i++) {
+            sizes[i] = std::max(sizes[i], sz[i]);
+        }
+        return res;
+    }
+
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
@@ -4344,6 +4367,12 @@ ggml_cgraph * llama_context::graph_reserve(
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
+
+    static float embd_any = 0.0f;   // the graph is built from the kind of batch, not from its values
+    if (reserve_embd) {
+        ubatch.token = nullptr;
+        ubatch.embd  = &embd_any;
+    }
 
     auto * res = gf_res_reserve.get();
 

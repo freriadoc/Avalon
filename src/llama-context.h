@@ -531,6 +531,10 @@ private:
 
     bool sched_need_reserve = true;
     bool sched_measure_only = false; // sched_reserve splits the graphs (kernel needs recorded) and allocates nothing
+    // DFlash: the most tokens of a draft block (the outputs asked for at creation; 0: not known). Longer batches are the target's features
+    // only, another and much smaller graph (graph_reserve)
+    uint32_t n_block_max  = 0;
+    bool     reserve_embd = false;   // graph_reserve: a batch of features instead of tokens
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
