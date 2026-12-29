@@ -18,9 +18,11 @@
 // (qwen4-hc.cu), a prompt batch's products (mmq-hct.cu, dense-kx.cu) and its gate + mix (hc-mix.cu). Any other product gets the rows
 // back in the pool first (ggml_cuda_hc_tiles_plain), the host by ggml_cuda_hc_tiles_read.
 
+#include "block-wait.cuh"
 #include "hc-tiles.cuh"
 #include "gdn-gates-body.cuh"
 #include "gdn-block.cuh"
+#include "ggml-backend-impl.h"
 
 #include <algorithm>
 #include <atomic>
@@ -31,27 +33,27 @@
 #include <unordered_map>
 #include <vector>
 
-// 3 by default: at 2 tokens qwen4-hc.cu's kernels, over the same tiles, take a little less (Qwen4 on an RTX 3090, 14.4 us against 15.6;
-// real generation in prose -0.3 % of a step with the MTP draft, -0.8 % with DFlash2)
+// From 1 token on by default for n_embd 2048, hct_down and hct_mid in one launch (Qwen4, RTX 3090, a pass: 5.22 -> 4.99 ms at 1 token, 5.65 -> 5.36 at 2);
+// from 3 for the others, whose launches are apart: at 2 tokens qwen4-hc.cu's kernels took a little less there (14.4 us against 15.6)
 int ggml_cuda_hc_tiles_min() {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return 0;
 #else
     static const int v = [] {
         const char * e = getenv("GGML_CUDA_HC_TILES");
-        const int n = e ? atoi(e) : 3;
-        return n <= 0 ? 0 : std::max(n, 2);
+        const int n = e ? atoi(e) : 1;
+        return std::max(n, 0);
     }();
     return v;
 #endif
 }
 
-// GGML_CUDA_DENSE_TILES: 1 the in-projections of the linear attentions, 2 the out-projections
+// GGML_CUDA_DENSE_TILES: 1 the in-projections of the linear attentions, 2 the out-projections, 4 Q, K and V of the full ones
 int ggml_cuda_dense_tiles_on() {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return 0;
 #else
-    static const int v = ggml_cuda_hc_tiles_min() == 0 ? 0 : getenv("GGML_CUDA_DENSE_TILES") ? atoi(getenv("GGML_CUDA_DENSE_TILES")) : 3;
+    static const int v = ggml_cuda_hc_tiles_min() == 0 ? 0 : getenv("GGML_CUDA_DENSE_TILES") ? atoi(getenv("GGML_CUDA_DENSE_TILES")) : 7;
     return v;
 #endif
 }
@@ -80,7 +82,8 @@ struct hct_kargs {
     float * P, * zinj, * rinv; half * lo;                      // scratch
     float * res_out, * inj_out, * mixed; block_q8_1 * q8;
     float s1, b1, s2, b2, eps, lo_s, lo_b, pre_scale;
-    int T;
+    int T, slot;   // slot: of g_hct_cnt
+    const char * pf; size_t pfb;
 };
 
 static __device__ __forceinline__ void hct_mma(float c[4], const uint32_t a[4], const uint32_t b0, const uint32_t b1) {
@@ -137,10 +140,10 @@ static __device__ __forceinline__ float hct_sh_scale(const hct_kargs & a, const 
 // order as before for every sum.
 static constexpr int HCT_TPB = 9;
 template <typename D, bool SH, int FT>
-static __global__ void __launch_bounds__(HCT_TPB*32) hct_down(const hct_kargs a) {
+static __device__ __forceinline__ void hct_down_block(const hct_kargs & a, const int bx, const int by) {
     const int T = FT ? FT : a.T;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, r = blockIdx.x*HCT_TPB + warp;
-    const int gi0 = blockIdx.y*2, br = gi0/D::GPS, pq = (gi0 % D::GPS)/2;   // the block's two groups
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, r = bx*HCT_TPB + warp;
+    const int gi0 = by*2, br = gi0/D::GPS, pq = (gi0 % D::GPS)/2;   // the block's two groups
     const int g = lane >> 2, t4 = lane & 3;                                 // row pair (and token) g, k pair t4
     __shared__ uint32_t xs[HCT_MAX_T][128];
     const bool tile = r < D::NTD;
@@ -171,7 +174,7 @@ static __global__ void __launch_bounds__(HCT_TPB*32) hct_down(const hct_kargs a)
     if (!tile) {
         return;
     }
-    const half * sp = inj ? a.is : a.ds + (size_t) r*(D::NIN/32)*16;
+    const half * sp = inj ? a.is : a.ds + (size_t) r*(D::NIN/32)*16;   // asked for before the barrier: the pass +0.02 ms (RTX 3090, 3 tokens)
     const bool act = g < T;
     const int tok = act ? g : 0;
     float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -195,6 +198,113 @@ static __global__ void __launch_bounds__(HCT_TPB*32) hct_down(const hct_kargs a)
         if (2*t4 + n < T) {
             float * pb = a.P + (((size_t) (2*t4 + n)*HCT_HC + br)*D::NP + pq)*D::NRP + r*16;
             pb[g] = acc[n]; pb[g + 8] = acc[2 + n];
+        }
+    }
+}
+
+template <typename D, bool SH, int FT>
+static __global__ void __launch_bounds__(HCT_TPB*32) hct_down(const hct_kargs a) {
+    hct_down_block<D, SH, FT>(a, blockIdx.x, blockIdx.y);
+}
+
+// hct_down and hct_mid in one launch, for the ranks whose sums a block of hct_down's size holds. The last T blocks are hct_mid's: they load the
+// residual, update it and take its norms while hct_down's blocks run, wait for them, then read the sums and write. The card hands the blocks out in
+// order (block-wait.cuh)
+static __device__ unsigned g_hct_cnt[GGML_CUDA_WAIT_SLOTS][32];
+
+template <bool CG, typename T> static __device__ __forceinline__ T hct_ldw(const T * p) { return CG ? ld_cg(p) : *p; }
+
+template <typename D, bool SH, int FT>
+static __device__ __forceinline__ void hct_down_mid_block(const hct_kargs & a, const int n_down) {
+    constexpr int NBX = (D::NTD + HCT_TPB - 1)/HCT_TPB, W = 256;
+    unsigned * cnt = g_hct_cnt[a.slot];
+    const int tid = threadIdx.x;
+    if ((int) blockIdx.x < n_down) {
+        hct_down_block<D, SH, FT>(a, blockIdx.x % NBX, blockIdx.x/NBX);
+        block_signal(cnt);
+        // while hct_mid ends: hct_up's weights to the L2, a slice a block, and their scales (RTX 3090, 3 tokens: the pass 5.82 -> 5.74 ms; the next
+        // dense product's or the router's too: nothing more)
+        block_prefetch((const char *) a.uq, (size_t) D::NTU*D::UW*32*sizeof(uint4), blockIdx.x, n_down);
+        block_prefetch((const char *) a.us, (size_t) D::NTU*D::UW*16*sizeof(half), blockIdx.x, n_down);
+        return;
+    }
+    const int T = FT ? FT : a.T, t = blockIdx.x - n_down;
+    __shared__ float red[W/32][HCT_HC], ri[HCT_HC];
+    float v[HCT_HC][D::NE/W];
+    if (tid < W) {
+        const float fe = hct_row_scale(a, t), fs = SH ? hct_sh_scale(a, t) : 0.0f;
+        float f[HCT_HC], q[HCT_HC];
+#pragma unroll
+        for (int i = 0; i < HCT_HC; ++i) {
+            f[i] = hct_combine(a, t, i);
+            q[i] = 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < D::NE/W; ++j) {
+            const int d = tid + j*W;
+            float y = a.bo[(size_t) t*D::NE + d]*fe;
+            if constexpr (SH) {
+                y += a.sh[(size_t) t*D::NE + d]*fs;
+            }
+#pragma unroll
+            for (int i = 0; i < HCT_HC; ++i) {
+                v[i][j] = a.R[(size_t) t*D::NIN + i*D::NE + d] + y*f[i];
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < HCT_HC; ++i) {
+#pragma unroll
+            for (int j = 0; j < D::NE/W; ++j) {
+                q[i] += v[i][j]*v[i][j];
+            }
+            q[i] = hct_sum32(q[i]);
+            if ((tid & 31) == 0) {
+                red[tid >> 5][i] = q[i];
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < HCT_HC) {
+        float s = 0.0f;
+        for (int k = 0; k < W/32; ++k) {
+            s += red[k][tid];
+        }
+        ri[tid] = rsqrtf(s/D::NE + a.eps);
+        a.rinv[t*HCT_HC + tid] = ri[tid];
+    }
+    block_wait(cnt, n_down, T);
+    if (tid < W) {
+#pragma unroll
+        for (int i = 0; i < HCT_HC; ++i) {
+#pragma unroll
+            for (int j = 0; j < D::NE/W; ++j) {
+                a.res_out[(size_t) t*D::NIN + i*D::NE + tid + j*W] = v[i][j];
+            }
+        }
+    }
+    if (tid < D::NDI) {
+        float pv[HCT_HC][D::NP], z = 0.0f;
+#pragma unroll
+        for (int i = 0; i < HCT_HC; ++i) {
+#pragma unroll
+            for (int p = 0; p < D::NP; ++p) {
+                pv[i][p] = ld_cg(a.P + (((size_t) t*HCT_HC + i)*D::NP + p)*D::NRP + tid);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < HCT_HC; ++i) {
+            float u = 0.0f;
+#pragma unroll
+            for (int p = 0; p < D::NP; ++p) {
+                u += pv[i][p];
+            }
+            z += u*ri[i];
+        }
+        if (tid >= D::NLO) {
+            a.zinj[t*HCT_HC + tid - D::NLO] = z;
+        } else {
+            const float y = z*a.lo_s + a.lo_b;
+            a.lo[(size_t) t*D::NLO + tid] = __float2half(y/(1.0f + expf(-y)));
         }
     }
 }
@@ -274,12 +384,18 @@ static __global__ void __launch_bounds__(512) hct_mid(const hct_kargs a) {
     }
 }
 
+template <typename D, bool SH, int FT>
+static __global__ void __launch_bounds__(HCT_TPB*32) hct_down_mid(const hct_kargs a, const int n_down) {
+    hct_down_mid_block<D, SH, FT>(a, n_down);
+}
+
 // 8 tiles a block: 32 channels, one q8_1 block a token. inject_out is written here: hct_mid's blocks may still read
 // inputs whose memory it takes
-template <typename D, bool SH, int FT>
-static __global__ void __launch_bounds__(256, 1) hct_up(const hct_kargs a) {
+// JOIN: in hct_all, the weights asked for before the wait for hct_mid's blocks, what these wrote read past the L1
+template <typename D, int FT, bool JOIN>
+static __device__ __forceinline__ void hct_up_block(const hct_kargs & a, const int bx, unsigned * cnt, const int n_up) {
     const int T = FT ? FT : a.T;
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, U = blockIdx.x*8 + warp;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, U = bx*8 + warp;
     const int g = lane >> 2, t4 = lane & 3, st = g & 3;   // rows g and g + 8 of the tile: stream st, channels g >> 2 and (g >> 2) + 2
     __shared__ __align__(16) half hs[HCT_MAX_T][D::NLO + 8];
     __shared__ float ri[HCT_MAX_T][HCT_HC], sm[HCT_MAX_T][32];
@@ -289,16 +405,19 @@ static __global__ void __launch_bounds__(256, 1) hct_up(const hct_kargs a) {
     for (int i = 0; i < D::UW; ++i) {
         w[i] = qp[i*32];
     }
+    if constexpr (JOIN) {
+        block_wait(cnt, T, n_up);
+    }
     float rr[4];
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const int d = U*4 + (e >> 1)*2 + (g >> 2), tok = 2*t4 + (e & 1);
-        rr[e] = tok < T ? a.res_out[(size_t) tok*D::NIN + st*D::NE + d]*a.gamma[st*D::NE + d] : 0.0f;
+        rr[e] = tok < T ? hct_ldw<JOIN>(a.res_out + (size_t) tok*D::NIN + st*D::NE + d)*a.gamma[st*D::NE + d] : 0.0f;
     }
     if (tid < T*HCT_HC) {
-        ri[tid/HCT_HC][tid % HCT_HC] = a.rinv[tid];
-        if (blockIdx.x == 0) {
-            a.inj_out[tid] = a.zinj[tid];
+        ri[tid/HCT_HC][tid % HCT_HC] = hct_ldw<JOIN>(a.rinv + tid);
+        if (bx == 0) {
+            a.inj_out[tid] = hct_ldw<JOIN>(a.zinj + tid);
         }
     }
     constexpr int HV = D::NLO/8, IT = (HCT_MAX_T*HV + 255)/256;
@@ -306,7 +425,7 @@ static __global__ void __launch_bounds__(256, 1) hct_up(const hct_kargs a) {
 #pragma unroll
     for (int i = 0; i < IT; ++i) {
         const int x = tid + i*256;
-        hv[i] = x < T*HV ? ((const uint4 *) a.lo)[x] : make_uint4(0, 0, 0, 0);
+        hv[i] = x < T*HV ? hct_ldw<JOIN>((const uint4 *) a.lo + x) : make_uint4(0, 0, 0, 0);
     }
 #pragma unroll
     for (int i = 0; i < IT; ++i) {
@@ -356,11 +475,32 @@ static __global__ void __launch_bounds__(256, 1) hct_up(const hct_kargs a) {
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o, 32));
         }
         const float sum = hct_sum32(v), d = amax/127.0f;
-        block_q8_1 & y = a.q8[(size_t) warp*(D::NE/32) + blockIdx.x];
+        block_q8_1 & y = a.q8[(size_t) warp*(D::NE/32) + bx];
         y.qs[lane] = amax == 0.0f ? 0 : roundf(v/d);
         if (lane == 0) {
             y.ds = make_half2(d, sum);
         }
+    }
+}
+
+template <typename D, bool SH, int FT>
+static __global__ void __launch_bounds__(256, 1) hct_up(const hct_kargs a) {
+    hct_up_block<D, FT, false>(a, blockIdx.x, nullptr, 0);
+    tail_prefetch(a.pf, a.pfb);
+}
+
+// the three in one launch: hct_down's blocks, hct_mid's, hct_up's. Those of hct_up ask for their weights, then wait for hct_mid's
+template <typename D, bool SH, int FT>
+static __global__ void __launch_bounds__(HCT_TPB*32) hct_all(const hct_kargs a, const int n_down) {
+    unsigned * cnt = g_hct_cnt[a.slot];
+    const int T = FT ? FT : a.T, b = blockIdx.x;
+    if (b < n_down + T) {
+        hct_down_mid_block<D, SH, FT>(a, n_down);
+        if (b >= n_down) {
+            block_signal(cnt + 8);
+        }
+    } else if (threadIdx.x < 256) {
+        hct_up_block<D, FT, true>(a, b - n_down - T, cnt + 8, D::NTU/8);
     }
 }
 
@@ -536,8 +676,9 @@ static std::unordered_map<std::string, const void *> g_hct_inject;   // "buffer/
 static bool g_hct_todo[GGML_CUDA_MAX_DEVICES] = {};
 
 static bool hct_name_part(const char * name, const char * part) {
-    const char * p = strstr(name, "hc_attn_");   // the layers' boundaries, not the head's (no inject)
+    const char * p = strstr(name, "hc_attn_");
     p = p ? p : strstr(name, "hc_ffn_");
+    p = p ? p : strstr(name, "output_hc_");      // the last mixer: no inject
     return p && strstr(p, part);
 }
 static std::string hct_key(const void * buffer, std::string name, const char * part) {
@@ -579,10 +720,12 @@ static bool hct_shape(const ggml_tensor * t, const int device, hct_copy & c) {
     }
     // the products of the linear and full attentions of Qwen4: in (12288 x 2048 with its gates) and out (2048 x 4096)
     const int dense = ggml_cuda_dense_tiles_on();
-    const bool in  = (dense & 1) && t->ne[0] == 2048 && (     // (attn_qkv_gate and ssm_beta_alpha in the file: the loader gives their halves)
+    const bool in  = ((dense & 1) && t->ne[0] == 2048 && (    // (attn_qkv_gate and ssm_beta_alpha in the file: the loader gives their halves)
         (t->ne[1] == 8192 && strstr(t->name, "attn_qkv.weight")) || (t->ne[1] == 4096 && strstr(t->name, "attn_gate.weight")) ||
         (t->ne[1] == 32 && (strstr(t->name, "ssm_beta.weight") || strstr(t->name, "ssm_alpha.weight"))) ||
-        (t->ne[1] == 8192 && strstr(t->name, "ple_key.weight")) || (t->ne[1] == 2048 && strstr(t->name, "ple_value.weight")));   // (Q8_0 only)
+        (t->ne[1] == 8192 && strstr(t->name, "ple_key.weight")) || (t->ne[1] == 2048 && strstr(t->name, "ple_value.weight")))) ||   // (Q8_0 only)
+        ((dense & 4) && t->ne[0] == 2048 && ((t->ne[1] == 8192 && strstr(t->name, "attn_q.weight")) ||   // the full attention's, in one launch
+            (t->ne[1] == 512 && (strstr(t->name, "attn_k.weight") || strstr(t->name, "attn_v.weight")))));
     const bool out = (dense & 2) && t->ne[0] == 4096 && t->ne[1] == 2048 && (strstr(t->name, "ssm_out.weight") || strstr(t->name, "attn_output.weight"));
     if (!in && !out) {
         return false;
@@ -683,7 +826,7 @@ static void hct_write(const hct_copy & c, void * tmp, cudaStream_t stream) {
     }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpyAsync(const_cast<void *>(c.data), to, c.q_bytes/QK8_0*sizeof(block_q8_0), cudaMemcpyDeviceToDevice, stream));
-    if (!c.up && !c.dense) {
+    if (!c.up && !c.dense && c.inject) {
         hct_write_inject(c, stream);
     }
 }
@@ -725,7 +868,7 @@ void ggml_cuda_hc_tiles_prepare(int device, cudaStream_t stream) {
         if (c.device != device || !c.placed || c.written) {
             continue;
         }
-        if (!c.up && !c.dense) {
+        if (!c.up && !c.dense && c.name.find("output_hc_") == std::string::npos) {
             const auto it = g_hct_inject.find(hct_key(c.buffer, c.name, "_down"));
             if (it == g_hct_inject.end()) {
                 GGML_LOG_WARN("%s: %s: no Q8_0 inject matrix beside it, its boundary keeps the other kernels\n", __func__, c.name.c_str());
@@ -917,12 +1060,29 @@ static const hct_copy * hct_find(const ggml_tensor * w, const int device) {
 }
 
 bool ggml_cuda_hc_tiles_ready(int device, const ggml_cuda_hc_tiles_args & a) {
-    if (ggml_cuda_hc_tiles_min() == 0 || a.T < ggml_cuda_hc_tiles_min() || a.T > HCT_MAX_T || a.hc != HCT_HC || a.n_used > HCT_MAX_EXPERTS) {
+    if (ggml_cuda_hc_tiles_min() == 0 || a.T < ggml_cuda_hc_tiles_min() || (a.n_embd != hct_q4::NE && a.T < 3 && !getenv("GGML_CUDA_HC_TILES")) || a.T > HCT_MAX_T || a.hc != HCT_HC || a.n_used > HCT_MAX_EXPERTS) {
         return false;
     }
     std::lock_guard<std::mutex> lock(g_hct_mutex);
     const hct_copy * d = hct_find(a.w_down, device), * u = hct_find(a.w_up, device);
-    return d && u && !d->up && u->up && d->inject == a.w_inject->data && d->n_embd == a.n_embd && u->n_embd == a.n_embd && d->n_lo == u->n_lo;
+    return d && u && !d->up && u->up && d->inject == (a.w_inject ? a.w_inject->data : nullptr) && d->n_embd == a.n_embd && u->n_embd == a.n_embd && d->n_lo == u->n_lo;
+}
+
+// the counters of the launches whose last blocks wait for the others (hct_down_mid, moe-kf.cu's k_kf_route): a slot a context, as two contexts may
+// run at the same time. -1: none left
+int ggml_cuda_wait_slot(const ggml_backend_cuda_context * ctx) {
+    static std::mutex mutex;
+    static std::unordered_map<const void *, int> slots;
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto it = slots.find(ctx);
+    if (it != slots.end()) {
+        return it->second;
+    }
+    const int s = slots.size() < (size_t) GGML_CUDA_WAIT_SLOTS ? (int) slots.size() : -1;
+    if (s >= 0) {
+        slots.emplace(ctx, s);
+    }
+    return s;
 }
 
 template <typename D>
@@ -930,12 +1090,18 @@ static void hct_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_tiles
     cudaStream_t stream = ctx.stream();
     const auto up = [](size_t b) { return (b + 255) & ~(size_t) 255; };
     const size_t T = a.T, n_P = up(T*HCT_HC*D::NP*D::NRP*sizeof(float)), n_lo = up(T*D::NLO*sizeof(half)), n_r = up(T*HCT_HC*sizeof(float));
+    const size_t n_i = k.inj_out ? 0 : n_r;   // the last mixer: an inject nobody reads
     const bool reduce = a.block == nullptr && a.n_used > 1;
-    ggml_cuda_pool_alloc<char> tmp(ctx.pool(), n_P + n_lo + 2*n_r + (reduce ? T*D::NE*sizeof(float) : 0));
+    static const int join = getenv("GGML_CUDA_HC_JOIN") ? atoi(getenv("GGML_CUDA_HC_JOIN")) : 1;
+    k.slot = join ? ggml_cuda_wait_slot(&ctx) : -1;
+    ggml_cuda_pool_alloc<char> tmp(ctx.pool(), n_P + n_lo + 2*n_r + n_i + (reduce ? T*D::NE*sizeof(float) : 0));
     char * m = tmp.get();
     k.P = (float *) m; k.lo = (half *) (m + n_P); k.zinj = (float *) (m + n_P + n_lo); k.rinv = (float *) (m + n_P + n_lo + n_r);
+    if (n_i > 0) {
+        k.inj_out = (float *) (m + n_P + n_lo + 2*n_r);
+    }
     if (reduce) {
-        float * y = (float *) (m + n_P + n_lo + 2*n_r);
+        float * y = (float *) (m + n_P + n_lo + 2*n_r + n_i);
         hct_reduce<<<a.T, 512, 0, stream>>>(a.experts, a.expert_scale, a.weights, a.n_used, D::NE, y);
         CUDA_CHECK(cudaGetLastError());
         k.bo = y; k.bw = k.bs = nullptr;
@@ -943,9 +1109,25 @@ static void hct_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_tiles
     const auto run = [&](auto sh, auto ft) {
         constexpr bool SH = decltype(sh)::value;
         constexpr int  FT = decltype(ft)::value;
-        hct_down<D, SH, FT><<<dim3((D::NTD + HCT_TPB - 1)/HCT_TPB, D::NIN/256), HCT_TPB*32, 0, stream>>>(k);
-        CUDA_CHECK(cudaGetLastError());
-        hct_mid<D, SH, 0><<<a.T, 512, 0, stream>>>(k);
+        constexpr int NBX = (D::NTD + HCT_TPB - 1)/HCT_TPB;
+        if constexpr (D::NDI <= HCT_TPB*32) {
+            if (k.slot >= 0 && join == 2) {
+                constexpr int nd = NBX*(D::NIN/256);
+                hct_all<D, SH, FT><<<nd + a.T + D::NTU/8, HCT_TPB*32, 0, stream>>>(k, nd);
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+            if (k.slot >= 0) {
+                hct_down_mid<D, SH, FT><<<NBX*(D::NIN/256) + a.T, HCT_TPB*32, 0, stream>>>(k, NBX*(D::NIN/256));
+            }
+        } else {
+            k.slot = -1;
+        }
+        if (k.slot < 0) {
+            hct_down<D, SH, FT><<<dim3(NBX, D::NIN/256), HCT_TPB*32, 0, stream>>>(k);
+            CUDA_CHECK(cudaGetLastError());
+            hct_mid<D, SH, 0><<<a.T, 512, 0, stream>>>(k);
+        }
         CUDA_CHECK(cudaGetLastError());
         hct_up<D, false, FT><<<D::NTU/8, 256, 0, stream>>>(k);
         CUDA_CHECK(cudaGetLastError());
@@ -978,6 +1160,9 @@ void ggml_cuda_hc_tiles_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_
         const char * md = d->tiles(), * mu = u->tiles(), * mi = d->inj();
         k.dq = (const uint4 *) md; k.ds = (const half *) (md + d->q_bytes);
         k.iq = (const uint4 *) mi; k.is = (const half *) (mi + 16*(size_t) HCT_HC*a.n_embd);
+        if (!a.w_inject) {   // the last mixer: its inject tile reads down's first one, for nothing
+            k.iq = k.dq; k.is = k.ds;
+        }
         k.uq = (const uint4 *) mu; k.us = (const half *) (mu + u->q_bytes);
     }
     k.R = a.residual; k.inj = a.inject; k.gamma = a.gamma;
@@ -988,7 +1173,7 @@ void ggml_cuda_hc_tiles_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_
     }
     k.res_out = a.res_out; k.inj_out = a.inject_out; k.mixed = a.mixed; k.q8 = (block_q8_1 *) a.mixed_q8_1;
     k.s1 = a.s1; k.b1 = a.b1; k.s2 = a.s2; k.b2 = a.b2; k.eps = a.eps; k.lo_s = a.lo_s; k.lo_b = a.lo_b; k.pre_scale = a.pre_scale;
-    k.T = a.T;
+    k.T = a.T; k.pf = a.pf; k.pfb = a.pfb;
     static bool said = false;
     if (!said) {
         said = true;
@@ -1230,9 +1415,23 @@ const char * ggml_cuda_dense_tiles_codes(const ggml_backend_cuda_context & ctx, 
     return (const char *) p.q;
 }
 
+static bool dnt_prompt_shape(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * dst) {
+    return dnt_s128() && w->ne[0] % 128 == 0 && w->ne[1] % 16 == 0 && ggml_nrows(w) == w->ne[1] && x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
+        x->nb[1] % 8 == 0 && x->ne[2] == 1 && x->ne[3] == 1 && dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float);
+}
+bool ggml_cuda_dense_prompt_takes(const int device, const ggml_tensor * mm) {
+    return mm->src[1]->ne[1] > HCT_MAX_T && dnt_prompt_shape(mm->src[0], mm->src[1], mm) && ggml_cuda_dense_tiles_noted(mm->src[0]) &&
+        ggml_cuda_dense_prompt_ok(device, mm->src[0]->ne[0], mm->src[0]->ne[1]);
+}
+
 bool ggml_cuda_dense_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * dst) {
     dnt_kargs k = {};
     int tiles = 0;
+    if (x->ne[1] > HCT_MAX_T) {
+        return dnt_prompt_shape(w, x, dst) && dnt_get(w, ctx.device, k.p[0], tiles) && ggml_cuda_dense_prompt(ctx, k.p[0].q, k.p[0].s, (int) w->ne[0], tiles*16,
+            (const float *) x->data, (int) (x->nb[1]/sizeof(float)), (float *) dst->data, (int) (dst->nb[1]/sizeof(float)), (int) x->ne[1],
+            dst->src[GGML_SCHED_SCRATCH_SRC]);
+    }
     if (!dnt_get(w, ctx.device, k.p[0], tiles) || !dnt_act(x) || dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float)) {
         return false;
     }
@@ -1243,6 +1442,26 @@ bool ggml_cuda_dense_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tenso
         ctx.x16_mm = nullptr;
     }
     dnt_launch(ctx, k, x, tiles, x16);
+    return true;
+}
+
+// n products of one activation over matrices in tiles, in one launch
+bool ggml_cuda_dense_tiles_mul_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * w, ggml_tensor * const * dst, const int n, const ggml_tensor * x) {
+    dnt_kargs k = {};
+    int blocks = 0;
+    if (n < 1 || n > 4 || !dnt_act(x)) {
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        int tiles = 0;
+        if (!dnt_get(w[i], ctx.device, k.p[i], tiles) || dst[i]->type != GGML_TYPE_F32 || dst[i]->nb[0] != sizeof(float)) {
+            return false;
+        }
+        k.p[i].y = (float *) dst[i]->data; k.p[i].ldy = (int) (dst[i]->nb[1]/sizeof(float)); k.p[i].first = blocks;
+        blocks += tiles;
+    }
+    k.np = n;
+    dnt_launch(ctx, k, x, blocks);
     return true;
 }
 
@@ -1315,8 +1534,10 @@ void   ggml_cuda_hc_tiles_open(const ggml_tensor *) {}
 void   ggml_cuda_hc_tiles_close(const ggml_tensor *) {}
 
 bool   ggml_cuda_dense_tiles_noted(const ggml_tensor *) { return false; }
+bool   ggml_cuda_dense_prompt_takes(int, const ggml_tensor *) { return false; }
 bool   ggml_cuda_dense_tiles_ready(const ggml_backend_cuda_context &, const ggml_tensor *) { return false; }
 bool   ggml_cuda_dense_tiles_mul(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *) { return false; }
+bool   ggml_cuda_dense_tiles_mul_multi(ggml_backend_cuda_context &, const ggml_tensor * const *, ggml_tensor * const *, int, const ggml_tensor *) { return false; }
 bool   ggml_cuda_dense_tiles_gdn(ggml_backend_cuda_context &, const ggml_cuda_dense_tiles_gdn_args &) { return false; }
 const char * ggml_cuda_dense_tiles_codes(const ggml_backend_cuda_context &, const ggml_tensor *, size_t &) { return nullptr; }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

@@ -52,6 +52,7 @@ struct ggml_cuda_moe4_args {
     const void * down; ggml_type down_type; uint64_t down_nb2;
     const void * sgate; const void * sup; const void * sdown;
     float * out; int T;
+    char * scratch; size_t scratch_size;   // a prompt (T > 8, moe-kf-prompt.cu): the down's output, which nothing writes or reads
     // with the expert cache (moe-cache.cu, ggml_cuda_moe4_cache_args): the card plans from the entries the host publishes
     // (table[expert]: the entry's address, 0 when not resident; role offsets up, gate, down), hands the host the ids and
     // its CPU rows (mail words: seq, slot, n_tokens, dev, mask lo, mask hi) and adds the rows the host computed (res)

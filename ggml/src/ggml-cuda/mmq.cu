@@ -528,6 +528,13 @@ void ggml_cuda_mul_mat_q(
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
     const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ            : QK8_1_MMQ;
 
+    // a dense matrix in tiles with a scale per 128: its rows back (~5 us). Before the scratch is noted as holding this activation
+    if (!ids && ggml_cuda_hc_tiles_kind(src0) == 4) {
+        const ggml_cuda_hc_tiles_plain w0(ctx, src0);
+        ggml_cuda_mul_mat_q(ctx, w0.w, src1, ids, dst);
+        return;
+    }
+
     // the scratch the scheduler placed in the compute buffer (GGML_SCHED_SCRATCH_SRC), else pool memory;
     // a node sharing the previous node's scratch and key finds its quantized activation (and ids) there
     int64_t key[GGML_CUDA_MMQ_SCRATCH_KEY] = {0};
@@ -607,11 +614,6 @@ void ggml_cuda_mul_mat_q(
     // place of the quantized activation, which a next product of the group would then quantize again. Not when the
     // quantized activation is already there: it costs nothing more, and its producer may have written nothing else
     // (the normalized streams of the hyper-connections, ggml_cuda_hc_xn_lazy_ok)
-    if (!ids && ggml_cuda_hc_tiles_kind(src0) == 4) {   // a dense matrix with a scale per 128: its rows back (~5 us)
-        const ggml_cuda_hc_tiles_plain w0(ctx, src0);
-        ggml_cuda_mul_mat_q(ctx, w0.w, src1, ids, dst);
-        return;
-    }
     const int hct = ids ? 0 : ggml_cuda_hc_tiles_kind(src0);   // GGML_CUDA_HC_TILES: a matrix in tiles (0 out of NVIDIA)
     if (!ids && !scratch_reuse && !hct && ggml_cuda_dense_f16_applies(cc, src0, src1, dst)) {
         const size_t w16_min = ggml_cuda_dense_f16_min_bytes(src0);

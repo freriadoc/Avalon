@@ -127,7 +127,9 @@ void llama_memory_hybrid_idx::sync_device(ggml_backend_sched_t sched) {
             break;
         }
     }
-    if (backend) {
+    if (backend && ggml_backend_sched_queue_copy(sched, backend, cell_pos_dev, cell_pos_stage_buf.get(), cell_pos_stage + lo, offs, size)) {
+        // with the graph's own small inputs
+    } else if (backend) {
         ggml_backend_tensor_set_async(backend, cell_pos_dev, cell_pos_stage + lo, offs, size);
     } else {
         ggml_backend_tensor_set(cell_pos_dev, cell_pos_stage + lo, offs, size);

@@ -542,12 +542,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     cb(gate, "hc_gate", il);
 
     ggml_tensor * mixed = nullptr;
-    if (cparams.fused_dsv4_hc_pre && il >= 0) {
+    if (cparams.fused_dsv4_hc_pre) {
         // sigmoid gate and mean over the streams in one op
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
                 ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
-        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+        if (il >= 0) {
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+        }
     } else {
         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
         gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, nt);
@@ -1661,7 +1663,13 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_moe_cache.qsa_list(mctx_hyb->get_attn()->type_k(), mctx_hyb->get_attn()->type_v(), (int) hparams.n_embd_head_k(),
             (int) n_head, (int) n_head_kv);
     const bool    qsa_tiles = qsa_tiles_be || qsa_list;
-    int32_t qsa_cols = qsa_list ? 1 : qsa_tile_cols(n_kv);
+    // a q8_0 K and V on NVIDIA: the queries by pairs over their own lists (ggml-cuda, k_qsa_pairs), ahead of the tiles from 16384 cells (RTX
+    // 3090, batches of 4000: 90 ms against 134 for the 20 layers at 40k cells)
+    const bool qsa_pairs = qsa_tiles_be && ggml_moe_cache.qsa_list &&
+        ggml_moe_cache.qsa_list(mctx_hyb->get_attn()->type_k(), mctx_hyb->get_attn()->type_v(), (int) hparams.n_embd_head_k(),
+            (int) n_head, (int) n_head_kv);
+    static const bool min_kv_env = getenv("LLAMA_QSA_QUERY_MIN_KV") != nullptr;
+    int32_t qsa_cols = qsa_list || (qsa_pairs && qsa_tile_cols_forced() == 0 && !min_kv_env && n_kv > 16384) ? 1 : qsa_tile_cols(n_kv);
     // tiles of 16 queries (a mask of n_kv x n_tokens F16 while n_kv is under qsa_query_min_kv: the first batches of a prompt)
     // only within the room ubatch_fit left above its line, measured at a full context, where the attention takes lists:
     // else lists here too (a ubatch of 4096 at 12k - 16k cells took 545 MiB against the 424 of all the others, which the
@@ -1683,7 +1691,9 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
     // with the tile mask of its own queries (their selections by the indexer's slices inside it); build_layer_attn then
     // runs the query projection, the attention, its gate and the output projection slice by slice
     static const int64_t att_slice = [] { const char * e = getenv("LLAMA_QSA_ATT_SLICE"); return e ? (int64_t) atoll(e) & ~(int64_t) 15 : (int64_t) 4096; }();
-    if (qsa_tiles && att_slice > 0 && att_slice < n_tokens && pos_mode && cparams.flash_attn) {
+    res_d.kv_pairs = qsa_pairs && qsa_cols == 1;
+    // (a batch a little over a slice is not cut: -ub 4096 takes up to 4224 tokens, two halves cost more than they save)
+    if (qsa_tiles && att_slice > 0 && att_slice + att_slice/4 < n_tokens && pos_mode && cparams.flash_attn) {
         res_d.tiles_slice = [=, this](int64_t t0, int64_t n) {
             ggml_tensor * sel_s   = nullptr;
             ggml_tensor * score_s = nullptr;
@@ -2056,7 +2066,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_qsa_sliced(
 
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
-    const bool kv_direct = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0;
+    const bool kv_direct = k->type == GGML_TYPE_Q8_0 && (v->type == GGML_TYPE_Q4_0 || (v->type == GGML_TYPE_Q8_0 && sel.kv_pairs));
     if (ggml_is_quantized(k->type) && !kv_direct) {
         k = ggml_cast(ctx0, k, GGML_TYPE_F16);
     }
@@ -2656,6 +2666,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t hc_dim  = hc * n_embd;
 
     ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);
+    if (n_tokens <= 8) {   // before the gate's nodes: ggml-cuda then computes all that follows in two kernels (ggml_cuda_ple_match)
+        ggml_build_forward_expand(gf, value);
+    }
 
     // both norms group over one hc stream, with a [n_embd, hc] weight
     auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w, int64_t nt = -1) {

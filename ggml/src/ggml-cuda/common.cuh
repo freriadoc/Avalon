@@ -1392,24 +1392,10 @@ struct ggml_cuda_graph {
         if (graph != nullptr) {
             CUDA_CHECK(cudaGraphDestroy(graph));
         }
-        head_drop();
         for (auto & m : rescue_mem) {
             CUDA_CHECK(cudaFree(m.first));
         }
     }
-    // GGML_CUDA_GRAPH_HEAD (trial): the graph's first nodes captured and launched apart, the card busy during the rest's launch
-    void head_drop() {
-        if (head_instance != nullptr) {
-            CUDA_CHECK(cudaGraphExecDestroy(head_instance));
-            head_instance = nullptr;
-        }
-        if (head != nullptr) {
-            CUDA_CHECK(cudaGraphDestroy(head));
-            head = nullptr;
-        }
-    }
-    cudaGraph_t head = nullptr;
-    cudaGraphExec_t head_instance = nullptr;
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
     size_t num_nodes = 0;
@@ -1674,6 +1660,10 @@ struct ggml_backend_cuda_context {
     // the MUL_MAT(_ID) scratch (GGML_SCHED_SCRATCH_SRC) last filled by mmq, and what it holds: a node
     // with the same scratch and key reads the quantized activation (and expert ids) as they are
     const ggml_tensor * mmq_scratch_last = nullptr;
+    // this scratch holds the activation dnp_x [dnp_m][dnp_k] as dense-prompt.cu reads it (no other product wrote there: mmq_scratch_last differs)
+    const ggml_tensor * dnp_scratch = nullptr;
+    const void *        dnp_x = nullptr;
+    int                 dnp_m = 0, dnp_k = 0;
     const ggml_tensor * kx_planes = nullptr;   // GGML_CUDA_DENSE_KX: this scratch holds the activation as planes, not q8_1 blocks
     void * kx_slice = nullptr;                 // and the weight's planes, a slice of rows at a time (dense-kx.cu; freed with the context)
     bool   kx_failed = false;                  // no memory for it: the former kernel

@@ -8,6 +8,8 @@
 //   4. those cells' K and V rows to F16 (zeros up to the KV length, nothing past it);
 //   5. the flash attention over them, stopped at that KV length.
 #include "qsa-decode.cuh"
+#include "block-wait.cuh"
+#include "hc-tiles.cuh"
 #include "fattn.cuh"
 #include "fattn-common.cuh"
 #include "mk.cuh"
@@ -602,7 +604,7 @@ static __global__ void __launch_bounds__(QSA_ATTN_WARPS*WARP_SIZE, 3) k_qsa_dec_
 
 // a block per (query head, query): QSA_ATTN_MERGE_SPLIT groups of a thread per dimension, each over every
 // QSA_ATTN_MERGE_SPLIT-th chunk (more loads in flight), then the groups summed
-static constexpr int QSA_ATTN_MERGE_SPLIT = 4;
+static constexpr int QSA_ATTN_MERGE_SPLIT = 4;   // 1 for the 8 chunks of k_qsa_dec_mma
 
 #ifndef GGML_USE_HIP
 // fwht_gate_row<64>, its values in FP16, in the first half of their place (GGML_CUDA_DENSE_X16)
@@ -632,13 +634,14 @@ static __device__ __forceinline__ void qsa_gate_row_h16(const float * row, const
 #endif
 
 // GATED: the head rotated back and gated in the same block (QEngine's k_attn_mcomb1, bpx03, MIT), g its arguments
-template <bool GATED>
-static __global__ void __launch_bounds__(QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D) k_qsa_dec_attn_merge(const qsa_attn_args b, const fwht_gate_args g, const int64_t o16) {
+template <bool GATED, int MS>
+static __global__ void __launch_bounds__(MS*QSA_ATTN_D) k_qsa_dec_attn_merge(const qsa_attn_args b, const fwht_gate_args g, const int64_t o16,
+        const char * pf, const size_t pfb) {   // pf: the output product's weights, to the L2
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x % QSA_ATTN_D, grp = threadIdx.x / QSA_ATTN_D;
     const size_t mo = ((size_t) t*b.n_head + h)*b.n_chunks;
-    __shared__ float s_mx[QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D / WARP_SIZE];
-    __shared__ float s_acc[QSA_ATTN_MERGE_SPLIT][QSA_ATTN_D];
-    __shared__ float s_sum[QSA_ATTN_MERGE_SPLIT];
+    __shared__ float s_mx[MS*QSA_ATTN_D / WARP_SIZE];
+    __shared__ float s_acc[MS][QSA_ATTN_D];
+    __shared__ float s_sum[MS];
     // the max over the chunks: a chunk a thread
     float mx = -INFINITY;
     for (int c = threadIdx.x; c < b.n_chunks; c += blockDim.x) {
@@ -651,13 +654,13 @@ static __global__ void __launch_bounds__(QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D) k_qsa_
     __syncthreads();
     mx = -INFINITY;
 #pragma unroll
-    for (int w = 0; w < QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D / WARP_SIZE; ++w) {
+    for (int w = 0; w < MS*QSA_ATTN_D / WARP_SIZE; ++w) {
         mx = fmaxf(mx, s_mx[w]);
     }
     // every chunk's output read (an empty chunk's was not written: dropped by the select, not multiplied)
     float sum = 0.0f, acc = 0.0f;
 #pragma unroll 8
-    for (int c = grp; c < b.n_chunks; c += QSA_ATTN_MERGE_SPLIT) {
+    for (int c = grp; c < b.n_chunks; c += MS) {
         const float2 ml = b.ml[mo + c];
         const float po = b.po[(mo + c)*QSA_ATTN_D + d];
         const bool live = ml.x != -INFINITY;
@@ -672,7 +675,7 @@ static __global__ void __launch_bounds__(QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D) k_qsa_
     __syncthreads();
     if (grp == 0) {
 #pragma unroll
-        for (int q = 1; q < QSA_ATTN_MERGE_SPLIT; ++q) {
+        for (int q = 1; q < MS; ++q) {
             acc += s_acc[q][d];
             sum += s_sum[q];
         }
@@ -695,6 +698,9 @@ static __global__ void __launch_bounds__(QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D) k_qsa_
             fwht_gate_row<64>(s_acc[0] + w*64, ((int64_t) t*b.n_head + h)*(QSA_ATTN_D / 64) + w, threadIdx.x % WARP_SIZE, g);
         }
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    tail_prefetch(pf, pfb);
+#endif
 }
 
 
@@ -979,6 +985,567 @@ static __global__ void __launch_bounds__(QSA_ATTN_WARPS*WARP_SIZE) k_qsa_dec_att
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// The decode attention of QEngine (k_qsa_dec, bpx03, MIT, licenses/LICENSE-qengine) over the chosen cells read in place, K in Q8_0, V in
+// Q8_0 or Q4_0. A block per (KV head, query, split): the KV head's G query heads are the rows of a 16 x 8 x 16 mma tile, so a K and a V
+// tile of 16 cells serve them all; 4 warps each walk their own tiles of the split (no barrier between them), their online softmaxes
+// merged at the end. The parts of the 8 splits are merged by k_qsa_dec_attn_merge
+static constexpr int QSA_MMA_SPLITS = 8;
+static constexpr int QSA_MMA_KEYS   = 16;
+static constexpr int QSA_MMA_ROW    = QSA_ATTN_D + 8;
+static constexpr size_t QSA_MMA_SMEM = (size_t) 4*2*QSA_MMA_KEYS*QSA_MMA_ROW*sizeof(half);
+
+static __device__ __forceinline__ void qsa_mma16(float c[4], const uint32_t a[4], const uint32_t b0, const uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else   // never launched before Ampere
+    GGML_UNUSED_VARS(c, a, b0, b1);
+    NO_DEVICE_CODE;
+#endif
+}
+template <bool TRANS>
+static __device__ __forceinline__ void qsa_ldsm4(uint32_t r[4], const void * p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+    if constexpr (TRANS) {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+    } else {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+    }
+#else
+    GGML_UNUSED_VARS(r, p);
+    NO_DEVICE_CODE;
+#endif
+}
+static __device__ __forceinline__ uint32_t qsa_h2(const float a, const float b) {
+    const half2 h = __floats2half2_rn(a, b);
+    uint32_t r;
+    memcpy(&r, &h, 4);
+    return r;
+}
+// 2 codes (bytes i of x: 4140 or 4342) as FP16, exact (1024 + code, less the bias), times the block's scale
+static __device__ __forceinline__ uint32_t qsa_code2(const uint32_t x, const unsigned sel, const half2 bias, const half2 d) {
+    const uint32_t w = __byte_perm(x, 0x64u, sel);
+    half2 h;
+    memcpy(&h, &w, 4);
+    h = __hmul2(__hsub2(h, bias), d);
+    uint32_t r;
+    memcpy(&r, &h, 4);
+    return r;
+}
+// 128 dimensions (4 blocks, 8-byte aligned: 136 bytes in Q8_0, 72 in Q4_0) of a row in FP16; zeros without a cell
+template <int T>
+static __device__ __forceinline__ void qsa_mma_row(const char * p, const bool ok, half * dst) {
+    constexpr int BS = T == GGML_TYPE_Q8_0 ? 34 : 18;   // bytes a block
+    uint32_t w[BS];
+#pragma unroll
+    for (int i = 0; i < BS/2; ++i) {
+        const uint2 u = ok ? __ldg((const uint2 *) p + i) : make_uint2(0u, 0u);
+        w[2*i] = u.x; w[2*i + 1] = u.y;
+    }
+    const half b1 = __float2half(T == GGML_TYPE_Q8_0 ? 1152.0f : 1032.0f);
+    const half2 bias = __halves2half2(b1, b1);
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int o = BS*b, i0 = o >> 2;
+        const bool odd = o & 3;   // the scale at byte o, the codes from o + 2
+        const half h = __ushort_as_half((unsigned short) (odd ? w[i0] >> 16 : w[i0] & 0xFFFFu));
+        const half2 d = __halves2half2(h, h);
+        uint32_t v[16];
+#pragma unroll
+        for (int j = 0; j < (BS - 2)/4; ++j) {
+            const uint32_t x = odd ? w[i0 + 1 + j] : __funnelshift_r(w[i0 + j], w[i0 + 1 + j], 16);
+            if constexpr (T == GGML_TYPE_Q8_0) {
+                v[2*j]     = qsa_code2(x ^ 0x80808080u, 0x4140, bias, d);
+                v[2*j + 1] = qsa_code2(x ^ 0x80808080u, 0x4342, bias, d);
+            } else {   // the low nibbles are dimensions 0 .. 15, the high ones 16 .. 31
+                const uint32_t lo = x & 0x0F0F0F0Fu, hi = (x >> 4) & 0x0F0F0F0Fu;
+                v[2*j]     = qsa_code2(lo, 0x4140, bias, d);
+                v[2*j + 1] = qsa_code2(lo, 0x4342, bias, d);
+                v[2*j + 8] = qsa_code2(hi, 0x4140, bias, d);
+                v[2*j + 9] = qsa_code2(hi, 0x4342, bias, d);
+            }
+        }
+        uint4 * out = (uint4 *) (dst + b*32);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[j] = make_uint4(v[4*j], v[4*j + 1], v[4*j + 2], v[4*j + 3]);
+        }
+    }
+}
+
+template <int G, bool identity, int VT>
+static __global__ void __launch_bounds__(128) k_qsa_dec_mma(const qsa_dec_args a, const qsa_attn_args b) {
+    constexpr int D = QSA_ATTN_D, NH = G > 8 ? 2 : 1;   // rows g and, for G = 12, g + 8 of the tile
+    extern __shared__ __align__(16) unsigned char sm[];
+    __shared__ int ok_s[4][QSA_MMA_KEYS];
+    __shared__ float wm[4][16], wl[4][16];
+    const int kvh = blockIdx.x, t = blockIdx.y, z = blockIdx.z;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+    half * Ks = (half *) sm + (size_t) warp*2*QSA_MMA_KEYS*QSA_MMA_ROW, * Vs = Ks + QSA_MMA_KEYS*QSA_MMA_ROW;
+
+    const int n_real = min(a.n_pool, max(a.meta[1], 0));
+    const int n_p = min(n_real, a.n_top)*a.kpool;
+    const int nit = min(n_p + a.n_tail, a.n_top*a.kpool + a.n_tail);
+    const int ntile = (nit + QSA_MMA_KEYS - 1)/QSA_MMA_KEYS;
+    const int tile0 = z*ntile/QSA_MMA_SPLITS, tile1 = (z + 1)*ntile/QSA_MMA_SPLITS;
+    const size_t mo = ((size_t) t*b.n_head + kvh*G)*b.n_chunks + z;
+
+    uint32_t qa[D/16][4];
+    {
+        const float * q0 = b.q + (size_t) t*b.q_s2 + (size_t) (kvh*G + g)*b.q_s1;
+        const float * q1 = q0 + 8*b.q_s1;
+        const bool hi = g + 8 < G;
+#pragma unroll
+        for (int k = 0; k < D/16; ++k) {
+            const float2 x = *(const float2 *) (q0 + k*16 + 2*t4), y = *(const float2 *) (q0 + k*16 + 2*t4 + 8);
+            qa[k][0] = qsa_h2(x.x*b.scale, x.y*b.scale);
+            qa[k][2] = qsa_h2(y.x*b.scale, y.y*b.scale);
+            qa[k][1] = qa[k][3] = 0u;
+            if (NH == 2 && hi) {
+                const float2 u = *(const float2 *) (q1 + k*16 + 2*t4), v = *(const float2 *) (q1 + k*16 + 2*t4 + 8);
+                qa[k][1] = qsa_h2(u.x*b.scale, u.y*b.scale);
+                qa[k][3] = qsa_h2(v.x*b.scale, v.y*b.scale);
+            }
+        }
+    }
+    float o[D/8][4];
+#pragma unroll
+    for (int j = 0; j < D/8; ++j) {
+        o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+    }
+    float m[2] = { -INFINITY, -INFINITY }, l[2] = { 0.0f, 0.0f };
+    for (int tile = tile0 + warp; tile < tile1; tile += 4) {
+        {   // a lane per half row of K and V
+            const int key = lane >> 1, hf = lane & 1, it = tile*QSA_MMA_KEYS + key;
+            const int32_t c = it < nit ? qsa_dec_cell_direct<identity>(a, t, it, n_real, n_p) : -1;
+            const bool ok = c >= 0;
+            qsa_mma_row<GGML_TYPE_Q8_0>(a.k + (size_t) max(c, 0)*a.k_nb2 + kvh*a.k_nb1 + hf*136, ok, Ks + key*QSA_MMA_ROW + hf*128);
+            qsa_mma_row<VT>(a.v + (size_t) max(c, 0)*a.v_nb2 + kvh*a.v_nb1 + hf*(VT == GGML_TYPE_Q8_0 ? 136 : 72), ok, Vs + key*QSA_MMA_ROW + hf*128);
+            if (hf == 0) {
+                ok_s[warp][key] = ok;
+            }
+        }
+        __syncwarp();
+        float sc[2][4];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < D/16; ++k) {
+            uint32_t w[4];
+            qsa_ldsm4<false>(w, Ks + ((lane & 7) + ((lane >> 4) << 3))*QSA_MMA_ROW + k*16 + ((lane >> 3) & 1)*8);
+            qsa_mma16(sc[0], qa[k], w[0], w[1]);
+            qsa_mma16(sc[1], qa[k], w[2], w[3]);
+        }
+        float cf[2] = { 1.0f, 1.0f };
+#pragma unroll
+        for (int h = 0; h < NH; ++h) {
+            float mx = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    float & x = sc[j][2*h + e];
+                    x = ok_s[warp][j*8 + t4*2 + e] ? x : -INFINITY;
+                    mx = fmaxf(mx, x);
+                }
+            }
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+            const float nm = fmaxf(m[h], mx);
+            cf[h] = nm == -INFINITY ? 1.0f : __expf(m[h] - nm);
+            float ls = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    float & x = sc[j][2*h + e];
+                    x = nm == -INFINITY ? 0.0f : __expf(x - nm);
+                    ls += x;
+                }
+            }
+            l[h] = l[h]*cf[h] + ls;
+            m[h] = nm;
+        }
+#pragma unroll
+        for (int j = 0; j < D/8; ++j) {
+            o[j][0] *= cf[0]; o[j][1] *= cf[0];
+            if (NH == 2) {
+                o[j][2] *= cf[1]; o[j][3] *= cf[1];
+            }
+        }
+        const uint32_t p[4] = { qsa_h2(sc[0][0], sc[0][1]), NH == 2 ? qsa_h2(sc[0][2], sc[0][3]) : 0u,
+                                qsa_h2(sc[1][0], sc[1][1]), NH == 2 ? qsa_h2(sc[1][2], sc[1][3]) : 0u };
+#pragma unroll
+        for (int k = 0; k < D/16; ++k) {
+            uint32_t w[4];
+            qsa_ldsm4<true>(w, Vs + ((lane & 7) + ((lane >> 3) & 1)*8)*QSA_MMA_ROW + k*16 + (lane >> 4)*8);
+            qsa_mma16(o[2*k], p, w[0], w[1]);
+            qsa_mma16(o[2*k + 1], p, w[2], w[3]);
+        }
+        __syncwarp();
+    }
+    // the 4 warps merged
+#pragma unroll
+    for (int h = 0; h < NH; ++h) {
+        l[h] += __shfl_xor_sync(0xffffffffu, l[h], 1);
+        l[h] += __shfl_xor_sync(0xffffffffu, l[h], 2);
+        if (t4 == 0) {
+            wm[warp][g + 8*h] = m[h];
+            wl[warp][g + 8*h] = l[h];
+        }
+    }
+    __syncthreads();   // the K and V tiles are read: their memory takes the warps' outputs
+    float * acc = (float *) sm;   // [G][4 warps][D]
+#pragma unroll
+    for (int h = 0; h < NH; ++h) {
+        const int hd = g + 8*h;
+        if (hd < G) {
+            const float M = fmaxf(fmaxf(wm[0][hd], wm[1][hd]), fmaxf(wm[2][hd], wm[3][hd]));
+            const float f = m[h] == -INFINITY ? 0.0f : __expf(m[h] - M);
+            float * d = acc + ((size_t) hd*4 + warp)*D + 2*t4;
+#pragma unroll
+            for (int j = 0; j < D/8; ++j) {
+                *(float2 *) (d + 8*j) = make_float2(o[j][2*h]*f, o[j][2*h + 1]*f);
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < G) {
+        const int hd = threadIdx.x;
+        const float M = fmaxf(fmaxf(wm[0][hd], wm[1][hd]), fmaxf(wm[2][hd], wm[3][hd]));
+        float L = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            L += wm[w][hd] == -INFINITY ? 0.0f : wl[w][hd]*__expf(wm[w][hd] - M);
+        }
+        b.ml[mo + (size_t) hd*b.n_chunks] = make_float2(M, L);
+    }
+    for (int i = threadIdx.x; i < G*D/4; i += 128) {
+        const int hd = i/(D/4), d4 = i % (D/4);
+        float4 r = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const float4 x = ((const float4 *) (acc + ((size_t) hd*4 + w)*D))[d4];
+            r.x += x.x; r.y += x.y; r.z += x.z; r.w += x.w;
+        }
+        ((float4 *) (b.po + (mo + (size_t) hd*b.n_chunks)*D))[d4] = r;
+    }
+}
+
+template <int G, bool identity, int VT>
+static void qsa_mma_launch(const qsa_dec_args & a, const qsa_attn_args & b, cudaStream_t stream) {
+    static const cudaError_t attr = cudaFuncSetAttribute(k_qsa_dec_mma<G, identity, VT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) QSA_MMA_SMEM);
+    CUDA_CHECK(attr);
+    k_qsa_dec_mma<G, identity, VT><<<dim3(a.n_kvh, a.n_t, QSA_MMA_SPLITS), 128, QSA_MMA_SMEM, stream>>>(a, b);
+}
+
+// The prompt attention of QEngine from the depth where the queries' choices part (k_qsa_rowp, bpx03, MIT, licenses/LICENSE-qengine), over
+// ggml_qsa_select_tiles' lists of one query and the KV cache's Q8_0 rows read in place. A block per (KV head, pair of queries): the pools of 4
+// cells both chose (one load of K and V, two products), those only one chose, each query's last cells (its unfinished pool, masked) in
+// its own stream; 4 warps walk the tiles of 16 cells, K then V in the same memory, two blocks an SM. The KV head's 8 query heads are the
+// 8 columns of the mma tile. A list that is not made of whole pools goes on cell by cell in its query's own stream
+struct qsa_pairs_args {
+    const char * Q, * K, * V;     // f32 [256] per (query, head); q8_0 rows of 256 values
+    const int32_t * lists;        // [n_list] per query, ascending, then the counts
+    const half * mask;            // [n_list] per query: 0, or -inf where the cell is not visible
+    float * out;                  // [256] per (query, head)
+    int64_t sQ1, sQ2, sK1, sK2, sV1, sV2;   // bytes: per query, head; per cell, KV head
+    int n_list, n_q, n_head_kv;
+    float scale;
+};
+static constexpr int QSA_PAIRS_CAP = 640;   // pools of a stream
+static constexpr size_t QSA_PAIRS_SMEM = (size_t) 4*QSA_MMA_KEYS*QSA_MMA_ROW*sizeof(half);
+static_assert(QSA_PAIRS_SMEM >= (size_t) 16*QSA_MMA_ROW*sizeof(float), "the merge takes the tiles' memory");
+
+struct qsa_pairs_row {
+    float ma = -INFINITY, mb = -INFINITY, la = 0.0f, lb = 0.0f;
+    float o[QSA_ATTN_D/16][4];
+};
+// one query's softmax over a tile (sc: cells g, g + 8 by heads 2 t4, 2 t4 + 1), its running sums rescaled; the weights to ps[cell][head]
+static __device__ __forceinline__ void qsa_pairs_tile(qsa_pairs_row & R, float sc[4], const int * ok, const int g, const int t4, half (*ps)[10]) {
+    const bool k0 = ok[g], k1 = ok[g + 8];
+    sc[0] = k0 ? sc[0] : -INFINITY; sc[1] = k0 ? sc[1] : -INFINITY;
+    sc[2] = k1 ? sc[2] : -INFINITY; sc[3] = k1 ? sc[3] : -INFINITY;
+    float mxa = fmaxf(sc[0], sc[2]), mxb = fmaxf(sc[1], sc[3]);
+#pragma unroll
+    for (int x = 4; x <= 16; x <<= 1) {
+        mxa = fmaxf(mxa, __shfl_xor_sync(0xffffffffu, mxa, x));
+        mxb = fmaxf(mxb, __shfl_xor_sync(0xffffffffu, mxb, x));
+    }
+    const float nma = fmaxf(R.ma, mxa), nmb = fmaxf(R.mb, mxb);
+    const float ca = nma == -INFINITY ? 1.0f : __expf(R.ma - nma);
+    const float cb = nmb == -INFINITY ? 1.0f : __expf(R.mb - nmb);
+    sc[0] = nma == -INFINITY ? 0.0f : __expf(sc[0] - nma);
+    sc[1] = nmb == -INFINITY ? 0.0f : __expf(sc[1] - nmb);
+    sc[2] = nma == -INFINITY ? 0.0f : __expf(sc[2] - nma);
+    sc[3] = nmb == -INFINITY ? 0.0f : __expf(sc[3] - nmb);
+    R.la = R.la*ca + (sc[0] + sc[2]);
+    R.lb = R.lb*cb + (sc[1] + sc[3]);
+    R.ma = nma;
+    R.mb = nmb;
+#pragma unroll
+    for (int j = 0; j < QSA_ATTN_D/16; ++j) {
+        R.o[j][0] *= ca; R.o[j][1] *= cb; R.o[j][2] *= ca; R.o[j][3] *= cb;
+    }
+    ps[g][2*t4]         = __float2half_rn(sc[0]);
+    ps[g][2*t4 + 1]     = __float2half_rn(sc[1]);
+    ps[g + 8][2*t4]     = __float2half_rn(sc[2]);
+    ps[g + 8][2*t4 + 1] = __float2half_rn(sc[3]);
+}
+
+static __global__ void __launch_bounds__(128, 2) k_qsa_pairs(const qsa_pairs_args a) {
+    constexpr int D = QSA_ATTN_D, G = 8;
+    extern __shared__ __align__(16) unsigned char sm[];
+    __shared__ float wm[4][16], wl[4][16], s_l[16];
+    __shared__ __align__(16) half ps[4][2][16][10];
+    __shared__ int ok_s[4][QSA_MMA_KEYS];
+    __shared__ int lst[3][QSA_PAIRS_CAP];   // pools: both, only the first query's, only the second's
+    __shared__ int s_n[3], s_wc[4], s_nb[2];
+    const int kvh = blockIdx.x, t0 = 2*blockIdx.y;
+    const bool two = t0 + 1 < a.n_q;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+    const int32_t * l[2] = { a.lists + (int64_t) t0*a.n_list, a.lists + (int64_t) (t0 + (two ? 1 : 0))*a.n_list };
+    const half    * m[2] = { a.mask  + (int64_t) t0*a.n_list, a.mask  + (int64_t) (t0 + (two ? 1 : 0))*a.n_list };
+    const int cnt[2] = { a.lists[(int64_t) a.n_list*a.n_q + t0], two ? a.lists[(int64_t) a.n_list*a.n_q + t0 + 1] : 0 };
+    if (threadIdx.x == 0) {
+        s_n[0] = s_n[1] = s_n[2] = 0;
+        s_nb[0] = cnt[0]/4; s_nb[1] = cnt[1]/4;
+    }
+    __syncthreads();
+    // the leading whole pools of each list, every cell visible
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        int bad = 0x7fffffff;
+        for (int i = threadIdx.x; i < cnt[r]/4; i += 128) {
+            const int4 c = *(const int4 *) (l[r] + 4*i);
+            const uint2 v = *(const uint2 *) (m[r] + 4*i);
+            if ((c.x & 3) != 0 || c.w != c.x + 3 || (v.x | v.y) != 0u) {
+                bad = i;
+                break;
+            }
+        }
+        if (bad != 0x7fffffff) {
+            atomicMin(&s_nb[r], bad);
+        }
+    }
+    __syncthreads();
+    const int nb[2] = { s_nb[0], s_nb[1] };
+    const bool fit = nb[0] <= QSA_PAIRS_CAP && nb[1] <= QSA_PAIRS_CAP;
+    if (fit) {
+        for (int r = 0; r < 2; ++r) {
+            const int32_t * lo_ = l[1 - r];
+            const int no = nb[1 - r];
+            for (int i0 = 0; i0 < nb[r]; i0 += 128) {
+                const int i = i0 + threadIdx.x;
+                bool in_o = false;
+                int b = 0;
+                if (i < nb[r]) {
+                    b = l[r][4*i];
+                    int lo = 0, hi = no;
+                    while (lo < hi) {
+                        const int mid = (lo + hi) >> 1;
+                        if (lo_[4*mid] < b) { lo = mid + 1; } else { hi = mid; }
+                    }
+                    in_o = lo < no && lo_[4*lo] == b;
+                }
+                for (int c = r; c < 2; ++c) {   // the first query lists both and its own, the second its own
+                    const bool f = i < nb[r] && (r == 0 && c == 0 ? in_o : !in_o);
+                    const int cat = r == 0 ? c : 2;
+                    const unsigned bal = __ballot_sync(0xffffffffu, f);
+                    if (lane == 0) {
+                        s_wc[warp] = __popc(bal);
+                    }
+                    __syncthreads();
+                    int base = s_n[cat];
+                    for (int w = 0; w < warp; ++w) {
+                        base += s_wc[w];
+                    }
+                    if (f) {
+                        lst[cat][base + __popc(bal & ((1u << lane) - 1u))] = b;
+                    }
+                    __syncthreads();
+                    if (threadIdx.x == 0) {
+                        s_n[cat] += s_wc[0] + s_wc[1] + s_wc[2] + s_wc[3];
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+    const int nbs[3] = { fit ? s_n[0] : 0, fit ? s_n[1] : nb[0], fit ? s_n[2] : nb[1] };
+    const int nk[3]  = { nbs[0]*4, nbs[1]*4 + cnt[0] - 4*nb[0], nbs[2]*4 + cnt[1] - 4*nb[1] };
+
+    half * KVs = (half *) sm + (size_t) warp*QSA_MMA_KEYS*QSA_MMA_ROW;
+    uint32_t qf[2][D/16][2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const char * q = a.Q + (int64_t) (t0 + (two ? r : 0))*a.sQ1 + (int64_t) (kvh*G + g)*a.sQ2;
+#pragma unroll
+        for (int k = 0; k < D/16; ++k) {
+            const float2 x = ((const float2 *) q)[k*8 + t4], y = ((const float2 *) q)[k*8 + t4 + 4];
+            qf[r][k][0] = qsa_h2(x.x*a.scale, x.y*a.scale);
+            qf[r][k][1] = qsa_h2(y.x*a.scale, y.y*a.scale);
+        }
+    }
+    qsa_pairs_row st[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+#pragma unroll
+        for (int j = 0; j < D/16; ++j) {
+            st[r].o[j][0] = st[r].o[j][1] = st[r].o[j][2] = st[r].o[j][3] = 0.0f;
+        }
+    }
+    const int nt0 = (nk[0] + QSA_MMA_KEYS - 1)/QSA_MMA_KEYS, nt1 = (nk[1] + QSA_MMA_KEYS - 1)/QSA_MMA_KEYS, nt2 = (nk[2] + QSA_MMA_KEYS - 1)/QSA_MMA_KEYS;
+    for (int T = warp; T < nt0 + nt1 + nt2; T += 4) {
+        const int s = T < nt0 ? 0 : T < nt0 + nt1 ? 1 : 2;
+        const int k0 = (T - (s == 0 ? 0 : s == 1 ? nt0 : nt0 + nt1))*QSA_MMA_KEYS;
+        const int key = lane >> 1, hf = lane & 1, it = k0 + key;
+        int cell = 0;
+        bool ok = it < nk[s];
+        if (ok) {
+            if (it < nbs[s]*4) {
+                cell = (fit ? lst[s][it >> 2] : l[s - 1][it & ~3]) + (it & 3);
+            } else {
+                const int j = 4*nb[s - 1] + it - nbs[s]*4;
+                cell = l[s - 1][j];
+                ok   = *(const unsigned short *) (m[s - 1] + j) == 0;
+                cell = ok ? cell : 0;
+            }
+        }
+        const char * vrow = a.V + (int64_t) cell*a.sV1 + (int64_t) kvh*a.sV2 + hf*136;
+        if (ok) {
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(vrow));
+        }
+        qsa_mma_row<GGML_TYPE_Q8_0>(a.K + (int64_t) cell*a.sK1 + (int64_t) kvh*a.sK2 + hf*136, ok, KVs + key*QSA_MMA_ROW + hf*128);
+        if (hf == 0) {
+            ok_s[warp][key] = ok;
+        }
+        __syncwarp();
+        const bool r0 = s != 2, r1 = s != 1;
+        float sc0[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, sc1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+        for (int k = 0; k < D/16; ++k) {
+            uint32_t w[4];
+            qsa_ldsm4<false>(w, KVs + ((lane & 7) + ((lane >> 3) & 1)*8)*QSA_MMA_ROW + k*16 + (lane >> 4)*8);
+            if (r0) { qsa_mma16(sc0, w, qf[0][k][0], qf[0][k][1]); }
+            if (r1) { qsa_mma16(sc1, w, qf[1][k][0], qf[1][k][1]); }
+        }
+        if (r0) { qsa_pairs_tile(st[0], sc0, ok_s[warp], g, t4, ps[warp][0]); }
+        if (r1) { qsa_pairs_tile(st[1], sc1, ok_s[warp], g, t4, ps[warp][1]); }
+        __syncwarp();
+        qsa_mma_row<GGML_TYPE_Q8_0>(vrow, ok, KVs + key*QSA_MMA_ROW + hf*128);
+        __syncwarp();
+        uint32_t pb[2][2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const half2 h = __halves2half2(ps[warp][r][2*t4 + 8*e][g], ps[warp][r][2*t4 + 8*e + 1][g]);
+                memcpy(&pb[r][e], &h, 4);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < D/16; ++k) {
+            uint32_t w[4];
+            qsa_ldsm4<true>(w, KVs + ((lane & 7) + (lane >> 4)*8)*QSA_MMA_ROW + k*16 + ((lane >> 3) & 1)*8);
+            if (r0) { qsa_mma16(st[0].o[k], w, pb[0][0], pb[0][1]); }
+            if (r1) { qsa_mma16(st[1].o[k], w, pb[1][0], pb[1][1]); }
+        }
+        __syncwarp();
+    }
+    // the 4 warps merged
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+#pragma unroll
+        for (int x = 4; x <= 16; x <<= 1) {
+            st[r].la += __shfl_xor_sync(0xffffffffu, st[r].la, x);
+            st[r].lb += __shfl_xor_sync(0xffffffffu, st[r].lb, x);
+        }
+        if (g == 0) {
+            wm[warp][8*r + 2*t4] = st[r].ma; wm[warp][8*r + 2*t4 + 1] = st[r].mb;
+            wl[warp][8*r + 2*t4] = st[r].la; wl[warp][8*r + 2*t4 + 1] = st[r].lb;
+        }
+    }
+    __syncthreads();
+    float * acc = (float *) sm;   // [query*8 + head][QSA_MMA_ROW]
+    float f[2][2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        float M[2] = { -INFINITY, -INFINITY };
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            M[0] = fmaxf(M[0], wm[w][8*r + 2*t4]);
+            M[1] = fmaxf(M[1], wm[w][8*r + 2*t4 + 1]);
+        }
+        f[r][0] = st[r].ma == -INFINITY ? 0.0f : __expf(st[r].ma - M[0]);
+        f[r][1] = st[r].mb == -INFINITY ? 0.0f : __expf(st[r].mb - M[1]);
+    }
+    if (threadIdx.x < 16) {
+        const int h = threadIdx.x;
+        float M = -INFINITY, L = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            M = fmaxf(M, wm[w][h]);
+        }
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            L += wm[w][h] == -INFINITY ? 0.0f : __expf(wm[w][h] - M)*wl[w][h];
+        }
+        s_l[h] = L > 0.0f ? 1.0f/L : 0.0f;
+    }
+    for (int w = 0; w < 4; ++w) {
+        if (warp == w) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+#pragma unroll
+                for (int k = 0; k < D/16; ++k) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        float * x = acc + (8*r + 2*t4 + (e & 1))*QSA_MMA_ROW + k*16 + g + (e >> 1)*8;
+                        const float v = st[r].o[k][e]*f[r][e & 1];
+                        *x = w == 0 ? v : *x + v;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < (two ? 2 : 1)*G*D/4; i += 128) {
+        const int h = i/(D/4), d4 = i % (D/4), r = h/G;
+        float4 v = ((const float4 *) (acc + h*QSA_MMA_ROW))[d4];
+        const float s = s_l[h];
+        v.x *= s; v.y *= s; v.z *= s; v.w *= s;
+        ((float4 *) (a.out + ((int64_t) (t0 + r)*a.n_head_kv*G + kvh*G + h % G)*D))[d4] = v;
+    }
+}
+
+bool ggml_cuda_qsa_pairs_on(const int cc) {
+    static const bool on = !getenv("GGML_CUDA_QSA_PAIRS") || atoi(getenv("GGML_CUDA_QSA_PAIRS")) != 0;
+    return on && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
+}
+
+void ggml_cuda_qsa_pairs(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0], * K = dst->src[1], * V = dst->src[2], * mask = dst->src[3];
+    qsa_pairs_args a;
+    a.Q = (const char *) Q->data; a.K = (const char *) K->data; a.V = (const char *) V->data;
+    a.lists = (const int32_t *) mask->src[4]->data; a.mask = (const half *) mask->data; a.out = (float *) dst->data;
+    a.sQ1 = Q->nb[1]; a.sQ2 = Q->nb[2]; a.sK1 = K->nb[1]; a.sK2 = K->nb[2]; a.sV1 = V->nb[1]; a.sV2 = V->nb[2];
+    a.n_list = (int) mask->ne[0]; a.n_q = (int) Q->ne[1]; a.n_head_kv = (int) K->ne[2];
+    memcpy(&a.scale, (const float *) dst->op_params + 0, sizeof(float));
+    static const cudaError_t attr = cudaFuncSetAttribute(k_qsa_pairs, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) QSA_PAIRS_SMEM);
+    CUDA_CHECK(attr);
+    k_qsa_pairs<<<dim3((unsigned) a.n_head_kv, (unsigned) ((a.n_q + 1)/2)), 128, QSA_PAIRS_SMEM, ctx.stream()>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+}
+#else
+bool ggml_cuda_qsa_pairs_on(const int) { return false; }
+void ggml_cuda_qsa_pairs(ggml_backend_cuda_context &, const ggml_tensor *) { GGML_ABORT("qsa_pairs"); }
+#endif
+
 static ggml_tensor qsa_dec_view(ggml_type type, void * data, ggml_backend_buffer_t buffer,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, size_t nb1, size_t nb2, size_t nb3) {
     ggml_tensor t = {};
@@ -1177,7 +1744,15 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         const bool a2_here = !in_place_default || G == 8;
 #endif // defined(GGML_USE_HIP)
         const bool a2 = attn_mode == 3 && a2_here && k->type == GGML_TYPE_Q8_0 && (v->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q8_0);
-        const int n_chunks = a2 ? (n_e + a2_spl - 1) / a2_spl : (n_e + QSA_ATTN_C - 1) / QSA_ATTN_C;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // Ampere and later, up to 8 rows, a KV of whole Q8_0 / Q4_0 rows: k_qsa_dec_mma. GGML_CUDA_QSA_MMA=0: k_qsa_dec_attn3
+        static const bool mma_on = !getenv("GGML_CUDA_QSA_MMA") || atoi(getenv("GGML_CUDA_QSA_MMA")) != 0;
+        const bool mma = a2 && mma_on && a.n_t <= 8 && a.k_nb1 == 272 && a.v_nb1 == (v->type == GGML_TYPE_Q8_0 ? 272u : 144u) &&
+            (uintptr_t) k->data % 8 == 0 && (uintptr_t) v->data % 8 == 0 && a.k_nb2 % 8 == 0 && a.v_nb2 % 8 == 0 && ggml_cuda_highest_compiled_arch(ggml_cuda_info().devices[ctx.device].cc) >= GGML_CUDA_CC_AMPERE;
+#else
+        const bool mma = false;
+#endif
+        const int n_chunks = mma ? 8 : a2 ? (n_e + a2_spl - 1) / a2_spl : (n_e + QSA_ATTN_C - 1) / QSA_ATTN_C;
         const size_t ml_bytes = GGML_PAD((size_t) a.n_t*n_head*n_chunks*sizeof(float2), 256);
         const size_t part_bytes = ml_bytes + (size_t) a.n_t*n_head*n_chunks*QSA_ATTN_D*sizeof(float);
         if ((attn_list || (in_place_default && a2)) && a.D == QSA_ATTN_D && (G == 8 || G == 12) &&
@@ -1196,6 +1771,16 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             b.po = (float *) ((char *) a.k16 + ml_bytes);
             b.dst = (float *) dst->data; b.d_s1 = dst->nb[1] / sizeof(float); b.d_s3 = dst->nb[3] / sizeof(float);
             const dim3 grid(n_chunks, a.n_kvh, a.n_t);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (mma) {
+                const bool v4 = v->type == GGML_TYPE_Q4_0;
+#define QSA_MMA_L(GG) \
+                if (qsa_identity) { if (v4) qsa_mma_launch<GG, true,  GGML_TYPE_Q4_0>(a, b, stream); else qsa_mma_launch<GG, true,  GGML_TYPE_Q8_0>(a, b, stream); } \
+                else              { if (v4) qsa_mma_launch<GG, false, GGML_TYPE_Q4_0>(a, b, stream); else qsa_mma_launch<GG, false, GGML_TYPE_Q8_0>(a, b, stream); }
+                if (G == 8) { QSA_MMA_L(8) } else { QSA_MMA_L(12) }
+#undef QSA_MMA_L
+            } else
+#endif
             if (a2) {
 #define QSA_A2_L(GG, ID, VV) k_qsa_dec_attn3<GG, ID, VV><<<grid, QSA_ATTN_WARPS*WARP_SIZE, 0, stream>>>(a, b, a2_spl)
                 const bool v4 = v->type == GGML_TYPE_Q4_0;
@@ -1226,11 +1811,22 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
                     ga = nullptr;
                 }
             }
+            const dim3 mg(n_head, a.n_t);
             if (ga) {
-                k_qsa_dec_attn_merge<true><<<dim3(n_head, a.n_t), QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D, 0, stream>>>(b, *ga, ctx.x16_mm != nullptr && ctx.x16_p == ga->dst ? ctx.x16_mm->src[1]->ne[0] : 0);
+                const int64_t o16 = ctx.x16_mm != nullptr && ctx.x16_p == ga->dst ? ctx.x16_mm->src[1]->ne[0] : 0;
+                size_t pfb = 0;
+                const char * pf = o16 > 0 ? ggml_cuda_dense_tiles_codes(ctx, ctx.x16_mm->src[0], pfb) : nullptr;
+                pfb = std::min(pfb, (size_t) 3 << 20);
+                if (mma) {
+                    k_qsa_dec_attn_merge<true, 1><<<mg, QSA_ATTN_D, 0, stream>>>(b, *ga, o16, pf, pfb);
+                } else {
+                    k_qsa_dec_attn_merge<true, QSA_ATTN_MERGE_SPLIT><<<mg, QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D, 0, stream>>>(b, *ga, o16, pf, pfb);
+                }
                 ctx.fattn_gate_done = true;
+            } else if (mma) {
+                k_qsa_dec_attn_merge<false, 1><<<mg, QSA_ATTN_D, 0, stream>>>(b, fwht_gate_args {}, 0, nullptr, 0);
             } else {
-                k_qsa_dec_attn_merge<false><<<dim3(n_head, a.n_t), QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D, 0, stream>>>(b, fwht_gate_args {}, 0);
+                k_qsa_dec_attn_merge<false, QSA_ATTN_MERGE_SPLIT><<<mg, QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D, 0, stream>>>(b, fwht_gate_args {}, 0, nullptr, 0);
             }
             CUDA_CHECK(cudaGetLastError());
             return;

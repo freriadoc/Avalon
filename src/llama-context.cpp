@@ -2586,7 +2586,7 @@ static void copy_tensor_async_rows(
                     (char *) tensors[i + n]->data - (char *) tensor->data == (ptrdiff_t) n * dist) {
                 n++;
             }
-            if (n >= 8) {
+            if (n >= 2) {
                 GGML_ASSERT((size_t) row + n <= dst.size);
                 ggml_tensor span = *tensor;   // over all of them
                 span.type = GGML_TYPE_I8;

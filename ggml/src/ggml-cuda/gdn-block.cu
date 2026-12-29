@@ -2,6 +2,7 @@
 // Copyright (c) Krzysztof Jagus): a block of 128 threads for 8 columns of a head's state, 8 values a thread; the q / k norms of all
 // tokens reduced in one pass, kept by token in shared memory, so the loop over the tokens has no barrier; the head's last block
 // applies the output's gated norm. Here: our state, our stash of the deferred commit (ggml_gated_delta_net_set_replay).
+#include "block-wait.cuh"
 #include "gdn-block.cuh"
 
 #ifndef GGML_USE_HIP
@@ -182,14 +183,8 @@ static __global__ void __launch_bounds__(128) k_gdn_block(const float * __restri
             if (c.o16) { ((half *) d)[t/64*128 + t%64] = __float2half(y); } else { d[t] = y; }   // FP16: every 64 values in the first half of their place
         }
     }
-    // the first 3 MB of the next product's weights, a slice a block (tail_prefetch_l2): without it that product takes 14.0 us instead of 11.6 when tokens are committed
-    if (pf) {
-        const unsigned nb = gridDim.x*gridDim.y, b = blockIdx.y*gridDim.x + blockIdx.x;
-        const size_t sl = (pfb + nb - 1)/nb, b0 = sl*b, b1 = min(pfb, b0 + sl);
-        for (size_t p = b0 + (size_t) t*128; p < b1; p += (size_t) blockDim.x*128) {
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(pf + p));
-        }
-    }
+    // last: asked for from the kernel's start, the product gains nothing and the pass loses (RTX 3090, 3 tokens: 5.93 ms against 5.87)
+    tail_prefetch(pf, pfb);
 }
 
 int ggml_cuda_gdn_block_on() {

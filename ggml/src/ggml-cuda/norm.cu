@@ -1527,6 +1527,7 @@ static __global__ void __launch_bounds__(256) rms_norm_mul_sigmoid_gate_h16(cons
 // rows (4 values a lane, float4 loads) instead of a block of 128 threads a row and its shared-memory reduction; every
 // load of a warp's rows issued before its first write (dst may alias x or gate exactly, as above). The image by store4
 // (the same quantization as store1, 8 lanes a block of 32)
+// img of kind GGML_CUDA_IMG_R8: a row is 128 columns of a token, its codes and its scale as k_dnp_x_to_q writes them (QEngine's k_dn_out_r8)
 static __global__ void __launch_bounds__(256) rms_norm_mul_sigmoid_gate_w4(const rms_norm_gate_args a, const ggml_cuda_img img) {
     constexpr int RW = 4;
     const int r0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * RW, lane = threadIdx.x & 31, nr = a.nrows * a.nchannels;
@@ -1562,7 +1563,23 @@ static __global__ void __launch_bounds__(256) rms_norm_mul_sigmoid_gate_w4(const
         if (!a.dst_unused) {
             *reinterpret_cast<float4 *>(a.dst + off) = v;
         }
-        img.store4(off, v);
+        if (img.kind == GGML_CUDA_IMG_R8) {
+            float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            }
+            const float sc = m > 0.0f ? __uint_as_float(__float_as_uint(m/127.0f) & ~3u) : 1.0f, inv = m > 0.0f ? 1.0f/sc : 0.0f;
+            const int e = 4*(lane & 15);   // of 64 columns; the pair (e, e + 1): quad e % 8 / 2, word e / 16, its high half for e % 16 >= 8
+            char * q = (char *) img.p + (off & ~(int64_t) 63) + 4*(e >> 4) + ((e >> 3) & 1)*2 + 16*((e & 7) >> 1);
+            *(uint16_t *) q        = (uint16_t) ((__float2int_rn(v.x*inv) & 255) | (__float2int_rn(v.y*inv) & 255) << 8);
+            *(uint16_t *) (q + 16) = (uint16_t) ((__float2int_rn(v.z*inv) & 255) | (__float2int_rn(v.w*inv) & 255) << 8);
+            if (lane == 0) {
+                ((float *) ((char *) img.p + GGML_PAD((size_t) img.ne10*img.ne11, 256)))[r0 + k] = sc;
+            }
+        } else {
+            img.store4(off, v);
+        }
     }
 }
 #endif // !defined(GGML_USE_HIP)
@@ -1627,6 +1644,7 @@ void ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, con
             return;
         }
 #endif // !defined(GGML_USE_HIP)
+        GGML_ASSERT(img.kind != GGML_CUDA_IMG_R8);
         GGML_ASSERT(!x16 && "an FP16 input: the gated norm of 4 rows a warp only");
         rms_norm_mul_sigmoid_gate_f32<block_size, true><<<blocks_num, block_size, 32 * sizeof(float), ctx.stream()>>>(a, img);
         return;

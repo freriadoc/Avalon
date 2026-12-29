@@ -542,6 +542,8 @@ struct ggml_gallocr {
     bool shrink; // see ggml_gallocr_set_shrink
     bool regrow_margin; // see ggml_gallocr_set_regrow_margin
     bool shrink_fit; // see ggml_gallocr_set_shrink_fit
+    void (*before_free)(void *);   // ggml_gallocr_set_before_free
+    void * before_free_data;
 
     // the blocks of a reservation's walk, recorded for the offline placement (ggml_gallocr_plan)
     bool plan_rec;
@@ -1519,6 +1521,9 @@ static bool ggml_gallocr_reserve_n_impl(
                             new_size / 1048576.0, shrinking ? " (shrink)" : "", (unsigned long long) galloc->generation + 1);
                 }
             }
+            if (galloc->before_free && galloc->buffers[i]) {
+                galloc->before_free(galloc->before_free_data);
+            }
             galloc->generation++;
             ggml_vbuffer_free(galloc->buffers[i]);
             if (no_alloc) {
@@ -1612,6 +1617,11 @@ void ggml_gallocr_release_borrowed(ggml_gallocr_t galloc) {
             GGML_LOG_INFO("alloc gen: %p borrowed buffers released, generation %llu\n", (void *) galloc, (unsigned long long) galloc->generation);
         }
     }
+}
+
+void ggml_gallocr_set_before_free(ggml_gallocr_t galloc, void (*fn)(void *), void * user_data) {
+    galloc->before_free      = fn;
+    galloc->before_free_data = user_data;
 }
 
 void ggml_gallocr_set_shrink_fit(ggml_gallocr_t galloc, bool fit) {

@@ -17,13 +17,16 @@ struct ggml_cuda_hc_tiles_args {
     const float * gamma = nullptr;         // [4][n_embd]
     float s1 = 0, b1 = 0, s2 = 0, b2 = 0, eps = 0;   // combine: sigmoid(inject s1 + b1) s2 + b2
     float lo_s = 0, lo_b = 0, pre_scale = 0;         // lo = silu(z lo_s + lo_b); mixed = pre_scale sum
-    const ggml_tensor * w_inject = nullptr, * w_down = nullptr, * w_up = nullptr;
+    const ggml_tensor * w_inject = nullptr /* none: the last mixer, inject_out too */, * w_down = nullptr, * w_up = nullptr;
     float * res_out = nullptr, * inject_out = nullptr, * mixed = nullptr;
     void * mixed_q8_1 = nullptr;           // block_q8_1, or nullptr
     int T = 0, n_embd = 0, hc = 0;
+    const char * pf = nullptr; size_t pfb = 0;   // the next product's weights, to the L2 at the end
 };
 
 // smallest window taken, 0: off
+static constexpr int GGML_CUDA_WAIT_SLOTS = 32;
+int ggml_cuda_wait_slot(const ggml_backend_cuda_context * ctx);   // hc-tiles.cu
 int ggml_cuda_hc_tiles_min();
 
 // whether the copies of these weights exist and the kernels take this window
@@ -72,12 +75,19 @@ struct ggml_cuda_hc_tiles_write {   // around a write of t's bytes
 
 // ---- dense Q8_0 matrices in the same tiles (GGML_CUDA_DENSE_TILES: 0 off, 1 the linear attentions' in-projections, 2 the attentions' out-projections)
 int  ggml_cuda_dense_tiles_on();
+// a prompt's product (more tokens than HCT_MAX_T), dense-prompt.cu. GGML_CUDA_DENSE_PROMPT=0: off
+bool ggml_cuda_dense_prompt(ggml_backend_cuda_context & ctx, const uint4 * q, const void * s, int K, int N, const float * x, int ldx, float * y, int ldy, int m, const ggml_tensor * scratch);
+inline size_t ggml_cuda_dense_prompt_codes(int64_t K, int64_t m) { return GGML_PAD((size_t) m*K, 256); }   // then a float per 128 columns of each token
+inline size_t ggml_cuda_dense_prompt_bytes(int64_t K, int64_t m) { return ggml_cuda_dense_prompt_codes(K, m) + (size_t) m*(K/128)*sizeof(float); }
+bool ggml_cuda_dense_prompt_ok(int device, int64_t K, int64_t N);
+bool ggml_cuda_dense_prompt_takes(int device, const ggml_tensor * mm);   // before the tiles exist too: no image of its activation
 bool ggml_cuda_dense_tiles_noted(const ggml_tensor * w);   // w (or what it is a view of) will be in these tiles, or is: for graph_optimize, before the first graph
 // dst = w x for 1 to 8 tokens; false: not a dense matrix in tiles, or not this product
 // the product mm would be served by the tiles
 bool ggml_cuda_dense_tiles_ready(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm);
 const char * ggml_cuda_dense_tiles_codes(const ggml_backend_cuda_context & ctx, const ggml_tensor * w, size_t & bytes);   // its codes, nullptr when not in tiles
 bool ggml_cuda_dense_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * dst);
+bool ggml_cuda_dense_tiles_mul_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * w, ggml_tensor * const * dst, int n, const ggml_tensor * x);
 // a linear attention's four products of one activation, the causal convolution (silu, its state's slots written too) and the gates, in one launch
 struct ggml_cuda_dense_tiles_gdn_args {
     const ggml_tensor * qkv, * z, * alpha, * beta;             // the products' nodes; qkv's own output is not written

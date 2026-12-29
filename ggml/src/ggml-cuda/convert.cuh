@@ -93,7 +93,8 @@ template<typename dst_t, typename src_t>
 // the image of an F32 result for the products that read it, written by the kernel that computes it in their scratch
 // (ggml_cuda_f16_image_target): F16 or BF16 for cuBLAS (the same values as its conversion of src1, ggml_cuda_cast), or
 // MMQ's quantized activation (block_q8_1_mmq, the D4 layout of Q8_0 weights: the bytes quantize_mmq_q8_1 writes)
-enum ggml_cuda_img_kind { GGML_CUDA_IMG_F16 = 0, GGML_CUDA_IMG_BF16 = 1, GGML_CUDA_IMG_Q8_1_D4 = 2 };
+enum ggml_cuda_img_kind { GGML_CUDA_IMG_F16 = 0, GGML_CUDA_IMG_BF16 = 1, GGML_CUDA_IMG_Q8_1_D4 = 2,
+                         GGML_CUDA_IMG_R8 = 3 };   // dense-prompt.cu's activation: the gated norm (rms_norm_mul_sigmoid_gate_w4) writes it
 
 struct ggml_cuda_img {
     void *  p    = nullptr;   // nullptr: no image

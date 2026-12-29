@@ -1261,15 +1261,16 @@ static bool qwen4_hc_match_k3(const ggml_cgraph * cgraph, int i, qwen4_hc_span &
 // ---------------------------------------------------------------- the whole boundary on tiles (hc-tiles.cu)
 
 // K1 at i, K2 and K3 after it, only views in between, nothing but the new residual, the inject and the mixed rows (and
-// views of them) read after the run. Fills the spans, returns the run's last node, -1 if it does not match.
-static int qwen4_hc_tiles_match(const ggml_cgraph * cgraph, int i, qwen4_hc_span & span2, qwen4_hc_span & span3) {
+// views of them) read after the run. Fills the spans, returns the run's last node, -1 if it does not match. norm: the place of
+// K1's norm after i ; 0: nothing to combine before it (the first layer, the one that adds the per-layer embedding)
+static int qwen4_hc_tiles_match(const ggml_cgraph * cgraph, int i, qwen4_hc_span & span2, qwen4_hc_span & span3, int norm = 4) {
     const int min_t = ggml_cuda_hc_tiles_min();
-    const ggml_tensor * post = cgraph->nodes[i + 3];
-    const ggml_tensor * mul  = cgraph->nodes[i + 5];
+    const ggml_tensor * post = norm > 0 ? cgraph->nodes[i + 3] : cgraph->nodes[i]->src[0];
+    const ggml_tensor * mul  = cgraph->nodes[i + norm + 1];
     if (min_t == 0 || post->ne[2] < min_t) {
         return -1;
     }
-    int j = i + 6;
+    int j = i + norm + 2;
     while (j < cgraph->n_nodes && qwen4_hc_is_view(cgraph->nodes[j])) {
         ++j;
     }
@@ -1295,7 +1296,9 @@ static int qwen4_hc_tiles_match(const ggml_cgraph * cgraph, int i, qwen4_hc_span
     // xn, lo and the gate are never written: no reader outside, their views included
     int idxs[48], outputs[48], n_out = 0;
     enum ggml_op ops[48];
-    outputs[n_out++] = i + 3;
+    if (norm > 0) {
+        outputs[n_out++] = i + 3;
+    }
     outputs[n_out++] = span2.idx[0];
     outputs[n_out++] = last;
     for (int k = 0; k < count; ++k) {
@@ -1313,6 +1316,26 @@ static int qwen4_hc_tiles_match(const ggml_cgraph * cgraph, int i, qwen4_hc_span
 }
 
 // the boundary at i; the caller checked K1's outputs against its inputs. Returns the nodes to skip after i, 0 if not launched
+// the first dense product on tiles after node last, within a layer's block: the start of its weights for hct_up's end
+static void qwen4_hc_tiles_next(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int last, ggml_cuda_hc_tiles_args & a) {
+    for (int j = last + 1; j < cgraph->n_nodes && j < last + 128; j++) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        size_t bytes = 0;
+        if (n->op == GGML_OP_MUL_MAT_ID || n->op == GGML_OP_DSV4_HC_PRE) {
+            return;   // the shared expert's: no gain, the routing already reads them while it waits
+        }
+        if (n->op == GGML_OP_MUL_MAT && (a.pf = ggml_cuda_dense_tiles_codes(ctx, n->src[0], bytes)) != nullptr) {
+            a.pfb = std::min(bytes, (size_t) 3 << 20);
+            static bool said = false;
+            if (!said) {
+                said = true;
+                GGML_LOG_INFO("%s: %s, %zu KiB\n", __func__, n->src[0]->name, a.pfb >> 10);
+            }
+            return;
+        }
+    }
+}
+
 static int qwen4_hc_tiles_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i, const qwen4_hc_reduction * red) {
     qwen4_hc_span span2, span3;
     const int last = qwen4_hc_tiles_match(cgraph, i, span2, span3);
@@ -1359,6 +1382,85 @@ static int qwen4_hc_tiles_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     }
     // the q8_1 of mixed too when the next quantized product reads it (as K3 does): asked for once the launch is certain
     a.mixed_q8_1 = ggml_cuda_q8_1_produce(ctx, cgraph, last);
+    qwen4_hc_tiles_next(ctx, cgraph, last, a);
+    ggml_cuda_hc_tiles_launch(ctx, a);
+    return last - i;
+}
+
+// the last mixer, from its norm: no combine before (the residual stays, read by the drafts) nor inject. The same kernels
+static int qwen4_hc_tiles_fuse_head(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const ggml_op seq[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
+    const int out_k[] = { 6 };
+    qwen4_hc_span sp, span3;
+    if (!qwen4_hc_collect(cgraph, i, seq, 7, sp) || !qwen4_hc_span_fusable(cgraph, sp, out_k, 1) || !qwen4_hc_match_k3(cgraph, sp.idx[5], span3)) {
+        return 0;
+    }
+    const auto at = [&](int k) { return cgraph->nodes[sp.idx[k]]; };
+    const ggml_tensor * norm = at(0), * x = norm->src[0], * mul = at(1), * down = at(2), * sc = at(3), * silu = at(4), * up = at(5);
+    ggml_tensor * pre = at(6);
+    if (mul->src[0] != norm || qwen4_hc_view_base(down->src[1]) != mul || sc->src[0] != down || silu->src[0] != sc || !qwen4_hc_is_unary(silu, GGML_UNARY_OP_SILU) ||
+            qwen4_hc_view_base(up->src[1]) != silu || qwen4_hc_view_base(pre->src[0]) != mul || !qwen4_hc_f32_cont(x) || !qwen4_hc_f32_cont(mul->src[1]) ||
+            x->ne[3] != 1 || mul->src[1]->ne[0] != x->ne[0] || ggml_nelements(mul->src[1]) != x->ne[0]*x->ne[1] || !qwen4_hc_f32_cont(pre) || qwen4_hc_overlap(pre, x) ||
+            (ggml_prec) ggml_get_op_params_i32(down, 3) != GGML_PREC_F16) {
+        return 0;
+    }
+    ggml_cuda_hc_tiles_args a;
+    a.residual = a.block = a.inject = (const float *) x->data;   // plus its own values times 0
+    a.gamma  = (const float *) mul->src[1]->data;
+    memcpy(&a.eps, norm->op_params, sizeof(float));
+    a.lo_s = ggml_get_op_params_f32(sc, 0); a.lo_b = ggml_get_op_params_f32(sc, 1);
+    a.pre_scale = ggml_get_op_params_f32(pre, 0);
+    a.w_down = down->src[0]; a.w_up = up->src[0];
+    a.res_out = (float *) x->data;
+    a.mixed   = (float *) pre->data;
+    a.T = (int) x->ne[2]; a.n_embd = (int) x->ne[0]; a.hc = (int) x->ne[1];
+    if (!ggml_cuda_hc_tiles_ready(ctx.device, a)) {
+        return 0;
+    }
+    ggml_cuda_hc_tiles_launch(ctx, a);
+    return sp.all[sp.n_all - 1] - i;
+}
+
+// the boundary without a combine: the same kernels, whose combine adds the residual's own values times 0
+static int qwen4_hc_tiles_fuse_first(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * norm = cgraph->nodes[i];
+    const ggml_tensor * x = norm->src[0];
+    const ggml_tensor * mul = i + 8 < cgraph->n_nodes ? cgraph->nodes[i + 1] : nullptr;
+    if (!mul || mul->op != GGML_OP_MUL || mul->src[0] != norm || !qwen4_hc_f32_cont(x) || !qwen4_hc_f32_cont(mul->src[1]) || x->ne[3] != 1 ||
+            mul->src[1]->ne[0] != x->ne[0] || mul->src[1]->ne[1] != x->ne[1] || ggml_nelements(mul->src[1]) != x->ne[0]*x->ne[1]) {
+        return 0;
+    }
+    qwen4_hc_span span2, span3;
+    const int last = qwen4_hc_tiles_match(cgraph, i, span2, span3, 0);
+    if (last < 0) {
+        return 0;
+    }
+    ggml_tensor *       mm_a = cgraph->nodes[span2.idx[0]];
+    const ggml_tensor * mm_b = cgraph->nodes[span2.idx[1]];
+    const ggml_tensor * sc   = cgraph->nodes[span2.idx[2]];
+    ggml_tensor *       pre  = cgraph->nodes[span3.idx[1]];
+    if (qwen4_hc_overlap(pre, x) || qwen4_hc_overlap(mm_a, x) || qwen4_hc_overlap(mm_a, pre)) {
+        return 0;
+    }
+    ggml_cuda_hc_tiles_args a;
+    a.residual = a.block = a.inject = (const float *) x->data;
+    a.gamma  = (const float *) mul->src[1]->data;
+    a.s1 = a.b1 = a.s2 = a.b2 = 0.0f;
+    memcpy(&a.eps, norm->op_params, sizeof(float));
+    a.lo_s = ggml_get_op_params_f32(sc, 0); a.lo_b = ggml_get_op_params_f32(sc, 1);
+    a.pre_scale  = ggml_get_op_params_f32(pre, 0);
+    a.w_inject   = mm_a->src[0];
+    a.w_down     = mm_b->src[0];
+    a.w_up       = cgraph->nodes[span3.idx[0]]->src[0];
+    a.res_out    = (float *) x->data;
+    a.inject_out = (float *) mm_a->data;
+    a.mixed      = (float *) pre->data;
+    a.T = (int) x->ne[2]; a.n_embd = (int) x->ne[0]; a.hc = (int) x->ne[1];
+    if (!ggml_cuda_hc_tiles_ready(ctx.device, a)) {
+        return 0;
+    }
+    a.mixed_q8_1 = ggml_cuda_q8_1_produce(ctx, cgraph, last);
+    qwen4_hc_tiles_next(ctx, cgraph, last, a);
     ggml_cuda_hc_tiles_launch(ctx, a);
     return last - i;
 }
@@ -1573,6 +1675,11 @@ int ggml_cuda_try_fuse_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * c
 
     if (node->op == GGML_OP_SCALE && qwen4_hc_match_k1(cgraph, i)) {
         return qwen4_hc_fuse_k1(ctx, cgraph, i, check_ranges, nullptr);
+    }
+
+    if (node->op == GGML_OP_RMS_NORM) {
+        const int skip = qwen4_hc_tiles_fuse_first(ctx, cgraph, i);
+        return skip > 0 ? skip : qwen4_hc_tiles_fuse_head(ctx, cgraph, i);
     }
 
     qwen4_hc_span span2;

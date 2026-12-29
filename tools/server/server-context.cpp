@@ -4944,6 +4944,12 @@ private:
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     // the last 4 tokens stay a batch of their own (the prompt's logits); a checkpoint
                                     // one ubatch before them is a snapshot inside this batch
+                                    // (at this batch's end: the next one makes it as it starts, from a capture queued on the device, without
+                                    // the wait and the copy of a snapshot read after the decode. LLAMA_SERVER_SNAP_END=1: a snapshot)
+                                    static const bool snap_end = getenv("LLAMA_SERVER_SNAP_END") && atoi(getenv("LLAMA_SERVER_SNAP_END")) != 0;
+                                    if (use_snaps && offset != 4 && !snap_end && batch.size() >= n_batch_cur && n_last < n_ubatch) {
+                                        break;
+                                    }
                                     if (use_snaps && offset != 4 && batch.size() > n_tokens_prev) {
                                         if (snaps_cur.empty() || snaps_cur.back().n_tokens != slot.prompt.n_tokens()) {
                                             snaps_cur.push_back({ slot.prompt.tokens.pos_next(), slot.prompt.n_tokens(), -1 });

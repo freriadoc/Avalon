@@ -13,6 +13,20 @@ void ggml_cuda_op_ssm_conv_dil(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 bool ggml_cuda_ple_mix_supported(const ggml_tensor * dst);
 void ggml_cuda_op_ple_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// the per-layer embedding of a few tokens (qwen4exp's build_ple, separate nodes) in two kernels, as QEngine's k_ple_gate and k_ple_conv
+struct ggml_cuda_ple_args {
+    const float * key, * value, * hidden, * state;     // [T][hc][E], [T][E], [T][hc][E], [hc*E][hist]
+    const float * w_key, * w_query, * w_conv;          // [hc][E]
+    const void * conv_w; int conv_type;                // [hc*E][kern]
+    float * out;                                       // hidden's place exactly, or elsewhere
+    float * slot[8]; int slot_col[8]; int n_slots;     // the rollback slots of the state and the window's column each starts from
+    float * sc;                                        // [T*hc][2], set by the first launch
+    float eps, score_scale, clamp_min;
+    int E, hc, T, kern, dil;
+};
+void ggml_cuda_ple_gate(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_args & a);
+void ggml_cuda_ple_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_args & a);
+
 #define GGML_CUDA_SSM_CONV_CACHED_MAX_T     16
 #define GGML_CUDA_SSM_CONV_CACHED_MAX_SLOTS 8   // n_rs_seq + 1: up to 7 drafts (4: the fused conv refused past 3)
 

@@ -11,4 +11,7 @@ bool ggml_cuda_moe_kf_tiles(ggml_backend_cuda_context & ctx, const ggml_cuda_moe
 bool ggml_cuda_moe_kf_rows(ggml_backend_cuda_context & ctx, const void * weight);
 bool ggml_cuda_moe_kf_is_tiled(const void * weight);
 void ggml_cuda_moe_kf(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a);
+// a prompt (T > 8), called by ggml_cuda_moe_kf; shared: the shared expert's record. GGML_CUDA_KF_PROMPT=0: rows and the generic products
+bool ggml_cuda_moe_kf_prompt_on();
+void ggml_cuda_moe_kf_prompt(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a, const char * shared);
 void ggml_cuda_moe_kf_release(const void * base, size_t size);
