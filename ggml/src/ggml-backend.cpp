@@ -2501,9 +2501,17 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         // this graph runs next: a buffer borrowed from the cache may shrink to what it needs
         ggml_gallocr_set_shrink(sched->galloc, true);
         ggml_gallocr_set_shrink_fit(sched->galloc, fit);
-        const bool reserved = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+        bool reserved = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
         ggml_gallocr_set_shrink_fit(sched->galloc, false);
         ggml_gallocr_set_shrink(sched->galloc, false);
+        // a small ubatch over a long context may need more than the card has left (a chat turn of 23 tokens after 248k: 215 MiB with 146
+        // free, and the request failed): the worst case's buffers, idle then, hold it
+        if (!reserved && sched->galloc != sched->galloc_main) {
+            GGML_LOG_WARN("%s: no room for a small graph's own buffers, the prompt's are used\n", __func__);
+            wait_all(sched);
+            sched->galloc = sched->galloc_main;
+            reserved = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+        }
         if (!reserved) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
