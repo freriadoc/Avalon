@@ -5506,7 +5506,12 @@ private:
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
                             std::vector<double>(slot.spec_draft.size(), 1.0), slot.spec_synth_rng, slot.spec_is_replay);
-                    slot.warm_k--;
+                    // a draft shorter than asked (DFlash2's trained block below --spec-draft-n-max): go on from its length, and stop
+                    // after the step without a draft that ends the round (else ~1,200 single tokens on Muse Glimmer, twice)
+                    slot.warm_k = std::min(slot.warm_k, (int) slot.spec_draft.size()) - 1;
+                    if (slot.warm_k == 0) {
+                        slot.n_predict_max = std::min(slot.n_predict_max, (int32_t) (slot.stats.n_gen + accepted.size() + 1));
+                    }
                 } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
