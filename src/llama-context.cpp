@@ -2228,7 +2228,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
 
-    const bool small = !cparams.pipeline_parallel && ubatch.n_tokens <= LLAMA_GRAPH_SMALL_MAX_TOKENS;
+    // the end of a prompt longer than every step so far takes the prompt's buffers: in the small graphs' own it made them grow,
+    // elsewhere in memory, and every step length was then built and captured again, 30 ms each (a second turn whose last 23 tokens
+    // followed a checkpoint: 211 MiB for 48). LLAMA_GRAPH_SMALL_TAIL=0: as before
+    static const bool tail_on = !getenv("LLAMA_GRAPH_SMALL_TAIL") || atoi(getenv("LLAMA_GRAPH_SMALL_TAIL")) != 0;
+    const bool tail  = tail_on && (int64_t) n_outputs < (int64_t) ubatch.n_tokens && ubatch.n_tokens > small_rows_max && gf_res_small.size() >= 8;
+    const bool small = !cparams.pipeline_parallel && ubatch.n_tokens <= LLAMA_GRAPH_SMALL_MAX_TOKENS && !tail;
+    // a step gives an output a token; a drafter's rows may give none: its first shapes count (the warm-up, the longest first)
+    if (small && ((int64_t) n_outputs >= (int64_t) ubatch.n_tokens || (ubatch.n_tokens <= 16 && gf_res_small.size() < 8))) {
+        small_rows_max = std::max(small_rows_max, ubatch.n_tokens);
+    }
     auto * res = small ? get_gf_res_small(ubatch, mctx) : get_gf_res_prev();
     ggml_backend_sched_set_small(sched.get(), small);
     auto * gf  = res->get_gf();

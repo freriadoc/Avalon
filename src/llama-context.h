@@ -566,6 +566,7 @@ private:
     // shape instead of building, splitting and allocating it again; most recently used first
     std::vector<std::pair<uint64_t, llm_graph_result_ptr>> gf_res_small;
     llm_graph_result * get_gf_res_small(const llama_ubatch & ubatch, const llama_memory_context_i * mctx);
+    uint32_t small_rows_max = 0;   // the longest step that took a small graph
     void reset_graph_results();
 
     // host buffer for the model output (logits and embeddings)
