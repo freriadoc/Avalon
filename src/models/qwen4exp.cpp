@@ -765,20 +765,12 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         }
 
         if (hparams.is_ple(il)) {
+            // the layer before ends first, at every batch size. The walk of the PLE's gate reaches the key before the residual: the key
+            // (40 KiB a token) was computed while the residual of before the last combine was still alive next to the new one, and its
+            // product stood inside the experts' nodes of the layer before, which kept them from being fused (65 to 256 tokens until 29 Dec.)
+            ggml_build_forward_expand(gf, res_hc);
             if (host_embd) {
-                ggml_build_forward_expand(gf, res_hc);    // the layers before it first
                 ggml_build_forward_expand(gf, ple_emb);
-            } else {
-                // a prompt's batch: the layer's residual first too. The walk of the PLE's gate reaches the key before it,
-                // and the key (40 KiB a token) was computed while the residual of before the last combine was still alive
-                // next to the new one. LLAMA_PLE_AFTER_RESIDUAL=0: the walk's order
-                static const bool after_res = !getenv("LLAMA_PLE_AFTER_RESIDUAL") || atoi(getenv("LLAMA_PLE_AFTER_RESIDUAL")) != 0;
-                if (after_res && n_tokens > 256) {
-                    ggml_build_forward_expand(gf, res_hc);
-                }
-            }
-            if (n_tokens <= 64) {
-                ggml_build_forward_expand(gf, res_hc);   // the layer before ends first: the key's product inside its experts' nodes kept them from being fused
             }
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
