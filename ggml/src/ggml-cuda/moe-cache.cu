@@ -1269,7 +1269,15 @@ static moe_cache_config moe_cache_read_config() {
 // above the 19.91 GiB line. Also the default margin of --fit, which sets the reserve when it runs.
 static size_t moe_cache_recommended_reserve_bytes(size_t total_vram) {
     constexpr size_t MiB = 1024 * 1024;
-    return std::min<size_t>(300 * MiB, total_vram / 4);
+#if defined(GGML_USE_HIP)
+    constexpr size_t reserve = 300 * MiB;
+#else
+    // the captured graphs: 4 to 8 MiB each for a verification step (484 to 760 kernels), one a shape, 33 for Qwen4 with DFlash2
+    // (greedy and sampled, short and long context); under 1 MiB for a draft's. At 300 MiB 31 were refused for want of memory,
+    // each run kernel by kernel ever after: 16 ms a step against 8. 360 MiB used of 600 (29 Dec.), and 48 kept free
+    constexpr size_t reserve = 450 * MiB;
+#endif // defined(GGML_USE_HIP)
+    return std::min<size_t>(reserve, total_vram / 4);
 }
 
 static bool moe_cache_fail(const moe_cache_session & session, const char * stage) {

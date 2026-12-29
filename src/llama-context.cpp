@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -99,7 +100,8 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
 // the graphs of small ubatches kept, one per shape (LLAMA_GRAPH_SMALL_MAX_TOKENS, llama_context::gf_res_small): 16, a
 // DFlash2 draft of 7 verifies 1 to 8 tokens and injects as many (and the prompt's tail): at 8, the shapes evicted each
 // other and were built again (10 - 20 ms each, 18 Dec.); 32 for a greedy and a sampled chain in turn (the graphs of each)
-#define LLAMA_GRAPH_SMALL_MAX_SHAPES 32
+// 64: and for an indexer's two graphs, 4 sets of 8 shapes and the prompts' tails
+#define LLAMA_GRAPH_SMALL_MAX_SHAPES 64
 
 // the memory of the last stage of a pipeline over several GPUs (the default, LLAMA_STAGES=0 turns it off), paired with its first stage's: a batch
 // goes to the own memory only (each stage splits and applies it itself, in its decode), every sequence and state operation
@@ -2227,7 +2229,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
 
     const bool small = !cparams.pipeline_parallel && ubatch.n_tokens <= LLAMA_GRAPH_SMALL_MAX_TOKENS;
-    auto * res = small ? get_gf_res_small(ubatch) : get_gf_res_prev();
+    auto * res = small ? get_gf_res_small(ubatch, mctx) : get_gf_res_prev();
     ggml_backend_sched_set_small(sched.get(), small);
     auto * gf  = res->get_gf();
 
@@ -2236,6 +2238,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     bool reuse = !graph_reuse_disable && res->can_reuse(gparams);
+    const char * ut_why = reuse ? "" : ", inputs";   // DIAGNOSTIC: why the graph is built again
     // a pipeline stage's graph reads or writes the buffers between the stages through views: kept only for the same ones
     if (reuse && (cparams.stage_in || cparams.stage_out)) {
         const auto it = stage_graph_bufs.find(res);
@@ -2244,6 +2247,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (reuse && gf_res_prev_active != res) {
         // the graph of another shape ran since: its kept split and allocation, if the buffers have not moved
         reuse = small && ggml_backend_sched_plan_use(sched.get(), gf);
+        ut_why = reuse ? "" : ", plan";
         if (reuse) {
             gf_res_prev_active = res;
         }
@@ -2332,7 +2336,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const auto ms = [&](int a, int b) { return ut_t[a] && ut_t[b] ? (ut_t[b] - ut_t[a]) / 1e3 : 0.0; };
         LLAMA_LOG_INFO("%s: ubatch timing (%u tokens%s): since the previous one's end %.2f, apply %.2f, build %.2f, alloc %.2f, "
                 "inputs %.2f, kv %.2f, launch %.2f, gpu wait %.2f ms\n",
-                __func__, ubatch.n_tokens, ut_t[1] ? "" : ", graph reused", ut_after_us ? (ut_t[0] - ut_after_us) / 1e3 : 0.0,
+                __func__, ubatch.n_tokens, ut_t[1] ? ut_why : ", graph reused", ut_after_us ? (ut_t[0] - ut_after_us) / 1e3 : 0.0,
                 ut_t[1] ? ms(0, 1) : ms(0, 3), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5), ms(5, 6), ms(6, 7));
         ut_after_us = ut_t[7];
         // DIAGNOSTIC LLAMA_UBATCH_TIMING=2: the graph's nodes by op (count, output MiB), to compare two configurations
@@ -4201,7 +4205,7 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
-llm_graph_result * llama_context::get_gf_res_small(const llama_ubatch & ubatch) {
+llm_graph_result * llama_context::get_gf_res_small(const llama_ubatch & ubatch, const llama_memory_context_i * mctx) {
     // the exact output count: a verification of 4 tokens (4 outputs) and a prompt's last 4 tokens (1 output) shared a
     // place, each rebuilding (and recapturing) the other at every request
     // and the kind of input: a DFlash draft's KV injection (embeddings, from the host or the device) and its block (tokens),
@@ -4221,6 +4225,11 @@ llm_graph_result * llama_context::get_gf_res_small(const llama_ubatch & ubatch) 
         if (p) {
             key ^= (uint64_t) (uintptr_t) p * 0x9E3779B97F4A7C15ull & ~0xFFFFull;
         }
+    }
+    // and the indexer's two graphs (every block selected, up to its top-k; the scores and the top-k past it): a context crossing
+    // the top-k, or a short request after a long one, rebuilt and recaptured every shape in use (~60 ms each)
+    if (const auto * idx = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx); idx && idx->kpool_all_selected()) {
+        key ^= 0xD6E8FEB86659FD93ull & ~0xFFFFull;
     }
     for (size_t i = 0; i < gf_res_small.size(); i++) {
         if (gf_res_small[i].first == key) {

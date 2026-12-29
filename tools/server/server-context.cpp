@@ -334,6 +334,7 @@ struct server_slot {
 
     // the server's warm-up (post_spec_warmup): the next step's draft length, n_max down to 0, all accepted; -1 otherwise
     int warm_k = -1;
+    int warm_n = 0;    // its steps so far: each length twice (a CUDA graph is captured at the second call of its shape)
 
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
@@ -2397,8 +2398,8 @@ private:
         }
         const std::string text = "The quick brown fox jumps over the lazy dog. A journey of a thousand miles begins with a single step. "
                                  "def main():\n    for i in range(10):\n        print(i * i)\n";
-        const auto post = [&](bool warm, json extra) {
-            extra["ignore_eos"]   = true;
+        const auto post = [&](bool warm, json extra, const std::string & text) {
+            // not ignore_eos: its logit bias is a sampler of the chain, whose graphs no request uses (an EOG does not stop the round)
             extra["cache_prompt"] = false;
             server_task task(SERVER_TASK_TYPE_COMPLETION);
             task.id        = queue_tasks.get_new_id();
@@ -2407,18 +2408,35 @@ private:
             task.params    = server_schema::eval_llama_cmpl_schema(vocab, params_base, params_base.sampling.logit_bias_eog, extra);
             queue_tasks.post(std::move(task));
         };
-        const json n_warm = 1 + (n_max + 1)*(n_max + 2)/2;
+        const json n_warm = 1 + (n_max + 1)*(n_max + 2);
         // backend sampling: the graphs of a greedy and of a sampled chain differ (the chain is in the graph), and a chain
         // of a new shape reserves the scheduler again, which drops every graph kept. A token with the greedy chain first,
         // so that both shapes are reserved before the graphs of the sampled then the greedy chain are built (a greedy
         // request after a sampled warm-up rebuilt ~15 graphs and the next sampled one ~9, ~170 + 140 ms, 19 Dec.)
         const bool both = params_base.sampling.backend_sampling && params_base.sampling.temp > 0.0f;
         if (both) {
-            post(false, json { { "n_predict", 1 }, { "temperature", 0.0 } });
+            post(false, json { { "n_predict", 1 }, { "temperature", 0.0 } }, text);
         }
-        post(true, json { { "n_predict", n_warm } });
-        if (both) {
-            post(true, json { { "n_predict", n_warm }, { "temperature", 0.0 } });
+        // a model with an indexer has two graphs a shape, up to its top-k cells and past it: a second round after a longer prompt
+        std::vector<std::string> texts = { text };
+        char val[64];
+        if (llama_model_meta_val_str(model_tgt, "general.architecture", val, sizeof(val)) > 0 &&
+                llama_model_meta_val_str(model_tgt, (std::string(val) + ".attention.indexer.top_k").c_str(), val, sizeof(val)) > 0) {
+            const int64_t n_long = atoll(val) + 128;
+            const int64_t n_text = common_tokenize(vocab, text, true, true).size();
+            if (n_long > 128 && n_long < 16384 && n_long + 1024 < n_ctx) {
+                std::string s;
+                for (int64_t n = 0; n < n_long; n += n_text - 1) {
+                    s += text;
+                }
+                texts.push_back(s);
+            }
+        }
+        for (const auto & t : texts) {
+            post(true, json { { "n_predict", n_warm } }, t);
+            if (both) {
+                post(true, json { { "n_predict", n_warm }, { "temperature", 0.0 } }, t);
+            }
         }
         SRV_INF("speculative warm-up: draft lengths %d to 0 once each%s\n", n_max, both ? ", sampled and greedy chains" : "");
     }
@@ -2538,6 +2556,7 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.warm_k = task.spec_warm && spec ? common_speculative_n_max(spec.get()) : -1;
+        slot.warm_n = 0;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
@@ -2669,7 +2688,7 @@ private:
             }
         }
 
-        if (llama_vocab_is_eog(vocab, result.tok)) {
+        if (llama_vocab_is_eog(vocab, result.tok) && slot.warm_k < 0) {
             slot.stop           = STOP_TYPE_EOS;
             slot.has_next_token = false;
 
@@ -5508,9 +5527,9 @@ private:
                             std::vector<double>(slot.spec_draft.size(), 1.0), slot.spec_synth_rng, slot.spec_is_replay);
                     // a draft shorter than asked (DFlash2's trained block below --spec-draft-n-max): go on from its length, and stop
                     // after the step without a draft that ends the round (else ~1,200 single tokens on Muse Glimmer, twice)
-                    slot.warm_k = std::min(slot.warm_k, (int) slot.spec_draft.size()) - 1;
+                    slot.warm_k = std::min(slot.warm_k, (int) slot.spec_draft.size()) - (++slot.warm_n % 2 == 0);
                     if (slot.warm_k == 0) {
-                        slot.n_predict_max = std::min(slot.n_predict_max, (int32_t) (slot.stats.n_gen + accepted.size() + 1));
+                        slot.n_predict_max = std::min(slot.n_predict_max, (int32_t) (slot.stats.n_gen + accepted.size() + 2));
                     }
                 } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first

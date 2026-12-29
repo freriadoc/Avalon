@@ -1141,7 +1141,7 @@ struct ggml_backend_sched_plan {
 
 // as many as the small graphs a context keeps (LLAMA_GRAPH_SMALL_MAX_SHAPES): at 8, the prompt's tail lost its plan to
 // the 8 verification sizes of a DFlash2 draft of 7 at every request (12 - 13 ms, 18 Dec.)
-#define GGML_SCHED_MAX_PLANS 32
+#define GGML_SCHED_MAX_PLANS 64
 
 static void ggml_backend_sched_plan_free(struct ggml_backend_sched_plan * p);
 

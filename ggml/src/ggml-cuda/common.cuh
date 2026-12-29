@@ -1801,7 +1801,7 @@ struct ggml_backend_cuda_context {
     // 110 - 160 ms at the start of the answer (22 Nov. 2026: 10 launches of 10 - 20 ms after a 131k prompt)
     ggml_cuda_graph * cuda_graph(const void * first_node_ptr) {
         static const bool by_time = getenv("GGML_CUDA_GRAPH_EVICT_TIME") && atoi(getenv("GGML_CUDA_GRAPH_EVICT_TIME")) != 0;
-        static const size_t n_max = getenv("GGML_CUDA_GRAPHS_MAX") ? (size_t) std::max(1, atoi(getenv("GGML_CUDA_GRAPHS_MAX"))) : 64;
+        static const size_t n_max = getenv("GGML_CUDA_GRAPHS_MAX") ? (size_t) std::max(1, atoi(getenv("GGML_CUDA_GRAPHS_MAX"))) : 128;
         if (by_time) {
             const int64_t time_now = ggml_time_us();
 
