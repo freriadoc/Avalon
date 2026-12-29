@@ -1558,6 +1558,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     int            tree_n = 0;   // draft.n_tree (common_speculative_tree_default)
     // LLAMA_DFLASH_TREE_GAIN: tokens that 8 drafts past the 15th must promise to be taken (common_draft_tree::build). By default 0: always tree_n (0.22 and 0.3 were slower than 31 fixed)
     float          tree_gain = getenv("LLAMA_DFLASH_TREE_GAIN") ? (float) atof(getenv("LLAMA_DFLASH_TREE_GAIN")) : 0.0f;
+    // LLAMA_DFLASH_TREE_DEEP: ns that a token of history adds to a step for one unit of rows of the tree (common_draft_tree::worth); 0: always tree_n. RTX 3090,
+    // 24 rows behind 214k tokens: 6.5 ms of global attention. Below 24k tokens the whole tree (a tree of variable size gained nothing there, 27 Dec.)
+    float          tree_deep = (getenv("LLAMA_DFLASH_TREE_DEEP") ? (float) atof(getenv("LLAMA_DFLASH_TREE_DEEP")) : 15.3f)*1e-6f;
     std::vector<char> fixed_last;      // the sequence's last draft was a fixed one (the server's warm-up)
     citron_window  cw;
     double         conf = 0.0;   // LLAMA_DFLASH_CONF: Strata's rule alone (our rule off)
@@ -2360,7 +2363,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // a tree of tree_n drafts over all the places of the lattice (common/draft-tree.h) instead of the chain
                 if (tree_n > 0 && dp.result_parent && !fixed) {
                     common_draft_tree::build(lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec, selector_top_k,
-                            n_block_tokens - 1, tree_n, 24, result, *dp.result_parent, tree_gain, copy[seq_id], copy_n);
+                            n_block_tokens - 1, tree_n, 24, result, *dp.result_parent, tree_gain, copy[seq_id], copy_n, dp.pos0 >= 24000 ? tree_deep*dp.pos0 : 0.0f);
                     nat.stat_p.clear();
                     if (adapt_on) {
                         adapt.no_draft(seq_id);

@@ -110,7 +110,7 @@ struct common_draft_tree {
     // tokens: the drafts, a parent before its children; parents: the index of each one's parent in tokens, -1: the last token
     static void build(const float * lattice, size_t stride, int K, int n_places, int n_nodes, int n_branches,
             std::vector<llama_token> & tokens, std::vector<int32_t> & parents, float gain = 0.0f,
-            const std::vector<llama_token> * copy = nullptr, int n_copy = 0) {
+            const std::vector<llama_token> * copy = nullptr, int n_copy = 0, float deep = 0.0f) {
         common_draft_tree t(lattice, stride, K, n_places, n_branches);
         t.copy = copy;
         t.open(-1);
@@ -134,6 +134,9 @@ struct common_draft_tree {
             if (sum < gain) {
                 t.nodes.resize(n);
             }
+        }
+        if (deep > 0.0f && !t.copied) {
+            t.nodes.resize(t.worth(deep));
         }
         t.rows(tokens, parents);
     }
@@ -159,6 +162,23 @@ private:
     int best = -1;
     const std::vector<llama_token> * copy = nullptr;
     bool copied = false;                                  // a node behind the last place was taken
+
+    // How many of the nodes to keep behind a long history: the most tokens per ms (QEngine's grow_trees), at whole fours of rows. deep: ms of
+    // the global layers' attention for one full unit (12 row tiles) over that history. By fours of rows: the rest of the step (QEngine's
+    // STEP_PRICE, RTX 3090, with the draft's pass) and the units its plan makes of them (tile_cost, qe/attention_plan.h: the kernel is the same)
+    size_t worth(float deep) const {
+        static constexpr float step[8] = { 20.75f, 20.95f, 21.4f, 21.6f, 22.5f, 22.8f, 23.9f, 23.9f }, unit[8] = { 0.55f, 0.7f, 1.0f, 1.4f, 1.9f, 2.0f, 2.55f, 2.7f };
+        size_t keep = nodes.size();
+        float e = 1.0f, best_v = 0.0f;
+        for (size_t n = 1; n <= nodes.size() && n < 32; ++n) {   // n + 1 rows
+            e += nodes[n - 1].p;
+            if ((n + 1) % 4 == 0 || n == nodes.size()) {
+                const float v = e/(step[n/4] + deep*unit[n/4]);
+                if (v > best_v) { best_v = v; keep = n; }
+            }
+        }
+        return keep;
+    }
 
     void open(int n) {
         kids k { n, n < 0 ? 0 : nodes[n].depth + 1, 0, n < 0 ? 1.0f : nodes[n].p, std::vector<float>(K), std::vector<int>(K) };
