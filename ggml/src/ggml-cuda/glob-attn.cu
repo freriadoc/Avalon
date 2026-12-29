@@ -190,10 +190,11 @@ bool ggml_cuda_glob_attn_supported(int device, const ggml_tensor * op) {
     if (!on || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return false;
     }
+    const bool store = ggml_get_op_params_i32(op, 3) != 0;   // K and V alone
     const ggml_tensor * q = op->src[0], * k = op->src[1];
-    const int64_t T = ggml_nelements(q)/(GA_NQ*gl::HD);
+    const int64_t T = ggml_nelements(q)/((store ? GA_NK : GA_NQ)*gl::HD);
     const int layer = ggml_get_op_params_i32(op, 1);
-    if (!(T >= 1 && T <= 65536 && ggml_nelements(op->src[4]) == GGML_GLOB_ATTN_STEP_WORDS(T) && ggml_nelements(q) == T*GA_NQ*gl::HD && ggml_nelements(k) == T*GA_NK*gl::HD &&
+    if (!(T >= 1 && T <= 65536 && ggml_nelements(op->src[4]) == GGML_GLOB_ATTN_STEP_WORDS(T) && ggml_nelements(q) == T*(store ? GA_NK : GA_NQ)*gl::HD && (!store || T > GA_T) && ggml_nelements(k) == T*GA_NK*gl::HD &&
            op->src[5]->type == GGML_TYPE_KV4 && op->src[6]->type == GGML_TYPE_KV4 && ggml_nelements(op->src[5]) % (GA_NK*gl::HD*gl::KT) == 0 && ggml_nelements(op->src[5]) == ggml_nelements(op->src[6]) &&
            layer >= 0 && layer < gl::GLOBAL_LAYERS && ga_init(device).ok)) {
         return false;
@@ -528,12 +529,13 @@ void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 
     const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * g = dst->src[3];
     const ggml_tensor * kk = dst->src[5], * kv = dst->src[6];
-    const int T = (int) (ggml_nelements(q)/(GA_NQ*gl::HD));
+    const bool store = ggml_get_op_params_i32(dst, 3) != 0;   // K and V alone (q: k, no gate)
+    const int T = (int) (ggml_nelements(q)/((store ? GA_NK : GA_NQ)*gl::HD));
     GGML_ASSERT((T > GA_T ? s.b_T == T : s.plan_ok && s.n == T) && "ggml_glob_attn: no plan for this step (its input was not set through the backend)");
     GGML_ASSERT(ggml_is_contiguous(dst));
     const auto step = [](const ggml_tensor * t, int per) { return (int) ((t->ne[0] == per ? t->nb[1] : t->nb[2])/sizeof(float)); };   // [per, T] or [128, heads, T]
 
-    const int sq = step(q, GA_NQ*gl::HD), sk = step(k, GA_NK*gl::HD), sv = step(v, GA_NK*gl::HD), sg = step(g, GA_NQ*gl::HD);
+    const int sq = store ? 0 : step(q, GA_NQ*gl::HD), sk = step(k, GA_NK*gl::HD), sv = step(v, GA_NK*gl::HD), sg = store ? 0 : step(g, GA_NQ*gl::HD);
     gl::AttP a = {};
     a.x = s.raw; a.ldx = GA_RAW; a.at = GA_AT;
     a.d = gl::AttDims{GA_NQ, GA_NK, GA_NQ/GA_NK}; a.kv0 = 0; a.nkv = GA_NK;
@@ -546,6 +548,27 @@ void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     GGML_ASSERT(root != nullptr && root == ggml_cuda_kv4t_root(kv) && kk->data == root->data && ggml_nbytes(kk) + ggml_nbytes(kv) == ggml_nbytes(root) &&
                 ggml_nbytes(root) % (GA_NK*gl::T4_B) == 0 && "ggml_glob_attn: the cache is not in tiles");
     a.t4 = (char *) root->data;
+    if (store) {
+        GGML_ASSERT(!half && T > GA_T);
+        a.sk32 = sk; a.sv32 = sv;
+        const int C = s.chain ? 1 : (int) s.b_n.size();   // one launch, or the pass's records one after the other
+        for (int j = 0, row = 0; j < C; ++j) {
+            const int n = s.chain ? T : s.b_n[j];
+            if (!s.chain) {
+                a.tok = s.b_toks[j].tok;
+            } else if (s.b_fixed) {
+                gf_args(s, 0, a);
+            } else {
+                a.tok = (const gl::AttTok *) s.b_toks;
+            }
+            a.k32 = (const float *) k->data + (size_t) row*sk; a.v32 = (const float *) v->data + (size_t) row*sv; a.q32 = a.k32;   // q32: "in fp32 rows"; not read
+            a.x16 = false;
+            gl::k_att_store<gl::KEYS_STORE><<<s.sms, 512, 0, stream>>>(a, n);
+            CUDA_CHECK(cudaGetLastError());
+            row += n;
+        }
+        return;
+    }
     if (T > GA_T && s.chain) {
         if (!s.b_fixed) {
             a.off = (const int *) s.b_plan; a.split = (const gl::AttSplit *) (s.b_plan + (size_t) (s.sms + gl::OFF_X)*sizeof(int));

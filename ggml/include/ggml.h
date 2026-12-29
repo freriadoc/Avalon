@@ -2894,6 +2894,7 @@ extern "C" {
     // GGML_GLOB_ATTN_RECORD words, each a step of at most 16 consecutive rows of the pass as above at fixed places (n, cells in use, first
     // tile; 16 cells; 16 x 4 words of what a row sees), run one after the other: the rows of the records before count as cells in use.
     // result: F32 [n_head * 128, n_t]
+    // q and gate NULL, for more than 32 tokens: the K and V rows are stored, nothing else (the last layer of a prompt's batch without outputs); result: F32 [1]
 #define GGML_GLOB_ATTN_RECORD 83
 #define GGML_GLOB_ATTN_STEP_WORDS(n) ((n) <= 32 ? 3 + 5*(n) : 1 + (((n) + 15)/16 + 129)*GGML_GLOB_ATTN_RECORD)
     GGML_API struct ggml_tensor * ggml_glob_attn(

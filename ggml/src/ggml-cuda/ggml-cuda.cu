@@ -4734,7 +4734,8 @@ static bool ggml_cuda_graph_chunk_ok(const ggml_backend_cuda_context & ctx, cons
     if (node->op != GGML_OP_WIN_ATTN || ggml_get_op_params_i32(node, 0) > 1) {
         return true;
     }
-    const int64_t T = ggml_nelements(node->src[0])/(32*128);
+    const bool store = ggml_get_op_params_i32(node, 0) == 1 && ggml_get_op_params_i32(node, 3) != 0;   // K and V alone
+    const int64_t T = ggml_nelements(node->src[0])/((store ? 2 : 32)*128);
     return T <= 32 || ggml_cuda_chunk_fixed(ctx.device, T);
 }
 // for a graph already found compatible: its first attention tells (the first layer's)

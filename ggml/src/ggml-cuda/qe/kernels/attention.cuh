@@ -161,16 +161,17 @@ DI void rope_turn(float (&f)[4], float x0, float x1, float y0, float y1, const f
 // ---- stage 0. A warp takes a head's 128 values: lane i dims 2 i, 2 i + 1, 64 + 2 i, 65 + 2 i
 // AVALON: KEYS_CHAIN, a prompt's launch from the products' rows. KEYS_ROWS16: the same with everything a prompt never asks for known to the compiler (rows in
 // bf16 only, no imported and no twice stored rows) and the output in bf16 as QEngine's; the tests alone were 28 us of a window layer's 833 (2,048 tokens, 3090)
-template <int KEYS> constexpr bool CHAIN = KEYS == KEYS_CHAIN || KEYS == KEYS_ROWS16;
+// KEYS_STORE: K and V alone, nothing attends (k_att_store)
+template <int KEYS> constexpr bool CHAIN = KEYS == KEYS_CHAIN || KEYS == KEYS_ROWS16 || KEYS == KEYS_STORE;
 template <int KEYS> constexpr bool R16 = KEYS == KEYS_ROWS16;
 template <bool GLOB, int KEYS = KEYS_ALL> DI void att_prep(const AttP& a, int T, int again) {   // again: K and V rows stored once more (AttP::twice)
     constexpr bool ONLYQ = KEYS == KEYS_FRONT;               // rows of q, nothing is stored
-    const int lane = threadIdx.x & 31, nq = a.d.nq, nk = a.d.nk, per = ONLYQ ? nq : nq + 2 * nk, d0 = 2 * lane;
+    const int lane = threadIdx.x & 31, nq = a.d.nq, nk = a.d.nk, per = ONLYQ ? nq : KEYS == KEYS_STORE ? 2 * nk : nq + 2 * nk, d0 = 2 * lane;
     const int G = d0 >> 5, b = (d0 >> 4) & 1, t = (d0 >> 2) & 3, e = d0 & 3;
     const int nimp = !R16<KEYS> && !GLOB && !ONLYQ && a.imp ? a.imp[1] : 0;
     if (R16<KEYS>) again = 0;   // AVALON
     for (int it = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); it < T * per + (again + nimp) * 2 * nk; it += gridDim.x * (blockDim.x >> 5)) {
-        int tk = it / per, hr = it % per, tail = 0;
+        int tk = it / per, hr = it % per + (KEYS == KEYS_STORE ? nq : 0), tail = 0;
         const bool more = !R16<KEYS> && it >= T * per, imp = !R16<KEYS> && it >= T * per + again * 2 * nk;
         int icell = 0, ipos = 0;
         if (imp) { const int e = it - T * per - again * 2 * nk; tk = 0, hr = nq + e % (2 * nk), ipos = a.imp[0] + e / (2 * nk), icell = a.imp[2 + e / (2 * nk)]; if (icell < 0) continue; }
@@ -363,6 +364,13 @@ DI uint32_t gated(uint32_t v, uint32_t g, bool gate, float& am) {   // fp16 pair
 
 // GIN: the gates come from another card, 1: in the order of the threads, 2: of the tiles (AttP). A form of its own: the code costs long chunks 1.5 % even where it is skipped
 // KEYS (global, not DEC): KEYS_FRONT computes the fronts of both K/V heads for other cards, KEYS_REST goes on from those of its head
+// AVALON: the K and V rows of T tokens into the layer's tiles, for a layer whose output nobody reads (QEngine: prefill_ranges.cuh, "the last layer")
+template <int KEYS = KEYS_STORE> __global__ void k_att_store(const __grid_constant__ AttP a, const int T) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    att_prep<true, KEYS>(a, T, 0);
+#endif
+}
+
 template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void __launch_bounds__(A_TH<GLOB>, 1) k_attention(const __grid_constant__ AttP a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800   // AVALON: tensor operations on INT8, cp.async, mbarrier (as k_winzero); the ops are not offered below Ampere
     __trap();

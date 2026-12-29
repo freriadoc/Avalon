@@ -158,6 +158,7 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
         // self-attention: attention output gate around SDPA (afmoe.cpp:147-191)
         {
             ggml_tensor * attn_inp = cur;  // save input for gate computation
+            bool stored = false;
 
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
@@ -169,7 +170,19 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
             // attn_inp as one launch (ggml_cuda_mul_mat_vec_q_multi, up to 8 tokens); left alone it is placed
             // after the attention, where sigmoid * attn_out first takes it. LLAMA_GLIMMER_GATE_LATE=1: as before
             static const bool gate_late = getenv("LLAMA_GLIMMER_GATE_LATE") && atoi(getenv("LLAMA_GLIMMER_GATE_LATE")) != 0;
-            if (!gate_late) {
+            // the last layer of a prompt's batch without outputs: its K and V are stored, nothing else is worked out (LLAMA_GLIMMER_KV_ONLY=0: the whole layer)
+            static const bool kv_only_on = !getenv("LLAMA_GLIMMER_KV_ONLY") || atoi(getenv("LLAMA_GLIMMER_KV_ONLY")) != 0;
+            const bool kv_only = kv_only_on && il == n_layer - 1 && n_outputs == 0 && inp_out_ids && n_tokens > 32 && ga_try && !use_rope && inp_ga;
+            if (kv_only) {
+                ggml_tensor * op = ggml_glob_attn(ctx0, nullptr, Kcur, Vcur, nullptr, inp_ga->step,
+                        mctx_iswa->get_base()->get_k_all(ctx0, il), mctx_iswa->get_base()->get_v_all(ctx0, il), il_glob, 0.0f);
+                if (ggml_backend_supports_op(wz_backend, op)) {
+                    cb(op, "kv_store", il);
+                    ggml_build_forward_expand(gf, op);
+                    stored = true;
+                }
+            }
+            if (!gate_late && !stored) {
                 ggml_build_forward_expand(gf, Qcur);
                 ggml_build_forward_expand(gf, Kcur);
                 ggml_build_forward_expand(gf, Vcur);
@@ -213,7 +226,7 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
                     }
                 }
             }
-            if (ga_try && !use_rope && il_glob < 13 &&
+            if (!stored && ga_try && !use_rope && il_glob < 13 &&
                     loaded(model.layers[il].attn_q_norm) && loaded(model.layers[il].attn_k_norm) &&
                     ggml_backend_get_device(wz_backend) == model.dev_layer(il)) {
                 const float q_scale = static_cast<const llama_model_muse_glimmer &>(model).wz_q_scales()[il];
@@ -242,7 +255,9 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
             il_swa  += use_rope ? 1 : 0;
             il_glob += use_rope ? 0 : 1;
 
-            if (fused) {
+            if (stored) {
+                cur = inpSA;   // no row of it is taken
+            } else if (fused) {
                 cur = fused;
                 cb(cur, "attn_gated", il);
             } else {
@@ -279,15 +294,22 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
             cb(cur, "attn_gated", il);
             }
 
-            cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
-            cb(cur, "attn_o_proj", il);
+            if (!stored) {
+                cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+                cb(cur, "attn_o_proj", il);
+            }
         }
 
+        const bool crop = il == n_layer - 1 && inp_out_ids;
+        if (crop && n_outputs == 0) {   // before the norm: no row is left for it
+            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
+            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+        }
         cur = ggml_rms_norm(ctx0, cur, post_norm_eps);
         cur = ggml_mul(ctx0, cur, model.layers[il].attn_post_norm);
         cb(cur, "attn_post_norm", il);
 
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (crop && n_outputs != 0) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }

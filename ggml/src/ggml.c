@@ -6764,20 +6764,24 @@ struct ggml_tensor * ggml_glob_attn(
         struct ggml_tensor  * kv_v,
         int32_t               layer,
         float                 q_scale) {
-    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32);
-    const int64_t n_t = ggml_nelements(q) / (q->ne[0] == 128 ? 128 * q->ne[1] : q->ne[0]);   // [128, heads, n_t] or [heads * 128, n_t]
-    GGML_ASSERT(step->type == GGML_TYPE_I32 && ggml_nelements(step) == GGML_GLOB_ATTN_STEP_WORDS(n_t));
-    GGML_ASSERT(ggml_nelements(q) % n_t == 0 && ggml_nelements(q) == ggml_nelements(gate) && ggml_nelements(k) == ggml_nelements(v));
+    const bool store = q == NULL;   // K and V stored, no attention
+    GGML_ASSERT(store == (gate == NULL));
+    GGML_ASSERT(k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 && (store || (q->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32)));
+    const struct ggml_tensor * r = store ? k : q;
+    const int64_t n_t = ggml_nelements(r) / (r->ne[0] == 128 ? 128 * r->ne[1] : r->ne[0]);   // [128, heads, n_t] or [heads * 128, n_t]
+    GGML_ASSERT(step->type == GGML_TYPE_I32 && ggml_nelements(step) == GGML_GLOB_ATTN_STEP_WORDS(n_t) && (!store || n_t > 32));
+    GGML_ASSERT(ggml_nelements(r) % n_t == 0 && (store || ggml_nelements(q) == ggml_nelements(gate)) && ggml_nelements(k) == ggml_nelements(v));
     GGML_ASSERT(kv_k->type == GGML_TYPE_KV4 && kv_v->type == GGML_TYPE_KV4);
 
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ggml_nelements(q) / n_t, n_t);
+    struct ggml_tensor * result = store ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ggml_nelements(q) / n_t, n_t);
 
     ggml_set_op_params_i32(result, 0, 1);   // mode: the full-attention layers
     ggml_set_op_params_i32(result, 1, layer);
     ggml_set_op_params_f32(result, 2, q_scale);
+    ggml_set_op_params_i32(result, 3, store);
 
     result->op     = GGML_OP_WIN_ATTN;
-    result->src[0] = q;
+    result->src[0] = store ? k : q;
     result->src[1] = k;
     result->src[2] = v;
     result->src[3] = gate;
