@@ -1727,8 +1727,11 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
     // prefetch: RX 7900 XT, PCIe 3.0, -ub 9536, MTP, prompts of ~295 / 440 / 647 tokens read in 3.1 - 3.6 s through the
     // ring against 1.3 - 1.5 / 1.7 - 1.9 / 2.3 - 2.7 s hosted; they meet at ~800 tokens, the hosted path's 8191 rows
     // (12 Nov.; seen on an RX 6800 XT too, #46)
+    // KF4 experts in tiles: the card reads those the cache does not hold in RAM, and only the hosted path's kernels read tiles.
+    // The prefetch took the blocks of 64 to 127 tokens (512 routed rows, the ring starts at 128): an abort in ggml-cuda
+    static const bool kf4_tiles = getenv("GGML_KF4_FILE_TILES") && atoi(getenv("GGML_KF4_FILE_TILES")) != 0;
     for (const auto & c : candidates) {
-        if (c.rows <= limit || c.ring || c.rows < c.floor) {
+        if (c.rows <= limit || c.ring || c.rows < c.floor || (kf4_tiles && c.gate->src[0]->type == GGML_TYPE_KF4)) {
             sched->moe_hosted->insert(c.gate);
             sched->moe_hosted->insert(c.up);
             sched->moe_hosted->insert(c.down);
