@@ -9,6 +9,9 @@
 
 #include "server-common.h"
 
+#include <list>
+#include <mutex>
+#include <algorithm>
 #include <random>
 #include <sstream>
 #include <fstream>
@@ -908,6 +911,95 @@ json json_get_nested_values(const std::vector<std::string> & paths, const json &
     return result;
 }
 
+// A chat's next turn sends the whole conversation again: the tokens before the last message marker (a control token) it has in
+// common with a recent prompt are that prompt's, only what follows is tokenized (43 ms for 800k characters). A control token splits
+// the text before anything else is done with it, so both sides are tokenized on their own. LLAMA_TOKENIZE_CACHE=0: off
+struct tokenized_text {
+    std::string  text;
+    llama_tokens tokens;
+    std::vector<std::pair<size_t, size_t>> cuts;   // position of a marker in the text, index of its token; the last first
+};
+
+static llama_tokens tokenize_text(const llama_vocab * vocab, std::string text, bool add_special, bool parse_special) {
+    static const bool on = !getenv("LLAMA_TOKENIZE_CACHE") || atoi(getenv("LLAMA_TOKENIZE_CACHE")) != 0;
+    static std::mutex mu;
+    static std::list<std::shared_ptr<const tokenized_text>> recent;
+    constexpr size_t n_keep = 4, n_cuts = 8, min_text = 16 << 10, max_tail = 64 << 10;
+
+    const auto type = llama_vocab_type(vocab);
+    if (!on || !add_special || !parse_special || text.size() < min_text || llama_vocab_get_add_eos(vocab) ||
+            (type != LLAMA_VOCAB_TYPE_BPE && type != LLAMA_VOCAB_TYPE_SPM)) {
+        return common_tokenize(vocab, text, add_special, parse_special);
+    }
+
+    std::list<std::shared_ptr<const tokenized_text>> known;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        known = recent;
+    }
+    std::shared_ptr<const tokenized_text> base;
+    std::pair<size_t, size_t> cut = { 0, 0 };
+    for (const auto & k : known) {
+        const size_t n = std::min(k->text.size(), text.size());
+        const size_t same = std::mismatch(text.begin(), text.begin() + n, k->text.begin()).first - text.begin();
+        for (const auto & c : k->cuts) {
+            // the marker whole, and what could make a longer one of it
+            if (c.first + 64 <= same || same == k->text.size()) {
+                if (c.first > cut.first) {
+                    base = k;
+                    cut  = c;
+                }
+                break;
+            }
+        }
+    }
+
+    auto cur = std::make_shared<tokenized_text>();
+    if (base) {
+        cur->tokens.assign(base->tokens.begin(), base->tokens.begin() + cut.second);
+        const auto tail = common_tokenize(vocab, text.substr(cut.first), false, true);
+        cur->tokens.insert(cur->tokens.end(), tail.begin(), tail.end());
+    } else {
+        cur->tokens = common_tokenize(vocab, text, add_special, parse_special);
+    }
+
+    // the last markers and where they are in the text, checked: the text from the first of them gives the same tokens
+    size_t end = text.size();
+    for (size_t i = cur->tokens.size(); i-- > 1 && cur->cuts.size() < n_cuts; ) {
+        const llama_token id = cur->tokens[i];
+        if (!(llama_vocab_get_attr(vocab, id) & LLAMA_TOKEN_ATTR_CONTROL)) {
+            continue;
+        }
+        const std::string mark = llama_vocab_get_text(vocab, id);
+        const size_t pos = mark.empty() || end < mark.size() ? std::string::npos : text.rfind(mark, end - mark.size());
+        if (pos == std::string::npos || pos == 0 || text.size() - pos > max_tail) {
+            break;
+        }
+        cur->cuts.push_back({ pos, i });
+        end = pos;
+    }
+    if (!cur->cuts.empty()) {
+        const auto & c = cur->cuts.back();
+        const auto tail = common_tokenize(vocab, text.substr(c.first), false, true);
+        if (tail.size() != cur->tokens.size() - c.second || !std::equal(tail.begin(), tail.end(), cur->tokens.begin() + c.second)) {
+            cur->cuts.clear();
+        }
+    }
+    llama_tokens res = cur->tokens;
+    if (!cur->cuts.empty()) {
+        cur->text = std::move(text);
+        std::lock_guard<std::mutex> lock(mu);
+        if (base) {
+            recent.remove(base);
+        }
+        recent.push_front(std::move(cur));
+        if (recent.size() > n_keep) {
+            recent.pop_back();
+        }
+    }
+    return res;
+}
+
 llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt, bool add_special, bool parse_special) {
     // If `add_bos` is true, we only add BOS, when json_prompt is a string,
     // or the first element of the json_prompt array is a string.
@@ -938,7 +1030,7 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
         }
     } else {
         auto s = json_prompt.template get<std::string>();
-        prompt_tokens = common_tokenize(vocab, s, add_special, parse_special);
+        prompt_tokens = tokenize_text(vocab, std::move(s), add_special, parse_special);
     }
 
     return prompt_tokens;

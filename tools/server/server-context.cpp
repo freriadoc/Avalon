@@ -666,7 +666,15 @@ struct server_slot {
 
         int n_text = 0;
 
-        for (int i = 0; i < (int) prompt.tokens.size(); i++) {
+        // the samplers remember a window of the last tokens only: the prompt's end fills it (39 ms for 249k tokens otherwise)
+        const auto & sp = task->params.sampling;
+        const int n_win = std::max({ 32, sp.n_prev, sp.penalty_last_n, sp.dry_penalty_last_n });
+        int i0 = (int) prompt.tokens.size();
+        for (int n = 0; i0 > 0 && n < n_win; ) {
+            n += prompt.tokens[--i0] != LLAMA_TOKEN_NULL;
+        }
+
+        for (int i = i0; i < (int) prompt.tokens.size(); i++) {
             const llama_token id = prompt.tokens[i];
 
             if (id != LLAMA_TOKEN_NULL) {
@@ -3233,7 +3241,7 @@ private:
         }
         // a checkpoint from a snapshot takes the draft's state after the whole batch: a restore removes the later
         // positions (seq_rm) after loading it
-        if (n_captured > 0 && n_swa > 0 && ctx_dft) {
+        if (n_captured > 0 && ctx_dft) {
             ckpt_pending_size_dft = llama_state_seq_capture(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         }
         if (n_captured == 0 || ckpt_pending_size_dft == 0) {
@@ -4040,6 +4048,10 @@ private:
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
                 post_decode(n_tokens, off);
+                // the first token is sent: the state before the prompt's end is copied beside the first step's compute (7 ms for 64 MiB)
+                if (ckpt_pending && spec && slots[ckpt_pending_slot].state == SLOT_STATE_GENERATING) {
+                    ckpt_pending_held = true;
+                }
                 if (!ckpt_pending_held) {
                     checkpoint_finish();   // after the tokens of this decode are sent
                 }
@@ -4787,6 +4799,14 @@ private:
                         return false;
                     };
 
+                    // a batch near the prompt's end opens with a checkpoint: a user message a few tokens after it (a chat's next turn, 3
+                    // tokens) needs no pass of its own for another (~45 ms and a state copied twice, qwen4exp on an RTX 3090)
+                    const int32_t n_open = slot.prompt.n_tokens();
+                    const auto near_open = [&](int64_t n_tokens) {
+                        return n_open >= ckpt_user_min && n_tokens > n_open && n_tokens - n_open < 32 &&
+                               (ckpt_made(n_open) || (n_open == (int32_t) slot.stats.n_prompt_cached && slot.task->n_tokens() < n_tokens + n_ubatch));
+                    };
+
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // the prompt tokens up to the next forced break (the end, a checkpoint offset, the last user message) go in
@@ -4854,7 +4874,7 @@ private:
                                     stop = s;
                                 }
                             }
-                            if (last_user_pos > pos && last_user_pos < stop && !ckpt_made(last_user_pos)) {
+                            if (last_user_pos > pos && last_user_pos < stop && !ckpt_made(last_user_pos) && !near_open(last_user_pos)) {
                                 stop = last_user_pos;
                             }
                         }
@@ -4868,25 +4888,23 @@ private:
                         }
                     }
 
-                    // TEST (LLAMA_SHORT_READ=N, 0: off): a new part of at most N tokens after a cached prefix (a chat turn) is read by pieces of 32,
-                    // 16, 8, 4, 2 and 1 tokens: the graphs kept for small ubatches are one per token count, and a turn's count is new nearly
-                    // every time (graph built, placed and launched by the host); these six serve every length
-                    static const int32_t short_read = getenv("LLAMA_SHORT_READ") ? atoi(getenv("LLAMA_SHORT_READ")) : 0;
-                    static const int32_t short_max  = getenv("LLAMA_SHORT_READ_W") ? atoi(getenv("LLAMA_SHORT_READ_W")) : 32;
+                    // a chat's next turn, a new part of at most N tokens after a cached prefix, is read by the graphs of the drafter's
+                    // verifications (1 to n_max + 1 tokens, an output each), kept since the start: a length of its own was a graph built,
+                    // placed and launched by the host, dearer than the tokens up to ~65 of them (RTX 3090, RX 7900 XT).
+                    // LLAMA_SHORT_READ=0: off
+                    static const int32_t short_env = getenv("LLAMA_SHORT_READ") ? atoi(getenv("LLAMA_SHORT_READ")) : 64;
+                    const int32_t short_max  = spec ? std::min(8, common_speculative_n_max(spec.get()) + 1) : 0;
+                    const int32_t short_read = short_max >= 4 && slot.can_speculate() ? short_env : 0;
                     const bool short_win = short_read > 0 && slot.stats.n_prompt_cached > 0 && params_base.n_parallel == 1 && !has_mtmd &&
                         slot.task->n_tokens() - slot.stats.n_prompt_cached <= short_read;
                     if (short_win) {
                         const int32_t pos = slot.prompt.n_tokens();
                         int32_t r = slot.task->n_tokens() - pos;
                         r = r > 4 ? r - 4 : r;
-                        if (last_user_pos > pos && last_user_pos < pos + r) {
+                        if (last_user_pos > pos && last_user_pos < pos + r && !near_open(last_user_pos)) {
                             r = last_user_pos - pos;
                         }
-                        int32_t w = short_max;
-                        while (w > r) {
-                            w /= 2;
-                        }
-                        n_batch_cur = std::min<int32_t>(n_batch_cur, (int32_t) batch.size() + std::max(1, w));
+                        n_batch_cur = std::min<int32_t>(n_batch_cur, (int32_t) batch.size() + std::max(1, std::min(short_max, r)));
                     }
 
                     // add prompt tokens for processing in the current batch
@@ -4921,7 +4939,7 @@ private:
                         add_ok &= batch.add(slot.id,
                             cur_tok,
                             /* pos       = */ slot.prompt.tokens.pos_next(),
-                            /* output    = */ slot.need_embd(),
+                            /* output    = */ slot.need_embd() || (short_win && slot.task->n_tokens() - n_open > 4),
                             /* is_prompt = */ true);
                         if (!slot.task->decision.order.empty()) {
                             batch.set_decision_order(batch.size() - 1, slot.task->decision.order[slot.prompt.n_tokens()]);
@@ -4936,7 +4954,7 @@ private:
                             const int64_t last_ckpt = use_snaps && !snaps_cur.empty() ? snaps_cur.back().n_tokens :
                                                       checkpoints.empty() ? -1 : checkpoints.back().n_tokens;
 
-                            if (pos == last_user_pos || last_ckpt < 0 || pos > last_ckpt + params_base.checkpoint_min_step) {
+                            if (!near_open(pos) && (pos == last_user_pos || last_ckpt < 0 || pos > last_ckpt + params_base.checkpoint_min_step)) {
                                 if (!use_snaps) {
                                     break;
                                 }
@@ -4991,8 +5009,8 @@ private:
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
                     bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
-                    if (short_win && slot.task->n_tokens() - n_tokens_start > 4) {
-                        near_prompt_end = false;   // no checkpoint per piece: the last user message's and the one 4 tokens before the end
+                    if (short_win && slot.task->n_tokens() - n_tokens_start > 4 && n_tokens_start > (int32_t) slot.stats.n_prompt_cached) {
+                        near_prompt_end = false;   // no checkpoint per piece: the first one's, the last user message's and the one 4 tokens before the end
                     }
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
@@ -5152,7 +5170,9 @@ private:
 
         bool has_output = false;
         for (int i = off; i < off + batch.view.size(); ++i) {
-            has_output |= batch.tokens[i].output;
+            // the outputs of a prompt's inner piece (short_win) are read by nobody
+            const auto & t = batch.tokens[i];
+            has_output |= t.output && !(spec && slots[t.id_slot].state == SLOT_STATE_PROCESSING_PROMPT && !slots[t.id_slot].need_embd());
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding

@@ -2572,7 +2572,7 @@ void common_checkpoint_spare::prepare(bool answer_done) {
         worker.join();   // done (busy is false): returns at once
     }
     busy = true;
-    const size_t n = largest + ((size_t) 1 << 20);
+    const size_t n = largest + ((size_t) 4 << 20);   // 63.1 to 65.9 MiB within a chat (qwen4exp)
     worker = std::thread([this, n, k = need - ready] {
         for (size_t i = 0; i < k; ++i) {
             std::vector<uint8_t> fresh(n);
