@@ -1065,7 +1065,10 @@ public:
     ggml_context_ptr ctx_compute;
 
     // memory buffers used to evaluate the model
-    std::vector<uint8_t> buf_compute_meta;
+    // not cleared: it is sized for the largest graph (a node for two tokens of the ubatch), of which a generated token's
+    // graph touches a few MiB; clearing it took 26 ms and ~100 MiB of RAM for each shape kept (Qwen4, -ub 32768)
+    std::unique_ptr<uint8_t[]> buf_compute_meta;
+    size_t                     buf_compute_meta_size = 0;
 
     ggml_cgraph * gf;
 
