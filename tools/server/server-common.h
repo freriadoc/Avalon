@@ -261,6 +261,10 @@ public:
 
     size_t get_common_prefix(const server_tokens & b) const;
 
+    // where the text of these tokens is the text of the cached ones split otherwise, take the cached tokens (a model does not always write the
+    // tokenizer's own split: quotes, dashes, emojis). The spans follow. Returns the number of places replaced
+    size_t keep_split(const server_tokens & cached, const llama_vocab * vocab, common_chat_msg_spans & spans);
+
     // split the tokens into message spans, skipping over media chunks
     common_chat_msg_spans find_message_spans(const common_chat_msg_delimiters & delims) const;
 

@@ -3493,6 +3493,22 @@ private:
 
                     const int id_task = task.id;
 
+                    // a chat's next turn: the answer as the model wrote it, not as the tokenizer splits its text. A recurrent state does not
+                    // go back to the first token that differs: the whole answer was read again (Qwen4 on an RTX 3090, 160 tokens: 120 ms; 15 of
+                    // 80 second turns). LLAMA_SERVER_KEEP_SPLIT=0: off
+                    static const bool keep_split = !getenv("LLAMA_SERVER_KEEP_SPLIT") || atoi(getenv("LLAMA_SERVER_KEEP_SPLIT")) != 0;
+                    if (keep_split && task.type == SERVER_TASK_TYPE_COMPLETION && task.params.cache_prompt && !task.params.message_spans.spans.empty() &&
+                            task.n_tokens_shared == 0) {
+                        for (server_slot & s : slots) {
+                            if (s.is_processing() || (task.id_slot != -1 && s.id != task.id_slot)) {
+                                continue;
+                            }
+                            if (const size_t n = task.tokens.keep_split(s.prompt.tokens, vocab, task.params.message_spans)) {
+                                SLT_INF(s, "same text split otherwise at %zu places: the cached tokens kept\n", n);
+                            }
+                        }
+                    }
+
                     server_slot * slot = get_available_slot(task);
 
                     //

@@ -791,6 +791,68 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     return max_idx; // all tokens are equal
 }
 
+size_t server_tokens::keep_split(const server_tokens & cached, const llama_vocab * vocab, common_chat_msg_spans & spans) {
+    const llama_tokens & c = cached.tokens;
+    size_t i = cached.get_common_prefix(*this), j = i, n_kept = 0;
+    if (!map_idx_to_media.empty() || !cached.map_idx_to_media.empty() || i >= c.size() || i >= tokens.size()) {
+        return 0;
+    }
+    llama_tokens out(tokens.begin(), tokens.begin() + j);
+    std::vector<std::pair<size_t, size_t>> moved;   // from this position on, the new one
+    while (i < c.size() && j < tokens.size()) {
+        if (c[i] == tokens[j]) {
+            out.push_back(c[i++]);
+            j++;
+            continue;
+        }
+        // both read on until they end at the same byte
+        std::string sc, st;
+        size_t ic = i, jt = j;
+        bool same = true;
+        do {
+            const bool from_c = sc.size() <= st.size();
+            const llama_tokens & v = from_c ? c : tokens;
+            size_t & k = from_c ? ic : jt;
+            if (k >= v.size() || v[k] == LLAMA_TOKEN_NULL || llama_vocab_is_control(vocab, v[k])) {
+                same = false;
+                break;
+            }
+            const size_t n0 = std::min(sc.size(), st.size());
+            (from_c ? sc : st) += common_token_to_piece(vocab, v[k++], true);
+            const size_t n1 = std::min(sc.size(), st.size());
+            same = sc.compare(n0, n1 - n0, st, n0, n1 - n0) == 0;
+        } while (same && (sc.empty() || sc.size() != st.size()));
+        if (!same) {
+            break;
+        }
+        out.insert(out.end(), c.begin() + i, c.begin() + ic);
+        i = ic;
+        j = jt;
+        moved.emplace_back(j, out.size());
+        n_kept++;
+    }
+    if (n_kept == 0) {
+        return 0;
+    }
+    out.insert(out.end(), tokens.begin() + j, tokens.end());
+    tokens = std::move(out);
+    const auto to_new = [&](const size_t p) {
+        size_t r = p;
+        for (const auto & [from, to] : moved) {
+            if (from <= p) {
+                r = to + (p - from);
+            }
+        }
+        return r;
+    };
+    for (auto & s : spans.spans) {
+        const size_t end = to_new(s.pos + s.len);
+        s.pos = to_new(s.pos);
+        s.len = end - s.pos;
+    }
+    return n_kept;
+}
+
 common_chat_msg_spans server_tokens::find_message_spans(const common_chat_msg_delimiters & delims) const {
     std::map<size_t, size_t> skips;
     for (const auto & it : map_idx_to_media) {
