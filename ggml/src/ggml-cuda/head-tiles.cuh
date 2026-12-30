@@ -10,8 +10,8 @@
 // that was not given the rows). release: a buffer goes away
 bool ggml_cuda_head_tiles_prepare(const ggml_tensor * w, int device);
 bool ggml_cuda_head_tiles_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
-// GGML_CUDA_HEAD_SCREEN4: the product cgraph->nodes[i] of a head in tiles and the greedy choices of all its rows, through a 4-bit
-// copy of the head (a screen, then its best rows computed on the tiles). The number of nodes covered after i, 0: not done
+// GGML_CUDA_HEAD_SCREEN: the product cgraph->nodes[i] of a head in tiles and the greedy choices of all its rows, through the high
+// bits of its tiles (a screen, then its best rows computed on all their bits). The number of nodes covered after i, 0: not done
 int ggml_cuda_head_tiles_choose(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 bool ggml_cuda_head_tiles_placed(const ggml_tensor * t);
 bool ggml_cuda_head_tiles_get(const ggml_tensor * t, void * data, size_t offset, size_t size);

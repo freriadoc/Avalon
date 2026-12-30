@@ -79,14 +79,14 @@ template <int NT> static __global__ void __launch_bounds__(256) k_scores(const u
 }
 
 // the largest score of every 64 tokens, `parts` blocks a place
-static __global__ void __launch_bounds__(256) k_pick_max(const float * __restrict__ z, const int cn, const int parts, float * __restrict__ gmx) {
+template <int NGT = NG> static __global__ void __launch_bounds__(256) k_pick_max(const float * __restrict__ z, const int cn, const int parts, float * __restrict__ gmx) {
     const int q = blockIdx.x / parts, part = blockIdx.x % parts, ng = cn / GRP, g0 = (int) ((int64_t) ng * part / parts), g1 = (int) ((int64_t) ng * (part + 1) / parts);
     const float * r = z + (int64_t) q * cn;
     for (int g = g0 + threadIdx.x; g < g1; g += 256) {
         float x = -1e38f;
 #pragma unroll
         for (int i = 0; i < GRP / 4; i++) { const float4 f = reinterpret_cast<const float4 *>(r + (int64_t) g * GRP)[i]; x = fmaxf(x, fmaxf(fmaxf(f.x, f.y), fmaxf(f.z, f.w))); }
-        gmx[(int64_t) q * NG + g] = x;
+        gmx[(int64_t) q * NGT + g] = x;
     }
 }
 VT_DI float block_max(float v, float * sv) {
@@ -120,15 +120,15 @@ VT_DI int reach_all(const int * bins, const int want, const int most, int * wsum
     return b;
 }
 // list [place][PICK_MOST], count [place]: at least `want` tokens, all whose score lies within a distance of the best one; fewer, but 16 at least, if the next ones are too many
-template <int MOST = PICK_MOST> static __global__ void __launch_bounds__(TH) k_pick_list(const float * __restrict__ z, const float * __restrict__ gmx, const int cn, const int most, const int first, int * __restrict__ list, int * __restrict__ count) {
-    __shared__ float gm[NG], sv[TH / 32];
-    __shared__ int bins[BINS], si[TH / 32], sj[TH / 32], near[NG], ci[NG], ln, n, kept;
+template <int MOST = PICK_MOST, int NGT = NG> static __global__ void __launch_bounds__(TH) k_pick_list(const float * __restrict__ z, const float * __restrict__ gmx, const int cn, const int most, const int first, int * __restrict__ list, int * __restrict__ count) {
+    __shared__ float gm[NGT], sv[TH / 32];
+    __shared__ int bins[BINS], si[TH / 32], sj[TH / 32], near[NGT], ci[NGT], ln, n, kept;
     const int tid = threadIdx.x, q = blockIdx.x, ng = cn / GRP;
     const int want = q == 0 ? first : most;                  // first: the draft block's first row is the last accepted token: nobody reads its logits
     const float * r = z + (int64_t) q * cn;
     list += (int64_t) q * PICK_MOST;
     float top = -1e38f, low = 1e38f;
-    for (int g = tid; g < ng; g += TH) { const float x = gmx[(int64_t) q * NG + g]; gm[g] = x, top = fmaxf(top, x), low = fminf(low, x); }
+    for (int g = tid; g < ng; g += TH) { const float x = gmx[(int64_t) q * NGT + g]; gm[g] = x, top = fmaxf(top, x), low = fminf(low, x); }
     if (tid < BINS) bins[tid] = 0;
     if (tid == 0) ln = n = kept = 0;
     top = block_max(top, sv), low = -block_max(-low, sv);
@@ -136,7 +136,7 @@ template <int MOST = PICK_MOST> static __global__ void __launch_bounds__(TH) k_p
     const float s1 = fmaxf((top - low) * (1.f / BINS), 1e-6f);
     for (int g = tid; g < ng; g += TH) atomicAdd(bins + min(BINS - 1, (int) ((top - gm[g]) / s1)), 1);
     __syncthreads();
-    const float D = (reach_all(bins, want, NG, si, sj) + 1.01f) * s1, s2 = D * (1.f / BINS);
+    const float D = (reach_all(bins, want, NGT, si, sj) + 1.01f) * s1, s2 = D * (1.f / BINS);
     if (tid < BINS) bins[tid] = 0;
     for (int g = tid; g < ng; g += TH) if (top - gm[g] < D) near[atomicAdd(&ln, 1)] = g;
     __syncthreads();
@@ -156,11 +156,11 @@ template <int MOST = PICK_MOST> static __global__ void __launch_bounds__(TH) k_p
             }
         }
     };
-    each([&](int b, int i, float d) { atomicAdd(bins + b, 1); const int k = atomicAdd(&kept, 1); if (k < NG) gm[k] = d, ci[k] = i; });   // (gm is free: the near groups are known)
+    each([&](int b, int i, float d) { atomicAdd(bins + b, 1); const int k = atomicAdd(&kept, 1); if (k < NGT) gm[k] = d, ci[k] = i; });   // (gm is free: the near groups are known)
     __syncthreads();
     const int last = reach_all(bins, want, MOST, si, sj);
     auto take = [&](int b, int i, float) { if (b <= last) { const int k = atomicAdd(&n, 1); if (k < MOST) list[k] = i; } };
-    if (kept <= NG) { for (int e = tid; e < kept; e += TH) take(min(BINS - 1, (int) (gm[e] / s2)), ci[e], 0.f); }
+    if (kept <= NGT) { for (int e = tid; e < kept; e += TH) take(min(BINS - 1, (int) (gm[e] / s2)), ci[e], 0.f); }
     else each(take);
     __syncthreads();
     if (tid == 0) count[q] = min(n, MOST);
@@ -546,7 +546,7 @@ void ggml_cuda_screen_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * s
 void ggml_cuda_screen_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     scr::State & s = *(scr::State *) ctx.screen;
     cudaStream_t st = ctx.stream(); float * z = (float *) dst->src[0]->data; const int parts = 5;
-    scr::k_pick_max<<<s.T * parts, 256, 0, st>>>(z, s.n, parts, s.gmx);
+    scr::k_pick_max<><<<s.T * parts, 256, 0, st>>>(z, s.n, parts, s.gmx);
     scr::k_pick_list<><<<s.T, scr::TH, 0, st>>>(z, s.gmx, s.n, s.want, scr::CANDS, s.list, s.count);
     (ggml_cuda_head_planes_is(dst->src[0]->src[0]) ? scr::k_exact<8, true> : scr::k_exact<8, false>)<<<s.T * scr::SHARES, scr::XT, 0, st>>>(s.head, s.q, s.xs + scr::LDT, scr::LDT, s.list, s.count, s.val, s.id);
     scr::k_merge<<<s.T, scr::SHARES * scr::CANDS, 0, st>>>(s.val, s.id, (int) dst->ne[0], (int *) dst->data, z, s.n);
@@ -600,6 +600,13 @@ void ggml_cuda_head_planes_mul(ggml_backend_cuda_context & ctx, const ggml_tenso
     }
     CUDA_CHECK(cudaGetLastError());
 }
+void ggml_cuda_pick_lists(const float * z, float * gmx, const int N, const int n, const int most, int * list, int * count, cudaStream_t st) {
+    static_assert(GGML_CUDA_PICK_LD == scr::PICK_MOST, "the lists' rows");
+    GGML_ASSERT(N % scr::GRP == 0 && N <= GGML_CUDA_PICK_GROUPS * scr::GRP);
+    const int parts = 5;
+    scr::k_pick_max<GGML_CUDA_PICK_GROUPS><<<n * parts, 256, 0, st>>>(z, N, parts, gmx);
+    scr::k_pick_list<scr::KMOST, GGML_CUDA_PICK_GROUPS><<<n, scr::TH, 0, st>>>(z, gmx, N, most, most, list, count);
+}
 int ggml_cuda_head_planes_choose(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     static const int want = getenv("GGML_CUDA_HEAD_PLANES") ? atoi(getenv("GGML_CUDA_HEAD_PLANES")) : 1;
     const ggml_tensor * m = cgraph->nodes[i], * w = m->src[0], * x = m->src[1];
@@ -632,7 +639,7 @@ int ggml_cuda_head_planes_choose(ggml_backend_cuda_context & ctx, const ggml_cgr
     for (int t = 0; t < T; t += 32) {
         const int n = std::min(32, (int) T - t); const int8_t * qt = qp + (int64_t) t * w->ne[0];
         scr::planes_product((const uint4 *) w->data, (int) N / 16, n, ldt, qt, xp + t, z, N, false, st);
-        scr::k_pick_max<<<n * parts, 256, 0, st>>>(z, (int) N, parts, gmx.get());
+        scr::k_pick_max<><<<n * parts, 256, 0, st>>>(z, (int) N, parts, gmx.get());
         scr::k_pick_list<scr::KMOST><<<n, scr::TH, 0, st>>>(z, gmx.get(), (int) N, most, most, list.get(), count.get());
         scr::k_exact_best<4><<<n, scr::XT, 0, st>>>((const uint4 *) w->data, qt, xp + t, ldt, list.get(), count.get(), c.s0, c.s1, c.cap, c.dst, t);
     }
@@ -647,5 +654,6 @@ void ggml_cuda_screen_top_k(ggml_backend_cuda_context &, ggml_tensor *) {}
 void ggml_cuda_head_planes_split(const uint4 *, uint4 *, int, cudaStream_t) {}
 void ggml_cuda_head_planes_join(const uint4 *, uint4 *, int, cudaStream_t) {}
 int  ggml_cuda_head_planes_choose(ggml_backend_cuda_context &, const ggml_cgraph *, int) { return 0; }
+void ggml_cuda_pick_lists(const float *, float *, int, int, int, int *, int *, cudaStream_t) {}
 void ggml_cuda_head_planes_mul(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {}
 #endif

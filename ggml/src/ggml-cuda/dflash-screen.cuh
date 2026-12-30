@@ -20,3 +20,7 @@ void ggml_cuda_head_planes_join(const uint4 * planes, uint4 * tiles, int n, cuda
 int  ggml_cuda_head_planes_choose(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 // the whole product by a head in planes, any number of rows
 void ggml_cuda_head_planes_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * src1, ggml_tensor * dst);
+// the best rows of n (<= 32) score rows z of N tokens, all of the wanted ones and those as near: list [n][GGML_CUDA_PICK_LD], count [n]. gmx: scratch,
+// n x GGML_CUDA_PICK_GROUPS. N: a multiple of 64
+constexpr int GGML_CUDA_PICK_LD = 1024, GGML_CUDA_PICK_GROUPS = 3880;
+void ggml_cuda_pick_lists(const float * z, float * gmx, int N, int n, int most, int * list, int * count, cudaStream_t stream);
