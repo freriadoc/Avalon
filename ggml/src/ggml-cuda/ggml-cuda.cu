@@ -11428,6 +11428,8 @@ static void ggml_cuda_moe_kf_prepare(ggml_backend_cuda_context & ctx, const ggml
         return;
     }
     bool changed = false;
+    static int waits = 0;   // the passes that found iq experts not served yet
+    bool wait = false;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * n = cgraph->nodes[i];
         if (n->op == GGML_OP_MUL_MAT && strncmp(n->name, "ffn_moe_logits-", 15) == 0) {
@@ -11437,6 +11439,8 @@ static void ggml_cuda_moe_kf_prepare(ggml_backend_cuda_context & ctx, const ggml
                 changed |= ggml_cuda_moe_kf_tiles(ctx, a);
                 i = end;
             }
+        } else if (n->op == GGML_OP_MUL_MAT_ID && strncmp(n->name, "ffn_moe_down-", 13) == 0 && n->ne[2] > 0 && n->ne[2] <= 8 && ggml_cuda_moe_kf_iq(n->src[0]->type, n->src[0]->type, ctx.device)) {
+            wait = true;   // reached: its block was not taken
         } else if (n->op == GGML_OP_MUL_MAT_ID && n->src[0]->type == GGML_TYPE_KF4 && !ggml_is_empty(n)) {   // no row: a prompt batch's last layer
             changed |= ggml_cuda_moe_kf_rows(ctx, n->src[0]->data);
         }
@@ -11444,7 +11448,7 @@ static void ggml_cuda_moe_kf_prepare(ggml_backend_cuda_context & ctx, const ggml
     if (changed || seen.size() >= 256) {
         seen.clear();   // a layer changed form: the other graphs may read the former one
     }
-    if (cgraph->uid != 0) {
+    if (cgraph->uid != 0 && !(wait && waits++ < 64)) {
         seen.push_back(cgraph->uid);
     }
 }

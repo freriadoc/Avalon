@@ -5394,6 +5394,9 @@ static void * moe_cache_begin(
     const int only = tied == session->tensor_devices.end() ? -1 : tied->second;
     for (const auto & device_ptr : session->devices) {
         moe_cache_device & device = *device_ptr;
+        if (n_expert == 256 && (only < 0 || device.logical == only)) {
+            ggml_cuda_moe_kf_expect((ggml_type) wtype, device.logical);
+        }
         if ((only >= 0 && device.logical != only) || device.dead.load() || !moe_cache_prepare_budget(*session, device)) {
             continue;
         }
