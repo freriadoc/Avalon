@@ -139,6 +139,10 @@ LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value
 // the HIP runtime synchronize every stream of the device). Returns the outputs reserved, 0 on failure.
 LLAMA_API int32_t llama_output_reserve(struct llama_context * ctx, int32_t n_outputs);
 
+// the output buffer made for n_rows rows at least from its next growth on: it grew at the first step of each larger length,
+// in the middle of an answer (pinned memory freed, taken and cleared: ~300 ms)
+LLAMA_API void llama_set_output_rows_min(struct llama_context * ctx, int32_t n_rows);
+
 // The reservation of the compute graphs that a setting asked for since the last one (a backend sampler, the nextn
 // outputs), made now instead of at the next decode (a server: when it is loaded, not in its first request)
 LLAMA_API void llama_reserve_pending(struct llama_context * ctx);

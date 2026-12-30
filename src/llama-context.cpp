@@ -3805,7 +3805,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
-    const int64_t n_outputs_max = std::max<int64_t>(n_outputs, n_seq_max());
+    const int64_t n_outputs_max = std::max<int64_t>({ n_outputs, n_seq_max(), std::min<int64_t>(output_rows_min, cparams.n_batch) });
 
     const auto n_batch    = cparams.n_batch;
     const auto n_vocab    = vocab.n_tokens();
@@ -6415,6 +6415,10 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 const float * llama_get_layer_inp_dev(llama_context * ctx, uint32_t lid, int64_t * row0, int64_t * n_rows) {
     ctx->synchronize();
     return ctx->get_layer_inp_dev(lid, row0, n_rows);
+}
+
+void llama_set_output_rows_min(llama_context * ctx, int32_t n_rows) {
+    ctx->set_output_rows_min(n_rows);
 }
 
 void llama_set_embeddings_layer_inp_tail(llama_context * ctx, uint32_t n_tail) {

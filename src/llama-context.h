@@ -127,6 +127,7 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
+    void set_output_rows_min(int32_t n) { output_rows_min = n; }                            // llama_set_output_rows_min
     uint32_t reserve_outputs(int32_t n_outputs) { return output_reserve(n_outputs); }   // llama_output_reserve
     void set_nextn_rows_cb(llama_nextn_rows_cb cb, void * user);
     bool set_mtp_h_rows(const ggml_tensor * rows, int64_t n_rows, ggml_backend_t backend, const float * row_first);
@@ -286,6 +287,7 @@ private:
     // Make sure enough space is available for outputs.
     // Returns max number of outputs for which space was reserved.
     uint32_t output_reserve(int32_t n_outputs);
+    int32_t  output_rows_min = 0;   // the output buffer holds at least so many rows (llama_set_output_rows_min)
 
     void output_reorder();
 

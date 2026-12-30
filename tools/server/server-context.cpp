@@ -2404,6 +2404,11 @@ private:
         if (n_max <= 0) {
             return;
         }
+        // the warm-up's steps stop at the draft's own length; a tree or a copy of the text goes up to n_max
+        static const bool rows = !getenv("LLAMA_SPEC_OUTPUT_ROWS") || atoi(getenv("LLAMA_SPEC_OUTPUT_ROWS")) != 0;
+        if (rows && slots.size() == 1) {
+            llama_set_output_rows_min(ctx_tgt, n_max + 1);
+        }
         const std::string text = "The quick brown fox jumps over the lazy dog. A journey of a thousand miles begins with a single step. "
                                  "def main():\n    for i in range(10):\n        print(i * i)\n";
         const auto post = [&](bool warm, json extra, const std::string & text) {
