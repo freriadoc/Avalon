@@ -6695,7 +6695,7 @@ static void moe_cache_heat_note(moe_cache_device & device, int layer_number, con
 }
 
 // GGML_CUDA_MOE_CACHE_PROFILE_SAVE=FILE: at the end of the session, the routed rows counted, added to the file's (a
-// version 2 ranking of the same model), written back as a version 2 ranking (GGML_CUDA_MOE_CACHE_PRELOAD reads it)
+// version 2 ranking of the same model, else it is left alone), written back as a version 2 ranking (GGML_CUDA_MOE_CACHE_PRELOAD reads it)
 static void moe_cache_profile_save_heat(moe_cache_session & session) {
     const char * path = moe_cache_profile_save_path();
     if (!path || session.devices.empty() || session.devices[0]->heat.empty()) {
@@ -6717,7 +6717,12 @@ static void moe_cache_profile_save_heat(moe_cache_session & session) {
     }
     std::vector<moe_cache_ranked_expert> old;
     uint32_t nl = 0, nx = 0;
-    if (moe_cache_ranking_read(path, old, nl, nx) && nx == (uint32_t) ne) {
+    if (moe_cache_ranking_read(path, old, nl, nx)) {
+        const int here = (int) ((total.size() + ne - 1) / ne);
+        if (nx != (uint32_t) ne || std::abs((int) nl - here) > 1) {   // another model's (a layer apart: the same one with or without its MTP layer): never replaced
+            GGML_LOG_WARN("%s: %s ranks %u layers of %u experts, this model has %d of %d: the file is kept, this session's counts are not saved\n", __func__, path, nl, nx, here, (int) ne);
+            return;
+        }
         for (const auto & r : old) {
             const size_t i = (size_t) r.layer * ne + r.expert;
             if (r.expert < ne) {
