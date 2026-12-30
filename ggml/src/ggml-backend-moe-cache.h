@@ -347,7 +347,22 @@ struct ggml_moe_cache_api {
     // GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB, is never discovered: its layer has no shape); 1 otherwise, an unknown layer
     // included (a draft's, before its first presentation)
     int  (*hosts)(void * session, const void * gate, const void * up, const void * down);
+    // whether every GPU of the backend has the attention of a list per query (ggml_qsa_select_tiles of 1) that reads a K
+    // and a V of these types as stored, the V a q8_0 (no f16 copy of the cache: LLAMA_QWEN4_INDEXED_Q8):
+    // ggml-cuda's k_qattn_f16 on RDNA3. null or false: the graph builder converts the K/V to f16 first
+    bool (*qsa_q8v)(int type_k, int type_v, int d_head, int n_head_q, int n_head_kv);
+    // (appended last on purpose: the table's earlier offsets stay those of upstream's libraries; all of libggml-hip,
+    // libggml-base and libllama still ship together)
 };
+
+// the table's layout is the ABI between libggml-base and the provider: members are appended only, every library rebuilt
+#ifdef __cplusplus
+static_assert(sizeof(struct ggml_moe_cache_api) == 56*sizeof(void *), "ggml_moe_cache_api: members are appended only");
+static_assert(offsetof(struct ggml_moe_cache_api, qsa_q8v) == 55*sizeof(void *), "ggml_moe_cache_api: qsa_q8v is no longer last");
+#else
+_Static_assert(sizeof(struct ggml_moe_cache_api) == 56*sizeof(void *), "ggml_moe_cache_api: members are appended only");
+_Static_assert(offsetof(struct ggml_moe_cache_api, qsa_q8v) == 55*sizeof(void *), "ggml_moe_cache_api: qsa_q8v is no longer last");
+#endif
 
 GGML_API struct ggml_moe_cache_api ggml_moe_cache;
 GGML_API void ggml_moe_cache_unregister(const void * owner);

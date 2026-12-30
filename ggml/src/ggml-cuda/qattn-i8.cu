@@ -40,7 +40,7 @@ using namespace ggml_cuda_mma;
 struct qattn_args {
     const char    * Q;      // f32 [256] per (query, head)
     const char    * K;      // q8_0 rows of 256 values
-    const char    * V;      // q4_0 rows of 256 values
+    const char    * V;      // q4_0 rows of 256 values (k_qattn_f16: or q8_0, its V8)
     const int32_t * lists;  // [n_list] per query, then the counts
     const half    * mask;   // [n_list] per query
     float         * out;    // [256] per (query, head)
@@ -406,6 +406,10 @@ struct qattn_f16_smem {
 // against the fork's 28 of 16 bytes. RX 7900 XT, 9536 queries of 2048 cells over 24576, standalone bench: 29.8 ms, KSC
 // 29.3, KSC + ALN 26.5 (the fork's kernel on its int8 K / V: 29.3), the same output bit for bit with and without ALN;
 // a prompt of 19k: the attention 660 -> 589 ms (the fork's: 616).
+// V8 (a q8_0 V, LLAMA_QWEN4_INDEXED_Q8): a wave's two blocks of V are read as K's are (68 bytes from
+// byte 68w, ALN), their 32 codes a block go to the shared rows as they are, where q4_0's two nibbles of a byte go to
+// values i and i + 16: the same positions, so the shared rows, the scales and the products after them are unchanged
+// (the codes -128 .. 127 instead of -8 .. 7: exact in FP16, the sums in FP32)
 #if defined(GGML_USE_HIP) || !defined(_MSC_VER)
 typedef uint32_t qattn_u4a __attribute__((ext_vector_type(4), aligned(4)));
 #else
@@ -416,7 +420,7 @@ struct qattn_u4a { uint32_t v[4]; __host__ __device__ uint32_t operator[](int i)
 // queries, the first's heads on rows [0, G), the second's on [G, 2G) (G = n_head, 2G <= 16: half of every tile was
 // padding at 8 heads a KV head), over the union of their lists (k_qattn_pair_union), each row masked to its own query's
 // cells. A query sees its own cells with the same values; only the online softmax's chunks differ.
-template <bool KSC, bool ALN, bool PAIR>
+template <bool KSC, bool ALN, bool PAIR, bool V8 = false>
 static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
 #if defined(GGML_USE_HIP)
     __shared__ __align__(16) qattn_f16_smem S;
@@ -491,11 +495,30 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
         // every read of the chunk first: the lane's cell (V's two blocks of this wave, the mask), then K's fragments
         const int32_t index = lq[ci*32 + lane];
         const int64_t row = index ^ (index >> 31);
-        uint32_t vr[2][4];
+        constexpr int VW = V8 ? 8 : 4;   // words of codes a block of V
+        uint32_t vr[2][VW];
         half vsc[2];
         const half rm = mq[ci*32 + lane];
         const half rm2 = PAIR ? mq2[ci*32 + lane] : rm;
-        if constexpr (ALN) {
+        if constexpr (ALN && V8) {
+            // 17 words from byte 68w, as K's below: block 2w's scale in the low half of word 0, its codes from byte 2
+            // (shifted), block 2w+1's scale in the high half of word 8, its codes the words 9 .. 16
+            const uint32_t * vp = (const uint32_t *) (Vg + row*a.sV1 + warp*68);
+            uint32_t d[17];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const qattn_u4a w4 = *(const qattn_u4a *) (vp + 4*q);
+                d[4*q] = w4[0]; d[4*q + 1] = w4[1]; d[4*q + 2] = w4[2]; d[4*q + 3] = w4[3];
+            }
+            d[16] = vp[16];
+            vsc[0] = __builtin_bit_cast(half, (uint16_t) (d[0] & 0xFFFFu));
+            vsc[1] = __builtin_bit_cast(half, (uint16_t) (d[8] >> 16));
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                vr[0][j] = __builtin_amdgcn_alignbyte(d[j + 1], d[j], 2);
+                vr[1][j] = d[9 + j];
+            }
+        } else if constexpr (ALN) {
             // 9 words from byte 36w: block 2w's scale in the low half of word 0, its codes from byte 2 (shifted), block
             // 2w+1's scale in the high half of word 4, its codes the words 5 .. 8
             const uint32_t * vp = (const uint32_t *) (Vg + row*a.sV1 + warp*36);
@@ -509,11 +532,13 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
                 vr[1][j] = d[5 + j];
             }
         } else {
+            // a block: 2 bytes of scale, then its codes (q8_0: 32 bytes of 34, q4_0: 16 of 18)
+            constexpr int VB = V8 ? 34 : 18;
 #pragma unroll
             for (int b = 0; b < 2; ++b) {
-                const char * vp = Vg + row*a.sV1 + (2*warp + b)*18;
+                const char * vp = Vg + row*a.sV1 + (2*warp + b)*VB;
                 vsc[b] = *(const half *) vp;
-                memcpy(vr[b], vp + 2, 16);
+                memcpy(vr[b], vp + 2, 4*VW);
             }
         }
         uint32_t kx[2][4][4];
@@ -556,10 +581,15 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
             uint4 * dst = (uint4 *) &S.v[warp][lane][0];
 #pragma unroll
             for (int b = 0; b < 2; ++b) {
-                dst[2*b]     = make_uint4(qattn_q4( vr[b][0]       & 0x0F0F0F0Fu), qattn_q4( vr[b][1]       & 0x0F0F0F0Fu),
-                                          qattn_q4( vr[b][2]       & 0x0F0F0F0Fu), qattn_q4( vr[b][3]       & 0x0F0F0F0Fu));
-                dst[2*b + 1] = make_uint4(qattn_q4((vr[b][0] >> 4) & 0x0F0F0F0Fu), qattn_q4((vr[b][1] >> 4) & 0x0F0F0F0Fu),
-                                          qattn_q4((vr[b][2] >> 4) & 0x0F0F0F0Fu), qattn_q4((vr[b][3] >> 4) & 0x0F0F0F0Fu));
+                if constexpr (V8) {
+                    dst[2*b]     = make_uint4(vr[b][0], vr[b][1], vr[b][2], vr[b][3]);
+                    dst[2*b + 1] = make_uint4(vr[b][4], vr[b][5], vr[b][6], vr[b][7]);
+                } else {
+                    dst[2*b]     = make_uint4(qattn_q4( vr[b][0]       & 0x0F0F0F0Fu), qattn_q4( vr[b][1]       & 0x0F0F0F0Fu),
+                                              qattn_q4( vr[b][2]       & 0x0F0F0F0Fu), qattn_q4( vr[b][3]       & 0x0F0F0F0Fu));
+                    dst[2*b + 1] = make_uint4(qattn_q4((vr[b][0] >> 4) & 0x0F0F0F0Fu), qattn_q4((vr[b][1] >> 4) & 0x0F0F0F0Fu),
+                                              qattn_q4((vr[b][2] >> 4) & 0x0F0F0F0Fu), qattn_q4((vr[b][3] >> 4) & 0x0F0F0F0Fu));
+                }
                 S.vs[warp][b][lane] = __half2float(vsc[b]);
             }
             if (warp == 0) {
@@ -1050,22 +1080,22 @@ static bool qattn_ksc() {
 }
 
 // the k_qattn_f16 variant for these rows: KSC (qattn_ksc), ALN when the rows are 4-byte aligned (GGML_CUDA_QATTN_ALN=0: never)
-template <bool PAIR = false>
+template <bool PAIR = false, bool V8 = false>
 static void qattn_f16_launch(const qattn_args & a, const dim3 grid, const dim3 block, cudaStream_t stream) {
     static const bool aln_on = !getenv("GGML_CUDA_QATTN_ALN") || atoi(getenv("GGML_CUDA_QATTN_ALN")) != 0;
     const bool aln = aln_on && (uintptr_t) a.K % 4 == 0 && (uintptr_t) a.V % 4 == 0 && a.sK1 % 4 == 0 && a.sK2 % 4 == 0 &&
         a.sV1 % 4 == 0 && a.sV2 % 4 == 0;
     if (qattn_ksc()) {
         if (aln) {
-            k_qattn_f16<true, true, PAIR><<<grid, block, 0, stream>>>(a);
+            k_qattn_f16<true, true, PAIR, V8><<<grid, block, 0, stream>>>(a);
         } else {
-            k_qattn_f16<true, false, PAIR><<<grid, block, 0, stream>>>(a);
+            k_qattn_f16<true, false, PAIR, V8><<<grid, block, 0, stream>>>(a);
         }
     } else {
         if (aln) {
-            k_qattn_f16<false, true, PAIR><<<grid, block, 0, stream>>>(a);
+            k_qattn_f16<false, true, PAIR, V8><<<grid, block, 0, stream>>>(a);
         } else {
-            k_qattn_f16<false, false, PAIR><<<grid, block, 0, stream>>>(a);
+            k_qattn_f16<false, false, PAIR, V8><<<grid, block, 0, stream>>>(a);
         }
     }
 }
@@ -1130,6 +1160,15 @@ static bool qattn_f16_pairs(ggml_backend_cuda_context & ctx, const qattn_args & 
 static bool qattn_f16_on(const int cc) {
     static const bool on = !getenv("GGML_CUDA_QATTN_F16") || atoi(getenv("GGML_CUDA_QATTN_F16")) != 0;
     return on && GGML_CUDA_CC_IS_RDNA3(cc);
+}
+
+// the V a list per query reads as stored on this device: q4_0 (every kernel here), q8_0 only by k_qattn_f16 (its V8)
+// and only with LLAMA_QWEN4_INDEXED_Q8=1 (off by default: a q8_0 / q8_0 attention then keeps the
+// dispatch it has without this kernel). The one test of the V's type for the node (ggml_cuda_qattn_i8_applies), its
+// launch and the graph builder (ggml_cuda_qsa_q8v)
+static bool qattn_v_ok(const int cc, const ggml_type type_v) {
+    static const bool indexed_q8 = [] { const char * e = getenv("LLAMA_QWEN4_INDEXED_Q8"); return e && strcmp(e, "1") == 0; }();
+    return type_v == GGML_TYPE_Q4_0 || (indexed_q8 && type_v == GGML_TYPE_Q8_0 && qattn_f16_on(cc));
 }
 
 // the cells from which a list per query replaces the tiles of 16 (ggml_moe_cache.qsa_query_min_kv): 16384 when every
@@ -1451,7 +1490,8 @@ static bool qattn_i8_arch(const int cc) {
 }
 
 // whether the int8 kernel takes this attention: a list per query (ggml_qsa_select_tiles of 1), a q8_0 K and a q4_0 V
-// of 256 values a head, up to 16 heads a KV head, rows the asynchronous copies can take 16 bytes at a time
+// (RDNA3's k_qattn_f16: or a q8_0 V, qattn_v_ok) of 256 values a head, up to 16 heads a KV head, rows the asynchronous
+// copies can take 16 bytes at a time
 bool ggml_cuda_qattn_i8_applies(const int cc, const ggml_tensor * dst) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -1465,10 +1505,27 @@ bool ggml_cuda_qattn_i8_applies(const int cc, const ggml_tensor * dst) {
     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
     return max_bias == 0.0f && logit_softcap == 0.0f &&
-        K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0 && Q->type == GGML_TYPE_F32 &&
+        K->type == GGML_TYPE_Q8_0 && qattn_v_ok(cc, V->type) && Q->type == GGML_TYPE_F32 &&
         Q->ne[0] == 256 && K->ne[0] == 256 && V->ne[0] == 256 && Q->ne[3] == 1 && K->ne[2] > 0 &&
         Q->ne[2] % K->ne[2] == 0 && Q->ne[2] / K->ne[2] <= 16 && Q->nb[0] == sizeof(float) &&
         K->nb[1] % 16 == 0 && K->nb[2] % 16 == 0 && V->nb[1] % 16 == 0 && V->nb[2] % 16 == 0 && mask->ne[0] % 32 == 0;
+}
+
+// ggml_moe_cache.qsa_q8v: every device's list per query reads a q8_0 K and a q8_0 V of these shapes as stored
+// (k_qattn_f16; what ggml_cuda_qattn_i8_applies then takes with a 16-byte aligned cache). Closed with no device
+bool ggml_cuda_qsa_q8v(const int type_k, const int type_v, const int d_head, const int n_head_q, const int n_head_kv) {
+    const ggml_cuda_device_info & info = ggml_cuda_info();
+    if (type_k != GGML_TYPE_Q8_0 || type_v != GGML_TYPE_Q8_0 || d_head != 256 || n_head_kv <= 0 ||
+            n_head_q % n_head_kv != 0 || n_head_q / n_head_kv > 16) {
+        return false;
+    }
+    for (int i = 0; i < info.device_count; i++) {
+        const int cc = info.devices[i].cc;
+        if (!qattn_i8_arch(cc) || !qattn_v_ok(cc, (ggml_type) type_v)) {
+            return false;
+        }
+    }
+    return info.device_count > 0;
 }
 
 void ggml_cuda_qattn_i8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1504,10 +1561,14 @@ void ggml_cuda_qattn_i8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const dim3 grid((unsigned) a.n_q, (unsigned) a.n_head_kv, 1), block(32, 4, 1);
+    // a q8_0 V only to k_qattn_f16 (qattn_v_ok): the other kernels decode q4_0
+    GGML_ASSERT(qattn_v_ok(cc, V->type));
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         k_qattn_i8_nv<<<grid, block, 0, ctx.stream()>>>(a);
     } else if (qattn_f16_on(cc)) {
-        if (!qattn_f16_pairs(ctx, a, block, ctx.stream())) {
+        if (V->type == GGML_TYPE_Q8_0) {
+            qattn_f16_launch<false, true>(a, grid, block, ctx.stream());
+        } else if (!qattn_f16_pairs(ctx, a, block, ctx.stream())) {
             qattn_f16_launch(a, grid, block, ctx.stream());
         }
     } else if (qattn_rdna2_arch(cc)) {
