@@ -169,8 +169,8 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     argmax_f32<<<blocks_num, blocks_dim, 0, stream>>>(src0_d, dst_d, ne00);
 }
 
-constexpr int SOFTCAP_ARGMAX_ROWS = 64;
-struct softcap_argmax_dst { int32_t * p[SOFTCAP_ARGMAX_ROWS]; };
+constexpr int SOFTCAP_ARGMAX_ROWS = GGML_CUDA_SOFTCAP_ROWS;
+using softcap_argmax_dst = ggml_cuda_softcap_dst;
 
 // WRITE: y too; without it, only the choice (nobody reads the capped logits)
 template <bool WRITE> static __global__ void softcap_argmax_split(const float * x, float * y, float * __restrict__ pval, int * __restrict__ pidx, const int64_t ncols,
@@ -215,24 +215,25 @@ static __global__ void softcap_argmax_merge(const float * __restrict__ pval, con
     }
 }
 
-int ggml_cuda_softcap_argmax(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+ggml_cuda_softcap_info ggml_cuda_softcap_match(const ggml_cgraph * cgraph, int i) {
+    ggml_cuda_softcap_info r;
     static const bool on = !getenv("GGML_CUDA_SOFTCAP_ARGMAX") || atoi(getenv("GGML_CUDA_SOFTCAP_ARGMAX")) != 0;
     if (!on || !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { i + 3 }) ||
             ggml_get_unary_op(cgraph->nodes[i + 2]) != GGML_UNARY_OP_TANH) {
-        return 0;
+        return r;
     }
     const ggml_tensor * n0 = cgraph->nodes[i], * n1 = cgraph->nodes[i + 1], * y = cgraph->nodes[i + 3], * x = n0->src[0];
     const int64_t ncols = y->ne[0], nrows = ggml_nrows(y);
     if (n1->src[0] != n0 || cgraph->nodes[i + 2]->src[0] != n1 || y->src[0] != cgraph->nodes[i + 2] || x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(x) || !ggml_is_contiguous(y) || nrows > SOFTCAP_ARGMAX_ROWS || ncols < 32768 ||
             ggml_get_op_params_f32(n0, 1) != 0.0f || ggml_get_op_params_f32(n1, 1) != 0.0f || ggml_get_op_params_f32(y, 1) != 0.0f) {
-        return 0;
+        return r;
     }
     const char * xd = (const char *) x->data, * yd = (const char *) y->data;
     if (xd != yd && xd < yd + ggml_nbytes(y) && yd < xd + ggml_nbytes(x)) {
-        return 0;
+        return r;
     }
-    softcap_argmax_dst dst = {};
+    softcap_argmax_dst & dst = r.dst;
     int last = 0;
     for (int j = i + 4; j < cgraph->n_nodes; ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
@@ -251,12 +252,8 @@ int ggml_cuda_softcap_argmax(ggml_backend_cuda_context & ctx, const ggml_cgraph 
         last = j;
     }
     if (last == 0) {
-        return 0;
+        return r;
     }
-    cudaStream_t stream = ctx.stream();
-    const int parts = ARGMAX_SPLIT * (256 / WARP_SIZE);
-    ggml_cuda_pool_alloc<float> pval(ctx.pool(), nrows * parts);
-    ggml_cuda_pool_alloc<int>   pidx(ctx.pool(), nrows * parts);
     // the graph says that its samplers read each row's best token only (llm_graph_context::build_sampling), no node behind reads the logits: 19 MB a step of 24 rows not written
     static const bool skip = !getenv("GGML_CUDA_SOFTCAP_SKIP") || atoi(getenv("GGML_CUDA_SOFTCAP_SKIP")) != 0;
     bool write = !skip || ((const int32_t *) y->op_params)[4] != 1;
@@ -269,14 +266,32 @@ int ggml_cuda_softcap_argmax(ggml_backend_cuda_context & ctx, const ggml_cgraph 
             write = t != nullptr && (t == y || t->view_src == y);
         }
     }
+    r.covered = last - i; r.nrows = (int) nrows; r.write = write;
+    r.s0 = ggml_get_op_params_f32(n0, 0); r.s1 = ggml_get_op_params_f32(n1, 0); r.cap = ggml_get_op_params_f32(y, 0);
+    return r;
+}
+
+int ggml_cuda_softcap_argmax(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    const ggml_cuda_softcap_info m = ggml_cuda_softcap_match(cgraph, i);
+    if (m.covered == 0) {
+        return 0;
+    }
+    const ggml_tensor * y = cgraph->nodes[i + 3];
+    const float * xd = (const float *) cgraph->nodes[i]->src[0]->data;
+    const int64_t ncols = y->ne[0], nrows = m.nrows;
+    const bool write = m.write;
+    cudaStream_t stream = ctx.stream();
+    const int parts = ARGMAX_SPLIT * (256 / WARP_SIZE);
+    ggml_cuda_pool_alloc<float> pval(ctx.pool(), nrows * parts);
+    ggml_cuda_pool_alloc<int>   pidx(ctx.pool(), nrows * parts);
     static bool told = false;
     if (!told && nrows > 1) {
         told = true;
         GGML_LOG_DEBUG("%s: %d rows, best rows read %d, logits written %d\n", __func__, (int) nrows, ((const int32_t *) y->op_params)[4], write);
     }
-    (write ? softcap_argmax_split<true> : softcap_argmax_split<false>)<<<dim3(ARGMAX_SPLIT, nrows, 1), 256, 0, stream>>>((const float *) xd, (float *) y->data, pval.get(), pidx.get(), ncols,
-            ggml_get_op_params_f32(n0, 0), ggml_get_op_params_f32(n1, 0), ggml_get_op_params_f32(y, 0));
-    softcap_argmax_merge<<<nrows, WARP_SIZE, 0, stream>>>(pval.get(), pidx.get(), dst, parts);
+    (write ? softcap_argmax_split<true> : softcap_argmax_split<false>)<<<dim3(ARGMAX_SPLIT, nrows, 1), 256, 0, stream>>>(xd, (float *) y->data, pval.get(), pidx.get(), ncols,
+            m.s0, m.s1, m.cap);
+    softcap_argmax_merge<<<nrows, WARP_SIZE, 0, stream>>>(pval.get(), pidx.get(), m.dst, parts);
     CUDA_CHECK(cudaGetLastError());
-    return last - i;
+    return m.covered;
 }

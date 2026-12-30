@@ -3331,6 +3331,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_screen_mul(ctx, src1, dst);
         return;
     }
+    if (src0->type == GGML_TYPE_Q4_G && ggml_cuda_head_planes_is(src0)) {
+        ggml_cuda_head_planes_mul(ctx, src0, src1, dst);
+        return;
+    }
     // GGML_CUDA_HC_TILES: a hyper-connection matrix in tiles, read as it is by the products of up to 8 tokens without q8_1, by
     // MMQ and by cuBLAS's conversion; its rows back for the others
     if (ggml_cuda_hc_tiles_any(src0)) {
@@ -9920,6 +9924,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             return covered;
         }
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_Q4_G) {   // the same behind the head's high bits
+        if (const int covered = ggml_cuda_head_planes_choose(*cuda_ctx, cgraph, i)) {
+            return covered;
+        }
+    }
+#endif
     if (node->op == GGML_OP_SCALE) {   // the logits' softcap and the greedy choice of every row
         if (const int covered = ggml_cuda_softcap_argmax(*cuda_ctx, cgraph, i)) {
             return covered;

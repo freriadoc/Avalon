@@ -2,6 +2,7 @@
 // verification pass on them, the activations in INT8 with a scale a token. The tiles and the kernels (vtiles.cuh) derive from QEngine's k_verify_t (MIT License,
 // Copyright (c) 2026 Krzysztof Jagus; the license text is in vtiles.cuh).
 #include "q4g-tiles.cuh"
+#include "dflash-screen.cuh"
 #include <mutex>
 #include <atomic>
 #include <map>
@@ -26,6 +27,16 @@ static size_t q4g_part_size(const ggml_tensor * w) { return (size_t) q4g_part_ti
 static int q4g_km(const ggml_tensor * w);
 // the rows of n tiles of w from the tile t on, in dst
 static void q4g_rows(const ggml_tensor * w, const int64_t t, const int64_t n, char * dst, cudaStream_t stream) {
+    if (ggml_cuda_head_planes_is(w)) {   // rare (a host's read, a reader of rows): through the tiles
+        uint4 * tmp = nullptr;
+        CUDA_CHECK(cudaMalloc((void **) &tmp, n * q4g_tile_size(w)));
+        ggml_cuda_head_planes_join((const uint4 *) ((const char *) w->data + t * q4g_tile_size(w)), tmp, (int) n, stream);
+        vt::vt_unpack16<<<(unsigned) n, 32, 0, stream>>>(tmp, w->ne[0] / 256, (vt::BlkG *) dst, q4g_km(w));
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaFree(tmp));
+        return;
+    }
     vt::vt_unpack16<<<(unsigned) n, 32, 0, stream>>>((const uint4 *) ((const char *) w->data + t * q4g_tile_size(w)), w->ne[0] / 256, (vt::BlkG *) dst, q4g_km(w));
     CUDA_CHECK(cudaGetLastError());
 }
@@ -74,6 +85,7 @@ struct q4g_state {
     std::map<const char *, size_t>   placed;    // the weights in tiles: data -> bytes
     std::unordered_set<const void *> km1;       // those whose mins were rounded with m0 = 1 (a DFlash draft)
     std::unordered_set<const void *> rows;      // the rows written back for a reader (ggml_cuda_q4g_tiles_plain): never placed
+    std::unordered_set<const void *> planes;    // among the placed: an LM head whose codes lie in two planes of bits (dflash-screen.cu); its products are ggml_cuda_head_planes_mul's
     std::unordered_set<const void *> refused;   // the weights that kept their rows once: a captured graph may read them so
     // the placed weight that holds p
     std::map<const char *, size_t>::const_iterator at(const void * p) const {
@@ -140,7 +152,41 @@ bool ggml_cuda_q4g_tiles_is(const ggml_tensor * w) {
     auto & s = q4g();
     std::lock_guard<std::mutex> lock(s.mutex);
     const auto it = s.placed.find((const char *) w->data);
-    return it != s.placed.end() && ggml_nbytes(w) == it->second;   // itself, or a view of the whole
+    return it != s.placed.end() && ggml_nbytes(w) == it->second && s.planes.count(w->data) == 0;   // itself, or a view of the whole
+}
+bool ggml_cuda_head_planes_is(const ggml_tensor * w) {
+    if (w->type != GGML_TYPE_Q4_G || !q4g_on()) {
+        return false;
+    }
+    auto & s = q4g();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return !s.planes.empty() && s.planes.count(w->data) != 0;
+}
+// the head's tiles in planes from now on, in place part by part; no graph under capture
+bool ggml_cuda_head_planes_make(ggml_backend_cuda_context & ctx, const ggml_tensor * w) {
+    if (!ggml_cuda_q4g_tiles_get(ctx, w)) {
+        return false;
+    }
+    cudaStream_t stream = ctx.stream();
+    const int64_t nt = w->ne[1] / 16, part = std::max<int64_t>(Q4G_PART / q4g_tile_size(w), 1);
+    char * tmp = nullptr;
+    if (cudaMalloc((void **) &tmp, part * q4g_tile_size(w)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    for (int64_t t = 0; t < nt; t += part) {
+        const int64_t n = std::min(part, nt - t);
+        char * at = (char *) w->data + t * q4g_tile_size(w);
+        ggml_cuda_head_planes_split((const uint4 *) at, (uint4 *) tmp, (int) n, stream);
+        CUDA_CHECK(cudaMemcpyAsync(at, tmp, n * q4g_tile_size(w), cudaMemcpyDeviceToDevice, stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(tmp));
+    auto & s = q4g();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.planes.insert(w->data);
+    q4g_epoch.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 // w lies in a weight in tiles without being the whole of it
 bool ggml_cuda_q4g_tiles_part(const ggml_tensor * w) {
@@ -178,7 +224,7 @@ static bool q4g_get(ggml_backend_cuda_context & ctx, const ggml_tensor * w, bool
     auto & s = q4g();
     std::lock_guard<std::mutex> lock(s.mutex);
     if (s.placed.find((const char *) w->data) != s.placed.end()) {
-        return ggml_nbytes(w) == s.placed[(const char *) w->data];
+        return ggml_nbytes(w) == s.placed[(const char *) w->data] && s.planes.count(w->data) == 0;
     }
     if (s.refused.count(w->data) || s.at(w->data) != s.placed.end()) {
         return false;
@@ -257,7 +303,9 @@ void ggml_cuda_q4g_tiles_release(const void * base, const size_t size) {
     std::lock_guard<std::mutex> lock(s.mutex);
     for (auto it = s.placed.begin(); it != s.placed.end();) {
         const char * p = it->first;
-        it = p >= (const char *) base && p < (const char *) base + size ? s.placed.erase(it) : std::next(it);
+        const bool in = p >= (const char *) base && p < (const char *) base + size;
+        if (in) { s.planes.erase(p); }
+        it = in ? s.placed.erase(it) : std::next(it);
     }
     for (auto it = s.refused.begin(); it != s.refused.end();) {
         const char * p = (const char *) *it;
@@ -312,6 +360,11 @@ ggml_cuda_q4g_tiles_write::ggml_cuda_q4g_tiles_write(const ggml_tensor * t) : b(
         CUDA_CHECK(cudaMalloc((void **) &tmp, q4g_part_size(b)));
         q4g_to_rows(b, tmp, nullptr);
         CUDA_CHECK(cudaFree(tmp));
+        auto & s = q4g();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (s.planes.erase(b->data)) {   // plain tiles again afterwards
+            q4g_epoch.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 }
 ggml_cuda_q4g_tiles_write::~ggml_cuda_q4g_tiles_write() {
@@ -345,7 +398,7 @@ ggml_cuda_q4g_tiles_plain::ggml_cuda_q4g_tiles_plain(ggml_backend_cuda_context &
     if (part && !(w->view_src && q4g_placed_base(w))) {
         GGML_ABORT("%s: %s reads a part of a weight in tiles without being its view (GGML_CUDA_Q4G_TILES=0 avoids it)", __func__, w->name);
     }
-    if (w && (part || ggml_cuda_q4g_tiles_is(w))) {
+    if (w && (part || ggml_cuda_q4g_tiles_is(w) || ggml_cuda_head_planes_is(w))) {
         const ggml_tensor * b = part ? w->view_src : w;
         const size_t rows = q4g_rows_size(b), at = (size_t) ((const char *) w->data - (const char *) b->data);
         const int64_t lo = (int64_t) (at / rows), hi = std::min<int64_t>((at + ggml_nbytes(w) + rows - 1) / rows, b->ne[1] / 16);   // the tiles w lies in
@@ -1396,6 +1449,8 @@ void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context &) {}
 bool ggml_cuda_q4g_tiles_conv(ggml_backend_cuda_context &, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, bool) { return false; }
 bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor * const *, int, bool) { return false; }
 bool ggml_cuda_q4g_tiles_any(const ggml_tensor *) { return false; }
+bool ggml_cuda_head_planes_is(const ggml_tensor *) { return false; }
+bool ggml_cuda_head_planes_make(ggml_backend_cuda_context &, const ggml_tensor *) { return false; }
 void ggml_cuda_q4g_tiles_read(const ggml_tensor *, void *, size_t, size_t, size_t, size_t, size_t) {}
 ggml_cuda_q4g_tiles_write::ggml_cuda_q4g_tiles_write(const ggml_tensor *) : b(nullptr) {}
 ggml_cuda_q4g_tiles_write::~ggml_cuda_q4g_tiles_write() {}
