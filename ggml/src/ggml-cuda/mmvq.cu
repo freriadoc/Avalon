@@ -4884,6 +4884,9 @@ struct moe4_plan_args {
     // the host's plan (GGML_CUDA_MOE4 with the cache, default): the card publishes the ids as k_moe_hosted_enter does,
     // waits for hflag, then reads hplan (up, gate, down entry addresses, rows each; 0: a CPU row)
     const volatile uint64_t * hplan; const volatile uint32_t * hflag;
+    // the card's address table (up, gate, down: MOE4_NEXP each; moe-cache.cu, moe_tab_want): no plan waited for. The pass's last layer
+    // (n_ids: the layers) hands the host the ids of all of them. direct: no CPU row, in the host's plan either
+    const uint64_t * tab; const int32_t * tab_ids; int32_t * tab_ids_h; int n_ids; bool direct; int32_t * m_ids;
     volatile unsigned long long * tl;   // DIAGNOSTIC (GGML_CUDA_MOE_TIMELINE): the hosted layers' timeline (moe-cache.cu)
     // GGML_CUDA_MOE4_ACT8_FENCE=3: the q8_0 activations for the host's CPU rows copied here from the input's q8_1 (same
     // codes, same d) before the publication's fence, instead of by the input kernel behind a fence of its own
@@ -5021,7 +5024,7 @@ static __device__ __forceinline__ void moe4_plan_body(const float * __restrict__
             }
         }
     }
-    if (!plain && pa.h_act8) {
+    if (!plain && pa.h_act8 && !pa.tab) {
         // 17 halfwords a block (d, then the 32 codes): a warp writes 64 contiguous bytes
         const uint16_t * src = (const uint16_t *) pa.xq8;   // block_q8_1: ds (2 halves), then the codes
         uint16_t * dst = (uint16_t *) pa.h_act8;
@@ -5030,11 +5033,78 @@ static __device__ __forceinline__ void moe4_plan_body(const float * __restrict__
             dst[j] = src[b*(int) (sizeof(block_q8_1)/2) + (w == 0 ? 0 : 1 + w)];
         }
     }
-    if (!plain && (pa.mail || pa.h_act8)) {
+    if (!plain && !pa.tab && (pa.mail || pa.h_act8)) {
         __threadfence_system();   // the ids (and the activations) reach the host before the publication
     }
     __syncthreads();
-    if (!plain && pa.hplan) {
+    if (!plain && pa.tab) {
+        if (t < T && lane < MOE4_USED) {
+            const int r = t*MOE4_USED + lane;
+            const uint64_t g = pa.tab[MOE4_NEXP + assigned];   // bit 0: in RAM
+            addr[3*r + 0] = g & ~1ull;
+            addr[3*r + 1] = pa.tab[assigned] & ~1ull;
+            addr[3*r + 2] = pa.tab[2*MOE4_NEXP + assigned] & ~1ull;
+            if (g & 1) {
+                atomicOr(&cpu_mask[r / 32], 1u << (r % 32));
+            }
+        }
+        __syncthreads();
+        const bool ask = !pa.direct && (cpu_mask[0] | cpu_mask[1]) != 0;   // the host shares the absent experts out (moe_hosted_plan, dev 5)
+        if (ask) {
+            if (t < T && lane < MOE4_USED) {
+                pa.m_ids[t*MOE4_USED + lane] = assigned;
+            }
+            const uint16_t * src = (const uint16_t *) pa.xq8;   // as above
+            uint16_t * dst = (uint16_t *) pa.h_act8;
+            for (int j = threadIdx.x; j < T*(MOE4_EMB/32)*17; j += blockDim.x) {
+                const int b = j / 17, w = j % 17;
+                dst[j] = src[b*(int) (sizeof(block_q8_1)/2) + (w == 0 ? 0 : 1 + w)];
+            }
+        }
+        for (int i = threadIdx.x; i < pa.n_ids*64; i += blockDim.x) {
+            if ((i & 63) < T*MOE4_USED) {
+                pa.tab_ids_h[i] = pa.tab_ids[i];
+            }
+        }
+        if (ask || pa.n_ids > 0) {
+            __threadfence_system();
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            const uint32_t value = pa.d_seq[0] + 1;
+            pa.d_seq[0] = value;
+            *pa.d_expect = value;
+            if (ask || pa.n_ids > 0) {
+                pa.mail[1] = pa.slot;
+                pa.mail[2] = (uint32_t) T;
+                pa.mail[3] = ask ? 5 : 4;
+                pa.mail[4] = 0;
+                pa.mail[5] = 0;
+                __threadfence_system();
+                pa.mail[0] = value;
+                __threadfence_system();
+            }
+            while (ask && (int32_t) (*pa.hflag - value) < 0) {
+                ggml_cuda_poll_pause();
+            }
+            __threadfence_system();
+        }
+        __syncthreads();
+        if (t < T && lane < MOE4_USED) {
+            const int rows = T*MOE4_USED, r = t*MOE4_USED + lane;
+            uint64_t g = 1;
+            if (ask) {
+                g = pa.hplan[rows + r];
+                addr[3*r + 0] = g;
+                addr[3*r + 1] = pa.hplan[r];
+                addr[3*r + 2] = pa.hplan[2*rows + r];
+            }
+            if (g != 0) {
+                atomicOr(&slots[assigned], (uint32_t) (lane + 1) << (4*t));
+            }
+        }
+        __syncthreads();
+    } else if (!plain && pa.hplan) {
         // the host's plan: publication, then one thread waits for it (k_moe_hosted_enter's protocol, dev = 2)
         if (threadIdx.x == 0) {
             const uint32_t value = pa.d_seq[0] + 1;
@@ -5042,7 +5112,7 @@ static __device__ __forceinline__ void moe4_plan_body(const float * __restrict__
             *pa.d_expect = value;
             pa.mail[1] = pa.slot;
             pa.mail[2] = (uint32_t) T;
-            pa.mail[3] = 2;
+            pa.mail[3] = pa.direct ? 3 : 2;
             pa.mail[4] = 0;
             pa.mail[5] = 0;
             volatile unsigned long long * tl = pa.tl ? pa.tl + (value % MOE4_TL_RING)*MOE4_TL_W : nullptr;
@@ -6131,7 +6201,8 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
 #endif // defined(GGML_USE_HIP)
     static const int act8_fence = getenv("GGML_CUDA_MOE4_ACT8_FENCE") ? atoi(getenv("GGML_CUDA_MOE4_ACT8_FENCE")) : act8_fence_default;
     const bool act8_in_plan  = act8_fence == 3 && !fuse_plan && a.h_act8 != nullptr;
-    const bool act8_in_input = !act8_in_plan;
+    const bool act8_on_ask   = a.tab && a.h_act8;   // by the plan, for a layer that asks the host
+    const bool act8_in_input = !act8_in_plan && !act8_on_ask;
     static const bool moe4_preload = [] { const char * e = getenv("GGML_CUDA_MOE4_PRELOAD"); return e == nullptr || atoi(e) != 0; }();
     static const bool moe4_spre = [] { const char * e = getenv("GGML_CUDA_MOE4_SPRE"); return e == nullptr || atoi(e) != 0; }();
     // GGML_CUDA_MOE4_SHARED_PLAN: 1 the shared expert in the plan's launch, 0 in the gate's; unset: HIP 1; NVIDIA 1 when
@@ -6194,8 +6265,9 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
     pa.table = a.table; pa.roff[0] = a.roff[0]; pa.roff[1] = a.roff[1]; pa.roff[2] = a.roff[2];
     pa.h_ids = a.h_ids; pa.d_seq = a.d_seq; pa.d_expect = a.d_expect; pa.mail = a.mail; pa.slot = a.slot;
     pa.fp = a.fp; pa.fp_bad = a.fp_bad; pa.defer_wait = a.defer_wait;
-    pa.hplan = a.hplan; pa.hflag = a.hflag; pa.tl = a.tl;
-    if (act8_in_plan) {
+    pa.hplan = a.hplan; pa.hflag = a.hflag; pa.tl = a.tab ? nullptr : a.tl;
+    pa.tab = a.tab; pa.tab_ids = a.tab_ids; pa.tab_ids_h = a.tab_ids_h; pa.n_ids = a.tab ? a.tab_last : 0; pa.direct = a.direct; pa.m_ids = a.m_ids;
+    if (act8_in_plan || act8_on_ask) {
         pa.xq8 = xq; pa.h_act8 = (block_q8_0 *) a.h_act8;
     }
     if (fuse_plan) {
@@ -6207,10 +6279,10 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
         }
         const dim3 gf(MOE4_NEXP + 1 + MOE4_EMB/32/4, 1);
         if (a.router_bf16) {
-            k_moe4_input_plan<true><<<gf, 256, 0, stream>>>(a.x, a.router, a.shared_router, logits, xq, T, (block_q8_0 *) a.h_act8, a.tl, a.d_seq,
+            k_moe4_input_plan<true><<<gf, 256, 0, stream>>>(a.x, a.router, a.shared_router, logits, xq, T, act8_in_input ? (block_q8_0 *) a.h_act8 : nullptr, a.tl, a.d_seq,
                 ids, routing, masks, addr, pa);
         } else {
-            k_moe4_input_plan<false><<<gf, 256, 0, stream>>>(a.x, a.router, a.shared_router, logits, xq, T, (block_q8_0 *) a.h_act8, a.tl, a.d_seq,
+            k_moe4_input_plan<false><<<gf, 256, 0, stream>>>(a.x, a.router, a.shared_router, logits, xq, T, act8_in_input ? (block_q8_0 *) a.h_act8 : nullptr, a.tl, a.d_seq,
                 ids, routing, masks, addr, pa);
         }
     } else {

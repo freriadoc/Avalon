@@ -281,8 +281,8 @@ struct moe_cache_pool {
     // the map again, as an array per host tensor indexed by the expert (-1: no entry), kept with it
     // (moe_cache_direct_set); the hosted plan reads it: one load per row instead of a hash chain
     std::unordered_map<const void *, std::vector<int32_t>> direct;
-    // KF4 tiles: per gate tensor, the table the card reads (moe_cache_tab_set), up, gate and down addresses of every expert
-    struct addr_tab { uint64_t * h; std::atomic<uint64_t> * dirty; uint64_t bit; uint64_t ram[MOE_ROLES]; size_t step; int n; };
+    // per gate tensor, the table the card reads (moe_cache_tab_set), up, gate and down addresses of every expert
+    struct addr_tab { uint64_t * h; std::atomic<uint64_t> * dirty; uint64_t bit; uint64_t ram[MOE_ROLES]; size_t step[MOE_ROLES]; int n; };
     std::unordered_map<const void *, addr_tab> tabs;
     int lru_head = -1;
     int lru_tail = -1;
@@ -1720,7 +1720,7 @@ static void moe_cache_tab_set(moe_cache_pool & pool, const moe_cache_key & key, 
     const moe_cache_pool::addr_tab & t = it->second;
     const uint64_t entry = index >= 0 ? moe_cache_entry_addr(pool, index) : 0;
     for (int k = 0; k < MOE_ROLES; k++) {
-        __atomic_store_n(t.h + (size_t) k*t.n + key.expert, index >= 0 ? entry + pool.role_offset[k] : t.ram[k] + (size_t) key.expert*t.step, __ATOMIC_RELEASE);
+        __atomic_store_n(t.h + (size_t) k*t.n + key.expert, index >= 0 ? entry + pool.role_offset[k] : t.ram[k] + (size_t) key.expert*t.step[k], __ATOMIC_RELEASE);
     }
     t.dirty->fetch_or(t.bit, std::memory_order_release);
 }
@@ -8344,11 +8344,11 @@ struct moe_hosted_layer {
     uint64_t * d_sx_plan = nullptr;
     const void * sx_w[3] = {};
     const ggml_tensor * gate_w = nullptr;
-    uint64_t * h_tab = nullptr;      // KF4 tiles: every expert's addresses (moe_cache_tab_set), in moe_hosted_state::h_tabs
+    uint64_t * h_tab = nullptr;      // every expert's addresses (moe_cache_tab_set), in moe_hosted_state::h_tabs
     int32_t * h_tids = nullptr;      // and the layer's own ids
     bool tab_up = false;             // the table is on the card
-    uint64_t direct[3] = {};         // KF4 tiles: the registered RAM's addresses on the card (up, gate, down), 0: not looked up
-    size_t direct_b = 0;             // an expert's bytes there
+    uint64_t direct[3] = {};         // the registered RAM's addresses on the card (up, gate, down), 0: not looked up
+    size_t direct_b[3] = {};         // from one expert to the next there
     int layer_number = -2;           // its layer (moe_cache_device::layer_of), -2 until looked up
     const ggml_tensor * up_w = nullptr;
     const ggml_tensor * down_w = nullptr;
@@ -8513,10 +8513,15 @@ struct moe_hosted_state {
     uint32_t server_pending = 0;   // blocks launched outside a capture whose publication is not served yet
     std::atomic<bool> server_stop{false};
     uint32_t last_seq = 0;
-    // KF4 tiles: 64 layers' tables (moe_cache_tab_set) and ids, host and card, and the layers changed since the last upload
+    // the card's address tables (moe_tab_want): 64 layers' tables (moe_cache_tab_set) and ids, host and card, and the layers changed since the last upload
     uint64_t * h_tabs = nullptr, * d_tabs = nullptr;
     int32_t * h_tids = nullptr, * m_tids = nullptr, * d_tids = nullptr;
     std::atomic<uint64_t> tab_dirty{0};
+    int tab_pass = 0;              // the layers of the pass being built take their addresses from tables (moe_tab_want)
+    int64_t tab_n_ask = 0, tab_n_card = 0, tab_n_cpu = 0;   // DIAGNOSTIC GGML_CUDA_KF_TAB_STATS
+    uint64_t tab_served = 0;       // mode 2: the pass's layers that asked for a plan, their bookkeeping done
+    uint32_t tab_behind = 0;       // and, its last layer among them, the layers left to go through
+    bool tab_keep = false;         // the pass's first layer comes after others: the deferred admissions' list stays
     uint32_t tab_seq = 0;          // the last publication moe_hosted_serve_one went through
     std::vector<int32_t> cpu_rows, experts;
     std::vector<float> out, act;
@@ -10279,6 +10284,7 @@ static void moe_group_list_host(const uint64_t * up, int rows, int32_t * grp) {
     grp[MOE_GROUP_WORDS] = MOE_GROUP_ENT_MAGIC;
 }
 
+static double moe_split_cpu_model_us(int n_threads, int d, int r, int tensors);
 static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, const int32_t * ids, int rows,
                            uint64_t * out, int32_t * cpu_rows, uint32_t * flag, uint32_t seq) {
     moe_hosted_plan_tail(st);   // the previous layer's, if a path left it pending
@@ -10310,7 +10316,9 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
             // MOE4 with the cache: no wait for the previous pass's admissions (moe_hosted_admit_deferred throttles them
             // instead). Taken off when MOE4 hung (15 Dec.), whose cause was the graph's output copies on an SDMA ring
             // (ggml_cuda_moe4_cache_args): the wait was not measured since
-            device.deferred.clear();
+            if (!st.tab_keep) {
+                device.deferred.clear();
+            }
         } else if (defer && layer.layer_number == device.main_first) {
             device.deferred.clear();   // a new pass, a new list
             // the previous pass's admissions land before this one computes (they copied during the draft); not the
@@ -10363,12 +10371,68 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
                 }
             }
         }
-        // KF4 tiles (mailbox dev 3): an absent expert read by the card where it is, in registered RAM
-        const bool direct_ram = __atomic_load_n(&st.h_mail->dev, __ATOMIC_RELAXED) >= 3;
+        // the card's address tables (mailbox dev 3): an absent expert read by the card where it is, in registered RAM
+        const uint32_t mail_dev = __atomic_load_n(&st.h_mail->dev, __ATOMIC_RELAXED);
+        const bool direct_ram = mail_dev == 3 || mail_dev == 4;
+        // mailbox dev 5: the absent experts shared between the CPU and the card, which reads its own in registered RAM, no copy
+        // and no entry taken: the count that ends the later of the two sooner, the experts of the fewest rows first (the card
+        // reads an expert again for each of its rows)
+        bool card_read[64] = {};
+        if (mail_dev == 5 && rows <= 64 && flag == &layer.h_flags[0]) {   // (not the bookkeeping of a layer served earlier)
+            struct cand { int32_t e; int rows; } c[64];
+            int nc = 0, r_cpu = 0;
+            for (int row = 0; row < rows; row++) {
+                if (slots[row] < 0) {
+                    int i = 0;
+                    while (i < nc && c[i].e != ids[row]) {
+                        i++;
+                    }
+                    if (i == nc) {
+                        c[nc++] = { ids[row], 0 };
+                    }
+                    c[i].rows++;
+                    r_cpu++;
+                }
+            }
+            std::sort(c, c + nc, [](const cand & x, const cand & y) { return x.rows != y.rows ? x.rows < y.rows : x.e < y.e; });
+            // GGML_CUDA_MOE_TAB_READ=N: N a layer at most, -1: the model's count. NVIDIA: none, all to the CPU: on a 3090 the kernels'
+            // reads in RAM come well under the link's rate (a 9000 MiB cache, a pass of 3 rows: 9.4 ms without, 10.0 with, 9.3 the host's plan)
+#if defined(GGML_USE_HIP)
+            constexpr int tab_read = -1;
+#else
+            constexpr int tab_read = 0;
+#endif
+            static const int fixed = getenv("GGML_CUDA_MOE_TAB_READ") ? atoi(getenv("GGML_CUDA_MOE_TAB_READ")) : tab_read;
+            int best = 0;
+            double best_us = st.cpu_scale*moe_split_cpu_model_us(st.n_threads, nc, r_cpu, 0);
+            const double read_us = pool ? pool->expert_size/st.pcie_bytes_per_us : 1e9;
+            for (int k = 1, rk = 0; k <= nc; k++) {
+                rk += c[k - 1].rows;
+                const double us = std::max(k*read_us, k < nc ? st.cpu_scale*moe_split_cpu_model_us(st.n_threads, nc - k, r_cpu - rk, 0) : 0.0);
+                if (us < best_us) {
+                    best_us = us;
+                    best = k;
+                }
+            }
+            best = fixed >= 0 ? std::min(fixed, nc) : best;
+            for (int row = 0; row < rows; row++) {
+                for (int i = 0; i < best && slots[row] < 0; i++) {
+                    if (c[i].e == ids[row]) {
+                        card_read[row] = true;
+                        for (int k = 0; k < MOE_ROLES; k++) {
+                            out[k * rows + row] = layer.direct[k] + (size_t) ids[row] * layer.direct_b[k];
+                        }
+                    }
+                }
+            }
+            st.tab_n_ask++;
+            st.tab_n_card += best;
+            st.tab_n_cpu  += nc - best;
+        }
         for (int row = 0; direct_ram && row < rows; row++) {
             if (slots[row] < 0) {
                 for (int k = 0; k < MOE_ROLES; k++) {
-                    out[k * rows + row] = layer.direct[k] + (size_t) ids[row] * layer.direct_b;
+                    out[k * rows + row] = layer.direct[k] + (size_t) ids[row] * layer.direct_b[k];
                 }
             }
         }
@@ -10411,6 +10475,7 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
         if (!direct_ram && moe_host_list() && rows <= MOE_GROUP_MAX_ROWS && layer.n_used > 0 && rows / layer.n_used >= 2) {
             moe_group_list_host(out, rows, (int32_t *) (out + 3 * rows));
         }
+        st.tail.ids.assign(ids, ids + rows);   // before the flag: with no CPU row, the card may write the next layer's ids there at once
         __atomic_store_n(flag, seq, __ATOMIC_RELEASE);
         pp2 = moe_pp_on() ? ggml_time_us() : 0;
         if (!st.tl_host.empty()) {
@@ -10421,8 +10486,8 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
         // every row (heat, admissions, hits, recency, frequency ageing) after the CPU rows (moe_hosted_plan_tail): not on
         // the path to the CPU work (~1.7 us a layer)
         for (int row = 0; row < rows; row++) {
-            const int32_t expert = ids[row];
-            if (!direct_ram && (!pool || expert < 0 || expert >= n_expert || (slots[row] < 0 && !remote_run[row]))) {
+            const int32_t expert = st.tail.ids[row];
+            if (!direct_ram && !(row < 64 && card_read[row]) && (!pool || expert < 0 || expert >= n_expert || (slots[row] < 0 && !remote_run[row]))) {
                 cpu_rows[n_cpu++] = row;
             }
         }
@@ -10431,7 +10496,6 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
         tl.defer = defer;
         tl.split = split;
         tl.layer = &layer;
-        tl.ids.assign(ids, ids + rows);
         tl.slots.assign(slots, slots + rows);
         tl.remote.assign(remote, remote + rows);
         tl.remote_slot.assign(remote_slot, remote_slot + rows);
@@ -11378,24 +11442,19 @@ static int moe_hosted_tail_skip(moe_hosted_state & st, moe_hosted_layer & layer,
     return keep;
 }
 
-// KF4 tiles, the card's table: a pass whose layers did not wait for the host. What the plan does for the cache (the demands, the
+// The card's address table: a pass whose layers did not wait for the host. What the plan does for the cache (the demands, the
 // pins of the last layer, the admissions at the pass's end), for this publication and those the host did not see
 static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq);
-static bool moe_hosted_serve_tab(moe_hosted_state * st, moe_hosted_layer * layer, uint32_t slot, int n_tokens, uint32_t seq) {
-    const uint32_t behind = std::min<uint32_t>(seq - st->tab_seq, slot + 1);
-    st->tab_seq = seq;
-    if (__atomic_load_n(&st->h_mail->dev, __ATOMIC_RELAXED) != 4) {
-        return false;
-    }
-    st->device->moe4 = true;
+static void moe_hosted_serve_tab_layers(moe_hosted_state * st, uint32_t slot, int n_tokens, uint32_t seq, uint32_t behind, uint64_t served, bool last) {
     st->cpu_rows.resize(moe_hosted_rows_max);
-    for (uint32_t k = behind > 0 ? behind : 1; k-- > 0; ) {   // (the layers of a pass are registered in its order)
+    st->tab_keep = served != 0 || !last;
+    for (uint32_t k = behind; k-- > (last ? 0u : 1u); ) {   // (the layers of a pass are registered in its order)
         moe_hosted_layer * l;
         {
             std::lock_guard<std::mutex> lock(st->mu);
             l = st->layers[slot - k].get();
         }
-        if (!l || !l->h_tab) {
+        if (!l || !l->h_tab || (served >> (slot - k) & 1)) {
             continue;
         }
         const int rows = l->n_used*n_tokens;
@@ -11405,7 +11464,10 @@ static bool moe_hosted_serve_tab(moe_hosted_state * st, moe_hosted_layer * layer
             ids[r] = __atomic_load_n(&l->h_tids[r], __ATOMIC_RELAXED);
             GGML_ASSERT((uint32_t) ids[r] < 256);
         }
-        moe_hosted_plan(*st, *l, ids, rows, l->h_plan, st->cpu_rows.data(), &l->h_flags[0], seq - k);
+        // a plan and a flag of its own: the layers share h_plan and h_flags, which the card may still be reading for the pass's last layer
+        uint64_t plan[3*64 + 512];
+        uint32_t flag = 0;
+        moe_hosted_plan(*st, *l, ids, rows, plan, st->cpu_rows.data(), &flag, seq - k);
         {   // DIAGNOSTIC GGML_CUDA_KF_TAB_STATS=N: every N passes, the distinct experts read in RAM, per pass
             static const int every = getenv("GGML_CUDA_KF_TAB_STATS") ? atoi(getenv("GGML_CUDA_KF_TAB_STATS")) : 0;
             static long n_ram = 0, n_all = 0, n_pass = 0;
@@ -11415,14 +11477,46 @@ static bool moe_hosted_serve_tab(moe_hosted_state * st, moe_hosted_layer * layer
                     n_ram += st->tail.slots[r] < 0;
                 }
             }
-            if (every > 0 && k == 0 && ++n_pass % every == 0) {
-                fprintf(stderr, "KF4 table: %ld passes, per pass %.1f distinct experts, %.2f of them read in RAM\n", n_pass, (double) n_all/n_pass, (double) n_ram/n_pass);
+            if (every > 0 && l->layer_number == st->device->main_first && ++n_pass % every == 0) {
+                fprintf(stderr, "address table: %.2f layers a pass asked, %.2f experts read by the card, %.2f by the CPU\n", (double) st->tab_n_ask/every, (double) st->tab_n_card/every, (double) st->tab_n_cpu/every);
+                st->tab_n_ask = st->tab_n_card = st->tab_n_cpu = 0;
+                fprintf(stderr, "address table: %ld passes, per pass %.1f distinct experts, %.2f of them read in RAM\n", n_pass, (double) n_all/n_pass, (double) n_ram/n_pass);
                 n_ram = n_all = n_pass = 0;
             }
         }
         moe_hosted_plan_tail(*st);
-        moe_hosted_admit_deferred(*st, *l);
+        if (last) {
+            moe_hosted_admit_deferred(*st, *l);
+        }
     }
+    st->tab_keep = false;
+}
+
+// true: nothing left to do. false: a plan to give (mailbox dev 5: the layer has absent experts)
+static bool moe_hosted_serve_tab(moe_hosted_state * st, moe_hosted_layer * layer, uint32_t slot, int n_tokens, uint32_t seq) {
+    const uint32_t dev = __atomic_load_n(&st->h_mail->dev, __ATOMIC_RELAXED);
+    st->tab_behind = 0;
+    if (dev == 5 && st->tab_served == 0) {
+        std::lock_guard<std::mutex> lock(st->session->mu);
+        st->device->deferred.clear();   // a new pass, a new list
+    }
+    if (dev == 5 && layer->layer_number != st->device->main_last) {
+        st->tab_served |= 1ull << slot;
+        return false;
+    }
+    const uint32_t behind = std::min<uint32_t>(seq - st->tab_seq, slot + 1);
+    st->tab_seq = seq;
+    if (dev == 5) {
+        st->tab_behind = behind;
+        return false;
+    }
+    const uint64_t served = st->tab_served;
+    st->tab_served = 0;
+    if (dev != 4) {
+        return false;
+    }
+    st->device->moe4 = true;
+    moe_hosted_serve_tab_layers(st, slot, n_tokens, seq, behind > 0 ? behind : 1, served, true);
     return true;
 }
 
@@ -11566,7 +11660,9 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
     const int64_t ppb = moe_pp_on() ? ggml_time_us() : 0;
     const int64_t t_cal = st->cal_left > 0 && n_tokens >= 2 && moe_split_enabled() ? ggml_time_us() : 0;
     int64_t t_reads = 0;   // ARENA: the CPU rows' reads of the file, out of the calibration (the model times the compute)
-    n_cpu = moe_hosted_split(st, layer, rows, n_tokens, seq, cpu_rows.data(), n_cpu, mode == 0);
+    if (mode != 5) {
+        n_cpu = moe_hosted_split(st, layer, rows, n_tokens, seq, cpu_rows.data(), n_cpu, mode == 0);
+    }
     if (n_cpu > 0) {
         // the distinct CPU experts, and those first brought by a token past the first (cpu_rows ascend: token-major)
         int distinct = 0, later = 0;
@@ -11731,6 +11827,14 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
         moe_split_calibrate(st, ids.data(), n_cpu, ggml_time_us() - t_cal - t_reads);
     }
     moe_hosted_plan_tail(*st);   // the plan's bookkeeping, once the GPU has the CPU rows (it lists the deferred admissions)
+    if (mode == 5 && st->tab_behind > 0) {   // the pass's last layer: the others' bookkeeping, this one's rows kept pinned meanwhile
+        const uint64_t served = st->tab_served;
+        st->tab_served = 0;
+        auto pins = std::move(st->pins);
+        st->pins.clear();
+        moe_hosted_serve_tab_layers(st, slot, n_tokens, seq, st->tab_behind, served, false);
+        st->pins.insert(st->pins.end(), pins.begin(), pins.end());
+    }
     moe_hosted_admit_deferred(*st, *layer);
     if (!st->tl_host.empty()) {
         moe_tl_account(st, seq);
@@ -15346,6 +15450,32 @@ static uint64_t moe_registered_addr(const moe_cache_device & device, const void 
     return 0;
 }
 
+// The card finds every expert of the main model in a table of addresses, whatever its type: the cache's entry, or its registered
+// RAM, which it reads itself. No plan waited for at each layer, no CPU row. All the layers of a pass or none: its last one publishes
+// for all, and nothing is evicted before it. GGML_CUDA_MOE_TAB=0: the host's plan at every layer; 1; 2 (default): a layer with an expert not in the cache asks the host, which
+// computes it or gives its address in RAM (moe_hosted_plan, dev 5). KF4 tiles, which the CPU does not read: always 1
+static int moe_tab_want(const moe_cache_session & session, const moe_cache_device & device) {
+    static const int on = getenv("GGML_CUDA_MOE_TAB") ? atoi(getenv("GGML_CUDA_MOE_TAB")) : 2;
+    if (!on || !session.config.defer || session.devices.size() != 1 || !device.arenas.empty() || device.main_first < 0) {
+        return 0;
+    }
+    int n = 0;
+    for (const auto & [number, layer] : device.layers) {
+        if (layer.guest) {
+            continue;
+        }
+        if (++n > 64 || layer.n_expert != 256) {
+            return 0;
+        }
+        for (int k = 0; k < MOE_ROLES; k++) {
+            if (!layer.tensor[k] || !moe_registered_addr(device, layer.tensor[k], layer.stride[k]*(layer.n_expert - 1) + layer.bytes[k])) {
+                return 0;
+            }
+        }
+    }
+    return n > 0 ? on : 0;
+}
+
 static moe_cache_device * moe_kf_stage_device(ggml_backend_cuda_context & ctx) {
     if (g_session_stack.empty() || !g_session_stack.back().active) {
         return nullptr;
@@ -15491,26 +15621,36 @@ bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tenso
         if (!pool.slab || pool.gpu_base != layer->base) {
             return false;
         }
+        if (layer->layer_number == -2) {
+            const auto it = device.layer_of.find(gate->data);
+            layer->layer_number = it != device.layer_of.end() ? it->second : -1;
+        }
+        const bool kf_tiles = gate->type == GGML_TYPE_KF4 && ggml_cuda_moe_kf_file_tiled();
+        const bool in_main = device.main_first >= 0 && layer->layer_number >= device.main_first && layer->layer_number <= device.main_last;
+        if (!kf_tiles && in_main && layer->layer_number == device.main_first) {
+            const int was = st->tab_pass;
+            st->tab_pass = moe_tab_want(session, device);
+            if (st->tab_pass && !was) {
+                GGML_LOG_INFO("[moe-cache] the card finds the experts in its own address table, those not in the cache in RAM (GGML_CUDA_MOE_TAB)\n");
+            }
+        }
+        const bool mix = !kf_tiles && in_main && st->tab_pass == 2;
+        a.direct = kf_tiles || (in_main && st->tab_pass == 1);
         // SPLIT: the host moves experts of the CPU rows to the card (moe_hosted_split), k_moe4_split waits for their
         // copies (h_flags[24]) after the resident rows' gate
-        if (moe_split_enabled() && n_tokens >= 2 && layer->m_plan2) {
+        if (!a.direct && !mix && moe_split_enabled() && n_tokens >= 2 && layer->m_plan2) {
             a.hplan2 = layer->m_plan2;
             a.split_flag = layer->m_flags + 24;
         }
-        if (gate->type == GGML_TYPE_KF4 && ggml_cuda_moe_kf_file_tiled()) {
-            if (!layer->direct_b) {
+        if (a.direct || mix) {
+            if (!layer->direct_b[0]) {
                 const ggml_tensor * w[3] = { up, gate, down };   // MOE_ROLE_UP, GATE, DOWN
                 static_assert(MOE_ROLE_UP == 0 && MOE_ROLE_GATE == 1 && MOE_ROLE_DOWN == 2, "the plan's order");
                 for (int k = 0; k < 3; k++) {
-                    layer->direct[k] = moe_registered_addr(device, w[k]->data, w[k]->nb[2]*w[k]->ne[2]);
-                    GGML_ASSERT(layer->direct[k] && w[k]->nb[2] == gate->nb[2] && "KF4 tiles above the expert cache: experts not in registered RAM");
+                    layer->direct[k] = moe_registered_addr(device, w[k]->data, w[k]->nb[2]*(w[k]->ne[2] - 1) + w[k]->nb[1]*w[k]->ne[1]);
+                    GGML_ASSERT(layer->direct[k] && "the card's address table: experts not in registered RAM");
+                    layer->direct_b[k] = w[k]->nb[2];
                 }
-                layer->direct_b = gate->nb[2];
-            }
-            a.direct = true;
-            if (layer->layer_number == -2) {
-                const auto it = device.layer_of.find(gate->data);
-                layer->layer_number = it != device.layer_of.end() ? it->second : -1;
             }
             // GGML_CUDA_KF_TAB=0: the host's plan waited for at every layer
             static const bool tab_on = !getenv("GGML_CUDA_KF_TAB") || atoi(getenv("GGML_CUDA_KF_TAB")) != 0;
@@ -15529,8 +15669,11 @@ bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tenso
                     }
                 }
                 if (st->d_tids && slot < L) {
+                    const uint64_t flag = kf_tiles ? 0 : 1;   // bit 0: in RAM (k_moe4_plan)
+                    GGML_ASSERT(kf_tiles || !((layer->direct[0] | layer->direct[1] | layer->direct[2] | layer->direct_b[0] | layer->direct_b[1] | layer->direct_b[2]) & 1));
                     uint64_t * tab = st->h_tabs + (size_t) slot*W;
-                    pool.tabs[gate->data] = { tab, &st->tab_dirty, 1ull << slot, { layer->direct[0], layer->direct[1], layer->direct[2] }, layer->direct_b, n };
+                    pool.tabs[gate->data] = { tab, &st->tab_dirty, 1ull << slot, { layer->direct[0] | flag, layer->direct[1] | flag, layer->direct[2] | flag },
+                                                { layer->direct_b[0], layer->direct_b[1], layer->direct_b[2] }, n };
                     const auto d = pool.direct.find(gate->data);
                     for (int e = 0; e < n; e++) {
                         const int s = d != pool.direct.end() && e < (int) d->second.size() ? d->second[e] : -1;
@@ -15548,11 +15691,12 @@ bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tenso
         a.roff[1] = pool.role_offset[MOE_ROLE_GATE];
         a.roff[2] = pool.role_offset[MOE_ROLE_DOWN];
     }
-    a.h_act8 = layer->m_act8;
+    a.h_act8 = a.direct ? nullptr : layer->m_act8;   // no CPU row
     // (the first graph launched with a table still waits for the plan: the table goes up before the next one)
     GGML_ASSERT(!layer->h_tab || (layer->layer_number >= device.main_first && layer->layer_number <= device.main_last));   // (the last one publishes the pass)
     a.tab = n_tokens <= 8 && layer->h_tab && layer->tab_up ? st->d_tabs + (size_t) slot*3*256 : nullptr;
     a.h_ids = a.tab ? st->d_tids + (size_t) slot*64 : layer->m_ids;
+    a.m_ids = layer->m_ids;
     a.tab_ids = st->d_tids;
     a.tab_ids_h = st->m_tids;
     a.tab_last = layer->layer_number >= 0 && layer->layer_number == device.main_last ? slot + 1 : 0;
