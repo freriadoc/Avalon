@@ -44,7 +44,8 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     return 0;
 }
 
-bool ggml_cuda_moe_kf_stage(ggml_backend_cuda_context &, const void *, const void *, const void *, size_t, int, int, uint64_t *) { return false; }
+bool ggml_cuda_moe_kf_stage(ggml_backend_cuda_context &, const void *, const void *, const void *, size_t, size_t, size_t, size_t, int, int, uint64_t *) { return false; }
+bool ggml_cuda_moe_kf_stage_ok(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, int) { return false; }
 void ggml_cuda_moe_kf_staged(ggml_backend_cuda_context &) {}
 
 bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
@@ -15546,20 +15547,21 @@ static moe_cache_device * moe_kf_stage_device(ggml_backend_cuda_context & ctx) {
 
 static bool g_kf_staged = false;   // the block in progress copied experts into the ring
 
-bool ggml_cuda_moe_kf_stage(ggml_backend_cuda_context & ctx, const void * gate, const void * up, const void * down, const size_t bytes,
-                            const int n_expert, const int n_tokens, uint64_t * at) {
+bool ggml_cuda_moe_kf_stage(ggml_backend_cuda_context & ctx, const void * gate, const void * up, const void * down, const size_t bytes_gu, const size_t bytes_down,
+                            const size_t step_gu, const size_t step_down, const int n_expert, const int n_tokens, uint64_t * at) {
     moe_cache_device * device = moe_kf_stage_device(ctx);
     if (!device) {
         return false;
     }
     moe_cache_session & session = *g_session_stack.back().active;
     const void * w[3] = { gate, up, down };
+    const size_t bytes[3] = { bytes_gu, bytes_gu, bytes_down }, step[3] = { step_gu, step_gu, step_down }, off_k[3] = { 0, bytes_gu, 2*bytes_gu };
     std::fill(at, at + 3*n_expert, (uint64_t) 0);
     uint64_t ram[3];
     {
         std::lock_guard<std::mutex> lock(session.mu);
         for (int k = 0; k < 3; k++) {
-            ram[k] = moe_registered_addr(*device, w[k], bytes*n_expert);
+            ram[k] = moe_registered_addr(*device, w[k], step[k]*(n_expert - 1) + bytes[k]);
         }
         const moe_cache_layer * layer = moe_cache_layer_of(*device, gate);
         const int pi = moe_cache_pool_of(*device, gate);
@@ -15588,7 +15590,7 @@ bool ggml_cuda_moe_kf_stage(ggml_backend_cuda_context & ctx, const void * gate, 
         return true;
     }
     static const int ring_min = getenv("GGML_CUDA_KF_RING_MIN") ? atoi(getenv("GGML_CUDA_KF_RING_MIN")) : 128;
-    const size_t eb = 3*bytes;
+    const size_t eb = 2*bytes_gu + bytes_down;
     if (n_tokens >= ring_min && device->ring && device->ring->base && device->ring->owner == (const void *) &ctx && device->ring->ring.fits(absent, eb)) {
         moe_ring_state & r = *device->ring;
         const int64_t seq = r.seq;
@@ -15609,7 +15611,7 @@ bool ggml_cuda_moe_kf_stage(ggml_backend_cuda_context & ctx, const void * gate, 
                 GGML_ASSERT(off >= 0 && off == off0 + (int64_t) (j*eb) && w1 < seq);
                 wait = std::max(wait, w1);
                 for (int k = 0; k < 3; k++) {
-                    at[3*(e + j) + k] = (uint64_t) (uintptr_t) (r.base + off + k*bytes);
+                    at[3*(e + j) + k] = (uint64_t) (uintptr_t) (r.base + off + off_k[k]);
                 }
             }
             if (wait > r.waited) {
@@ -15617,7 +15619,7 @@ bool ggml_cuda_moe_kf_stage(ggml_backend_cuda_context & ctx, const void * gate, 
                 r.waited = wait;
             }
             for (int k = 0; k < 3; k++) {
-                CUDA_CHECK(cudaMemcpy2DAsync(r.base + off0 + k*bytes, eb, (const char *) w[k] + (size_t) e*bytes, bytes, bytes, n, cudaMemcpyHostToDevice, r.copy));
+                CUDA_CHECK(cudaMemcpy2DAsync(r.base + off0 + off_k[k], eb, (const char *) w[k] + (size_t) e*step[k], step[k], bytes[k], n, cudaMemcpyHostToDevice, r.copy));
             }
             r.copies += n;
             r.calls += 3;
@@ -15633,10 +15635,38 @@ bool ggml_cuda_moe_kf_stage(ggml_backend_cuda_context & ctx, const void * gate, 
             if (!ram[k]) {
                 return false;
             }
-            at[3*e + k] = ram[k] + (size_t) e*bytes;
+            at[3*e + k] = ram[k] + (size_t) e*step[k];
         }
     }
     return true;
+}
+
+bool ggml_cuda_moe_kf_stage_ok(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * down, const int n_tokens) {
+    moe_cache_device * device = moe_kf_stage_device(ctx);
+    if (!device) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_session_stack.back().active->mu);
+    for (const ggml_tensor * t : { gate, up, down }) {
+        if (!moe_registered_addr(*device, t->data, t->nb[2]*(t->ne[2] - 1) + t->nb[1]*t->ne[1])) {
+            return false;
+        }
+    }
+    if (n_tokens > 4096) {
+        return true;
+    }
+    // a short prompt: the absent experts, which the CPU computes in the generic path, would cross the bus (RTX 3090, half of Qwen4's experts absent:
+    // 47 tokens 300 ms against 78, 1,948 tokens 920 against 855; none absent: 35 against 81, 232 against 269)
+    const int n_expert = (int) gate->ne[2], pi = moe_cache_pool_of(*device, gate->data);
+    int here = 0;
+    if (pi >= 0 && pi < (int) device->pools.size() && device->pools[pi]->slab) {
+        const moe_cache_pool & pool = *device->pools[pi];
+        const auto d = pool.direct.find(gate->data);
+        for (int e = 0; d != pool.direct.end() && e < n_expert && e < (int) d->second.size(); e++) {
+            here += d->second[e] >= 0 && pool.slots[d->second[e]].state == moe_cache_slot_state::valid;
+        }
+    }
+    return (n_expert - here)*256 <= n_expert*(n_tokens < 256 ? 32 : n_tokens < 1024 ? 48 : 64);
 }
 
 void ggml_cuda_moe_kf_staged(ggml_backend_cuda_context & ctx) {

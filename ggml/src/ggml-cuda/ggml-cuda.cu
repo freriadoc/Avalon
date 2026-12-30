@@ -4783,7 +4783,8 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
             // the blocks the prefill ring takes: GGML_CUDA_MOE_RING_PREFILL)
             static const bool moe_grouped = getenv("GGML_CUDA_MOE_GROUPED") && atoi(getenv("GGML_CUDA_MOE_GROUPED")) > 0;
             if ((moe_grouped && node->src[2] && node->src[2]->ne[1] >= 128) || ggml_cuda_moe_ring_takes(ctx, node) ||
-                    (node->src[0]->type == GGML_TYPE_KF4 && ggml_cuda_moe_kf_file_tiled() && node->src[2]->ne[1] > 8 && node->src[0]->buffer &&
+                    ((node->src[0]->type == GGML_TYPE_KF4 ? ggml_cuda_moe_kf_file_tiled() : (ggml_cuda_moe_kf_prompt_type(node->src[0]->type, node->src[0]->type, ctx.device) && node->src[2]->ne[1] > 8 &&
+                      strncmp(node->name, "ffn_moe_gate-", 13) == 0 && ggml_cuda_moe_kf_stage_ok(ctx, node->src[0], node->src[0], node->src[0], (int) node->src[2]->ne[1]))) && node->src[2]->ne[1] > 8 && node->src[0]->buffer &&
                      ggml_backend_buffer_is_host(node->src[0]->buffer))) {   // its experts' addresses change (ggml_cuda_moe_kf_stage)
                 use_cuda_graph = false;
             }
@@ -10643,13 +10644,14 @@ static int ggml_cuda_moe4_match(ggml_backend_cuda_context & ctx, const ggml_cgra
         return -1;
     }
     const ggml_tensor * gate = nullptr, * up = nullptr, * down = nullptr, * sg = nullptr, * su = nullptr, * sd = nullptr, * sr = nullptr;
-    const ggml_tensor * out = nullptr, * down_n = nullptr;
+    const ggml_tensor * out = nullptr, * down_n = nullptr, * gate_n = nullptr, * up_n = nullptr, * act_n = nullptr;
     int end = -1;
     for (int k = i + 1; k < cgraph->n_nodes && k <= i + 80 && end < 0; k++) {
         const ggml_tensor * n = cgraph->nodes[k];
         const std::string nm = n->name;
-        if      (nm == "ffn_moe_gate-" + il && n->op == GGML_OP_MUL_MAT_ID) gate = n->src[0];
-        else if (nm == "ffn_moe_up-" + il && n->op == GGML_OP_MUL_MAT_ID)   up = n->src[0];
+        if      (nm == "ffn_moe_gate-" + il && n->op == GGML_OP_MUL_MAT_ID) { gate = n->src[0]; gate_n = n; }
+        else if (nm == "ffn_moe_up-" + il && n->op == GGML_OP_MUL_MAT_ID)   { up = n->src[0]; up_n = n; }
+        else if (nm == "ffn_moe_swiglu-" + il)                              act_n = n;
         else if (nm == "ffn_moe_down-" + il && n->op == GGML_OP_MUL_MAT_ID) { down = n->src[0]; down_n = n; }
         else if (nm == "ffn_gate-" + il && n->op == GGML_OP_MUL_MAT)        sg = n->src[0];
         else if (nm == "ffn_up-" + il && n->op == GGML_OP_MUL_MAT)          su = n->src[0];
@@ -10657,7 +10659,7 @@ static int ggml_cuda_moe4_match(ggml_backend_cuda_context & ctx, const ggml_cgra
         else if (nm == "shared_expert_gate-" + il && n->op == GGML_OP_MUL_MAT) sr = n->src[0];
         else if (nm == "ffn_out-" + il && n->op == GGML_OP_ADD) { out = n; end = k; }
     }
-    if (end < 0 || !gate || !up || !down || !sg || !su || !sd || !sr || (T > 8 && gate->type != GGML_TYPE_KF4)) {
+    if (end < 0 || !gate || !up || !down || !sg || !su || !sd || !sr || (T > 8 && !ggml_cuda_moe_kf_prompt_type(gate->type, down->type, ctx.device))) {
         return -1;
     }
     // every node of the range reads the range, the input or weights (nothing else of the graph is computed there)
@@ -10701,7 +10703,11 @@ static int ggml_cuda_moe4_match(ggml_backend_cuda_context & ctx, const ggml_cgra
     a.sgate = sg->data; a.sup = su->data; a.sdown = sd->data;
     a.out = (float *) out->data; a.T = (int) T;
     if (cached && T > 8) {
-        if (!ggml_cuda_moe_kf_file_tiled() || gate->type != GGML_TYPE_KF4 || down->type != GGML_TYPE_KF4) {
+        if (ctx.rescue_pool) {   // a capture: the check above found every layer on the generic products, a fill since then changes nothing
+            return -1;
+        }
+        // KF4: only a file in tiles. IQ rows: every expert needs an address (else the generic products), and the cache's session, not there at the first graphs
+        if (gate->type == GGML_TYPE_KF4 ? !ggml_cuda_moe_kf_file_tiled() || down->type != GGML_TYPE_KF4 : !ggml_cuda_moe_kf_stage_ok(ctx, gate, up, down, (int) T)) {
             return -1;
         }
         a.staged = true;
@@ -10715,8 +10721,15 @@ static int ggml_cuda_moe4_match(ggml_backend_cuda_context & ctx, const ggml_cgra
         if (!ggml_cuda_moe_kf_ok(a, ctx.device) || (out->data != x->data && !apart(out, x))) {
             return -1;
         }
-        if (apart(down_n, x) && apart(down_n, out)) {   // graph_optimize keeps it apart
-            a.scratch = (char *) down_n->data; a.scratch_size = ggml_nbytes(down_n);
+        const ggml_tensor * ns[4] = { gate_n, up_n, down_n, act_n };   // outputs nobody writes, kept apart by graph_optimize
+        for (const int k : { 0, 2, 1, 3 }) {   // the down first: past 4,096 rows it may lie where up's was
+            bool ok = ns[k] && apart(ns[k], x) && apart(ns[k], out);
+            for (int j = 0; j < 4; j++) {
+                ok = ok && (!a.scratch[j] || apart(ns[k], ns[j]));
+            }
+            if (ok) {
+                a.scratch[k] = (char *) ns[k]->data; a.scratch_size[k] = ggml_nbytes(ns[k]);
+            }
         }
     }
     return end;
@@ -12325,22 +12338,30 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // GGML_CUDA_ROUTER_THIN: each prompt router's shared expert gate moved before it, ahead of every other pass
-    const bool kf_prompt = ggml_cuda_moe_kf_prompt_on() && std::any_of(cgraph->nodes, cgraph->nodes + cgraph->n_nodes, [](const ggml_tensor * n) {
-        return n->op == GGML_OP_MUL_MAT_ID && n->src[0]->type == GGML_TYPE_KF4 && n->ne[2] > 8;
+    const bool kf_prompt = ggml_cuda_moe_kf_prompt_on() && std::any_of(cgraph->nodes, cgraph->nodes + cgraph->n_nodes, [&](const ggml_tensor * n) {
+        return n->op == GGML_OP_MUL_MAT_ID && n->ne[2] > 8 && ggml_cuda_moe_kf_prompt_type(n->src[0]->type, n->src[0]->type, cuda_ctx->device);
     });
     if (!disable_fusion && !graph_opt && !kf_prompt) {
         ggml_cuda_router_thin_reorder(cuda_ctx->device, cgraph);
     }
     if (kf_prompt) {   // moe-kf-prompt.cu: the block's input read, and its scratch (the down's output) used, until the block's output is written
-        ggml_tensor * x = nullptr, * down = nullptr;
+        ggml_tensor * x = nullptr, * down = nullptr, * gate = nullptr, * more[2] = { nullptr, nullptr };   // more: up's and the activation's, up to 4,096 rows only (under the largest batch's memory)
         for (int i = 0; i < cgraph->n_nodes; i++) {
             ggml_tensor * n = cgraph->nodes[i];
-            if      (n->op == GGML_OP_MUL_MAT && strncmp(n->name, "ffn_moe_logits-", 15) == 0)    { x = n->src[1]; down = nullptr; }
+            if      (n->op == GGML_OP_MUL_MAT && strncmp(n->name, "ffn_moe_logits-", 15) == 0)    { x = n->src[1]; down = gate = more[0] = more[1] = nullptr; }
+            else if (n->op == GGML_OP_MUL_MAT_ID && strncmp(n->name, "ffn_moe_gate-", 13) == 0) { gate = n; }
+            else if (n->op == GGML_OP_MUL_MAT_ID && strncmp(n->name, "ffn_moe_up-", 11) == 0 && n->ne[2] <= 4096) { more[0] = n; }
+            else if (strncmp(n->name, "ffn_moe_swiglu-", 15) == 0 && n->ne[2] <= 4096) { more[1] = n; }
             else if (n->op == GGML_OP_MUL_MAT_ID && strncmp(n->name, "ffn_moe_down-", 13) == 0) { down = n; }
             else if (x && down && n->op == GGML_OP_ADD && strncmp(n->name, "ffn_out-", 8) == 0) {
                 params->add_alloc_dep(params->user_data, x, n);
                 params->add_alloc_dep(params->user_data, down, n);
-                x = down = nullptr;
+                for (ggml_tensor * t : { gate, more[0], more[1] }) {
+                    if (t) {
+                        params->add_alloc_dep(params->user_data, t, n);
+                    }
+                }
+                x = down = gate = more[0] = more[1] = nullptr;
             }
         }
     }

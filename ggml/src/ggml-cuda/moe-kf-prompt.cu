@@ -2,6 +2,8 @@
 // k_moe_dn_q2, k_moe_sum: kernels/router.cuh, moe_prefill.cuh, prefill_quant.cuh, moe_prefill_quant.cuh; MIT, Copyright (c) Krzysztof Jagus,
 // licenses/LICENSE-qengine). A job: a group of 128 of an expert's intermediate rows and up to 64 of its tokens; INT8 activations against the kf levels
 // in INT8, one pass over K for all the job's tokens; the products' outputs by (token, expert) slot, then summed in a fixed order.
+// Experts in IQ4_K, IQ5_K, IQ6_K: the same passes over the GGUF's own rows (kq_*): INT8 products of 16 columns, whose 6 or 8-bit scale multiplies the
+// integer sum, exact up to the sum of 64 columns.
 // Here: our router product (router-thin.cu), our tensors' places, F32 activations quantized directly, the scratch inside the down's unwritten output.
 #include "moe-kf.cuh"
 #include "moe-cache.cuh"
@@ -17,8 +19,10 @@ constexpr size_t SGU_Q = 2*GU_Q, SGU_B = SGU_Q + GU_S, SDN_Q = 2*DN_Q, SDN_B = S
 constexpr float XH = 16.0f, XH_CLAMP = 2047.0f, MAGIC = 12582912.0f, KF_LV = 8.0f/127.0f;
 constexpr int XQS = H/64;   // scales a row
 
-struct pf_job { const uint4 * gq; const __half * gs; const uint4 * dq; const __half * ds; int off, n, aoff, ng; };   // gq's bit 0: the shared expert
-struct pf_base { const char * gate, * up, * down, * sgu, * sdn; const uint64_t * tab; };   // tab: each expert's gate, up, down addresses (the expert cache)
+// gq's bit 0: the shared expert; ng: its group, and the rows from a group's activations to the next's << 2. IQ rows: gq, gs the group's gate and up rows, dq the expert's down
+struct pf_job { const uint4 * gq; const __half * gs; const uint4 * dq; const __half * ds; int off, n, aoff, ng; };
+struct pf_base { const char * gate, * up, * down, * sgu, * sdn; const uint64_t * tab; size_t gu_step, dn_step, iq_gu; };   // iq_gu: bytes of a group's rows, 0: KF4's tiles
+   // tab: each expert's gate, up, down addresses (the expert cache)
 
 __device__ __forceinline__ uint32_t prm(uint32_t a, uint32_t b, uint32_t s) { uint32_t r; asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s)); return r; }
 __device__ __forceinline__ void q_mma(uint32_t c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
@@ -65,7 +69,23 @@ __device__ __forceinline__ void deq_w8(const uint4 & u, uint32_t a[4]) {
 __device__ __forceinline__ float q_scale(float m) { return m > 0.0f ? __uint_as_float(__float_as_uint(m/127.0f) & ~3u) : 1.0f; }   // 22 bits: MAGIC * scale exact
 __device__ __forceinline__ float bf(uint16_t v) { return __uint_as_float((uint32_t) v << 16); }
 __device__ __forceinline__ int xh_pos(int k) { return (k & ~63) | (k & 1) | ((k >> 2) & 14) | ((k & 6) << 3); }
-__device__ __forceinline__ void store_xh(__half * row, int k, float v) { row[xh_pos(k)] = __float2half_rn(fminf(fmaxf(v, -XH_CLAMP), XH_CLAMP)*(1.0f/XH)); }
+__device__ __forceinline__ void store_at(__half * row, int p, float v) { row[p] = __float2half_rn(fminf(fmaxf(v, -XH_CLAMP), XH_CLAMP)*(1.0f/XH)); }
+// column k's place among the activations, and back. O 0: KF4's tiles; 4, 5: the shared expert's record beside IQ4_K, IQ5_K or IQ6_K rows (moe-kf.cu, kf_pos); 8: the rows' products, 4 columns in a row of a group of 16 a word
+template <int O> __device__ __forceinline__ int kfp_pos(const int k) {
+    if constexpr (O == 0) { return xh_pos(k); }
+    if constexpr (O == 8) { return (k & ~63) | ((k & 12) << 2) | ((k >> 2) & 12) | ((k >> 1) & 1) | ((k & 1) << 1); }
+    const int c = k & 255, w = (c >> 2) & 3, n = c & 3, u = O == 4 ? c >> 5 : 2*(c >> 6) + ((c >> 4) & 1), h = O == 4 ? (c >> 4) & 1 : (c >> 5) & 1;
+    const int i = 8*(u >> 2) + 2*w + h;
+    return (k & ~255) + 64*(i >> 2) + 16*(u & 3) + 4*(i & 3) + (n >> 1) + 2*(n & 1);
+}
+template <int O> __device__ __forceinline__ int kfp_col(const int p) {
+    const int b = p & ~255, i = 4*((p >> 6) & 3) + ((p >> 2) & 3), t = (p >> 4) & 3, q = p & 3, n = 2*(q & 1) + (q >> 1);
+    if constexpr (O == 0) { return (p & ~63) + 16*(i & 3) + 8*(q >> 1) + 2*t + (q & 1); }
+    if constexpr (O == 8) { return (p & ~63) + 16*(i & 3) + 4*t + n; }
+    const int w = (i >> 1) & 3, h = i & 1, u = t + 4*(i >> 3);
+    if constexpr (O == 4) { return b + 32*u + 16*h + 4*w + n; }
+    return b + 64*(u >> 1) + 32*h + 16*(u & 1) + 4*w + n;
+}
 __device__ __forceinline__ float silu_(float x) { return x/(1.0f + __expf(-x)); }
 __device__ __forceinline__ unsigned fkey(float x) { const unsigned u = __float_as_uint(x); return u & 0x80000000u ? ~u : u | 0x80000000u; }
 __device__ __forceinline__ float kfloat(unsigned k) { return __uint_as_float(k & 0x80000000u ? k & 0x7fffffffu : ~k); }
@@ -141,7 +161,7 @@ __global__ void __launch_bounds__(NE) k_kfp_jobs(const int C, const pf_base base
         tl[s] = i/K8; wl[s] = wt[i]; inv[i] = s;
     }
     for (int i = e; i < C; i += NE) { tl[ta + i] = i; wl[ta + i] = sh[i]; }
-    const char * eg = base.gate + (size_t) e*EXP_B, * eu = base.up + (size_t) e*EXP_B, * ed = base.down + (size_t) e*EXP_B;
+    const char * eg = base.gate + e*base.gu_step, * eu = base.up + e*base.gu_step, * ed = base.down + e*base.dn_step;
     if (base.tab) {
         eg = (const char *) (uintptr_t) base.tab[3*e]; eu = (const char *) (uintptr_t) base.tab[3*e + 1]; ed = (const char *) (uintptr_t) base.tab[3*e + 2];
     }
@@ -149,7 +169,8 @@ __global__ void __launch_bounds__(NE) k_kfp_jobs(const int C, const pf_base base
         for (int g = 0; g < NG; g++) {
             const char * gu = (g < 2 ? eg : eu) + (size_t) (g & 1)*GU_B, * dn = ed + (size_t) g*DN_B;
             pf_job j = { (const uint4 *) gu, (const __half *) (gu + GU_Q), (const uint4 *) dn, (const __half *) (dn + DN_Q),
-                of + q*SHJ, min(SHJ, c - q*SHJ), NG*of + g*c + q*SHJ, g == 0 ? NG : 0 };
+                of + q*SHJ, min(SHJ, c - q*SHJ), NG*of + g*c + q*SHJ, 0 };
+            if (base.iq_gu) { j.gq = (const uint4 *) (eg + g*base.iq_gu); j.gs = (const __half *) (eu + g*base.iq_gu); j.dq = (const uint4 *) ed; }
             jobs[jb + q*NG + g] = j;
         }
     }
@@ -158,21 +179,24 @@ __global__ void __launch_bounds__(NE) k_kfp_jobs(const int C, const pf_base base
         const int q = i/NG, g = i%NG;
         const char * gu = base.sgu + (size_t) g*SGU_B, * dn = base.sdn + (size_t) g*SDN_B;
         pf_job j = { (const uint4 *) ((uintptr_t) gu | 1), (const __half *) (gu + SGU_Q), (const uint4 *) dn, (const __half *) (dn + SDN_Q),
-            ta + q*SHJ, min(SHJ, C - q*SHJ), NG*ta + g*C + q*SHJ, g == 0 ? NG : 0 };
+            ta + q*SHJ, min(SHJ, C - q*SHJ), NG*ta + g*C + q*SHJ, g | (C << 2) };
         jobs[NG*tb + i] = j;
     }
     if (e == 0) *njobs = NG*(tb + sq);
 }
 
-// a row a block: F32 -> INT8 in the order of the tiles, a scale per 64 columns ({s, -MAGIC s})
+// a row a block: F32 -> INT8 in the order of the products (kfp_col), a scale per 64 columns ({s, -MAGIC s})
+template <int O>
 __global__ void __launch_bounds__(H/16) k_kfp_x_to_q(const float * __restrict__ x, int8_t * __restrict__ xq, float2 * __restrict__ xqs) {
     const int r = blockIdx.x, i = threadIdx.x, c = i >> 2, t = i & 3;
-    const float * s = x + (size_t) r*H + 64*c;
+    const float * s = x + (size_t) r*H;
     float2 u[4], v[4];
     float m = 0.0f;
 #pragma unroll
     for (int j = 0; j < 4; j++) {
-        u[j] = *(const float2 *) (s + 16*j + 2*t); v[j] = *(const float2 *) (s + 16*j + 2*t + 8);
+        const int p = 64*c + 16*t + 4*j;
+        if constexpr (O == 0) { u[j] = *(const float2 *) (s + 64*c + 16*j + 2*t); v[j] = *(const float2 *) (s + 64*c + 16*j + 2*t + 8); }
+        else { u[j] = make_float2(s[kfp_col<O>(p)], s[kfp_col<O>(p + 1)]); v[j] = make_float2(s[kfp_col<O>(p + 2)], s[kfp_col<O>(p + 3)]); }
         m = fmaxf(m, fmaxf(fmaxf(fabsf(u[j].x), fabsf(u[j].y)), fmaxf(fabsf(v[j].x), fabsf(v[j].y))));
     }
     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
@@ -185,7 +209,7 @@ __global__ void __launch_bounds__(H/16) k_kfp_x_to_q(const float * __restrict__ 
 
 constexpr int TT = 64, KS = 128, NST = 4;
 // gate and up of a job, the whole group in the block: warp w the tiles 2w and 2w + 1 (8 gate and 8 up rows each)
-template <int NTT, bool S8>
+template <int NTT, bool S8, int O>   // O: the order the down reads
 __device__ __forceinline__ void gu_job(const pf_job & pj, const int * __restrict__ tl, const float * __restrict__ wl, const int8_t * __restrict__ xq,
         const float2 * __restrict__ xqs, __half * __restrict__ act, int8_t (*xs)[TT][KS], float2 (*ss)[TT][2]) {
     constexpr int NKS = H/KS, WT = 2, NQ = S8 ? 4 : 2;
@@ -278,24 +302,209 @@ __device__ __forceinline__ void gu_job(const pf_job & pj, const int * __restrict
     __syncthreads();   // the block's next job stages the same buffers
 #pragma unroll
     for (int a = 0; a < WT; a++) {
-        const int col = (2*warp + a)*8 + g;
+        int col = (2*warp + a)*8 + g;
+        __half * out = act + (size_t) pj.aoff*GRP;
+        if constexpr (O == 0) { col = xh_pos(col); }
+        else { const int at = kfp_pos<O>((pj.ng & 3)*GRP + col); out += (ptrdiff_t) ((at >> 7) - (pj.ng & 3))*(pj.ng >> 2)*GRP; col = at & (GRP - 1); }   // 256 columns to an order: two groups
 #pragma unroll
         for (int j = 0; j < NTT; j++) {
             const int n0 = 8*j + 2*t4, n1 = n0 + 1;
-            if (n0 < m) store_xh(act + (size_t) (pj.aoff + n0)*GRP, col, silu_(acc[a][j][0])*acc[a][j][2]*wl[pj.off + n0]);
-            if (n1 < m) store_xh(act + (size_t) (pj.aoff + n1)*GRP, col, silu_(acc[a][j][1])*acc[a][j][3]*wl[pj.off + n1]);
+            if (n0 < m) store_at(out + (size_t) n0*GRP, col, silu_(acc[a][j][0])*acc[a][j][2]*wl[pj.off + n0]);
+            if (n1 < m) store_at(out + (size_t) n1*GRP, col, silu_(acc[a][j][1])*acc[a][j][3]*wl[pj.off + n1]);
         }
     }
 }
+
+// ---- the rows of IQ4_K, IQ5_K, IQ6_K (block_iq4_k ...: 256 columns). A word of codes holds 4 columns in a row of two groups of 16 (low and high nibbles): a lane's
+// part of two products. Its scale: d (FP16, 256 columns) x a 6 or 8-bit integer (16 columns)
+template <int B> constexpr size_t KQ_ROW = (size_t) (B == 4 ? 144 : B == 5 ? 176 : 212);
+struct kq_row { uint32_t q[4], h[2], x, a, b; float d; };   // half a block; x: the shifted grid's bits, the scales' high bits << 16; a, b: the scales
+__device__ __forceinline__ uint32_t s8m(const uint32_t a) { return a ^ 0x80808080u; }
+template <int B> __device__ __forceinline__ void kq_load(const char * p, const int hb, const int t4, kq_row & r) {
+    const auto ld = [&](const int o) { return __ldg((const uint32_t *) (p + o)); };
+    uint32_t w0;
+    if constexpr (B == 6) {
+        w0 = ld(0); r.a = ld(4 + 8*hb); r.b = ld(8 + 8*hb); r.x = (w0 >> (16 + 8*hb)) & 255u;
+    } else {
+        const uint4 hd = __ldg((const uint4 *) p);
+        w0 = hd.x; r.a = hb ? hd.w : hd.z; r.b = 0; r.x = ((w0 >> (16 + 8*hb)) & 255u) | ((hd.y >> (16*hb)) << 16);
+    }
+    r.d = __half2float(__ushort_as_half((unsigned short) (w0 & 0xffffu)));
+#pragma unroll
+    for (int u = 0; u < 4; u++) r.q[u] = ld((B == 6 ? 20 : 16) + 64*hb + 16*u + 4*t4);
+    if constexpr (B == 5) { r.h[0] = ld(144 + 4*t4); r.h[1] = ld(160 + 4*t4); }
+    if constexpr (B == 6) { r.h[0] = ld(148 + 32*hb + 4*t4); r.h[1] = ld(164 + 32*hb + 4*t4); }
+}
+__device__ __forceinline__ uint32_t kq_lut(const uint32_t s, const uint32_t m, const uint32_t t0, const uint32_t t1, const uint32_t t2, const uint32_t t3) {
+    return (prm(t0, t1, s) & ~m) | (prm(t2, t3, s) & m);
+}
+// group i (of 8) of the half: its four values of this lane, its scale
+template <int B> __device__ __forceinline__ void kq_get(const kq_row & r, const int hb, const int i, uint32_t & v, int & ls) {
+    const int u = B == 4 ? i >> 1 : 2*(i >> 2) + (i & 1), h = B == 4 ? i & 1 : (i >> 1) & 1;
+    uint32_t c = (r.q[u] >> (4*h)) & 0x0f0f0f0fu;
+    c = (c | (c >> 4)) & 0x00ff00ffu; c |= c >> 8;
+    const uint32_t s = c & 0x7777u, t = c & 0x8888u, m = prm(0u, 0x80808080u, t | (t >> 1)), e = (r.x >> i) & 1u;
+    if constexpr (B == 4) {
+        v = s8m(kq_lut(s, m, 0x3f2d1801u, 0x766a5d4fu, 0xa6998d81u, 0xf1d9c5b5u) + e*0x04040404u);
+    } else if constexpr (B == 5) {
+        const uint32_t f = ((r.h[u & 1] >> (4*hb + 2*(u >> 1) + h)) & 0x01010101u)*255u;
+        v = s8m(((kq_lut(s, m, 0x24190e02u, 0x473f362du, 0x625c554eu, 0x7a746e68u) & ~f) | (kq_lut(s, m, 0x918b857fu, 0xaba49d97u, 0xcdc4bbb3u, 0xf9ede1d7u) & f)) + e*0x02020202u);
+    } else {
+        const uint32_t w = r.h[u & 1] >> (2*h + 4*(u >> 1)), f0 = (w & 0x01010101u)*255u, f1 = ((w >> 1) & 0x01010101u)*255u;
+        const uint32_t lo = (kq_lut(s, m, 0x130d0701u, 0x28231e18u, 0x3a36312cu, 0x4a46423eu) & ~f0) | (kq_lut(s, m, 0x5854514du, 0x64615e5bu, 0x706d6a67u, 0x7b787573u) & f0), hi = (kq_lut(s, m, 0x8683807eu, 0x918e8c89u, 0x9e9b9794u, 0xaca8a4a1u) & ~f0) | (kq_lut(s, m, 0xbbb7b3afu, 0xcdc8c4bfu, 0xe2dcd7d2u, 0xf9f3ede7u) & f0);
+        v = s8m(((lo & ~f1) | (hi & f1)) + e*0x01010101u);
+    }
+    if constexpr (B == 6) { ls = (int) (int8_t) ((i < 4 ? r.a : r.b) >> (8*(i & 3))); }
+    else                  { ls = (int) (((r.a >> (4*i)) & 15u) | (((r.x >> (16 + 2*i)) & 3u) << 4)) - 32; }
+}
+__device__ __forceinline__ void kq_mma(int c[4], const uint32_t a0, const uint32_t a1, const uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};"
+        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3]) : "r"(a0), "r"(a1), "r"(b), "r"(0));
+#else
+    c[0] = c[1] = c[2] = c[3] = 0;
+#endif
+}
+// the four values of each of a word's two groups (low nibbles: v[0]); PRMT reads its selector's low 16 bits only
+template <int B> __device__ __forceinline__ void kq_word(const kq_row & r, const int hb, const int u, uint32_t v[2]) {
+    uint32_t w[2];
+#pragma unroll
+    for (int o = 0; o < 2; o++) {   // columns 0, 1 then 2, 3: a byte per nibble
+        const uint32_t q = r.q[u] >> (16*o), s = q & 0x7777u, t = q & 0x8888u, m = prm(0u, 0x80808080u, t | (t >> 1));
+        if constexpr (B == 4) {
+            w[o] = kq_lut(s, m, 0x3f2d1801u, 0x766a5d4fu, 0xa6998d81u, 0xf1d9c5b5u);
+        } else if constexpr (B == 5) {   // the 5th bits of columns n, n + 1 for both groups: bits p, p + 1 of bytes n, n + 1
+            const uint32_t h = r.h[u & 1] >> (16*o + 4*hb + 2*(u >> 1)), f = prm(0u, 0xffffffffu, ((h & 0x0101u) << 2) | ((h & 0x0202u) << 5));
+            w[o] = (kq_lut(s, m, 0x24190e02u, 0x473f362du, 0x625c554eu, 0x7a746e68u) & ~f) | (kq_lut(s, m, 0x918b857fu, 0xaba49d97u, 0xcdc4bbb3u, 0xf9ede1d7u) & f);
+        } else { w[o] = 0; }
+    }
+    v[0] = prm(w[0], w[1], 0x6420u); v[1] = prm(w[0], w[1], 0x7531u);
+}
+// 64 columns (groups 4c to 4c + 3) of rows r0 (lane's row g) and r1 (g + 8) decoded, then their products
+template <int B> struct kq_half { uint32_t a0[4], a1[4]; int s0[4], s1[4]; };
+template <int B> __device__ __forceinline__ void kq_dec(const kq_row & r0, const kq_row & r1, const int hb, const int c, kq_half<B> & k) {
+    if constexpr (B == 6) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) { kq_get<B>(r0, hb, 4*c + i, k.a0[i], k.s0[i]); kq_get<B>(r1, hb, 4*c + i, k.a1[i], k.s1[i]); }
+    } else {
+#pragma unroll
+        for (int y = 0; y < 2; y++) {
+            uint32_t v0[2], v1[2];
+            kq_word<B>(r0, hb, 2*c + y, v0); kq_word<B>(r1, hb, 2*c + y, v1);
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const int i = B == 4 ? 2*y + h : 2*h + y, b = 4*c + i;
+                constexpr uint32_t E = B == 4 ? 0x04040404u : 0x02020202u;
+                k.a0[i] = s8m(v0[h] + ((r0.x >> b) & 1u)*E); k.a1[i] = s8m(v1[h] + ((r1.x >> b) & 1u)*E);
+                k.s0[i] = (int) (((r0.a >> (4*b)) & 15u) | (((r0.x >> (16 + 2*b)) & 3u) << 4)) - 32;
+                k.s1[i] = (int) (((r1.a >> (4*b)) & 15u) | (((r1.x >> (16 + 2*b)) & 3u) << 4)) - 32;
+            }
+        }
+    }
+}
+template <int B> __device__ __forceinline__ void kq_prod(const kq_half<B> & k, const uint4 & x, int o[4]) {
+    const uint32_t w[4] = { x.x, x.y, x.z, x.w };
+    o[0] = o[1] = o[2] = o[3] = 0;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        int d[4];
+        kq_mma(d, k.a0[i], k.a1[i], w[i]);
+        o[0] += d[0]*k.s0[i]; o[1] += d[1]*k.s0[i]; o[2] += d[2]*k.s1[i]; o[3] += d[3]*k.s1[i];
+    }
+}
+// gu_job from the rows: a tile 8 rows of gate and the 8 of up, warp w the tiles 2w and 2w + 1
+template <int NTT, int B>
+__device__ __forceinline__ void gu_rows(const pf_job & pj, const int * __restrict__ tl, const float * __restrict__ wl, const int8_t * __restrict__ xq,
+        const float2 * __restrict__ xqs, __half * __restrict__ act, int8_t (*xs)[TT][KS], float2 (*ss)[TT][2]) {
+    constexpr int NKS = H/KS, WT = 2; constexpr size_t RB = (size_t) H/256*KQ_ROW<B>;
+    const int m = pj.n, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3, st_r = tid >> 2, st_h = tid & 3;
+    const int8_t * xrow = xq + (size_t) tl[pj.off + (st_r < m ? st_r : m - 1)]*H;
+    const float2 * srow = xqs + (size_t) tl[pj.off + (tid < m ? tid : m - 1)]*XQS;
+    const auto stage = [&](const int ks) {
+        const int b = ks % NST;
+        if (st_r < 8*NTT) {
+#pragma unroll
+            for (int q = 0; q < 2; q++) {
+                const int p = 2*st_h + q;
+                cp16(&xs[b][st_r][(p ^ ((st_r & 1) << 2))*16], xrow + ks*KS + p*16);
+            }
+        }
+        if (tid < 8*NTT) cp16(&ss[b][tid][0], srow + 2*ks);
+        cp_commit();
+    };
+    float acc[WT][NTT][4];
+    kq_row nx[WT][2];
+    const auto load = [&](const int ks) {
+#pragma unroll
+        for (int a = 0; a < WT; a++) {
+            const size_t o = (size_t) ((2*warp + a)*8 + g)*RB + (size_t) (ks >> 1)*KQ_ROW<B>;
+            kq_load<B>((const char *) pj.gq + o, ks & 1, t4, nx[a][0]); kq_load<B>((const char *) pj.gs + o, ks & 1, t4, nx[a][1]);
+        }
+    };
+#pragma unroll
+    for (int a = 0; a < WT; a++)
+#pragma unroll
+        for (int j = 0; j < NTT; j++) acc[a][j][0] = acc[a][j][1] = acc[a][j][2] = acc[a][j][3] = 0.0f;
+#pragma unroll
+    for (int s = 0; s < NST - 1; s++) stage(s);
+    load(0);
+    for (int ks = 0; ks < NKS; ks++) {
+        const int b = ks % NST, hb = ks & 1;
+        kq_row w[WT][2];
+#pragma unroll
+        for (int a = 0; a < WT; a++) { w[a][0] = nx[a][0]; w[a][1] = nx[a][1]; }
+        if (ks + 1 < NKS) load(ks + 1);
+        cp_wait<NST - 2>();
+        __syncthreads();
+        if (ks + NST - 1 < NKS) stage(ks + NST - 1); else cp_commit();
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            kq_half<B> k[WT];
+#pragma unroll
+            for (int a = 0; a < WT; a++) kq_dec<B>(w[a][0], w[a][1], hb, c, k[a]);
+#pragma unroll
+            for (int j = 0; j < NTT; j++) {
+                const int row = 8*j + g;
+                const uint4 bq = *(const uint4 *) &xs[b][row][((c*4 + t4) ^ ((row & 1) << 2))*16];
+                const float x0 = ss[b][8*j + 2*t4][c].x, x1 = ss[b][8*j + 2*t4 + 1][c].x;
+#pragma unroll
+                for (int a = 0; a < WT; a++) {
+                    int o[4];
+                    kq_prod<B>(k[a], bq, o);
+                    acc[a][j][0] = __fmaf_rn((float) o[0]*x0, w[a][0].d, acc[a][j][0]);
+                    acc[a][j][1] = __fmaf_rn((float) o[1]*x1, w[a][0].d, acc[a][j][1]);
+                    acc[a][j][2] = __fmaf_rn((float) o[2]*x0, w[a][1].d, acc[a][j][2]);
+                    acc[a][j][3] = __fmaf_rn((float) o[3]*x1, w[a][1].d, acc[a][j][3]);
+                }
+            }
+        }
+    }
+    cp_wait<0>();
+    __syncthreads();
+#pragma unroll
+    for (int a = 0; a < WT; a++) {
+        const int col = kfp_pos<8>((2*warp + a)*8 + g);
+#pragma unroll
+        for (int j = 0; j < NTT; j++) {
+            const int n0 = 8*j + 2*t4, n1 = n0 + 1;
+            if (n0 < m) store_at(act + (size_t) (pj.aoff + n0)*GRP, col, silu_(acc[a][j][0])*acc[a][j][2]*wl[pj.off + n0]);
+            if (n1 < m) store_at(act + (size_t) (pj.aoff + n1)*GRP, col, silu_(acc[a][j][1])*acc[a][j][3]*wl[pj.off + n1]);
+        }
+    }
+}
+
+template <int BG, int BD>   // the routed experts' bits (iq rows), 0: KF4's tiles
 __global__ void __launch_bounds__(256, 1) k_kfp_gate_up(const pf_job * __restrict__ jobs, const int * __restrict__ njobs, const int * __restrict__ tl, const float * __restrict__ wl,
-        const int8_t * __restrict__ xq, const float2 * __restrict__ xqs, __half * __restrict__ act) {
+        const int8_t * __restrict__ xq, const float2 * __restrict__ xqs, const int8_t * __restrict__ xq2, const float2 * __restrict__ xqs2, __half * __restrict__ act) {
+    constexpr int O = BD == 6 ? 5 : BD;
     __shared__ __align__(16) int8_t xs[NST][TT][KS];
     __shared__ __align__(16) float2 ss[NST][TT][2];
     const int nj = *njobs;
     for (int jb = blockIdx.x; jb < nj; jb += gridDim.x) {   // the shared expert's, full ones, first
         const pf_job pj = jobs[nj - 1 - jb];
         const bool s8 = ((uintptr_t) pj.gq & 1) != 0;
-#define KFP_CASE(n) if (s8) gu_job<n, true>(pj, tl, wl, xq, xqs, act, xs, ss); else gu_job<n, false>(pj, tl, wl, xq, xqs, act, xs, ss); break;
+#define KFP_CASE(n) if (s8) gu_job<n, true, O>(pj, tl, wl, xq2, xqs2, act, xs, ss); else if constexpr (BG != 0) gu_rows<n, BG>(pj, tl, wl, xq, xqs, act, xs, ss); \
+        else gu_job<n, false, 0>(pj, tl, wl, xq, xqs, act, xs, ss); break;
         switch ((pj.n + 7) >> 3) {
             case 1: KFP_CASE(1) case 2: KFP_CASE(2) case 3: KFP_CASE(3) case 4: KFP_CASE(4) case 5: KFP_CASE(5) case 6: KFP_CASE(6) case 7: KFP_CASE(7) default: KFP_CASE(8)
         }
@@ -325,9 +534,14 @@ __global__ void __launch_bounds__(256) k_kfp_act_to_q(__half * __restrict__ act,
     if (i == 0) *(float2 *) (row + GRP) = make_float2(sc*XH, -MAGIC*sc*XH);
 }
 
+// the products' outputs by row (token, expert), in up to three areas
+struct kfp_slots { __half * p[3]; int n0, n1; };   // the rows before n0 in the first, before n1 in the second
+__device__ __forceinline__ __half * slot_row(const kfp_slots & s, const int r) {
+    return r < s.n0 ? s.p[0] + (size_t) r*H : r < s.n1 ? s.p[1] + (size_t) (r - s.n0)*H : s.p[2] + (size_t) (r - s.n1)*H;
+}
 // down of an expert's chunk of tokens over its 4 groups: warp w the tiles w, w + 8, ... of 16 rows
-template <int NTT, bool S8>
-__device__ __forceinline__ void dn_job(const __half * __restrict__ act, __half * __restrict__ slots, unsigned char * xs, float4 * xsc, const pf_job * pjs) {
+template <int NTT, bool S8, int B>   // B: the rows' bits, 0: tiles
+__device__ __forceinline__ void dn_job(const __half * __restrict__ act, const kfp_slots slots, unsigned char * xs, float4 * xsc, const pf_job * pjs) {
     const int pn = pjs[0].n, poff = pjs[0].off, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
     constexpr int R = 8*NTT, NQ = S8 ? 4 : 2, nst = H/16/8*NG;
     const unsigned char * actb = (const unsigned char *) act;
@@ -342,8 +556,14 @@ __device__ __forceinline__ void dn_job(const __half * __restrict__ act, __half *
     cp_commit();
     uint4 wn[NQ];
     float sn0, sn8;
+    kq_row rn[2];
     const auto ldw = [&](const int it) {
         const int tile = warp + 8*(it/NG), k = it % NG;
+        if constexpr (B != 0) {
+            const char * p = (const char *) pjs[0].dq + (size_t) (tile*16 + g)*2*KQ_ROW<B> + (size_t) (k >> 1)*KQ_ROW<B>;
+            kq_load<B>(p, k & 1, t4, rn[0]); kq_load<B>(p + 16*KQ_ROW<B>, k & 1, t4, rn[1]);
+            return;
+        }
         const uint4 * q = pjs[k].dq + (size_t) tile*NQ*32 + lane;
 #pragma unroll
         for (int i = 0; i < NQ; i++) wn[i] = __ldg(q + i*32);
@@ -358,8 +578,12 @@ __device__ __forceinline__ void dn_job(const __half * __restrict__ act, __half *
     for (int it = 0; it < nst; it++) {
         const int k = it % NG;
         uint4 w[NQ];
+        kq_row rw[2];
+        if constexpr (B != 0) { rw[0] = rn[0]; rw[1] = rn[1]; }
+        else {
 #pragma unroll
-        for (int i = 0; i < NQ; i++) w[i] = wn[i];
+            for (int i = 0; i < NQ; i++) w[i] = wn[i];
+        }
         const float s0 = sn0, s8 = sn8;
         if (it + 1 < nst) ldw(it + 1);
         if (k == 0) {
@@ -367,6 +591,22 @@ __device__ __forceinline__ void dn_job(const __half * __restrict__ act, __half *
             for (int j = 0; j < NTT; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
         }
         const unsigned char * xk = xs + k*TT*128;
+        if constexpr (B != 0) {
+#pragma unroll
+            for (int c = 0; c < 2; c++) {
+                kq_half<B> kh;
+                kq_dec<B>(rw[0], rw[1], k & 1, c, kh);
+#pragma unroll
+                for (int j = 0; j < NTT; j++) {
+                    const uint4 bq = *(const uint4 *) (xk + (8*j + g)*128 + ((4*c + t4) ^ g)*16);
+                    const float x0 = xsc[k*TT + 8*j + 2*t4].x, x1 = xsc[k*TT + 8*j + 2*t4 + 1].x;
+                    int o[4];
+                    kq_prod<B>(kh, bq, o);
+                    acc[j][0] = __fmaf_rn((float) o[0]*x0, rw[0].d, acc[j][0]); acc[j][1] = __fmaf_rn((float) o[1]*x1, rw[0].d, acc[j][1]);
+                    acc[j][2] = __fmaf_rn((float) o[2]*x0, rw[1].d, acc[j][2]); acc[j][3] = __fmaf_rn((float) o[3]*x1, rw[1].d, acc[j][3]);
+                }
+            }
+        } else {
         uint32_t ci[NTT][4];
 #pragma unroll
         for (int c = 0; c < 2; c++) {
@@ -388,9 +628,13 @@ __device__ __forceinline__ void dn_job(const __half * __restrict__ act, __half *
             acc[j][2] = __fmaf_rn(__fmaf_rn(__uint_as_float(ci[j][2]), x0.x, x0.y), s8, acc[j][2]);
             acc[j][3] = __fmaf_rn(__fmaf_rn(__uint_as_float(ci[j][3]), x1.x, x1.y), s8, acc[j][3]);
         }
+        }
         if (k == NG - 1) {   // two lanes' values a store
             const int row0 = (warp + 8*(it/NG))*16;
             const bool ev = (g & 1) == 0;
+            // the job's rows: an area, the next one from row cut on. Looked for at each store: the kernel twice as long
+            const int end0 = poff < slots.n0 ? slots.n0 : poff < slots.n1 ? slots.n1 : poff + TT, cut = end0 - poff;
+            __half * const o0 = slot_row(slots, poff) + row0 + (g & ~1), * const o1 = cut < pn ? slot_row(slots, end0) - (ptrdiff_t) cut*H + row0 + (g & ~1) : o0;
 #pragma unroll
             for (int j = 0; j < NTT; j++) {
                 const __half h0 = __float2half_rn(acc[j][0]*(1.0f/XH)), h1 = __float2half_rn(acc[j][1]*(1.0f/XH));
@@ -400,7 +644,7 @@ __device__ __forceinline__ void dn_job(const __half * __restrict__ act, __half *
                 const __half q0 = __ushort_as_half((unsigned short) (r & 0xffffu)), q1 = __ushort_as_half((unsigned short) (r >> 16));
                 const int n = 8*j + 2*t4 + (ev ? 0 : 1);
                 if (n < pn) {
-                    __half * o = slots + (size_t) (poff + n)*H + row0 + (g & ~1);
+                    __half * o = (n < cut ? o0 : o1) + (size_t) n*H;
                     *(__half2 *) o       = ev ? __halves2half2(h0, q0) : __halves2half2(q0, h1);
                     *(__half2 *) (o + 8) = ev ? __halves2half2(h2, q1) : __halves2half2(q1, h3);
                 }
@@ -408,7 +652,8 @@ __device__ __forceinline__ void dn_job(const __half * __restrict__ act, __half *
         }
     }
 }
-__global__ void __launch_bounds__(256, 2) k_kfp_down(const pf_job * __restrict__ jobs, const int * __restrict__ njobs, const __half * __restrict__ act, __half * __restrict__ slots) {
+template <int BD>
+__global__ void __launch_bounds__(256, 2) k_kfp_down(const pf_job * __restrict__ jobs, const int * __restrict__ njobs, const __half * __restrict__ act, const kfp_slots slots) {
     __shared__ __align__(16) unsigned char xs[NG*TT*128];
     __shared__ __align__(16) float4 xsc[NG*TT];
     __shared__ pf_job pjs[NG];
@@ -417,7 +662,7 @@ __global__ void __launch_bounds__(256, 2) k_kfp_down(const pf_job * __restrict__
     if (threadIdx.x < NG) pjs[threadIdx.x] = jobs[job + threadIdx.x];
     __syncthreads();
     const bool s8 = ((uintptr_t) pjs[0].gq & 1) != 0;
-#define KFP_CASE(n) if (s8) dn_job<n, true>(act, slots, xs, xsc, pjs); else dn_job<n, false>(act, slots, xs, xsc, pjs); break;
+#define KFP_CASE(n) if (s8) dn_job<n, true, 0>(act, slots, xs, xsc, pjs); else dn_job<n, false, BD>(act, slots, xs, xsc, pjs); break;
     switch ((pjs[0].n + 7) >> 3) {
         case 1: KFP_CASE(1) case 2: KFP_CASE(2) case 3: KFP_CASE(3) case 4: KFP_CASE(4) case 5: KFP_CASE(5) case 6: KFP_CASE(6) case 7: KFP_CASE(7) default: KFP_CASE(8)
     }
@@ -425,7 +670,7 @@ __global__ void __launch_bounds__(256, 2) k_kfp_down(const pf_job * __restrict__
 }
 
 // a row a block: the shared expert's slot, then the routed ones in the router's order
-__global__ void __launch_bounds__(H/8) k_kfp_sum(const __half * __restrict__ slots, const int * __restrict__ inv, const int shoff, float * __restrict__ out) {
+__global__ void __launch_bounds__(H/8) k_kfp_sum(const kfp_slots slots, const int * __restrict__ inv, const int shoff, float * __restrict__ out) {
     const int t = blockIdx.x, i = threadIdx.x;
     __shared__ int sl[K8 + 1];
     if (i < K8) sl[i] = inv[t*K8 + i];
@@ -434,7 +679,7 @@ __global__ void __launch_bounds__(H/8) k_kfp_sum(const __half * __restrict__ slo
     float a[8] = {};
 #pragma unroll
     for (int k = 0; k <= K8; k++) {
-        const uint4 v = ((const uint4 *) (slots + (size_t) sl[k == 0 ? K8 : k - 1]*H))[i];
+        const uint4 v = ((const uint4 *) slot_row(slots, sl[k == 0 ? K8 : k - 1]))[i];
         const __half2 * h = (const __half2 *) &v;
 #pragma unroll
         for (int q = 0; q < 4; q++) { const float2 f = __half22float2(h[q]); a[2*q] += f.x; a[2*q + 1] += f.y; }
@@ -445,59 +690,118 @@ __global__ void __launch_bounds__(H/8) k_kfp_sum(const __half * __restrict__ slo
 }
 
 struct kfp_sizes {
-    size_t xq, xqs, act, slots, lg, sg, sel, wt, sh, tl, wl, inv, jobs, tab, total;
+    size_t xq, xqs, xq2, xqs2, act, slots, lg, sg, sel, wt, sh, tl, wl, inv, jobs, tab, total;
     int maxj;
-    explicit kfp_sizes(const size_t C) {
+    kfp_sizes(const size_t C, const bool iq) {
         const auto p = [](size_t n) { return GGML_PAD(n, 256); };
         maxj = NG*(int) (C*K8/SHJ + NE + C/SHJ + 1);
-        xq = p(C*H); xqs = p(C*XQS*8); act = p(C*(K8 + 1)*NG*GRP*2); slots = p(C*(K8 + 1)*H*2); lg = p(C*NE*4); sg = p(C*4);
+        xq = p(C*H); xqs = p(C*XQS*8); xq2 = iq ? xq : 0; xqs2 = iq ? xqs : 0; act = p(C*(K8 + 1)*NG*GRP*2); slots = p(C*(K8 + 1)*H*2); lg = p(C*NE*4); sg = p(C*4);
         sel = p(C*K8*4); wt = p(C*K8*4); sh = p(C*4); tl = p(C*(K8 + 1)*4); wl = p(C*(K8 + 1)*4); inv = p(C*K8*4); jobs = p(maxj*sizeof(pf_job)); tab = p(NE*3*8);
-        total = xq + xqs + act + slots + lg + sg + sel + wt + sh + tl + wl + inv + jobs + tab + 512;
+        total = xq + xqs + xq2 + xqs2 + act + slots + lg + sg + sel + wt + sh + tl + wl + inv + jobs + tab + 512;
     }
 };
 
+typedef void (*kfp_gu_fn)(const pf_job *, const int *, const int *, const float *, const int8_t *, const float2 *, const int8_t *, const float2 *, __half *);
+typedef void (*kfp_dn_fn)(const pf_job *, const int *, const __half *, kfp_slots);
+typedef void (*kfp_xq_fn)(const float *, int8_t *, float2 *);
+template <int G, int D> void kfp_set(kfp_gu_fn & gu, kfp_dn_fn & dn) { gu = k_kfp_gate_up<G, D>; dn = k_kfp_down<D>; }
+void kfp_pick(const int g, const int d, kfp_gu_fn & gu, kfp_dn_fn & dn) {
+    switch (10*g + d) {
+        case 0:  kfp_set<0, 0>(gu, dn); break;
+        case 44: kfp_set<4, 4>(gu, dn); break;
+        case 45: kfp_set<4, 5>(gu, dn); break;
+        case 46: kfp_set<4, 6>(gu, dn); break;
+        case 54: kfp_set<5, 4>(gu, dn); break;
+        case 55: kfp_set<5, 5>(gu, dn); break;
+        case 56: kfp_set<5, 6>(gu, dn); break;
+        case 66: kfp_set<6, 6>(gu, dn); break;
+        default: GGML_ABORT("moe-kf-prompt: types");
+    }
+}
+int kfp_bits(const ggml_type t) { return t == GGML_TYPE_IQ4_K ? 4 : t == GGML_TYPE_IQ5_K ? 5 : t == GGML_TYPE_IQ6_K ? 6 : 0; }
 } // namespace
 
 void ggml_cuda_moe_kf_prompt(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a, const char * shared) {
-    static const int rows = getenv("GGML_CUDA_KF_PROMPT_ROWS") ? std::max(64, atoi(getenv("GGML_CUDA_KF_PROMPT_ROWS"))) : 4096;   // tokens a pass over the block
+    static const int rows = getenv("GGML_CUDA_KF_PROMPT_ROWS") ? std::max(64, atoi(getenv("GGML_CUDA_KF_PROMPT_ROWS"))) : 8192;   // tokens a pass over the block
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     int CM = std::min(a.T, rows);
-    // the summed down (ggml_mul_mat_id_sum) leaves an eighth of the products' memory: smaller passes rather than the pool's
-    while (a.staged && a.scratch && CM > 512 && kfp_sizes(CM).total + 256 > a.scratch_size) {
+    const int bg = kfp_bits(a.gu_type), bd = kfp_bits(a.down_type);
+    const bool iq = bg != 0;
+    kfp_gu_fn f_gu; kfp_dn_fn f_dn;
+    kfp_pick(bg, bd, f_gu, f_dn);
+    const kfp_xq_fn f_xq = iq ? k_kfp_x_to_q<8> : k_kfp_x_to_q<0>, f_xq2 = bg == 4 ? k_kfp_x_to_q<4> : k_kfp_x_to_q<5>;
+    // the outputs no kernel writes (gate, up: 16 KiB a token; the down, summed: 8; the activation: 16) against the 50 KiB a token of a pass: the slots over
+    // the gate's, up's and down's, the rest in the activation's; the slots in the gate's, the rest in the down's; all in one. Smaller passes rather than
+    // the pool's memory
+    kfp_slots slots;
+    char * mem = nullptr;
+    const auto align = [](char * q) { return (char *) GGML_PAD((uintptr_t) q, 256); };
+    const auto place = [&](const int c) {
+        const kfp_sizes q(c, iq);
+        const size_t rest = q.total - q.slots + 256, nr = (size_t) c*(K8 + 1), rb = H*2;
+        const auto nrow = [&](const int k) { return a.scratch[k] && a.scratch_size[k] > 256 ? (a.scratch_size[k] - 256)/rb : (size_t) 0; };
+        const size_t r0 = nrow(0), r1 = nrow(1), r2 = nrow(2);
+        if (r0 >= nr && a.scratch[2] && rest <= a.scratch_size[2]) {
+            slots = { { (__half *) align(a.scratch[0]), nullptr, nullptr }, (int) nr, (int) nr }; mem = align(a.scratch[2]);
+            return true;
+        }
+        if (r0 && r1 && r0 + r1 + r2 >= nr && a.scratch[3] && rest <= a.scratch_size[3]) {
+            slots = { { (__half *) align(a.scratch[0]), (__half *) align(a.scratch[1]), r2 ? (__half *) align(a.scratch[2]) : nullptr }, (int) std::min(r0, nr), (int) std::min(r0 + r1, nr) };
+            mem = align(a.scratch[3]);
+            return true;
+        }
+        for (int k = 0; k < 4; k++) {
+            if (a.scratch[k] && q.total + 256 <= a.scratch_size[k]) {
+                mem = align(a.scratch[k]); slots = { { nullptr, nullptr, nullptr }, 0, 0 };
+                return true;
+            }
+        }
+        return false;
+    };
+    while (a.staged && CM > 512 && !place(CM)) {
         CM = std::max(512, CM - 256);
     }
-    const kfp_sizes z(CM);
+    const int np = (a.T + CM - 1)/CM;
+    CM = (a.T + np - 1)/np;   // equal passes: a short last one reads as many weights
+    const kfp_sizes z(CM, iq);
     ggml_cuda_pool_alloc<char> own(ctx.pool());
-    char * mem = a.scratch && a.scratch_size >= z.total + 256 ? (char *) GGML_PAD((uintptr_t) a.scratch, 256) : own.alloc(z.total);
+    if (!place(CM)) {
+        mem = own.alloc(z.total); slots = { { nullptr, nullptr, nullptr }, 0, 0 };
+    }
     static bool said = false;
     if (!said) {
         said = true;
-        GGML_LOG_INFO("%s: a prompt's experts on their KF4 tiles, %d tokens a pass, %zu MiB of scratch%s\n", __func__, CM, z.total >> 20, own.ptr ? " from the pool" : "");
+        GGML_LOG_INFO("%s: a prompt's experts on their %s, %d tokens a pass, %zu MiB of scratch%s\n", __func__, iq ? "rows" : "KF4 tiles", CM, z.total >> 20, own.ptr ? " from the pool" : "");
     }
     char * p = mem;
     const auto take = [&](size_t n) { char * r = p; p += n; return r; };
-    int8_t * xq = (int8_t *) take(z.xq); float2 * xqs = (float2 *) take(z.xqs); __half * act = (__half *) take(z.act), * slots = (__half *) take(z.slots);
+    int8_t * xq = (int8_t *) take(z.xq); float2 * xqs = (float2 *) take(z.xqs); int8_t * xq2 = (int8_t *) take(z.xq2); float2 * xqs2 = (float2 *) take(z.xqs2); __half * act = (__half *) take(z.act);
+    if (slots.n0 == 0) { slots = { { (__half *) take(z.slots), nullptr, nullptr }, CM*(K8 + 1), CM*(K8 + 1) }; }
     float * lg = (float *) take(z.lg), * sg = (float *) take(z.sg); int * sel = (int *) take(z.sel); float * wt = (float *) take(z.wt), * sh = (float *) take(z.sh);
     int * tl = (int *) take(z.tl); float * wl = (float *) take(z.wl); int * inv = (int *) take(z.inv); pf_job * jobs = (pf_job *) take(z.jobs); uint64_t * tab = (uint64_t *) take(z.tab); int * nj = (int *) p;
     cudaStream_t st = ctx.stream();
-    const pf_base base = { (const char *) a.gate, (const char *) a.up, (const char *) a.down, shared, shared + NG*SGU_B, a.staged ? tab : nullptr };
+    const pf_base base = { (const char *) a.gate, (const char *) a.up, (const char *) a.down, shared, shared + NG*SGU_B, a.staged ? tab : nullptr,
+        (size_t) a.gate_nb2, (size_t) a.down_nb2, bg == 4 ? GRP*(H/256)*KQ_ROW<4> : bg == 5 ? GRP*(H/256)*KQ_ROW<5> : bg == 6 ? GRP*(H/256)*KQ_ROW<6> : 0 };
     if (a.staged) {
         uint64_t at[NE*3];
-        const bool ok = ggml_cuda_moe_kf_stage(ctx, a.gate, a.up, a.down, EXP_B, NE, a.T, at);
-        GGML_ASSERT(ok && "KF4 tiles above the expert cache: an expert without an address");
+        const bool ok = ggml_cuda_moe_kf_stage(ctx, a.gate, a.up, a.down, iq ? NG*base.iq_gu : EXP_B, iq ? H*ggml_row_size(a.down_type, KF) : EXP_B, a.gate_nb2, a.down_nb2, NE, a.T, at);
+        GGML_ASSERT(ok && "a prompt's experts above the expert cache: an expert without an address");
         CUDA_CHECK(cudaMemcpyAsync(tab, at, sizeof(at), cudaMemcpyHostToDevice, st));   // under 64 KiB: read before it returns
     }
     for (int t0 = 0; t0 < a.T; t0 += CM) {
-        const int C = std::min(CM, a.T - t0), maxj = kfp_sizes(C).maxj;
+        const int C = std::min(CM, a.T - t0), maxj = kfp_sizes(C, iq).maxj;
         const float * x = a.x + (size_t) t0*H;
         const bool ok = ggml_cuda_router_thin_launch(cc, x, H, a.router, NE, lg, NE, a.shared_router, false, sg, 1, C, H, st);
         GGML_ASSERT(ok);
         k_kfp_topk<<<C, NE, 0, st>>>(lg, sg, sel, wt, sh);
         k_kfp_jobs<<<1, NE, 0, st>>>(C, base, sel, wt, sh, jobs, tl, wl, nj, inv);
-        k_kfp_x_to_q<<<C, H/16, 0, st>>>(x, xq, xqs);
-        k_kfp_gate_up<<<maxj, 256, 0, st>>>(jobs, nj, tl, wl, xq, xqs, act);
+        f_xq<<<C, H/16, 0, st>>>(x, xq, xqs);
+        if (iq) {
+            f_xq2<<<C, H/16, 0, st>>>(x, xq2, xqs2);   // the shared expert's order
+        }
+        f_gu<<<maxj, 256, 0, st>>>(jobs, nj, tl, wl, xq, xqs, iq ? xq2 : xq, iq ? xqs2 : xqs, act);
         k_kfp_act_to_q<<<(C*(K8 + 1)*NG*8 + 255)/256, 256, 0, st>>>(act, C*(K8 + 1)*NG);
-        k_kfp_down<<<maxj/NG, 256, 0, st>>>(jobs, nj, act, slots);
+        f_dn<<<maxj/NG, 256, 0, st>>>(jobs, nj, act, slots);
         k_kfp_sum<<<C, H/8, 0, st>>>(slots, inv, C*K8, a.out + (size_t) t0*H);
     }
     CUDA_CHECK(cudaGetLastError());

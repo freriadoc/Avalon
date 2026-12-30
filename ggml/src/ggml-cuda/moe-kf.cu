@@ -1041,7 +1041,7 @@ bool iq_types(const ggml_type gate, const ggml_type down, const int cc) {
 bool iq_ok(const ggml_cuda_moe4_args & a, const int cc) {
     const int g = iq_bits(a.gu_type), d = iq_bits(a.down_type);
     const auto size = [](const int b) { return (size_t) KF*(KH/256)*(b == 4 ? 144 : b == 5 ? 176 : 212); };
-    return iq_types(a.gu_type, a.down_type, cc) && a.T <= KT && !a.table && (!a.hplan || a.tab) &&
+    return iq_types(a.gu_type, a.down_type, cc) && (a.T <= KT || (ggml_cuda_moe_kf_prompt_on() && a.router_bf16)) && !a.table && (!a.hplan || a.tab) &&
         a.gate_nb2 >= size(g) && a.up_nb2 == a.gate_nb2 && a.down_nb2 >= size(d) &&
         (((uintptr_t) a.gate | (uintptr_t) a.up | (uintptr_t) a.down | a.gate_nb2 | a.down_nb2) & 15) == 0;
 }
@@ -1075,6 +1075,10 @@ bool ggml_cuda_moe_kf_ok(const ggml_cuda_moe4_args & a, const int device) {
     return on && a.gu_type == GGML_TYPE_KF4 && a.down_type == GGML_TYPE_KF4 && !a.table && (!a.hplan || a.direct) && (a.T <= KT || (ggml_cuda_moe_kf_prompt_on() && a.router_bf16)) && GGML_CUDA_CC_IS_NVIDIA(cc) &&
         ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && a.gate_nb2 == EXP_B && a.up_nb2 == EXP_B && a.down_nb2 == EXP_B &&
         (((uintptr_t) a.gate | (uintptr_t) a.up | (uintptr_t) a.down) & 15) == 0;
+}
+
+bool ggml_cuda_moe_kf_prompt_type(const ggml_type gate, const ggml_type down, const int device) {
+    return ggml_cuda_moe_kf_prompt_on() && (gate == GGML_TYPE_KF4 || iq_types(gate, down, ggml_cuda_info().devices[device].cc));
 }
 
 bool ggml_cuda_moe_kf_prompt_on() {
@@ -1171,11 +1175,16 @@ void ggml_cuda_moe_kf(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args
         GGML_ASSERT(iq_bits(a.gu_type) || (l && l->tiled));
         sh = l ? l->shared : nullptr;
     }
-    if (!sh) {   // iq rows, the first graphs: ggml_cuda_moe_kf_prepare came before the cache's registration
+    if (!sh && a.T <= KT) {   // iq rows, the first graphs: ggml_cuda_moe_kf_prepare came before the cache's registration
         ggml_cuda_moe4(ctx, a);
         return;
     }
     if (a.T > KT) {
+        if (!sh) {   // the experts came to the card after ggml_cuda_moe_kf_prepare
+            ggml_cuda_moe_kf_tiles(ctx, a);
+            std::lock_guard<std::mutex> lock(g_mu);
+            sh = kf_find(a.gate)->shared;
+        }
         ggml_cuda_moe_kf_prompt(ctx, a, sh);
         return;
     }
@@ -1258,6 +1267,7 @@ void ggml_cuda_moe_kf_note(const ggml_tensor *) {}
 void ggml_cuda_moe_kf_expect(ggml_type, int) {}
 void ggml_cuda_moe_kf_reserve() {}
 bool ggml_cuda_moe_kf_prompt_on() { return false; }
+bool ggml_cuda_moe_kf_prompt_type(ggml_type, ggml_type, int) { return false; }
 void ggml_cuda_moe_kf(ggml_backend_cuda_context &, const ggml_cuda_moe4_args &) { GGML_ABORT("moe-kf"); }
 void ggml_cuda_moe_kf_release(const void *, size_t) {}
 

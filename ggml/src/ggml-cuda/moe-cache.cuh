@@ -32,11 +32,12 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, struct ggml_cgraph
 // context that borrowed it (or, without a ring, its layer copied whole: more rows than a hosted block takes); else it is
 // a hosted block (a context sharing the session, the MTP draft, has no ring: its prompt blocks stay hosted)
 bool ggml_cuda_moe_ring_takes(ggml_backend_cuda_context & ctx, const struct ggml_tensor * node);
-// a prompt's block on KF4 tiles (moe-kf-prompt.cu): each expert's gate, up and down addresses on the card: its cache entry, pinned until the
+// a prompt's block by moe-kf-prompt.cu: each expert's gate, up and down addresses on the card: its cache entry, pinned until the
 // graph's end; else a copy in the prefill ring, which the stream waits for; else (no ring, few tokens) its registered RAM. After the block's
 // kernels: ggml_cuda_moe_kf_staged
-bool ggml_cuda_moe_kf_stage(ggml_backend_cuda_context & ctx, const void * gate, const void * up, const void * down, size_t bytes, int n_expert,
-                            int n_tokens, uint64_t * at);
+bool ggml_cuda_moe_kf_stage(ggml_backend_cuda_context & ctx, const void * gate, const void * up, const void * down, size_t bytes_gu, size_t bytes_down,
+                            size_t step_gu, size_t step_down, int n_expert, int n_tokens, uint64_t * at);   // step: from an expert to the next in RAM
+bool ggml_cuda_moe_kf_stage_ok(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * down, int n_tokens);   // every expert can have an address (registered RAM), and few to bring to the card for a short prompt
 void ggml_cuda_moe_kf_staged(ggml_backend_cuda_context & ctx);
 
 // rows a graph waits for, written by the host after the launch (see moe-cache.cu): the mapped buffer (nullptr if too large),

@@ -20,5 +20,6 @@ void ggml_cuda_moe_kf_reserve();
 void ggml_cuda_moe_kf(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a);
 // a prompt (T > 8), called by ggml_cuda_moe_kf; shared: the shared expert's record. GGML_CUDA_KF_PROMPT=0: rows and the generic products
 bool ggml_cuda_moe_kf_prompt_on();
+bool ggml_cuda_moe_kf_prompt_type(ggml_type gate, ggml_type down, int device);   // KF4, or iq4_k, iq5_k, iq6_k rows
 void ggml_cuda_moe_kf_prompt(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a, const char * shared);
 void ggml_cuda_moe_kf_release(const void * base, size_t size);
