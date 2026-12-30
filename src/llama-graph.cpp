@@ -4372,7 +4372,8 @@ void llm_graph_context::build_sampling() const {
     // (greedy, top-k), the head's product is told so (op_params[4] = the largest k): a backend may then compute exactly
     // only the rows that can be among them and write -inf to the others (ggml-cuda, head-prune.cuh). The logits are not
     // copied to the host then (needs_raw_logits), and the graph is rebuilt for other chains or rows (can_reuse)
-    if (res->t_logits->op == GGML_OP_MUL_MAT && res->t_logits->ne[1] > 0) {
+    // (behind a softcap, the last scale is told: with 1, the fused choice of every row leaves the capped logits unwritten)
+    if ((res->t_logits->op == GGML_OP_MUL_MAT || res->t_logits->op == GGML_OP_SCALE) && res->t_logits->ne[1] > 0) {
         int32_t k_max = 0;
         bool    all   = true;
         for (uint32_t i = 0; i < ubatch.n_tokens && all; ++i) {
