@@ -55,6 +55,7 @@ void ggml_cuda_moe_hosted_flush(ggml_backend_cuda_context & ctx, const struct gg
 // false if no block is hosted: the caller synchronizes as usual.
 // KF4 tiles: the experts' addresses that changed, to the card, before a graph (outside any capture)
 void ggml_cuda_moe_tab_upload(int device, cudaStream_t stream);
+void ggml_cuda_moe_tab_rewarm(int device, const ggml_cgraph * cgraph);
 bool ggml_cuda_moe_hosted_wait(void * stream, void * event, int device);
 // EXPERT SPLIT: the other cards' chains recorded with the hosting card's graph (owner: its ggml_cuda_graph), and launched
 // with it

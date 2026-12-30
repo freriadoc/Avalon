@@ -61,6 +61,10 @@ void ggml_cuda_moe_tab_upload(int device, cudaStream_t stream) {
     (void) device; (void) stream;
 }
 
+void ggml_cuda_moe_tab_rewarm(int device, const ggml_cgraph * cgraph) {
+    (void) device; (void) cgraph;
+}
+
 bool ggml_cuda_moe_hosted_wait(void * stream, void * event, int device) {
     (void) stream; (void) event; (void) device;
     return false;
@@ -759,6 +763,7 @@ struct moe_cache_device {
     // restoring the entries lending evicted (pool.rewarm) and the ranking's pairs, from the start of generation until
     // a new prefill lends again
     bool rewarm_active = false;
+    bool rewarm_left = false;    // a loan evicted entries or stopped the restoration since it last started (ggml_cuda_moe_tab_rewarm)
     bool rewarm_armed = false;   // after a prefill: the restoration starts at the next pass's first hosted layer
     bool rewarm_bulk_pending = false;   // the restoration at once, handed to the fill worker (moe_cache_rewarm_bulk_locked)
     std::vector<std::pair<int, moe_cache_key>> rewarm_order;   // (pool, key), what the restoration brings back, in order
@@ -5620,6 +5625,7 @@ static void moe_cache_rewarm_start_locked(moe_cache_session & session, moe_cache
         }
         return;
     }
+    device.rewarm_left = false;
     device.rewarm_order.clear();
     device.rewarm_next = 0;
     device.renewed_demands = 0;
@@ -5861,6 +5867,7 @@ static void moe_cache_rewarm_bulk_locked(moe_cache_session & session, moe_cache_
 // Stop restoring: a new prefill is lending (what is left belongs to the previous one),
 // or the host weights or the session are going away.
 static void moe_cache_rewarm_stop_locked(moe_cache_device & device) {
+    device.rewarm_left |= device.rewarm_armed;
     device.rewarm_armed = false;
     device.rewarm_bulk_pending = false;
     if (!device.rewarm_active) {
@@ -5869,6 +5876,7 @@ static void moe_cache_rewarm_stop_locked(moe_cache_device & device) {
     MOE_CACHE_LOG("[moe-cache] CUDA%d rewarm: stopped by a loan, %lld entries restored, at %zu of %zu of its order\n", device.physical,
             device.rewarm_restored, device.rewarm_next, device.rewarm_order.size());
     device.rewarm_active = false;
+    device.rewarm_left = true;
     device.rewarm_order.clear();
 }
 
@@ -6487,6 +6495,7 @@ static void moe_cache_evacuate(
         const int index = pool.lru_head;
         const moe_cache_slot & victim = pool.slots[index];
         pool.rewarm.push_back({victim.key, victim.freq});   // coldest first
+        device.rewarm_left = true;
         if (device.lfu && victim.freq > 0) {
             // its history follows it out, as at an admission's eviction: demanded again during the answer, it comes
             // back sooner than a never-seen expert (simulator: +0.1 to +0.25 point of hits, restoration or not)
@@ -11542,6 +11551,50 @@ static void moe_hosted_tab_drain(int device) {
             sts[k]->last_seq = seq;
             moe_hosted_serve_one(sts[k], seq);
         }
+    }
+}
+
+// A step whose layers find their experts in the card's tables (moe_tab_want) may never ask the host, which started the
+// restoration after a prefill at its first planned layer (moe_hosted_plan): the experts the warm-up's or a short prompt's
+// loan evicted then came back only at their first demand (2 000 of Qwen4's 10 180 at the server's start). Started here, at
+// the step's launch, and again after a loan that stopped it (a compute buffer's few MiB). GGML_CUDA_MOE_TAB_REWARM=0: as before
+void ggml_cuda_moe_tab_rewarm(int device, const ggml_cgraph * cgraph) {
+    static const bool on = !getenv("GGML_CUDA_MOE_TAB_REWARM") || atoi(getenv("GGML_CUDA_MOE_TAB_REWARM")) != 0;
+    if (!on) {
+        return;
+    }
+    moe_cache_session * session = nullptr;
+    moe_cache_device * dev = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_hosted_mu);
+        for (auto & entry : g_hosted) {
+            moe_hosted_state * st = entry.second.get();
+            if (st && st->d_tids && st->device->logical == device) {
+                session = st->session;
+                dev = st->device;
+            }
+        }
+    }
+    if (!session) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(session->mu);
+    if (!dev->rewarm_armed && (!dev->rewarm_left || dev->rewarm_active)) {
+        return;
+    }
+    bool step = false;
+    for (int i = 0; i < cgraph->n_nodes && !step; i++) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        step = n->op == GGML_OP_MUL_MAT_ID && strncmp(n->name, "ffn_moe_down-", 13) == 0 && n->ne[2] > 0 && n->ne[2] <= 8;
+    }
+    if (step) {
+        dev->rewarm_armed = false;
+        moe_cache_rewarm_start_locked(*session, *dev);
+        if (moe_cache_rewarm_bulk_on() && dev->rewarm_active) {
+            dev->rewarm_bulk_pending = true;
+            session->cv.notify_all();
+        }
+        moe_arena_restore_start_locked(*session, *dev);
     }
 }
 

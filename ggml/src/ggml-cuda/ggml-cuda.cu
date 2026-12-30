@@ -11502,6 +11502,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_hc_tiles_prepare(cuda_ctx->device, cuda_ctx->stream());   // GGML_CUDA_HC_TILES: the copies, once
     ggml_cuda_moe_kf_prepare(*cuda_ctx, cgraph);
+    ggml_cuda_moe_tab_rewarm(cuda_ctx->device, cgraph);
     ggml_cuda_moe_tab_upload(cuda_ctx->device, cuda_ctx->stream());
 
     // the q8_1 reuse buffer (ggml_cuda_q8_1_reuse): allocated here, never inside a graph capture;
