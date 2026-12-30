@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -1346,6 +1347,7 @@ struct common_checkpoint_spare {
 
 private:
     static constexpr size_t floor_bytes = (size_t) 1 << 20;   // small states: nothing to gain
+    std::condition_variable ready_cv;   // a spare is there
     std::mutex mu;
     std::vector<uint8_t> buf;
     std::vector<std::vector<uint8_t>> more;   // behind buf, each of at least largest bytes when it came

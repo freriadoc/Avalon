@@ -5,6 +5,10 @@
 #include "build-info.h"
 #include "common.h"
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 #include "../src/llama-ext.h"
 
 #include "fit.h"
@@ -2538,10 +2542,8 @@ void common_checkpoint_spare::resize(std::vector<uint8_t> & data, size_t size) {
         ++taken;
         if (busy && buf.capacity() < size) {
             // a request right behind the previous one: the rest of the spare's preparation is shorter than a fresh
-            // buffer's
-            lock.unlock();
-            worker.join();
-            lock.lock();
+            // buffer's (the first spare only: an agent's next call waited for both, 80 ms)
+            ready_cv.wait(lock, [&] { return !busy || buf.capacity() >= size; });
         }
         // the states of a context differ by ~2 MiB (113.7 to 116.0 MiB seen): the largest one seen fits them all
         largest = std::max(largest, size);
@@ -2575,7 +2577,14 @@ void common_checkpoint_spare::prepare(bool answer_done) {
     const size_t n = largest + ((size_t) 4 << 20);   // 63.1 to 65.9 MiB within a chat (qwen4exp)
     worker = std::thread([this, n, k = need - ready] {
         for (size_t i = 0; i < k; ++i) {
-            std::vector<uint8_t> fresh(n);
+            std::vector<uint8_t> fresh;
+            fresh.reserve(n);
+#ifdef __linux__
+            // its pages asked for at once (MADV_POPULATE_WRITE, Linux 5.14; refused before: made one by one): 70 MiB in 28 ms, not 48
+            const uintptr_t p0 = GGML_PAD((uintptr_t) fresh.data(), 4096), p1 = ((uintptr_t) fresh.data() + n) & ~(uintptr_t) 4095;
+            (void) madvise((void *) p0, p1 - p0, 23);
+#endif
+            fresh.resize(n);
             std::lock_guard<std::mutex> l(mu);
             if (buf.capacity() == 0) {
                 buf.swap(fresh);
@@ -2583,6 +2592,7 @@ void common_checkpoint_spare::prepare(bool answer_done) {
                 more.push_back(std::move(fresh));
             }
             busy = i + 1 < k;
+            ready_cv.notify_all();
         }
     });
 }
