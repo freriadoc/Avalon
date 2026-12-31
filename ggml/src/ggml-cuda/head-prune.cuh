@@ -29,7 +29,11 @@ static constexpr int HP_PER        = 4;     // candidates kept per tile of 32 ro
 static constexpr int HP_MAX_K      = 64;
 static constexpr int HP_EXTRA      = 32;    // candidates rescored past k for the threshold
 static constexpr int HP_MAX_M      = HP_MAX_K + HP_EXTRA;
+#if defined(GGML_USE_HIP)
 static constexpr int HP_MAX_COLS   = 8;
+#else
+static constexpr int HP_MAX_COLS   = 16;    // head-prune-mma.cu
+#endif // defined(GGML_USE_HIP)
 static constexpr int HP_WIDE       = 128;   // hp_score2: rows a column computed exactly
 static constexpr int HP_THREADS    = 128;   // hp_mark / hp_rows: 4 warps
 static constexpr int HP_SEL_THREADS = 1024;
@@ -91,6 +95,25 @@ static __host__ __device__ constexpr int hp_off_d(int ng) { return ng * 8; }    
 static __host__ __device__ constexpr int hp_off_b(int ng) { return ng * 10; }   // bits 5 - 4
 static __host__ __device__ constexpr int hp_off_l(int ng) { return ng * 18; }   // low nibbles
 
+// NVIDIA, rows of 2048: the bits 7 - 6 and the scales of 8 rows are exchanged among them (hp_to_tiles), row k of the eight holds the blocks 8 k .. 8 k + 7 of
+// all of them, so that a load of the tensor cores' fragments (head-prune-mma.cu) is 512 bytes in a row. In pieces of 64 bytes the same reading takes 1.5 times
+// as long (RTX 3090)
+static __host__ __device__ constexpr bool hp_tiled(int n_in) {
+#if defined(GGML_USE_HIP)
+    return false;
+#else
+    return n_in == 2048;
+#endif // defined(GGML_USE_HIP)
+}
+// where block g of a row has its bits 7 - 6 and its scale
+static __host__ __device__ __forceinline__ size_t hp_at_a(const int n_in, const size_t row, const int g) {
+    return hp_tiled(n_in) ? ((row & ~(size_t) 7) + (g >> 3)) * hp_row_bytes(n_in) + (row & 7) * 64 + (g & 7) * 8 : row * hp_row_bytes(n_in) + (size_t) g * 8;
+}
+static __host__ __device__ __forceinline__ size_t hp_at_d(const int n_in, const size_t row, const int g) {
+    return hp_tiled(n_in) ? ((row & ~(size_t) 7) + (g >> 3)) * hp_row_bytes(n_in) + hp_off_d(n_in / 32) + (row & 7) * 16 + (g & 7) * 2 :
+        row * hp_row_bytes(n_in) + hp_off_d(n_in / 32) + g * 2;
+}
+
 // the 4 high bits as nibbles (word c: values 8 c .. 8 c + 3 low, 8 c + 4 .. 8 c + 7 high) from the two planes of 2 bits
 static __device__ __forceinline__ uint4 hp_high(const uint2 a, const uint2 b) {
     const uint32_t a0 = a.x, a1 = a.y, b0 = b.x, b1 = b.y;
@@ -147,6 +170,21 @@ static __global__ void hp_to_planes(char * __restrict__ w, const int ng) {
     // 18 ng: aligned to 8, not always to 16
     reinterpret_cast<uint2 *>(row + hp_off_l(ng))[2 * g]     = make_uint2(lw[0], lw[1]);
     reinterpret_cast<uint2 *>(row + hp_off_l(ng))[2 * g + 1] = make_uint2(lw[2], lw[3]);
+}
+
+// The exchange among 8 rows of 2048, in place, after hp_to_planes: a block of 256 threads the eight
+static __global__ void hp_to_tiles(char * __restrict__ w) {
+    constexpr size_t RB = hp_row_bytes(2048);
+    __shared__ uint32_t s[8][160];     // 128 words of codes, 32 of scales
+    char * p = w + (size_t) blockIdx.x * 8 * RB;
+    for (int i = threadIdx.x; i < 8 * 160; i += 256) {
+        s[i / 160][i % 160] = reinterpret_cast<const uint32_t *>(p + (size_t) (i / 160) * RB)[i % 160];
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 8 * 160; i += 256) {
+        const int k = i / 160, j = i % 160;
+        reinterpret_cast<uint32_t *>(p + (size_t) k * RB)[j] = j < 128 ? s[j / 16][k * 16 + j % 16] : s[(j - 128) / 4][128 + k * 4 + j % 4];
+    }
 }
 
 // The bounds, a warp per tile of 32 rows, HP_RU rows at a time (lane l: the row's blocks l, l + 32, ...; a warp sum per row
@@ -218,8 +256,8 @@ static __global__ void __launch_bounds__(HP_SCORE_WARPS * 32) hp_score(
                 for (int j = 0; j < NB; ++j) {
                     const int g = lane + 32 * j;
                     if (g < NG) {
-                        h[rr][j] = hp_high(hp_ld2(wr + (size_t) g * 8), hp_ld2(wr + hp_off_b(NG) + g * 8));
-                        d[rr][j] = hp_ldh(wr + hp_off_d(NG) + g * 2);
+                        h[rr][j] = hp_high(hp_ld2(w + hp_at_a(N_IN, row, g)), hp_ld2(wr + hp_off_b(NG) + g * 8));
+                        d[rr][j] = hp_ldh(w + hp_at_d(N_IN, row, g));
                     }
                 }
             }
@@ -374,8 +412,8 @@ static __global__ void __launch_bounds__(HP_SCORE_WARPS * 32) hp_score2(
                 for (int j = 0; j < NB; ++j) {
                     const int g = lane + 32 * j;
                     if (g < NG) {
-                        h[rr][j] = hp_ld2(wr + (size_t) g * 8);
-                        d[rr][j] = hp_ldh(wr + hp_off_d(NG) + g * 2);
+                        h[rr][j] = hp_ld2(w + hp_at_a(N_IN, row, g));
+                        d[rr][j] = hp_ldh(w + hp_at_d(N_IN, row, g));
                     }
                 }
             }
@@ -480,9 +518,9 @@ static __device__ __forceinline__ void hp_exact(const char * __restrict__ w, con
     }
 #pragma unroll
     for (int b = lane; b < NG; b += 32) {
-        const float d = __half2float(reinterpret_cast<const half *>(wr + hp_off_d(NG))[b]);
+        const float d = __half2float(*reinterpret_cast<const half *>(w + hp_at_d(N_IN, row, b)));
         int q[8];
-        hp_compose(hp_high(hp_ld2(wr + b * 8), hp_ld2(wr + hp_off_b(NG) + b * 8)), hp_ld(wr + hp_off_l(NG) + b * 16), q);
+        hp_compose(hp_high(hp_ld2(w + hp_at_a(N_IN, row, b)), hp_ld2(wr + hp_off_b(NG) + b * 8)), hp_ld(wr + hp_off_l(NG) + b * 16), q);
 #pragma unroll
         for (int c = 0; c < T; ++c) {
             const block_q8_1 * yb = y + (size_t) c * stride_col_y + b;
@@ -535,9 +573,9 @@ static __global__ void __launch_bounds__(HP_SCORE_WARPS * 32) hp_full(
             for (int j = 0; j < NB; ++j) {
                 const int g = lane + 32 * j;
                 if (g < NG) {
-                    h[rr][j] = hp_high(hp_ld2(wr + (size_t) g * 8), hp_ld2(wr + hp_off_b(NG) + g * 8));
+                    h[rr][j] = hp_high(hp_ld2(w + hp_at_a(N_IN, row, g)), hp_ld2(wr + hp_off_b(NG) + g * 8));
                     l[rr][j] = hp_ld(wr + hp_off_l(NG) + g * 16);
-                    d[rr][j] = hp_ldh(wr + hp_off_d(NG) + g * 2);
+                    d[rr][j] = hp_ldh(w + hp_at_d(N_IN, row, g));
                 }
             }
         }
@@ -774,9 +812,9 @@ static __global__ void __launch_bounds__(HP_THREADS) hp_rows(
             for (int j = 0; j < NB; ++j) {
                 const int g = lane + 32 * j;
                 if (g < NG) {
-                    h[rr][j] = hp_high(hp_ld2(wr + (size_t) g * 8), hp_ld2(wr + hp_off_b(NG) + g * 8));
+                    h[rr][j] = hp_high(hp_ld2(wp + hp_at_a(N_IN, rr_row[rr], g)), hp_ld2(wr + hp_off_b(NG) + g * 8));
                     l[rr][j] = hp_ld(wr + hp_off_l(NG) + g * 16);
-                    d[rr][j] = hp_ldh(wr + hp_off_d(NG) + g * 2);
+                    d[rr][j] = hp_ldh(wp + hp_at_d(N_IN, rr_row[rr], g));
                 }
             }
         }

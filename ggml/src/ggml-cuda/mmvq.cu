@@ -7,6 +7,7 @@
 #include "vecdotq.cuh"
 #include "head-screen.cuh"
 #include "head-prune.cuh"
+#include "head-prune-mma.cuh"
 #include "q4g-tiles.cuh"
 #include <memory>
 #include <string>
@@ -3648,6 +3649,9 @@ bool ggml_cuda_head_prune_prepare(const ggml_tensor * w, const int device) {
         GGML_LOG_WARN("%s: %s not pruned: wave32 only\n", __func__, w->name);
         return false;
     }
+    if (hp_tiled((int) w->ne[0]) && (w->ne[1] % 16 != 0 || !hp_score_mma_arch(device))) {
+        return false;   // laid out for the tensor cores
+    }
     std::lock_guard<std::mutex> lock(g_head_prune_mutex);
     for (const ggml_cuda_head_prune_state & s : g_head_prune_states) {
         if (s.w == w->data && s.device == device) {
@@ -3675,6 +3679,9 @@ bool ggml_cuda_head_prune_prepare(const ggml_tensor * w, const int device) {
     CUDA_CHECK(cudaMemsetAsync(s.mem, 0, s.size, stream));
     // each row in place, a block per row
     hp_to_planes<<<(unsigned) s.n_rows, s.n_in / QK8_0, 0, stream>>>((char *) s.w, s.n_in / QK8_0);
+    if (hp_tiled(s.n_in)) {
+        hp_to_tiles<<<(unsigned) (s.n_rows / 8), 256, 0, stream>>>((char *) s.w);
+    }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -3736,8 +3743,9 @@ void ggml_cuda_head_prune_fix_get(const ggml_tensor * t, void * data, const size
     const int    ng  = s.n_in / QK8_0;
     const size_t rb  = hp_row_bytes(s.n_in);
     const size_t off = (size_t) ((const char *) t->data - (const char *) s.w) + offset;
-    const size_t r0  = off / rb;
-    const size_t r1  = std::min<size_t>((off + size + rb - 1) / rb, (size_t) s.n_rows);
+    const size_t al  = hp_tiled(s.n_in) ? 8 : 1;    // rows that share their bytes
+    const size_t r0  = off / rb / al * al;
+    const size_t r1  = std::min<size_t>(((off + size + rb - 1) / rb + al - 1) / al * al, (size_t) s.n_rows);
     std::vector<uint8_t> planes((r1 - r0) * rb), rows((r1 - r0) * rb);
     ggml_cuda_set_device(s.device);
     CUDA_CHECK(cudaMemcpy(planes.data(), (const char *) s.w + r0 * rb, planes.size(), cudaMemcpyDeviceToHost));
@@ -3745,11 +3753,11 @@ void ggml_cuda_head_prune_fix_get(const ggml_tensor * t, void * data, const size
         const uint8_t * rp = planes.data() + r * rb;
         block_q8_0    * rq = (block_q8_0 *) (rows.data() + r * rb);
         for (int g = 0; g < ng; ++g) {
-            const uint8_t * ha = rp + (size_t) g * 8;
+            const uint8_t * ha = planes.data() + hp_at_a(s.n_in, r, g);
             const uint8_t * hb = rp + hp_off_b(ng) + (size_t) g * 8;
             const uint8_t * l  = rp + hp_off_l(ng) + (size_t) g * 16;
             block_q8_0 & b = rq[g];
-            memcpy(&b.d, rp + hp_off_d(ng) + g * 2, sizeof(b.d));
+            memcpy(&b.d, planes.data() + hp_at_d(s.n_in, r, g), sizeof(b.d));
             for (int c = 0; c < 4; ++c) {
                 for (int bb = 0; bb < 4; ++bb) {
                     const int sh = 4 * (c & 1), ul = l[4 * c + bb];
@@ -3778,6 +3786,10 @@ static int ggml_cuda_head_prune_k(const ggml_tensor * dst) {
     const int k = dst->op == GGML_OP_MUL_MAT ? ggml_get_op_params_i32(dst, 4) : 0;
     return ggml_cuda_head_prune_wide(k) || (k > 0 && k <= std::min(max_k, HP_MAX_K)) ? k : 0;
 }
+
+// the product being run: its activation, and the column of the scores already made for it (-1: none; head-prune-mma.cu)
+struct ggml_cuda_head_prune_x { const float * x = nullptr; int64_t ldx = 0; void * scratch = nullptr; int col = -1; };
+static thread_local ggml_cuda_head_prune_x g_head_prune_x;
 
 static int hp_grid(const ggml_cuda_head_prune_state & s) {
     static const int grid_mul = getenv("GGML_CUDA_HEAD_PRUNE_GRID") ? atoi(getenv("GGML_CUDA_HEAD_PRUNE_GRID")) : 16;
@@ -3812,19 +3824,26 @@ static void ggml_cuda_head_prune_launch(const ggml_cuda_head_prune_state & s, co
     float2       * cand  = (float2 *) s.mem;
     float        * tau   = (float *) (s.mem + hp_tau_offset(s));
     unsigned     * gmax  = (unsigned *) (tau + HP_MAX_COLS);
+    int * list = (int *) (s.mem + hp_tau_offset(s) + 2 * HP_MAX_COLS * sizeof(float) + 8 * sizeof(unsigned long long));
     const int nsm  = ggml_cuda_info().devices[s.device].nsm;
     const bool wide = ggml_cuda_head_prune_wide(k);
     // (missed over 3,000 states of Qwen4: the best row 0 of 3,000; at k 20, 9 rows of 60,000 with 256, 1 with 512, 0 with 1024)
     const int m    = wide ? (k == 1 ? HP_WIDE : k <= 10 ? 2 * HP_WIDE : 8 * HP_WIDE) : std::min(k + HP_EXTRA, HP_LIST);
 
-    if (wide) {
+    const ggml_cuda_head_prune_x & px = g_head_prune_x;
+    if (wide && px.col >= 0) {   // scored with the product's other columns
+        cand += (size_t) px.col * tiles * HP_PER;
+        tau  += px.col;
+        gmax += px.col;
+    } else if (wide && px.x != nullptr) {
+        hp_score_mma(wp, N_IN, (int) s.n_rows, px.x, px.ldx, T, px.scratch, cand, gmax, out, stride_col_dst, stream);
+    } else if (wide) {
         hp_score2<N_IN, T><<<hp_grid(s), HP_SCORE_WARPS * 32, 0, stream>>>(wp, y, stride_col_y, (int) s.n_rows, tiles, cand,
                 gmax, out, stride_col_dst);
     } else {
         hp_score<N_IN, T><<<hp_grid(s), HP_SCORE_WARPS * 32, 0, stream>>>(wp, y, stride_col_y, (int) s.n_rows, tiles, cand,
                 gmax, out, stride_col_dst);
     }
-    int * list = (int *) (s.mem + hp_tau_offset(s) + 2 * HP_MAX_COLS * sizeof(float) + 8 * sizeof(unsigned long long));
     hp_select<N_IN><<<T, HP_SEL_THREADS, 0, stream>>>(wp, y, stride_col_y, cand, tiles * HP_PER, gmax, k, m, wide, tau, list);
     hp_mark<T><<<(tiles + HP_THREADS / 32 - 1) / (HP_THREADS / 32), HP_THREADS, 0, stream>>>((int) s.n_rows, tiles, tau,
             out, stride_col_dst, list);
@@ -3873,8 +3892,32 @@ void ggml_cuda_head_prune_mul_mat(ggml_backend_cuda_context & ctx, const ggml_te
         ggml_tensor * dst) {
     GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
     GGML_ASSERT(src1->ne[2] == 1 && src1->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1);
-    for (int64_t c0 = 0; c0 < dst->ne[1]; c0 += MMVQ_MAX_BATCH_SIZE) {
-        const int64_t n = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, dst->ne[1] - c0);
+    // the screen on the tensor cores reads the activation itself: the scores of 16 columns at a time, then the chunks' exact rows
+    ggml_cuda_head_prune_state s{};
+    const int64_t ncols = dst->ne[1];
+    const int k = ggml_cuda_head_prune_k(dst);
+    const bool mma = ggml_cuda_head_prune_wide(k) && src1->nb[0] == sizeof(float) && ggml_cuda_head_prune_find(src0->data, s) && hp_tiled(s.n_in) && hp_score_mma_on();
+    const bool ahead = mma && ncols > MMVQ_MAX_BATCH_SIZE && ggml_cuda_head_prune_mode() != 2;
+    ggml_cuda_pool_alloc<char> scratch(ctx.pool());
+    if (mma) {
+        scratch.alloc(hp_score_mma_scratch(s.n_in));
+    }
+    static_assert(HP_MMA_COLS == 2 * MMVQ_MAX_BATCH_SIZE, "two chunks");
+    struct reset_x { ~reset_x() { g_head_prune_x = {}; } } reset;
+    for (int64_t c0 = 0; c0 < ncols; c0 += MMVQ_MAX_BATCH_SIZE) {
+        const int64_t n = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, ncols - c0);
+        if (mma) {
+            ggml_cuda_head_prune_x & px = g_head_prune_x;
+            px.x = (const float *) ((const char *) src1->data + c0 * src1->nb[1]);
+            px.ldx = (int64_t) (src1->nb[1] / sizeof(float));
+            px.scratch = scratch.get();
+            px.col = ahead ? (int) (c0 % HP_MMA_COLS) : -1;
+            if (px.col == 0) {
+                float * tau = (float *) (s.mem + hp_tau_offset(s));
+                hp_score_mma(s.w, s.n_in, (int) s.n_rows, px.x, px.ldx, (int) std::min<int64_t>(HP_MMA_COLS, ncols - c0), px.scratch, s.mem, (unsigned *) (tau + HP_MAX_COLS),
+                        (float *) ((char *) dst->data + c0 * dst->nb[1]), (int) (dst->nb[1] / sizeof(float)), ctx.stream());
+            }
+        }
         ggml_tensor s1 = *src1;
         ggml_tensor d  = *dst;
         s1.ne[1] = n;
