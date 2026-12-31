@@ -23,6 +23,7 @@
 //   words  [kb][sb][lane]            token g's 4 codes of columns 16 sb + 4 t ..  (the B fragment)
 //   floats [kb][2 blk + (tok & 1)][tok >> 1]   the q8_1 scale of the token's block of 32
 #include "head-tiles.cuh"
+#include "draw.cuh"
 #include "dflash-screen.cuh"
 #include "ggml-impl.h"
 
@@ -445,6 +446,19 @@ __global__ void k_head_high_best(const uint4 * __restrict__ w, const uint4 * __r
     }
 }
 
+// the same lists, every value kept in the list's order, for a draw (draw.cu)
+__launch_bounds__(512, 1)
+__global__ void k_head_high_values(const uint4 * __restrict__ w, const uint4 * __restrict__ act, const int * __restrict__ list, const int ld, const int * __restrict__ count,
+        float * __restrict__ val) {
+    const int tok = blockIdx.x, n = count[tok];
+    for (int k = threadIdx.x >> 5; k < n; k += 16) {
+        const float v = ht_exact(w, act, 8, tok, list[tok*ld + k]);
+        if ((threadIdx.x & 31) == 0) {
+            val[tok*ld + k] = v;
+        }
+    }
+}
+
 // GGML_CUDA_HEAD_SCREEN=2: the whole head's best row of every token against the one chosen. stats: tokens, misses, misses whose
 // logit differs from the chosen row's by more than 0.1
 __global__ void k_head_screen_check(const float * __restrict__ full, const int64_t ldy, const int n, const int row0, const hs_dst dst, uint64_t * stats) {
@@ -767,7 +781,7 @@ bool ggml_cuda_head_tiles_mul_mat(ggml_backend_cuda_context & ctx, const ggml_te
 int ggml_cuda_head_tiles_choose(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     const ggml_tensor * y = cgraph->nodes[i], * w = y->src[0], * x = y->src[1];
     // (the logits always carry the output flag; op_params[4] == 1 says that only backend greedy chains read them: build_sampling)
-    if (g_ht_n.load(std::memory_order_relaxed) == 0 || w->type != GGML_TYPE_Q6_K || ggml_get_op_params_i32(y, 4) != 1 ||
+    if (g_ht_n.load(std::memory_order_relaxed) == 0 || w->type != GGML_TYPE_Q6_K || ggml_get_op_params_i32(y, 4) < 1 ||
             x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) ||
             x->ne[2] != 1 || x->ne[3] != 1 || y->ne[1] > HS_DST || y->ne[0] % 64 != 0 || y->ne[0] > 64*GGML_CUDA_PICK_GROUPS) {
         return 0;
@@ -784,6 +798,7 @@ int ggml_cuda_head_tiles_choose(ggml_backend_cuda_context & ctx, const ggml_cgra
     // every row's greedy choices, right after the product
     const int64_t ncols = y->ne[0], nrows = y->ne[1];
     hs_dst dst = {};
+    const ggml_tensor * draw = nullptr;   // or the draw of every row
     uint64_t seen = 0;
     int last = 0;
     for (int j = i + 1; j < cgraph->n_nodes && dst.n < HS_DST; ++j) {
@@ -791,7 +806,12 @@ int ggml_cuda_head_tiles_choose(ggml_backend_cuda_context & ctx, const ggml_cgra
         if (n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
-        if (n->op != GGML_OP_ARGMAX) {
+        if (n->op == GGML_OP_DRAW && last == 0 && n->src[0] == y) {
+            draw = n;
+            last = j;
+            break;
+        }
+        if (n->op != GGML_OP_ARGMAX || ggml_get_op_params_i32(y, 4) != 1) {
             break;
         }
         const ggml_tensor * a = n->src[0];
@@ -804,13 +824,22 @@ int ggml_cuda_head_tiles_choose(ggml_backend_cuda_context & ctx, const ggml_cgra
         seen |= 1ull << (off / nb);
         last = j;
     }
-    if (last == 0 || seen != (nrows == 64 ? ~0ull : (1ull << nrows) - 1)) {
+    if (last == 0 || (draw == nullptr && seen != (nrows == 64 ? ~0ull : (1ull << nrows) - 1))) {
         return 0;
+    }
+    // GGML_CUDA_DRAW_SCREEN (dflash-screen.cu): 0: a draw reads the whole head, 2: the check against it
+    static const int draw_mode = getenv("GGML_CUDA_DRAW_SCREEN") ? atoi(getenv("GGML_CUDA_DRAW_SCREEN")) : 1;
+    constexpr int draw_most = 384;
+    if (draw != nullptr) {
+        const char * d0 = (const char *) draw->data, * y0 = (const char *) y->data;
+        if (draw_mode == 0 || ggml_get_op_params_i32(draw, 0) > draw_most/3 || (d0 < y0 + ggml_nbytes(y) && y0 < d0 + ggml_nbytes(draw))) {
+            return 0;
+        }
     }
     static bool said = false;
     if (!said) {
         said = true;
-        GGML_LOG_INFO("%s: %lld greedy choices from the 2 high bits of %s\n", __func__, (long long) nrows, w->name);
+        GGML_LOG_INFO("%s: %lld choices from the 2 high bits of %s\n", __func__, (long long) nrows, w->name);
     }
     cudaStream_t stream = ctx.stream();
     const int K = s.nkb*256, n_tiles = (int) (s.n_rows / 16);
@@ -818,6 +847,10 @@ int ggml_cuda_head_tiles_choose(ggml_backend_cuda_context & ctx, const ggml_cgra
     ggml_cuda_pool_alloc<float>         gmax(ctx.pool(), (size_t) 8*std::max(n_tiles, GGML_CUDA_PICK_GROUPS));
     static const int most = getenv("GGML_CUDA_HEAD_SCREEN_ROWS") ? std::max(16, std::min(384, atoi(getenv("GGML_CUDA_HEAD_SCREEN_ROWS")))) : 128;   // exact logits a token
     ggml_cuda_pool_alloc<int>           list(ctx.pool(), 8*GGML_CUDA_PICK_LD + 8);
+    ggml_cuda_pool_alloc<float>         val(ctx.pool());
+    if (draw) {
+        val.alloc(8*GGML_CUDA_PICK_LD);
+    }
     // up to 16 rows, one reading of the head: the scores of the whole vocabulary in yj, then for each 8 the exact ones of the best rows and the choice
     const auto choose = [&](const int64_t j0, const int T, float * yj) {
         const auto act_of = [&](const int o) { return (uint4 *) act.get() + (size_t) (o / 8)*s.nkb*144; };
@@ -832,11 +865,16 @@ int ggml_cuda_head_tiles_choose(ggml_backend_cuda_context & ctx, const ggml_cgra
         int * count = list.get() + 8*GGML_CUDA_PICK_LD;
         for (int o = 0; o < T; o += 8) {
             const int To = std::min(8, T - o);
-            ggml_cuda_pick_lists(yj + (size_t) o*ncols, gmax.get(), (int) ncols, To, most, list.get(), count, stream);
+            ggml_cuda_pick_lists(yj + (size_t) o*ncols, gmax.get(), (int) ncols, To, draw ? draw_most : most, list.get(), count, stream);
+            if (draw) {
+                k_head_high_values<<<To, 512, 0, stream>>>((const uint4 *) s.w, act_of(o), list.get(), GGML_CUDA_PICK_LD, count, val.get());
+                ggml_cuda_draw_lists(draw, list.get(), val.get(), count, GGML_CUDA_PICK_LD, To, (int) j0 + o, stream);
+                continue;
+            }
             k_head_high_best<<<To, 512, 0, stream>>>((const uint4 *) s.w, act_of(o), list.get(), GGML_CUDA_PICK_LD, count, (int) j0 + o, dst);
         }
     };
-    if (hs_mode() == 2) {
+    if (draw == nullptr && hs_mode() == 2) {
         ggml_cuda_pool_alloc<float> full(ctx.pool(), (size_t) nrows*ncols);
         ggml_tensor d = *y;
         d.data = full.get();
@@ -854,6 +892,11 @@ int ggml_cuda_head_tiles_choose(ggml_backend_cuda_context & ctx, const ggml_cgra
         const int T = (int) std::min<int64_t>(16, nrows - j0);
         float * yj = (float *) y->data + j0*ncols;
         choose(j0, T, yj);
+    }
+    if (draw && draw_mode == 2) {
+        ggml_tensor d = *y;
+        GGML_ASSERT(ggml_cuda_head_tiles_mul_mat(ctx, w, x, &d));
+        ggml_cuda_draw_check(ctx, draw, (float *) y->data, 0.0f, 0.0f, 0.0f);
     }
     CUDA_CHECK(cudaGetLastError());
     return last - i;

@@ -291,7 +291,9 @@ void ggml_cuda_draw_check(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     const size_t  words = (size_t) n*(1 + 3*(size_t) k);
     cudaStream_t  stream = ctx.stream();
     ggml_cuda_pool_alloc<int> full(ctx.pool(), words);
-    k_softcap_in_place<<<4096, 256, 0, stream>>>(z, (int64_t) n*N, s0, s1, cap);
+    if (cap != 0.0f) {
+        k_softcap_in_place<<<4096, 256, 0, stream>>>(z, (int64_t) n*N, s0, s1, cap);
+    }
     k_draw<<<n, DR_TH, 0, stream>>>(z, (const float *) d->src[1]->data, N, n, draw_params(d), full.get());
     std::vector<int> a(words), b(words);
     CUDA_CHECK(cudaMemcpyAsync(a.data(), full.get(), words*sizeof(int), cudaMemcpyDeviceToHost, stream));
