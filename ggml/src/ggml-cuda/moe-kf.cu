@@ -227,6 +227,13 @@ __device__ __forceinline__ void kf_plan_body(const float * __restrict__ logits, 
     bool ask = false;
     const int e = threadIdx.x, warp = e / 32, lane = e % 32;
     slots[e] = 0;
+    uint64_t own[3] = { 0, 0, 0 };   // expert e's addresses, asked for before the choice: nothing waits for them after it. The table changes between passes only
+    if (HOST && h.tab) {
+#pragma unroll
+        for (int k = 0; k < 3; k++) {
+            own[k] = *(const volatile uint64_t *) (h.tab + (size_t) k*KE + e);
+        }
+    }
     __syncthreads();
     if (warp < T) {
         float sc[8];
@@ -306,7 +313,7 @@ __device__ __forceinline__ void kf_plan_body(const float * __restrict__ logits, 
             h.cpu->n = 0;
         }
         __syncthreads();
-        if (!h.direct && slots[e] != 0 && (h.tab[KE + e] & 1)) {
+        if (!h.direct && slots[e] != 0 && (own[1] & 1)) {
             atomicAdd(&n_ram, 1);
         }
         __syncthreads();
@@ -426,7 +433,7 @@ __device__ __forceinline__ void kf_plan_body(const float * __restrict__ logits, 
             uint64_t at[3];
 #pragma unroll
             for (int k = 0; k < 3; k++) {
-                at[k] = h.tab && !(ASK && ask) ? *(const volatile uint64_t *) (h.tab + (size_t) k*KE + e) & ~(uint64_t) (BG != 0) : ad[k][r];
+                at[k] = h.tab && !(ASK && ask) ? own[k] & ~(uint64_t) (BG != 0) : ad[k][r];
             }
             for (int g = 0; g < KNG; g++) {
                 if constexpr (BG != 0) {
