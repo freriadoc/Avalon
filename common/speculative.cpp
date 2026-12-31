@@ -214,14 +214,15 @@ struct common_speculative_impl {
     // (common_speculative_process_early)
     virtual bool process_early() const { return false; }
 
-    // the draft reads the target's last W positions only (common_speculative_window); 0: all of them
+    // the draft reads the target's last W positions only (common_speculative_window); 0: all of them, -1: none
     virtual int32_t window() const { return 0; }
 
     // rows of the sequence were left out of process(), all behind the window: what the draft holds of it goes (common_speculative_skip)
     virtual void skip(llama_seq_id /*seq_id*/) {}
 
-    // draft() reads the prompt's tokens (common_speculative_draft_params::prompt): the n-gram drafters only
     virtual int32_t timed_steps() const { return 0; }   // common_speculative_timed_steps
+
+    // draft() reads the prompt's tokens (common_speculative_draft_params::prompt): the n-gram drafters and the copies of the text
     virtual bool reads_prompt() const { return false; }
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
@@ -1920,7 +1921,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             this->params.n_max = std::min(this->params.n_max, n_draft_max);
             this->params.n_min = std::min(this->params.n_min, n_draft_max);
         }
-        copy_n = n_tree > 0 && copy_most > n_tree ? copy_most : 0;
+        copy_n = n_tree > 0 && copy_most > n_tree ? copy_most : 0;   // behind a chain: common_speculative_impl_copy
         copies.resize(copy_n ? n_seq : 0);
         this->n_max = std::max({ this->params.n_max, n_tree, copy_n });
 
@@ -3583,6 +3584,86 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 };
 
 // state of self-speculation (simple implementation, not ngram-map)
+// The text goes on as it did after an earlier occurrence of its end (common_draft_copy), in the conversation or in those before it: a step verifies
+// that copy alone, the drafter's pass left out. In front of a drafter of chains (DFlash2, MTP), one sequence. After a step that took less than half
+// of its copy, no copies for 16 steps, then 32, .. 256. The rule is QEngine's (MIT, Copyright (c) Krzysztof Jagus, licenses/LICENSE-qengine)
+struct common_speculative_impl_copy : public common_speculative_impl {
+    common_draft_copy copy;
+    int  n_short, n_long, n_use;
+    bool timing;
+    int  copied = 0, wait = 0, off = 16;
+    bool skip = false;   // the last draft was the warm-up's or a timed one: nothing to learn from it
+
+    // A long copy costs a longer step, worth it or not by the machine's kernels and by where the experts are: a step of each length timed at load
+    // (greedy; the last two of 4, after its graph is captured), the long one kept up to 1.5 times the short one's time. RTX 3090, Qwen4, code to
+    // write again: 16 rows 11.6 ms for 8 rows 8.3: +4 to +37 %; at 20.8 ms: -26 %
+    static constexpr int TIMED = 4;
+    float   ms[2] = {};
+    int     next = 0;
+    int64_t t0 = 0;
+
+    // n_chain: the drafter's own length
+    common_speculative_impl_copy(int n_chain, int n_copy, bool timed)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NONE, 1, std::max(n_chain, n_copy))
+        , n_short(timed ? std::min(std::max(n_chain, 7), std::max(n_chain, n_copy)) : std::max(n_chain, n_copy))
+        , n_long(std::max(n_chain, n_copy)), n_use(n_short), timing(timed && n_long > n_short) {}
+
+    bool reads_prompt() const override { return true; }
+    void begin(llama_seq_id, const llama_tokens &) override {}
+    bool process(const common_batch &) override { return true; }
+    bool process_early() const override { return true; }
+    int32_t window() const override { return -1; }
+    int32_t timed_steps() const override { return timing ? 2 * TIMED + 1 : 0; }
+
+    int time_next() {   // the length of the next step to time; the time since the last call is that of the step before
+        const int64_t t = ggml_time_us();
+        const int last = next - 1;
+        if (last >= 0 && last < 2 * TIMED && last % TIMED >= TIMED - 2) {
+            ms[last / TIMED] += (t - t0) * 1e-3f / 2;
+        }
+        if (next == 2 * TIMED) {
+            n_use = ms[1] <= 1.5f * ms[0] ? n_long : n_short;
+            LOG_INF("%s: a step of %d copied tokens %.2f ms, of %d %.2f ms: copies of %d\n", __func__, n_short, ms[0], n_long, ms[1], n_use);
+        }
+        t0 = t;
+        return next++ / TIMED == 1 ? n_long : n_short;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        auto & dp = dparams[0];
+        copied = 0;
+        skip   = false;
+        if (!dp.drafting || !dp.prompt || dp.n_max < n_short) {
+            return;
+        }
+        if (dp.fixed || dp.timed) {
+            const int n = dp.timed && timing && dp.temp <= 0.0f ? time_next() : dp.n_max >= n_long ? n_long : n_short;
+            dp.result->assign(std::min(n, dp.n_max), dp.id_last);
+            skip = true;
+            return;
+        }
+        const auto & text = copy.look(*dp.prompt, dp.id_last, n_use);
+        if (wait > 0) {
+            --wait;
+            return;
+        }
+        const int n = std::min((int) text.size(), (int) dp.n_max) >= n_use ? n_use : n_short;
+        if ((int) text.size() >= n) {
+            dp.result->assign(text.begin(), text.begin() + n);
+            copied = n;
+        }
+    }
+
+    void accept(llama_seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!is_other && !skip && copied > 0) {
+            const bool half = 2 * (int) n_accepted >= copied;
+            wait = half ? 0 : off;
+            off  = half ? 16 : std::min(256, 2 * off);
+        }
+        copied = 0;
+    }
+};
+
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     bool reads_prompt() const override { return true; }
 
@@ -4151,21 +4232,34 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
 
 void common_speculative_tree_default(common_params & params) {
     auto & draft = params.speculative.draft;
+    const char * copy = getenv("LLAMA_DFLASH_COPY");   // the longest copy of the text, 0: none
+    draft.copy_timed = false;
     if (const char * env = getenv("LLAMA_DFLASH_TREE")) {   // drafts of the tree, 0: a chain
         draft.n_tree = atoi(env);
-        draft.n_copy = getenv("LLAMA_DFLASH_COPY") ? atoi(getenv("LLAMA_DFLASH_COPY")) : 0;
+        draft.n_copy = copy ? atoi(copy) : 0;
         return;
     }
     draft.n_tree = 0;
     draft.n_copy = 0;
     const auto & types = params.speculative.types;
-    if (params.n_parallel != 1 || draft.mparams.path.empty() ||
-            std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) == types.end()) {
+    const bool dflash = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != types.end();
+    const bool mtp    = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP)    != types.end();
+    const bool alone  = std::all_of(types.begin(), types.end(), [&](common_speculative_type k) {
+        return k == COMMON_SPECULATIVE_TYPE_NONE || k == (dflash ? COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH : COMMON_SPECULATIVE_TYPE_DRAFT_MTP); });
+    if (params.n_parallel != 1 || !alone || (!dflash && !mtp)) {   // an n-gram drafter asked for: that one
         return;
     }
+    draft.n_copy = copy ? atoi(copy) : 7;   // a step of 8 rows, which every card's kernels take (common_speculative_impl_copy)
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
     auto has_tiles = reg ? (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_has_q4g_tiles") : nullptr;
     if (!has_tiles || !has_tiles()) {
+        return;
+    }
+    if (!copy) {   // the kernels that take 16 rows; timed at load
+        draft.n_copy     = 15;
+        draft.copy_timed = true;
+    }
+    if (!dflash || draft.mparams.path.empty()) {
         return;
     }
     gguf_context_ptr gguf_ctx(gguf_init_from_file(draft.mparams.path.c_str(), { /* .no_alloc = */ true, /* .ctx = */ nullptr }));
@@ -4191,6 +4285,7 @@ void common_speculative_tree_default(common_params & params) {
     if (draft.n_max >= 15) {   // a shorter limit asked for: the chain and its variable length
         draft.n_tree = std::min(draft.n_max, n_tree);
         draft.n_copy = std::min(draft.n_max, n_copy);
+        draft.copy_timed = false;
         SPC_INF("%d drafts a step as a tree (LLAMA_DFLASH_TREE=0: a chain)\n", draft.n_tree);
     }
 }
@@ -4213,7 +4308,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
-                n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                n_max = std::max({ n_max, spec->draft.n_max, spec->draft.n_copy });
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
@@ -4663,6 +4758,12 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
     }
 
+    if (params.draft.n_copy > 0 && params.draft.n_tree == 0 && n_seq == 1 && impls.size() == 1 &&
+            (impls[0]->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || impls[0]->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP)) {
+        const int n_chain = impls[0]->n_max;
+        impls.insert(impls.begin(), std::make_unique<common_speculative_impl_copy>(n_chain, params.draft.n_copy, params.draft.copy_timed));
+    }
+
     if (impls.empty()) {
         SPC_TRC("%s", "no implementations specified for speculative decoding\n");
         return nullptr;
@@ -4776,7 +4877,10 @@ int32_t common_speculative_window(const common_speculative * spec) {
     if (spec) {
         for (const auto & impl : spec->impls) {
             const int32_t cur = impl->window();
-            if (cur <= 0) {
+            if (cur < 0) {
+                continue;
+            }
+            if (cur == 0) {
                 return 0;
             }
             w = std::max(w, cur);
@@ -4988,7 +5092,7 @@ void common_speculative_print_stats(const common_speculative * spec) {
         }
 
         SPC_TRC("statistics %16s: #calls(b,g,a) = %4zu %6zu %6zu, #gen drafts = %6zu, #acc drafts = %5zu, #gen tokens = %6zu, #acc tokens = %5zu%s%s\n",
-                common_speculative_type_to_str(impl->type).c_str(),
+                impl->type == COMMON_SPECULATIVE_TYPE_NONE ? "copy" : common_speculative_type_to_str(impl->type).c_str(),
                 impl->n_call_begin, impl->n_call_draft, impl->n_call_accept,
                 impl->n_gen_drafts,
                 impl->n_acc_drafts,

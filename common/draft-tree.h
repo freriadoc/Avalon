@@ -13,28 +13,54 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
-// what would follow if the text went on as it did after the longest earlier occurrence of its end: the tokens so far, the ends of
-// their groups of 4 chained by hash, newest first
-struct common_draft_copy {
-    // tokens behind the longest earlier match (16 to 32 tokens) of the end of prompt + last, at most n_most; empty: no match, or
-    // fewer than 8 tokens behind it. Shorter matches are chance in a new text: a longer step now and then, and its graph to capture
-    // again (+0.7 % of time on 48 texts, 3090)
-    const std::vector<llama_token> & look(const std::vector<llama_token> & prompt, llama_token last, int n_most) {
-        // what is left of the text of the call before: all of it as a rule, less when a reply was cut or another one starts
-        const size_t same = std::mismatch(text.begin(), text.begin() + std::min(text.size(), prompt.size()), prompt.begin()).first - text.begin();
-        const size_t old = text.size();
-        cut(same);
-        add(prompt.data() + same, prompt.size() - same);
-        add(&last, 1);
-        const int n = (int) text.size();
-        follow(same == old ? (int) old : n);
-        out.clear();
-        int best = 0, end = -1;
-        for (int j = n > G ? head[bucket(n - 1)] : -1, c = 0; j >= 0 && c < 64 && best < 32; j = prev[j], ++c) {
+// a text whose ends of G tokens are chained by hash, newest first
+struct common_draft_text {
+    common_draft_text(int G, int bits) : G(G), bits(bits), head(1u << bits, -1) {}
+
+    const int G, bits;
+    std::vector<llama_token> text;
+    std::vector<int32_t> prev, head;   // prev: of the ends that are indexed, all but the last token
+
+    uint32_t bucket(const llama_token * end) const {   // of the G tokens up to end
+        uint64_t h = 0x9e3779b97f4a7c15ull;
+        for (const llama_token * p = end - G + 1; p <= end; ++p) {
+            h = (h ^ (uint32_t) *p) * 0xff51afd7ed558ccdull;
+            h ^= h >> 29;
+        }
+        return (uint32_t) (h >> (64 - bits));
+    }
+
+    void add(const llama_token * tokens, size_t n) {
+        text.insert(text.end(), tokens, tokens + n);
+        for (int j = (int) prev.size(); j + 1 < (int) text.size(); ++j) {
+            prev.push_back(-1);
+            if (j >= G - 1) {
+                int32_t & h = head[bucket(&text[j])];
+                prev[j] = h;
+                h = j;
+            }
+        }
+    }
+
+    void cut(size_t n) {   // the newest ends leave their chains first
+        for (int j = (int) prev.size() - 1; j >= 0 && j + 1 >= (int) n; --j) {
+            if (j >= G - 1) {
+                head[bucket(&text[j])] = prev[j];
+            }
+            prev.pop_back();
+        }
+        text.resize(std::min(n, text.size()));
+    }
+
+    // the longest match (32 tokens at most, the newest of equals) of the end of t, longer than best: its last token's place in end
+    void find(const std::vector<llama_token> & t, int & best, int & end) const {
+        const int n = (int) t.size();
+        for (int j = n > G ? head[bucket(&t[n - 1])] : -1, c = 0; j >= 0 && c < 64 && best < 32; j = prev[j], ++c) {
             int len = 0;
-            while (len < 32 && j >= len && text[j - len] == text[n - 1 - len]) {
+            while (len < 32 && j >= len && len < n && text[j - len] == t[n - 1 - len]) {
                 ++len;
             }
             if (len > best) {
@@ -42,8 +68,41 @@ struct common_draft_copy {
                 end  = j;
             }
         }
-        if (best >= 16 && n - 1 - end >= 8) {
-            out.assign(text.begin() + end + 1, text.begin() + std::min(n, end + 1 + n_most));
+    }
+};
+
+// what would follow if the text went on as it did after the longest earlier occurrence of its end: in the conversation, or in those
+// before it (QEngine's FLASH_CORPUS, which keeps the replies written last)
+struct common_draft_copy {
+    // tokens behind the longest earlier match (16 to 32 tokens) of the end of prompt + last, at most n_most; empty: no match, or
+    // fewer than 8 tokens behind it. Shorter matches are chance in a new text: a longer step now and then, and its graph to capture
+    // again (+0.7 % of time on 48 texts, 3090)
+    const std::vector<llama_token> & look(const std::vector<llama_token> & prompt, llama_token last, int n_most) {
+        // what is left of the text of the call before: all of it as a rule, less when a reply was cut or another one starts
+        const auto & text = now.text;
+        const size_t same = std::mismatch(text.begin(), text.begin() + std::min(text.size(), prompt.size()), prompt.begin()).first - text.begin();
+        const size_t old = text.size();
+        if (old - same >= 32) {
+            keep(same);
+        }
+        now.cut(same);
+        now.add(prompt.data() + same, prompt.size() - same);
+        now.add(&last, 1);
+        const int n = (int) text.size();
+        follow(same == old ? (int) old : n);
+        out.clear();
+        int best = 0, end = -1;
+        now.find(text, best, end);
+        const int near = best;
+        before.find(text, best, end);
+        const auto & from = best > near ? before.text : text;
+        const int n_from = (int) from.size();
+        if (best >= 16 && n_from - 1 - end >= 8) {
+            out.assign(from.begin() + end + 1, from.begin() + std::min(n_from, end + 1 + n_most));
+            out.erase(std::find(out.begin(), out.end(), LLAMA_TOKEN_NULL), out.end());
+            if ((int) out.size() < std::min(8, n_most)) {
+                out.clear();
+            }
         }
         return out;
     }
@@ -54,11 +113,32 @@ struct common_draft_copy {
     void begin() { run = 0; left = false; }
 
 private:
-    static constexpr int G = 4, BITS = 16;
+    static constexpr size_t MOST = 1u << 20;   // tokens of the conversations before this one, 9 MB at most (LLAMA_DRAFT_CORPUS=0: none)
     int  run  = 0;      // tokens that were the copy, up to now
     bool left = false;
 
+    common_draft_text now = { 4, 16 }, before = { 8, 18 };
+    std::vector<llama_token> out;
+
+    void keep(size_t from) {   // the end of the text, about to be replaced by another one
+        static const bool on = !getenv("LLAMA_DRAFT_CORPUS") || atoi(getenv("LLAMA_DRAFT_CORPUS")) != 0;
+        if (!on) {
+            return;
+        }
+        from = std::max(from, now.text.size() - std::min(now.text.size(), MOST/2));
+        const size_t n = now.text.size() - from;
+        if (before.text.size() + n + 1 > MOST) {   // the older half goes
+            std::vector<llama_token> last(before.text.end() - std::min(before.text.size(), MOST/2 - 1), before.text.end());
+            before.cut(0);
+            before.add(last.data(), last.size());
+        }
+        const llama_token none = LLAMA_TOKEN_NULL;
+        before.add(now.text.data() + from, n);
+        before.add(&none, 1);
+    }
+
     void follow(int old) {   // text from old on: is it what the last copy said?
+        const auto & text = now.text;
         const int a = (int) text.size() - old;
         int same = 0;
         while (same < std::min(a, (int) out.size()) && text[old + same] == out[same]) {
@@ -67,40 +147,6 @@ private:
         const bool all = same > 0 && (same == a || (same == (int) out.size() && a == same + 1));   // a step's last token may lie behind the copy
         left |= !all && run + same >= 32;
         run   = all ? run + a : 0;
-    }
-
-    std::vector<llama_token> text, out;
-    std::vector<int32_t> prev, head = std::vector<int32_t>(1u << BITS, -1);   // prev: of the ends that are indexed, all but the last token
-
-    uint32_t bucket(int end) const {
-        uint64_t h = 0x9e3779b97f4a7c15ull;
-        for (int i = end - G + 1; i <= end; ++i) {
-            h = (h ^ (uint32_t) text[i]) * 0xff51afd7ed558ccdull;
-            h ^= h >> 29;
-        }
-        return (uint32_t) (h >> (64 - BITS));
-    }
-
-    void add(const llama_token * tokens, size_t n) {
-        text.insert(text.end(), tokens, tokens + n);
-        for (int j = (int) prev.size(); j + 1 < (int) text.size(); ++j) {
-            prev.push_back(-1);
-            if (j >= G - 1) {
-                int32_t & h = head[bucket(j)];
-                prev[j] = h;
-                h = j;
-            }
-        }
-    }
-
-    void cut(size_t n) {   // the newest ends leave their chains first
-        for (int j = (int) prev.size() - 1; j >= 0 && j + 1 >= (int) n; --j) {
-            if (j >= G - 1) {
-                head[bucket(j)] = prev[j];
-            }
-            prev.pop_back();
-        }
-        text.resize(std::min(n, text.size()));
     }
 };
 

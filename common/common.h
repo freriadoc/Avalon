@@ -334,7 +334,8 @@ struct common_params_speculative_draft {
                        // by token up to it, common/speculative.cpp; 4 against 2 fixed: +5.2 % on 10 kinds of text, 21 Nov.)
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
     int32_t n_tree = 0; // DFlash2: drafts verified as a tree instead of a chain, up to n_max (0: a chain; common_speculative_tree_default)
-    int32_t n_copy = 0; // DFlash2: drafts of a tree that goes on behind the block's places as an earlier part of the text did (0: never)
+    int32_t n_copy = 0; // drafts taken from an earlier part of the text that ends as this one does: behind the block's places of a DFlash2 tree, or in place of a chain (0: never)
+    bool copy_timed = false;   // copies longer than the chain only where a step timed at load shows them worth it
     bool    n_max_set = false; // --spec-draft-n-max given
 
     float p_split = 0.1f; // speculative decoding split probability
@@ -415,7 +416,7 @@ struct common_params_speculative {
                 case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
                 case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
                 case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
-                    n = std::max(n, (uint32_t) std::max(0, draft.n_max));
+                    n = std::max(n, (uint32_t) std::max({ 0, draft.n_max, draft.n_copy }));
                     break;
                 case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
                     n = std::max(n, (uint32_t) std::max(0, ngram_mod.n_max));
