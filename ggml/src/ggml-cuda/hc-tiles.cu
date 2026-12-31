@@ -1506,12 +1506,67 @@ bool ggml_cuda_dense_tiles_mul_multi(ggml_backend_cuda_context & ctx, const ggml
     return true;
 }
 
+// The gates of a linear attention whose alpha and beta are BF16 rows (the published Qwen4 files), one block a row: alpha's rows then beta's, all the tokens
+// at once, sums in FP32
+static __global__ void __launch_bounds__(128) k_gdn_gates_bf16(const uint4 * __restrict__ alpha, const uint4 * __restrict__ beta, const float * __restrict__ x, const int ldx,
+        const int n_in, const int m, const int H, const float * __restrict__ dt, const float * __restrict__ a, float * __restrict__ g, float * __restrict__ b) {
+    __shared__ float red[4][DNT_MAX_T];
+    const int row = blockIdx.x, c = row % H, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const uint4 * w = (row < H ? alpha : beta) + (size_t) c*(n_in/8);
+    float acc[DNT_MAX_T];
+    for (int t = 0; t < m; ++t) {
+        acc[t] = 0.0f;
+    }
+    for (int o = tid*16; o < n_in; o += 128*16) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint4 v = w[o/8 + h];
+            const uint32_t u[4] = { v.x, v.y, v.z, v.w };
+            float wf[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                wf[2*i] = __uint_as_float(u[i] << 16); wf[2*i + 1] = __uint_as_float(u[i] & 0xFFFF0000u);
+            }
+            for (int t = 0; t < m; ++t) {
+                const float2 * xp = (const float2 *) (x + (size_t) t*ldx + o + 8*h);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 xv = xp[i];
+                    acc[t] += wf[2*i]*xv.x + wf[2*i + 1]*xv.y;
+                }
+            }
+        }
+    }
+    for (int t = 0; t < m; ++t) {
+        float s = acc[t];
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            s += __shfl_xor_sync(0xFFFFFFFF, s, d, 32);
+        }
+        if (lane == 0) {
+            red[warp][t] = s;
+        }
+    }
+    __syncthreads();
+    if (tid < m) {
+        const float s = red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
+        if (row < H) {
+            g[tid*H + c] = gdn_gates_softplus(s + dt[c])*a[c];
+        } else {
+            b[tid*H + c] = gdn_gates_sigmoid(s);
+        }
+    }
+}
+
 bool ggml_cuda_dense_tiles_gdn(ggml_backend_cuda_context & ctx, const ggml_cuda_dense_tiles_gdn_args & a) {
     dnt_kargs k = {};
     const ggml_tensor * mm[4] = { a.qkv, a.z, a.alpha, a.beta };
     const int kind[4] = { DNT_CONV, DNT_PLAIN, DNT_ALPHA, DNT_BETA };
     int blocks = 0;
-    for (int i = 0; i < 4; ++i) {
+    const ggml_tensor * wa = a.alpha->src[0], * wb = a.beta->src[0];
+    const bool bf = wa->type == GGML_TYPE_BF16 && wb->type == GGML_TYPE_BF16 && wa->ne[0] == a.qkv->src[1]->ne[0] && wb->ne[0] == wa->ne[0] && wa->ne[0] % 16 == 0 &&
+        (uintptr_t) wa->data % 16 == 0 && (uintptr_t) wb->data % 16 == 0;
+    for (int i = 0; i < (bf ? 2 : 4); ++i) {
         int tiles = 0;
         if (!mm[i] || !dnt_get(mm[i]->src[0], ctx.device, k.p[i], tiles)) {
             return false;
@@ -1522,13 +1577,19 @@ bool ggml_cuda_dense_tiles_gdn(ggml_backend_cuda_context & ctx, const ggml_cuda_
     if (!dnt_act(a.qkv->src[1]) || a.n_slots > DNT_MAX_T || a.alpha->src[0]->ne[1] != a.beta->src[0]->ne[1]) {
         return false;
     }
-    k.np = 4;
+    k.np = bf ? 2 : 4;
     k.p[1].y = (float *) a.z->data; k.p[1].ldy = (int) (a.z->nb[1]/sizeof(float));
     k.state = a.state; k.ids = a.ids; k.state_row = a.state_row; k.w = a.w; k.out = a.out; k.n_ch = (int) a.qkv->src[0]->ne[1]; k.n_slots = a.n_slots;
     for (int i = 0; i < a.n_slots; ++i) {
         k.slot[i] = a.slot[i]; k.tail_col[i] = a.tail_col[i];
     }
     k.dt = a.dt; k.a = a.a; k.g = a.g; k.beta = a.beta_out; k.H = (int) a.alpha->src[0]->ne[1];
+    const auto gates = [&](cudaStream_t stream) {
+        const ggml_tensor * x = a.qkv->src[1];
+        k_gdn_gates_bf16<<<2*k.H, 128, 0, stream>>>((const uint4 *) wa->data, (const uint4 *) wb->data, (const float *) x->data, (int) (x->nb[1]/sizeof(float)), (int) wa->ne[0],
+                (int) x->ne[1], k.H, k.dt, k.a, k.g, k.beta);
+        CUDA_CHECK(cudaGetLastError());
+    };
     if (ggml_cuda_gdn_block_on() & 1) {
         // as QEngine: the gates' small products on a second stream while the in-projection and its convolution run, both done before the delta rule
         static cudaEvent_t forks[GGML_CUDA_MAX_DEVICES] = {}, joins[GGML_CUDA_MAX_DEVICES] = {};
@@ -1538,18 +1599,28 @@ bool ggml_cuda_dense_tiles_gdn(ggml_backend_cuda_context & ctx, const ggml_cuda_
             CUDA_CHECK(cudaEventCreateWithFlags(&ej, cudaEventDisableTiming));
         }
         dnt_kargs s = k;
-        const int main_blocks = k.p[2].first;
+        const int main_blocks = bf ? blocks : k.p[2].first;
         s.np = 2; s.p[0] = k.p[2]; s.p[1] = k.p[3];
         s.p[0].first = 0; s.p[1].first = k.p[3].first - main_blocks;
         k.np = 2;
         cudaStream_t st = ctx.stream(), side = ctx.stream(ctx.device, 3);
         CUDA_CHECK(cudaEventRecord(ef, st));
         CUDA_CHECK(cudaStreamWaitEvent(side, ef, 0));
-        dnt_launch(ctx, s, a.qkv->src[1], blocks - main_blocks, false, side);
+        if (bf) {   // the short one second: the kernel launched after the other starts 4 us later in a CUDA graph
+            dnt_launch(ctx, k, a.qkv->src[1], main_blocks);
+            gates(side);
+        } else {
+            dnt_launch(ctx, s, a.qkv->src[1], blocks - main_blocks, false, side);
+        }
         CUDA_CHECK(cudaEventRecord(ej, side));
-        dnt_launch(ctx, k, a.qkv->src[1], main_blocks);
+        if (!bf) {
+            dnt_launch(ctx, k, a.qkv->src[1], main_blocks);
+        }
         CUDA_CHECK(cudaStreamWaitEvent(st, ej, 0));
         return true;
+    }
+    if (bf) {
+        gates(ctx.stream());
     }
     dnt_launch(ctx, k, a.qkv->src[1], blocks);
     return true;
