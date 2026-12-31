@@ -4236,9 +4236,10 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        // the whole context copied, for the n-gram drafters only (LLAMA_SPEC_PROMPT_COPY=1: always)
-                        static const bool copy_all = getenv("LLAMA_SPEC_PROMPT_COPY") && atoi(getenv("LLAMA_SPEC_PROMPT_COPY")) != 0;
-                        if (copy_all || common_speculative_reads_prompt(spec.get())) {
+                        // the n-gram drafters read the slot's own tokens; a copy of the whole context, a step, only when media lie in it
+                        // (0.25 ms at 250k tokens)
+                        const bool own = slot.prompt.tokens.text_only();
+                        if (!own && common_speculative_reads_prompt(spec.get())) {
                             slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
                         } else {
                             slot.spec_prompt.clear();
@@ -4251,7 +4252,7 @@ private:
                             /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
+                            /* .prompt   = */ own ? &slot.prompt.tokens.get_raw_tokens() : &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,

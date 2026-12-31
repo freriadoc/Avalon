@@ -240,6 +240,9 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    // no media chunk: get_raw_tokens() is the text
+    bool text_only() const { return map_idx_to_media.empty(); }
+
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 

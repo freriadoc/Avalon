@@ -79,9 +79,11 @@ struct common_draft_copy {
     // again (+0.7 % of time on 48 texts, 3090)
     const std::vector<llama_token> & look(const std::vector<llama_token> & prompt, llama_token last, int n_most) {
         // what is left of the text of the call before: all of it as a rule, less when a reply was cut or another one starts
+        // The last 64 tokens tell: a wrong guess costs a bad copy, reading the whole text 0.1 ms a step at 250k tokens
         const auto & text = now.text;
-        const size_t same = std::mismatch(text.begin(), text.begin() + std::min(text.size(), prompt.size()), prompt.begin()).first - text.begin();
-        const size_t old = text.size();
+        const size_t old = text.size(), tail = std::min<size_t>(old, 64);
+        const bool on = prompt.size() >= old && std::equal(text.end() - tail, text.end(), prompt.begin() + (old - tail));
+        const size_t same = on ? old : std::mismatch(text.begin(), text.begin() + std::min(old, prompt.size()), prompt.begin()).first - text.begin();
         if (old - same >= 32) {
             keep(same);
         }
