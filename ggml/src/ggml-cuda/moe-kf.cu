@@ -729,9 +729,10 @@ __global__ void __launch_bounds__(256, 2) k_kf_down(const int * __restrict__ ex,
     if (n1 < m) { out[(size_t) n1*KH + row] = acc[1]; out[(size_t) n1*KH + row + 8] = acc[3]; }
 }
 
-// gate + up from the GGUF's rows: a block a 16-row tile (8 of gate, 8 of up) of a group, a warp 256 columns; a warp more than that spills
+// gate + up from the GGUF's rows: a block a 16-row tile (8 of gate, 8 of up) of a group, a warp 256 columns. Three blocks a multiprocessor, not four: 64 registers spill in
+// iq5 (3090, cold weights, 2 rows: iq4 22.9 -> 22.6 us, iq5 30.3 -> 27.2, iq6 36.1 -> 32.3)
 template <int B, int BD>
-__global__ void __launch_bounds__(256, 4) k_iq_gate_up(const kf_job * __restrict__ jobs, const int * __restrict__ njobs, const float * __restrict__ jw,
+__global__ void __launch_bounds__(256, 3) k_iq_gate_up(const kf_job * __restrict__ jobs, const int * __restrict__ njobs, const float * __restrict__ jw,
         const __half * __restrict__ x, __half * __restrict__ acth, const int m) {
     const int job = blockIdx.y;
     if (job >= *njobs - KNG) return;
@@ -745,22 +746,21 @@ __global__ void __launch_bounds__(256, 4) k_iq_gate_up(const kf_job * __restrict
     for (int i = 0; i < SB; i++) { const size_t o = (size_t) (r*8 + g)*RB + (size_t) (warp*SB + i)*IQ_ROW<B>; iqr_load<B>((const char *) jb.gq + o, t4, ra[i]); iqr_load<B>((const char *) jb.gs + o, t4, rb[i]); }
 #pragma unroll
     for (int i = 0; i < SB; i++) {
-        const float da = __half2float(__low2half(u2h(ra[i].d)))*(XH_SCALE*(B == 6 ? 8192.0f : 2048.0f)), db = __half2float(__low2half(u2h(rb[i].d)))*(XH_SCALE*(B == 6 ? 8192.0f : 2048.0f));
+        float fs[4] = { 0.f, 0.f, 0.f, 0.f };
 #pragma unroll
         for (int c = 0; c < 4; c++) {
             const int ch = 4*(warp*SB + i) + c;
             const uint4 b0 = xr[(size_t) ch*8], b1 = xr[(size_t) ch*8 + 1];
-            uint32_t h[2] = { 0u, 0u };
 #pragma unroll
             for (int q = 0; q < 4; q++) {
                 const int ii = 4*c + q; uint32_t a[4];
                 iqr_dequant<B>(ra[i], t4, ii >> 3, (ii >> 1) & 3, ii & 1, a[0], a[2]);
                 iqr_dequant<B>(rb[i], t4, ii >> 3, (ii >> 1) & 3, ii & 1, a[1], a[3]);
                 const uint4 & bb = (q >> 1) ? b1 : b0;
-                xh_mma(h, a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
+                xh_mma_f32(fs, a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
             }
-            xh_flush(acc, h, da, db);
         }
+        iqr_sum<B>(acc, fs, ra[i], rb[i]);
     }
     __shared__ float red[8][32][4];
 #pragma unroll
@@ -778,7 +778,7 @@ __global__ void __launch_bounds__(256, 4) k_iq_gate_up(const kf_job * __restrict
 
 // down: a job a block of 256 columns of an expert, 8 warps split them; then the shared expert's 4 groups (INT8 tiles), a warp each; then the CPU's rows
 template <int B>
-__global__ void __launch_bounds__(256, 2) k_iq_down(const kf_job * __restrict__ jobs, const int * __restrict__ njobs, const __half * __restrict__ acth, float * __restrict__ out, const int m,
+__global__ void __launch_bounds__(256, B == 5 ? 2 : 3) k_iq_down(const kf_job * __restrict__ jobs, const int * __restrict__ njobs, const __half * __restrict__ acth, float * __restrict__ out, const int m,
         const int shared_at, kf_cpu * cpu, const float * h_res, const uint32_t * h_flag) {
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3, nj = (*njobs - KNG)/2;
     constexpr int nwarps = 8; constexpr size_t RB = (size_t) 2*IQ_ROW<B>;
@@ -791,22 +791,21 @@ __global__ void __launch_bounds__(256, 2) k_iq_down(const kf_job * __restrict__ 
     for (int jj = jb0; jj < jb1; jj++) {   // the next job's weights asked for ahead: slower (3 rows: 17.5 -> 19.1 us in iq4, 20.1 -> 23.2 in iq5), registers
         iqr_row<B> a_, b_;
         load(jj, a_, b_);
-        const float da = __half2float(__low2half(u2h(a_.d)))*(XH_SCALE*(B == 6 ? 8192.0f : 2048.0f)), db = __half2float(__low2half(u2h(b_.d)))*(XH_SCALE*(B == 6 ? 8192.0f : 2048.0f));
+        float fs[4] = { 0.f, 0.f, 0.f, 0.f };
 #pragma unroll
         for (int c = 0; c < 4; c++) {
             const uint4 * xr = (const uint4 *) (acth + ((size_t) (2*jj + (c >> 1))*KT + tok)*KG + t4*16);
             const uint4 b0 = xr[(c & 1)*8], b1 = xr[(c & 1)*8 + 1];
-            uint32_t h[2] = { 0u, 0u };
 #pragma unroll
             for (int q = 0; q < 4; q++) {
                 const int ii = 4*c + q; uint32_t a[4];
                 iqr_dequant<B>(a_, t4, ii >> 3, (ii >> 1) & 3, ii & 1, a[0], a[2]);
                 iqr_dequant<B>(b_, t4, ii >> 3, (ii >> 1) & 3, ii & 1, a[1], a[3]);
                 const uint4 & bb = (q >> 1) ? b1 : b0;
-                xh_mma(h, a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
+                xh_mma_f32(fs, a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
             }
-            xh_flush(acc, h, da, db);
         }
+        iqr_sum<B>(acc, fs, a_, b_);
     }
     for (int jj = 0; warp >= 4 && jj < 1; jj++) {
         const kf_job jr = jobs[2*nj + warp - 4];

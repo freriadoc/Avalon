@@ -15,6 +15,12 @@ __device__ __forceinline__ void xh_mma(uint32_t c[2], const uint32_t a[4], uint3
         : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #endif
 }
+__device__ __forceinline__ void xh_mma_f32(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {   // the same with FP32 sums: no flush every 64 columns where the scale holds for 256
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
 __device__ __forceinline__ uint32_t kf_prmt(uint32_t a, uint32_t b, uint32_t s) {
     uint32_t r;
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s));
@@ -133,6 +139,14 @@ template <int B> __device__ __forceinline__ void iqr_dequant(const iqr_row<B> & 
         a0 = iq_poly<B == 6 ? 6 : 5>(raw[0], mg, ls, of);
         a1 = iq_poly<B == 6 ? 6 : 5>(raw[1], mg, ls, of);
     }
+}
+template <int B> __device__ __forceinline__ void iqr_sum(float acc[4], const float fs[4], const iqr_row<B> & a, const iqr_row<B> & b) {   // the sums of 256 columns times the two rows' scales
+    constexpr float U = XH_SCALE*(B == 6 ? 8192.0f : 2048.0f);
+    const float da = __half2float(__low2half(u2h(a.d)))*U, db = __half2float(__low2half(u2h(b.d)))*U;
+    acc[0] = __fmaf_rn(fs[0], da, acc[0]);
+    acc[1] = __fmaf_rn(fs[1], da, acc[1]);
+    acc[2] = __fmaf_rn(fs[2], db, acc[2]);
+    acc[3] = __fmaf_rn(fs[3], db, acc[3]);
 }
 } // namespace kfx
 #endif
