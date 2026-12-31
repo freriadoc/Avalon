@@ -1447,10 +1447,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 params.sampling.logit_bias_eog.begin(), params.sampling.logit_bias_eog.end());
     }
 
-    // NVIDIA: the token is picked on the GPU by default (the verification's argmax on the CPU cost 1.8 ms per MTP step
-    // on an EPYC host, +6% per step with it on the GPU); neutral under ROCm, left off there. HRX too: the logits' copy
-    // to the host after the verification (5 rows of 248,320, ~500 us over PCIe 3.0 with the GPU idle) is gone, the step
-    // -0.6 to -1.6% (Qwen4, DFlash2 at width 5)
+    // NVIDIA, AMD: the token is picked on the GPU by default. RTX: the verification's argmax on the CPU cost 1.8 ms per MTP
+    // step on an EPYC host. RX 7900 XT (31 Dec., Qwen4 + MTP, imposed texts): the step -0.8 ms greedy, -1.2 ms at top-k 20
+    // (10.9 -> 10.1, 11.5 -> 10.2), the rows of 248,320 logits no longer copied to the host and the head screened on 2 bits
+    // (head-prune.cuh)
     if (!params.sampling.backend_sampling_set) {
         ggml_backend_dev_t gpu = params.devices.empty() ? nullptr : params.devices[0];
         for (size_t i = 0; gpu == nullptr && i < ggml_backend_dev_count(); i++) {
@@ -1458,17 +1458,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 gpu = ggml_backend_dev_get(i);
             }
         }
-        if (gpu && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(gpu)), "CUDA") == 0) {
+        const char * reg = gpu ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(gpu)) : "";
+        if (strcmp(reg, "CUDA") == 0 || strcmp(reg, "ROCm") == 0) {
             params.sampling.backend_sampling = true;
-            LOG_INF("%s: backend sampling enabled (NVIDIA GPU; -no-bs to disable)\n", __func__);
-        } else if (gpu) {
-            using is_hrx_t = bool (*)();
-            auto is_hrx = (is_hrx_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(gpu),
-                                                                       "ggml_backend_cuda_runtime_is_hrx");
-            if (is_hrx && is_hrx()) {
-                params.sampling.backend_sampling = true;
-                LOG_INF("%s: backend sampling enabled (HRX runtime; -no-bs to disable)\n", __func__);
-            }
+            LOG_INF("%s: backend sampling enabled (%s GPU; -no-bs to disable)\n", __func__, reg);
         }
     }
 

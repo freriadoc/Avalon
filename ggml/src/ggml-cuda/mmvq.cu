@@ -3745,20 +3745,29 @@ void ggml_cuda_head_prune_fix_get(const ggml_tensor * t, void * data, const size
         const uint8_t * rp = planes.data() + r * rb;
         block_q8_0    * rq = (block_q8_0 *) (rows.data() + r * rb);
         for (int g = 0; g < ng; ++g) {
-            const uint8_t * h = rp + (size_t) g * 16;
-            const uint8_t * l = rp + (size_t) (ng + g) * 16;
+            const uint8_t * ha = rp + (size_t) g * 8;
+            const uint8_t * hb = rp + hp_off_b(ng) + (size_t) g * 8;
+            const uint8_t * l  = rp + hp_off_l(ng) + (size_t) g * 16;
             block_q8_0 & b = rq[g];
-            memcpy(&b.d, rp + (size_t) ng * 32 + g * 2, sizeof(b.d));
+            memcpy(&b.d, rp + hp_off_d(ng) + g * 2, sizeof(b.d));
             for (int c = 0; c < 4; ++c) {
                 for (int bb = 0; bb < 4; ++bb) {
-                    const int uh = h[4 * c + bb], ul = l[4 * c + bb];
-                    b.qs[8 * c + bb]     = (int8_t) (16 * ((uh & 15) - 8) + (ul & 15));
-                    b.qs[8 * c + 4 + bb] = (int8_t) (16 * ((uh >> 4) - 8) + (ul >> 4));
+                    const int sh = 4 * (c & 1), ul = l[4 * c + bb];
+                    const int a = ha[4 * (c >> 1) + bb] >> sh, e = hb[4 * (c >> 1) + bb] >> sh;
+                    const int u0 = (a & 3) << 2 | (e & 3), u1 = (a & 12) | ((e >> 2) & 3);
+                    b.qs[8 * c + bb]     = (int8_t) (16 * (u0 - 8) + (ul & 15));
+                    b.qs[8 * c + 4 + bb] = (int8_t) (16 * (u1 - 8) + (ul >> 4));
                 }
             }
         }
     }
     memcpy(data, rows.data() + (off - r0 * rb), size);
+}
+
+// GGML_CUDA_HEAD_PRUNE_BITS (2): the bits of the codes that score the rows; 4: the exact bound
+static bool ggml_cuda_head_prune_wide(const int k) {
+    static const int bits = getenv("GGML_CUDA_HEAD_PRUNE_BITS") ? atoi(getenv("GGML_CUDA_HEAD_PRUNE_BITS")) : 2;
+    return k > 0 && k <= HP_MAX_K && bits == 2;
 }
 
 // k for a product with the head: the rows the sampler reads, 0 if it may read any or pruning does not pay
@@ -3767,7 +3776,7 @@ static int ggml_cuda_head_prune_k(const ggml_tensor * dst) {
     // columns: k 1 0.03 % of the rows, k 5 ~5 %, k 20 ~13 %, k 40 ~35 %: 490 + 20 + 150 - 770 us against mmvq's 740)
     static const int max_k = getenv("GGML_CUDA_HEAD_PRUNE_MAX_K") ? atoi(getenv("GGML_CUDA_HEAD_PRUNE_MAX_K")) : 20;
     const int k = dst->op == GGML_OP_MUL_MAT ? ggml_get_op_params_i32(dst, 4) : 0;
-    return k > 0 && k <= std::min(max_k, HP_MAX_K) ? k : 0;
+    return ggml_cuda_head_prune_wide(k) || (k > 0 && k <= std::min(max_k, HP_MAX_K)) ? k : 0;
 }
 
 static int hp_grid(const ggml_cuda_head_prune_state & s) {
@@ -3804,12 +3813,19 @@ static void ggml_cuda_head_prune_launch(const ggml_cuda_head_prune_state & s, co
     float        * tau   = (float *) (s.mem + hp_tau_offset(s));
     unsigned     * gmax  = (unsigned *) (tau + HP_MAX_COLS);
     const int nsm  = ggml_cuda_info().devices[s.device].nsm;
-    const int m    = std::min(k + HP_EXTRA, HP_LIST);
+    const bool wide = ggml_cuda_head_prune_wide(k);
+    // (missed over 3,000 states of Qwen4: the best row 0 of 3,000; at k 20, 9 rows of 60,000 with 256, 1 with 512, 0 with 1024)
+    const int m    = wide ? (k == 1 ? HP_WIDE : k <= 10 ? 2 * HP_WIDE : 8 * HP_WIDE) : std::min(k + HP_EXTRA, HP_LIST);
 
-    hp_score<N_IN, T><<<hp_grid(s), HP_SCORE_WARPS * 32, 0, stream>>>(wp, y, stride_col_y, (int) s.n_rows, tiles, cand,
-            gmax, out, stride_col_dst);
+    if (wide) {
+        hp_score2<N_IN, T><<<hp_grid(s), HP_SCORE_WARPS * 32, 0, stream>>>(wp, y, stride_col_y, (int) s.n_rows, tiles, cand,
+                gmax, out, stride_col_dst);
+    } else {
+        hp_score<N_IN, T><<<hp_grid(s), HP_SCORE_WARPS * 32, 0, stream>>>(wp, y, stride_col_y, (int) s.n_rows, tiles, cand,
+                gmax, out, stride_col_dst);
+    }
     int * list = (int *) (s.mem + hp_tau_offset(s) + 2 * HP_MAX_COLS * sizeof(float) + 8 * sizeof(unsigned long long));
-    hp_select<N_IN><<<T, HP_SEL_THREADS, 0, stream>>>(wp, y, stride_col_y, cand, tiles * HP_PER, gmax, k, m, tau, list);
+    hp_select<N_IN><<<T, HP_SEL_THREADS, 0, stream>>>(wp, y, stride_col_y, cand, tiles * HP_PER, gmax, k, m, wide, tau, list);
     hp_mark<T><<<(tiles + HP_THREADS / 32 - 1) / (HP_THREADS / 32), HP_THREADS, 0, stream>>>((int) s.n_rows, tiles, tau,
             out, stride_col_dst, list);
     hp_rows<N_IN, T><<<16 * nsm, HP_THREADS, 0, stream>>>(wp, y, stride_col_y, list, out, stride_col_dst);
@@ -3847,7 +3863,7 @@ static void ggml_cuda_head_prune_check(const ggml_cuda_head_prune_state & s, con
         const int ncols, const int stride_col_dst, const int k, cudaStream_t stream) {
     unsigned long long * stats = (unsigned long long *) (s.mem + hp_tau_offset(s) + 2 * HP_MAX_COLS * sizeof(float));
     hp_check<<<1, 1024, 0, stream>>>(full, pruned, (int) s.n_rows, ncols, stride_col_dst,
-            (const float *) (s.mem + hp_tau_offset(s)), k, stats);
+            (const float *) (s.mem + hp_tau_offset(s)), k, ggml_cuda_head_prune_wide(k), stats);
     CUDA_CHECK(cudaGetLastError());
 }
 

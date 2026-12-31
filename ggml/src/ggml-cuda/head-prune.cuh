@@ -30,14 +30,20 @@ static constexpr int HP_MAX_K      = 64;
 static constexpr int HP_EXTRA      = 32;    // candidates rescored past k for the threshold
 static constexpr int HP_MAX_M      = HP_MAX_K + HP_EXTRA;
 static constexpr int HP_MAX_COLS   = 8;
+static constexpr int HP_WIDE       = 128;   // hp_score2: rows a column computed exactly
 static constexpr int HP_THREADS    = 128;   // hp_mark / hp_rows: 4 warps
 static constexpr int HP_SEL_THREADS = 1024;
 
 static __host__ __device__ constexpr int64_t hp_tiles(int64_t n_rows) { return (n_rows + 31) / 32; }
 
-// The planes, per row, in the row's own bytes (NG = n_in / 32 blocks of 34 bytes: NG x 34): the high plane (NG uint4,
-// block g at 16 g), the low plane (NG uint4), the blocks' scales (NG FP16). In a plane's uint4, word c byte b holds value
-// 8 c + b in its low nibble and value 8 c + 4 + b in its high one. A row whose value is needed reads its own bytes only.
+// The planes, per row, in the row's own bytes (NG = n_in / 32 blocks of 34 bytes: NG x 34): the codes' bits 7 - 6 (NG x 8
+// bytes), the blocks' scales (NG FP16), the bits 5 - 4 (NG x 8), the low nibbles (NG uint4). In a block's 8 bytes of two
+// bits, value 4 j + b is at bits 2 (j & 3) of byte b of word j >> 2: word >> 2 (j & 3) & 0x03030303 = the values 4 j ..
+// 4 j + 3, as q8_1's ints. In a low nibbles' uint4, word c byte b holds value 8 c + b in its low nibble and value
+// 8 c + 4 + b in its high one. A row whose value is needed reads its own bytes only.
+// The first plane alone scores the rows (hp_score2, 640 bytes of a row's 2176), the HP_WIDE best rows of a column (more
+// for k > 1) get their exact values. Not a bound: over 3,000 states of Qwen4 the best row was never past the
+// 28th of the two bits' order.
 // Then, in a buffer of its own: the candidates (HP_MAX_COLS x tiles of 32 rows x HP_PER float2) and the thresholds.
 static __host__ __device__ constexpr size_t hp_row_bytes(int n_in) { return (size_t) (n_in / 32) * 34; }
 static __host__ __device__ constexpr size_t hp_cand_bytes(int64_t n_rows) {
@@ -63,6 +69,15 @@ static __device__ __forceinline__ uint4 hp_ld(const char * p) {
     return __ldcs((const uint4 *) p);
 #endif // defined(GGML_USE_HIP)
 }
+static __device__ __forceinline__ uint2 hp_ld2(const char * p) {
+#if defined(GGML_USE_HIP)
+    typedef unsigned int hp_u32x2 __attribute__((ext_vector_type(2)));
+    const hp_u32x2 v = __builtin_nontemporal_load((const hp_u32x2 *) p);
+    return make_uint2(v.x, v.y);
+#else
+    return __ldcs((const uint2 *) p);
+#endif // defined(GGML_USE_HIP)
+}
 static __device__ __forceinline__ half hp_ldh(const char * p) {
 #if defined(GGML_USE_HIP)
     return __ushort_as_half(__builtin_nontemporal_load((const unsigned short *) p));
@@ -71,8 +86,26 @@ static __device__ __forceinline__ half hp_ldh(const char * p) {
 #endif // defined(GGML_USE_HIP)
 }
 
-// The int8 codes of a block from its two planes' uint4: q[k] = values 4 k .. 4 k + 3 (as q8_1's ints); (u << 4 | l) ^ 0x80
-// = 16 u + l - 128 as an int8
+// offsets in a row
+static __host__ __device__ constexpr int hp_off_d(int ng) { return ng * 8; }    // scales
+static __host__ __device__ constexpr int hp_off_b(int ng) { return ng * 10; }   // bits 5 - 4
+static __host__ __device__ constexpr int hp_off_l(int ng) { return ng * 18; }   // low nibbles
+
+// the 4 high bits as nibbles (word c: values 8 c .. 8 c + 3 low, 8 c + 4 .. 8 c + 7 high) from the two planes of 2 bits
+static __device__ __forceinline__ uint4 hp_high(const uint2 a, const uint2 b) {
+    const uint32_t a0 = a.x, a1 = a.y, b0 = b.x, b1 = b.y;
+    return make_uint4(((((a0     ) & 0x03030303u)     | ((a0 & 0x0C0C0C0Cu) << 2)) << 2 |
+                        ((b0     ) & 0x03030303u)     | ((b0 & 0x0C0C0C0Cu) << 2)),
+                      ((((a0 >> 4) & 0x03030303u)     | (((a0 >> 4) & 0x0C0C0C0Cu) << 2)) << 2 |
+                        ((b0 >> 4) & 0x03030303u)     | (((b0 >> 4) & 0x0C0C0C0Cu) << 2)),
+                      ((((a1     ) & 0x03030303u)     | ((a1 & 0x0C0C0C0Cu) << 2)) << 2 |
+                        ((b1     ) & 0x03030303u)     | ((b1 & 0x0C0C0C0Cu) << 2)),
+                      ((((a1 >> 4) & 0x03030303u)     | (((a1 >> 4) & 0x0C0C0C0Cu) << 2)) << 2 |
+                        ((b1 >> 4) & 0x03030303u)     | (((b1 >> 4) & 0x0C0C0C0Cu) << 2)));
+}
+
+// The int8 codes of a block from its high and low nibbles: q[k] = values 4 k .. 4 k + 3 (as q8_1's ints); (u << 4 | l) ^
+// 0x80 = 16 u + l - 128 as an int8
 static __device__ __forceinline__ void hp_compose(const uint4 h, const uint4 l, int * q) {
     const uint32_t hw[4] = { h.x, h.y, h.z, h.w };
     const uint32_t lw[4] = { l.x, l.y, l.z, l.w };
@@ -91,24 +124,29 @@ static __global__ void hp_to_planes(char * __restrict__ w, const int ng) {
     const uint8_t * b = (const uint8_t *) row + (size_t) g * 34;
     uint16_t d;
     memcpy(&d, b, 2);
-    uint32_t hw[4], lw[4];
+    uint32_t lw[4], aw[2] = { 0, 0 }, bw[2] = { 0, 0 };
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
-        uint32_t h = 0, l = 0;
+        uint32_t l = 0;
 #pragma unroll
         for (int bb = 0; bb < 4; ++bb) {
             const int q0 = (int8_t) b[2 + 8 * c + bb];
             const int q1 = (int8_t) b[2 + 8 * c + 4 + bb];
-            h |= ((uint32_t) ((q0 >> 4) + 8) | ((uint32_t) ((q1 >> 4) + 8) << 4)) << (8 * bb);
+            const uint32_t u0 = (uint32_t) ((q0 >> 4) + 8), u1 = (uint32_t) ((q1 >> 4) + 8);
+            const int sh = 8 * bb + 4 * (c & 1);   // ints 2 c and 2 c + 1
+            aw[c >> 1] |= ((u0 >> 2) | ((u1 >> 2) << 2)) << sh;
+            bw[c >> 1] |= ((u0 & 3u) | ((u1 & 3u) << 2)) << sh;
             l |= ((uint32_t) (q0 & 15)       | ((uint32_t) (q1 & 15)       << 4)) << (8 * bb);
         }
-        hw[c] = h;
         lw[c] = l;
     }
     __syncthreads();
-    reinterpret_cast<uint4 *>(row)[g]      = make_uint4(hw[0], hw[1], hw[2], hw[3]);
-    reinterpret_cast<uint4 *>(row)[ng + g] = make_uint4(lw[0], lw[1], lw[2], lw[3]);
-    reinterpret_cast<uint16_t *>(row + (size_t) ng * 32)[g] = d;
+    reinterpret_cast<uint2 *>(row)[g] = make_uint2(aw[0], aw[1]);
+    reinterpret_cast<uint16_t *>(row + hp_off_d(ng))[g] = d;
+    reinterpret_cast<uint2 *>(row + hp_off_b(ng))[g] = make_uint2(bw[0], bw[1]);
+    // 18 ng: aligned to 8, not always to 16
+    reinterpret_cast<uint2 *>(row + hp_off_l(ng))[2 * g]     = make_uint2(lw[0], lw[1]);
+    reinterpret_cast<uint2 *>(row + hp_off_l(ng))[2 * g + 1] = make_uint2(lw[2], lw[3]);
 }
 
 // The bounds, a warp per tile of 32 rows, HP_RU rows at a time (lane l: the row's blocks l, l + 32, ...; a warp sum per row
@@ -180,8 +218,8 @@ static __global__ void __launch_bounds__(HP_SCORE_WARPS * 32) hp_score(
                 for (int j = 0; j < NB; ++j) {
                     const int g = lane + 32 * j;
                     if (g < NG) {
-                        h[rr][j] = hp_ld(wr + (size_t) g * 16);
-                        d[rr][j] = hp_ldh(wr + NG * 32 + g * 2);
+                        h[rr][j] = hp_high(hp_ld2(wr + (size_t) g * 8), hp_ld2(wr + hp_off_b(NG) + g * 8));
+                        d[rr][j] = hp_ldh(wr + hp_off_d(NG) + g * 2);
                     }
                 }
             }
@@ -278,6 +316,156 @@ static __global__ void __launch_bounds__(HP_SCORE_WARPS * 32) hp_score(
     }
 }
 
+// hp_score on the codes' two high bits alone (level 64 u - 96.5): the scores themselves are written, no bound
+template <int N_IN, int T>
+static __global__ void __launch_bounds__(HP_SCORE_WARPS * 32) hp_score2(
+        const char * __restrict__ w, const block_q8_1 * __restrict__ y,
+        const int stride_col_y, const int n_rows, const int n_tiles, float2 * __restrict__ cand,
+        unsigned * __restrict__ gmax, float * __restrict__ out, const int stride_col_dst) {
+    constexpr int NG = N_IN / 32;
+    constexpr int NB = (NG + 31) / 32;
+    constexpr int NT = HP_SCORE_WARPS * 32;
+    constexpr size_t RB = (size_t) NG * 34;
+    __shared__ int    xi[T][N_IN / 4];
+    __shared__ float2 xk[T][NG];   // 64 d8, 96.5 d8 sum x
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    for (int i = tid; i < T * (N_IN / 4); i += NT) {
+        const int c = i / (N_IN / 4);
+        const int j = i % (N_IN / 4);
+        xi[c][j] = get_int_b4(y[(size_t) c * stride_col_y + j / 8].qs, j % 8);
+    }
+    __syncthreads();
+    for (int i = tid; i < T * NG; i += NT) {
+        const int c = i / NG;
+        const int g = i % NG;
+        int s = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            s = ggml_cuda_dp4a(xi[c][g * 8 + k], 0x01010101, s);
+        }
+        const float d8 = __low2float(y[(size_t) c * stride_col_y + g].ds);
+        xk[c][g] = make_float2(64.0f * d8, 96.5f * d8 * (float) s);
+    }
+    __syncthreads();
+
+    unsigned best[T];
+#pragma unroll
+    for (int c = 0; c < T; ++c) {
+        best[c] = 0u;
+    }
+    for (int tile = blockIdx.x * HP_SCORE_WARPS + warp; tile < n_tiles; tile += gridDim.x * HP_SCORE_WARPS) {
+        float ma[T];   // the lane's row
+#pragma unroll
+        for (int c = 0; c < T; ++c) {
+            ma[c] = -INFINITY;
+        }
+#pragma unroll 1
+        for (int r0 = 0; r0 < 32; r0 += HP_RU) {
+            uint2 h[HP_RU][NB];
+            half  d[HP_RU][NB];
+#pragma unroll
+            for (int rr = 0; rr < HP_RU; ++rr) {
+                const int row = min(tile * 32 + r0 + rr, n_rows - 1);
+                const char * wr = w + (size_t) row * RB;
+#pragma unroll
+                for (int j = 0; j < NB; ++j) {
+                    const int g = lane + 32 * j;
+                    if (g < NG) {
+                        h[rr][j] = hp_ld2(wr + (size_t) g * 8);
+                        d[rr][j] = hp_ldh(wr + hp_off_d(NG) + g * 2);
+                    }
+                }
+            }
+#pragma unroll
+            for (int rr = 0; rr < HP_RU; ++rr) {
+                float a[T];
+#pragma unroll
+                for (int c = 0; c < T; ++c) {
+                    a[c] = 0.0f;
+                }
+#pragma unroll
+                for (int j = 0; j < NB; ++j) {
+                    const int g = lane + 32 * j;
+                    if (g < NG) {
+                        const uint2 wk = h[rr][j];
+                        const float df = __half2float(d[rr][j]);
+                        const int q0 = (int) ( wk.x       & 0x03030303u), q1 = (int) ((wk.x >> 2) & 0x03030303u);
+                        const int q2 = (int) ((wk.x >> 4) & 0x03030303u), q3 = (int) ((wk.x >> 6) & 0x03030303u);
+                        const int q4 = (int) ( wk.y       & 0x03030303u), q5 = (int) ((wk.y >> 2) & 0x03030303u);
+                        const int q6 = (int) ((wk.y >> 4) & 0x03030303u), q7 = (int) ((wk.y >> 6) & 0x03030303u);
+#pragma unroll
+                        for (int c = 0; c < T; ++c) {
+                            const int4 x0 = *reinterpret_cast<const int4 *>(&xi[c][g * 8]);
+                            const int4 x1 = *reinterpret_cast<const int4 *>(&xi[c][g * 8 + 4]);
+                            int I = ggml_cuda_dp4a(q0, x0.x, 0);
+                            I = ggml_cuda_dp4a(q1, x0.y, I);
+                            I = ggml_cuda_dp4a(q2, x0.z, I);
+                            I = ggml_cuda_dp4a(q3, x0.w, I);
+                            I = ggml_cuda_dp4a(q4, x1.x, I);
+                            I = ggml_cuda_dp4a(q5, x1.y, I);
+                            I = ggml_cuda_dp4a(q6, x1.z, I);
+                            I = ggml_cuda_dp4a(q7, x1.w, I);
+                            const float2 kk = xk[c][g];
+                            a[c] += df * (kk.x * (float) I - kk.y);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < T; ++c) {
+                    a[c] = warp_reduce_sum<32>(a[c]);
+                    if (lane == r0 + rr) {
+                        ma[c] = a[c];
+                    }
+                }
+            }
+        }
+        const int  row   = tile * 32 + lane;
+        const bool valid = row < n_rows;
+#pragma unroll
+        for (int c = 0; c < T; ++c) {
+            if (valid) {
+                out[(size_t) c * stride_col_dst + row] = ma[c];
+            }
+            float v = valid ? ma[c] : -INFINITY;
+            best[c] = max(best[c], valid ? hp_fkey(ma[c]) : 0u);
+#pragma unroll
+            for (int k = 0; k < HP_PER; ++k) {
+                float bv = v;
+                int   bi = lane;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffff, bv, o, 32);
+                    const int   oi = __shfl_xor_sync(0xffffffff, bi, o, 32);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                if (lane == 0) {
+                    cand[((size_t) c * n_tiles + tile) * HP_PER + k] = make_float2(bv, __int_as_float(tile * 32 + bi));
+                }
+                if (lane == bi) {
+                    v = -INFINITY;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < T; ++c) {
+        unsigned b = best[c];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            b = max(b, (unsigned) __shfl_xor_sync(0xffffffff, (int) b, o, 32));
+        }
+        if (lane == 0 && b != 0u) {
+            atomicMax(&gmax[c], b);
+        }
+    }
+}
+
 // A row's exact values in the T columns, by one warp (lane l: the blocks l, l + 32, ...). The same in hp_select,
 // hp_rows and hp_full.
 template <int N_IN, int T>
@@ -292,9 +480,9 @@ static __device__ __forceinline__ void hp_exact(const char * __restrict__ w, con
     }
 #pragma unroll
     for (int b = lane; b < NG; b += 32) {
-        const float d = __half2float(reinterpret_cast<const half *>(wr + NG * 32)[b]);
+        const float d = __half2float(reinterpret_cast<const half *>(wr + hp_off_d(NG))[b]);
         int q[8];
-        hp_compose(reinterpret_cast<const uint4 *>(wr)[b], reinterpret_cast<const uint4 *>(wr)[NG + b], q);
+        hp_compose(hp_high(hp_ld2(wr + b * 8), hp_ld2(wr + hp_off_b(NG) + b * 8)), hp_ld(wr + hp_off_l(NG) + b * 16), q);
 #pragma unroll
         for (int c = 0; c < T; ++c) {
             const block_q8_1 * yb = y + (size_t) c * stride_col_y + b;
@@ -347,9 +535,9 @@ static __global__ void __launch_bounds__(HP_SCORE_WARPS * 32) hp_full(
             for (int j = 0; j < NB; ++j) {
                 const int g = lane + 32 * j;
                 if (g < NG) {
-                    h[rr][j] = hp_ld(wr + (size_t) g * 16);
-                    l[rr][j] = hp_ld(wr + (size_t) (NG + g) * 16);
-                    d[rr][j] = hp_ldh(wr + NG * 32 + g * 2);
+                    h[rr][j] = hp_high(hp_ld2(wr + (size_t) g * 8), hp_ld2(wr + hp_off_b(NG) + g * 8));
+                    l[rr][j] = hp_ld(wr + hp_off_l(NG) + g * 16);
+                    d[rr][j] = hp_ldh(wr + hp_off_d(NG) + g * 2);
                 }
             }
         }
@@ -413,7 +601,7 @@ template <int N_IN>
 static __global__ void __launch_bounds__(HP_SEL_THREADS) hp_select(
         const char * __restrict__ wp, const block_q8_1 * __restrict__ y, const int stride_col_y,
         const float2 * __restrict__ cand_all, const int nc, unsigned * __restrict__ gmax, const int k, const int m,
-        float * __restrict__ tau, int * __restrict__ list) {
+        const bool wide, float * __restrict__ tau, int * __restrict__ list) {
     __shared__ hp_select_shared f;
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
@@ -465,6 +653,16 @@ static __global__ void __launch_bounds__(HP_SEL_THREADS) hp_select(
     }
     __syncthreads();
     const int cut = f.cut;
+    if (wide) {   // hp_score2: every row down to the bin that holds the m-th best (the last bin: all of them)
+        if (tid == 0) {
+            gmax[col] = 0u;
+            if (col == 0) {
+                list[0] = 0;
+            }
+            tau[col] = cut == 255 ? -INFINITY : best - (float) (cut + 1) / HP_BIN_INV;
+        }
+        return;
+    }
     for (int i = tid; i < nc; i += HP_SEL_THREADS) {
         const float2 c = cand[i];
         if (c.x > -INFINITY && min(255, (int) ((best - c.x) * HP_BIN_INV)) <= cut) {
@@ -576,9 +774,9 @@ static __global__ void __launch_bounds__(HP_THREADS) hp_rows(
             for (int j = 0; j < NB; ++j) {
                 const int g = lane + 32 * j;
                 if (g < NG) {
-                    h[rr][j] = hp_ld(wr + (size_t) g * 16);
-                    l[rr][j] = hp_ld(wr + (size_t) (NG + g) * 16);
-                    d[rr][j] = hp_ldh(wr + NG * 32 + g * 2);
+                    h[rr][j] = hp_high(hp_ld2(wr + (size_t) g * 8), hp_ld2(wr + hp_off_b(NG) + g * 8));
+                    l[rr][j] = hp_ld(wr + hp_off_l(NG) + g * 16);
+                    d[rr][j] = hp_ldh(wr + hp_off_d(NG) + g * 2);
                 }
             }
         }
@@ -626,9 +824,10 @@ static __global__ void __launch_bounds__(HP_THREADS) hp_rows(
 // calls, a line per miss.
 static __global__ void __launch_bounds__(1024) hp_check(const float * __restrict__ full, const float * __restrict__ pruned,
         const int n_rows, const int T, const int stride_col_dst, const float * __restrict__ tau, const int k,
-        unsigned long long * __restrict__ stats) {
+        const bool wide, unsigned long long * __restrict__ stats) {
     __shared__ unsigned long long s_n[3];
     __shared__ float s_diff;
+    __shared__ unsigned s_best;
     const int tid = threadIdx.x;
     if (tid == 0) {
         s_n[0] = s_n[1] = 0;
@@ -638,7 +837,21 @@ static __global__ void __launch_bounds__(1024) hp_check(const float * __restrict
     unsigned long long n_comp = 0, n_miss = 0;
     float diff = 0.0f;
     for (int c = 0; c < T; ++c) {
-        const float t = tau[c];
+        float t = tau[c];
+        if (wide) {   // hp_score2 has no bound: the column's best row must be among those computed
+            __syncthreads();
+            if (tid == 0) {
+                s_best = 0u;
+            }
+            __syncthreads();
+            unsigned b = 0u;
+            for (int i = tid; i < n_rows; i += 1024) {
+                b = max(b, hp_fkey(full[(size_t) c * stride_col_dst + i]));
+            }
+            atomicMax(&s_best, b);
+            __syncthreads();
+            t = hp_fkey_inv(s_best);
+        }
         for (int i = tid; i < n_rows; i += 1024) {
             const float f = full[(size_t) c * stride_col_dst + i];
             const float p = pruned[(size_t) c * stride_col_dst + i];
