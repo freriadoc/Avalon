@@ -68,7 +68,7 @@ bool ggml_cuda_gdn_head_usable(const ggml_tensor * dst) {
     const ggml_tensor * v = dst->src[2];
     const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
     return dst->op == GGML_OP_GATED_DELTA_NET && dst->src[6] != nullptr && ggml_get_op_params_i32(dst, 0) <= 1 && v->ne[0] == 128 &&
-           v->ne[2] >= 2 && v->ne[2] <= 8 && v->ne[3] == 1 && dst->src[0]->ne[3] == 1 && dst->src[0]->ne[0] == 128 &&
+           v->ne[2] >= 2 && (v->ne[2] <= 8 || (v->ne[2] <= ggml_cuda_step_rows(2) && ggml_cuda_gdn_block_usable(v->ne[1], v->ne[2], v->ne[3]))) && v->ne[3] == 1 && dst->src[0]->ne[3] == 1 && dst->src[0]->ne[0] == 128 &&
            dst->src[1]->ne[0] == 128 && dst->src[3]->ne[0] == 1 && dev.warp_size == 32 && v->ne[1] * 8 >= dev.nsm &&
            !ggml_cuda_gdn_wmma_usable(dst);
 }
@@ -119,7 +119,7 @@ static void launch_gated_delta_net(
             ggml_cuda_gdn_block_launch(a, head->ng, stream);
             return;
         }
-        GGML_ASSERT(head->ng.out == nullptr);
+        GGML_ASSERT(head->ng.out == nullptr && head->n_slots <= 8);
         gdn_head_args c;
         c.x = head->x; c.state = head->state; c.ids = head->ids; c.state_row = head->state_row;
         c.n_ch = (int) head->n_ch; c.n_t = (int) n_tokens; c.n_slots = head->n_slots; c.gz = (int) grid_dims.z;

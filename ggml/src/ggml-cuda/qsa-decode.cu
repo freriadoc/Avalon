@@ -8,6 +8,7 @@
 //   4. those cells' K and V rows to F16 (zeros up to the KV length, nothing past it);
 //   5. the flash attention over them, stopped at that KV length.
 #include "qsa-decode.cuh"
+#include "gdn-block.cuh"
 #include "block-wait.cuh"
 #include "hc-tiles.cuh"
 #include "fattn.cuh"
@@ -1877,9 +1878,9 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 #endif // defined(GGML_USE_HIP)
         const bool a2 = attn_mode == 3 && a2_here && k->type == GGML_TYPE_Q8_0 && (v->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q8_0);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-        // Ampere and later, up to 8 rows, a KV of whole Q8_0 / Q4_0 rows: k_qsa_dec_mma. GGML_CUDA_QSA_MMA=0: k_qsa_dec_attn3
+        // Ampere and later, a step (up to 16 rows), a KV of whole Q8_0 / Q4_0 rows: k_qsa_dec_mma. GGML_CUDA_QSA_MMA=0: k_qsa_dec_attn3
         static const bool mma_on = !getenv("GGML_CUDA_QSA_MMA") || atoi(getenv("GGML_CUDA_QSA_MMA")) != 0;
-        const bool mma = a2 && mma_on && a.n_t <= 8 && a.k_nb1 == 272 && a.v_nb1 == (v->type == GGML_TYPE_Q8_0 ? 272u : 144u) &&
+        const bool mma = a2 && mma_on && a.n_t <= ggml_cuda_step_rows(16) && a.k_nb1 == 272 && a.v_nb1 == (v->type == GGML_TYPE_Q8_0 ? 272u : 144u) &&
             (uintptr_t) k->data % 8 == 0 && (uintptr_t) v->data % 8 == 0 && a.k_nb2 % 8 == 0 && a.v_nb2 % 8 == 0 && ggml_cuda_highest_compiled_arch(ggml_cuda_info().devices[ctx.device].cc) >= GGML_CUDA_CC_AMPERE;
 #else
         const bool mma = false;

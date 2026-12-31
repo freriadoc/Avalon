@@ -17,6 +17,7 @@
 
 #include "qwen4-hc.cuh"
 #include "hc-tiles.cuh"
+#include "gdn-block.cuh"
 #include "common.cuh"
 #include "quantize.cuh"
 #include "vecdotq.cuh"
@@ -28,6 +29,7 @@
 #endif // defined(GGML_USE_HIP)
 
 static constexpr int QWEN4_HC_MAX_TOKENS = 8;
+static int qwen4_hc_rows() { return ggml_cuda_step_rows(4); }   // of the boundary on tiles
 
 // a weight layout of the kernels below, not a type: a Q8_0 matrix in tiles (hc-tiles.cuh, NVIDIA). The same codes and
 // scales: the same bits as from its rows in the unfused products, the same products summed in another order in K1K2 and K3
@@ -288,7 +290,7 @@ static bool qwen4_hc_match_k1(const ggml_cgraph * cgraph, int i) {
         rms->src[0] == post && mul->src[0] == rms &&
         qwen4_hc_f32_cont(inject) && qwen4_hc_f32_cont(block) && qwen4_hc_f32_cont(residual) &&
         qwen4_hc_f32_cont(gamma) && qwen4_hc_f32_cont(post) && qwen4_hc_f32_cont(mul) &&
-        residual->ne[3] == 1 && T >= 1 && T <= QWEN4_HC_MAX_TOKENS &&
+        residual->ne[3] == 1 && T >= 1 && T <= qwen4_hc_rows() &&
         hc <= 4 && n_embd <= QWEN4_HC_K1_THREADS*QWEN4_HC_K1_PER_THREAD &&
         inject->ne[0] == hc && ggml_nelements(inject) == hc*T &&
         block->ne[0] == n_embd && ggml_nelements(block) == n_embd*T &&
@@ -825,7 +827,7 @@ static bool qwen4_hc_match_k2(const ggml_cgraph * cgraph, int i, qwen4_hc_span &
         ggml_nelements(mm_a->src[0]) == mm_a->src[0]->ne[0]*mm_a->src[0]->ne[1] &&
         ggml_nelements(mm_b->src[0]) == mm_b->src[0]->ne[0]*mm_b->src[0]->ne[1] &&
         qwen4_hc_f32_cont(x) && x->ne[2] == 1 && x->ne[3] == 1 &&
-        x->ne[1] >= 1 && x->ne[1] <= QWEN4_HC_MAX_TOKENS && x->ne[0] % QK8_0 == 0 &&
+        x->ne[1] >= 1 && x->ne[1] <= qwen4_hc_rows() && x->ne[0] % QK8_0 == 0 &&
         mm_a->src[0]->ne[0] == x->ne[0] && mm_b->src[0]->ne[0] == x->ne[0] &&
         qwen4_hc_f32_cont(mm_a) && qwen4_hc_f32_cont(silu);
 }
@@ -1252,7 +1254,7 @@ static bool qwen4_hc_match_k3(const ggml_cgraph * cgraph, int i, qwen4_hc_span &
         ggml_get_op_params_i32(pre, 1) != 0 && (ggml_prec) ggml_get_op_params_i32(mm, 3) == GGML_PREC_F32 &&
         qwen4_hc_weight_type(mm->src[0]->type) && ggml_is_contiguous(mm->src[0]) &&
         qwen4_hc_f32_cont(lo) && qwen4_hc_f32_cont(xn) && qwen4_hc_f32_cont(pre) && qwen4_hc_f32_cont(mm) &&
-        hc >= 1 && hc <= 4 && T >= 1 && T <= QWEN4_HC_MAX_TOKENS && xn->ne[3] == 1 &&
+        hc >= 1 && hc <= 4 && T >= 1 && T <= qwen4_hc_rows() && xn->ne[3] == 1 &&
         lo->ne[0] % QK8_0 == 0 && lo->ne[0] <= QWEN4_HC_K3_MAX_LO && ggml_nelements(lo) == lo->ne[0]*T &&
         mm->src[0]->ne[0] == lo->ne[0] && mm->src[0]->ne[1] == n_embd*hc &&
         ggml_nelements(pre) == n_embd*T;
@@ -1556,6 +1558,9 @@ static int qwen4_hc_fuse_k1(ggml_backend_cuda_context & ctx, ggml_cgraph * cgrap
             return skip;
         }
     }
+    if (post_n->ne[2] > QWEN4_HC_MAX_TOKENS) {
+        return 0;
+    }
     const ggml_tensor * sc1  = cgraph->nodes[i];
     const ggml_tensor * sc2  = cgraph->nodes[i + 2];
     ggml_tensor *       post = cgraph->nodes[i + 3];
@@ -1683,7 +1688,7 @@ int ggml_cuda_try_fuse_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * c
     }
 
     qwen4_hc_span span2;
-    if (node->op == GGML_OP_MUL_MAT && qwen4_hc_match_k2(cgraph, i, span2) && qwen4_hc_k2_ranges_ok(cgraph, i, span2, check_ranges)) {
+    if (node->op == GGML_OP_MUL_MAT && node->ne[1] <= QWEN4_HC_MAX_TOKENS && qwen4_hc_match_k2(cgraph, i, span2) && qwen4_hc_k2_ranges_ok(cgraph, i, span2, check_ranges)) {
         const ggml_tensor * x = cgraph->nodes[span2.idx[0]]->src[1];
         ggml_cuda_pool_alloc<half> xh(ctx.pool(), (size_t) ggml_nelements(x));
         qwen4_hc_to_f16_launch((const float *) x->data, xh.get(), (int) ggml_nelements(x), stream);
@@ -1692,7 +1697,7 @@ int ggml_cuda_try_fuse_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * c
     }
 
     qwen4_hc_span span3;
-    if (node->op == GGML_OP_MUL_MAT && qwen4_hc_match_k3(cgraph, i, span3)) {
+    if (node->op == GGML_OP_MUL_MAT && node->ne[1] <= QWEN4_HC_MAX_TOKENS && qwen4_hc_match_k3(cgraph, i, span3)) {
         const ggml_tensor * mm  = cgraph->nodes[span3.idx[0]];
         ggml_tensor *       pre = cgraph->nodes[span3.idx[1]];
         const ggml_tensor * lo  = mm->src[1];

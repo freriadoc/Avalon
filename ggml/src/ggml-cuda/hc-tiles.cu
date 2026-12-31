@@ -62,6 +62,7 @@ int ggml_cuda_dense_tiles_on() {
 
 static constexpr int HCT_HC = 4;
 static constexpr int HCT_MAX_T = 8;
+static constexpr int DNT_MAX_T = 16;   // the dense products and the linear attention's
 static constexpr int HCT_MAX_EXPERTS = 16;
 
 // NE: n_embd, NLO: the rank
@@ -141,11 +142,12 @@ static __device__ __forceinline__ float hct_sh_scale(const hct_kargs & a, const 
 static constexpr int HCT_TPB = 9;
 template <typename D, bool SH, int FT>
 static __device__ __forceinline__ void hct_down_block(const hct_kargs & a, const int bx, const int by) {
-    const int T = FT ? FT : a.T;
+    const int T = FT > 0 ? FT : a.T;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, r = bx*HCT_TPB + warp;
     const int gi0 = by*2, br = gi0/D::GPS, pq = (gi0 % D::GPS)/2;   // the block's two groups
     const int g = lane >> 2, t4 = lane & 3;                                 // row pair (and token) g, k pair t4
-    __shared__ uint32_t xs[HCT_MAX_T][128];
+    constexpr int NG = FT < 0 ? 2 : 1;   // groups of 8 tokens
+    __shared__ uint32_t xs[8*NG][128];
     const bool tile = r < D::NTD;
     const bool inj = r == D::NLO/16;
     uint4 w[8];
@@ -175,29 +177,36 @@ static __device__ __forceinline__ void hct_down_block(const hct_kargs & a, const
         return;
     }
     const half * sp = inj ? a.is : a.ds + (size_t) r*(D::NIN/32)*16;   // asked for before the barrier: the pass +0.02 ms (RTX 3090, 3 tokens)
-    const bool act = g < T;
-    const int tok = act ? g : 0;
-    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float acc[NG][4] = {};
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const uint32_t ws[4] = { w[i].x, w[i].y, w[i].z, w[i].w };
-        float c[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float c[NG][4] = {};
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int kk = (i*2 + h)*8 + t4;
             const uint32_t aa[4] = { hct_s8x2(ws[2*h], 0), hct_s8x2(ws[2*h], 1), hct_s8x2(ws[2*h + 1], 0), hct_s8x2(ws[2*h + 1], 1) };
-            // token 0's values for the lanes without a token, dropped: no branch around the loads
-            const uint32_t b0 = act ? xs[tok][kk] : 0u, b1 = act ? xs[tok][kk + 4] : 0u;
-            hct_mma(c, aa, b0, b1);
+#pragma unroll
+            for (int q = 0; q < NG; ++q) {
+                // token 0's values for the lanes without a token, dropped: no branch around the loads
+                const bool act = q*8 + g < T;
+                const int tok = act ? q*8 + g : 0;
+                const uint32_t b0 = act ? xs[tok][kk] : 0u, b1 = act ? xs[tok][kk + 4] : 0u;
+                hct_mma(c[q], aa, b0, b1);
+            }
         }
         const float s0 = __half2float(sp[(gi0*4 + i)*16 + g]), s1 = __half2float(sp[(gi0*4 + i)*16 + g + 8]);
-        acc[0] += c[0]*s0; acc[1] += c[1]*s0; acc[2] += c[2]*s1; acc[3] += c[3]*s1;
+#pragma unroll
+        for (int q = 0; q < NG; ++q) {
+            acc[q][0] += c[q][0]*s0; acc[q][1] += c[q][1]*s0; acc[q][2] += c[q][2]*s1; acc[q][3] += c[q][3]*s1;
+        }
     }
 #pragma unroll
-    for (int n = 0; n < 2; ++n) {
-        if (2*t4 + n < T) {
-            float * pb = a.P + (((size_t) (2*t4 + n)*HCT_HC + br)*D::NP + pq)*D::NRP + r*16;
-            pb[g] = acc[n]; pb[g + 8] = acc[2 + n];
+    for (int j = 0; j < 2*NG; ++j) {
+        const int n = j & 1, tk = (j >> 1)*8 + 2*t4 + n;
+        if (tk < T) {
+            float * pb = a.P + (((size_t) tk*HCT_HC + br)*D::NP + pq)*D::NRP + r*16;
+            pb[g] = acc[j >> 1][n]; pb[g + 8] = acc[j >> 1][2 + n];
         }
     }
 }
@@ -228,7 +237,7 @@ static __device__ __forceinline__ void hct_down_mid_block(const hct_kargs & a, c
         block_prefetch((const char *) a.us, (size_t) D::NTU*D::UW*16*sizeof(half), blockIdx.x, n_down);
         return;
     }
-    const int T = FT ? FT : a.T, t = blockIdx.x - n_down;
+    const int T = FT > 0 ? FT : a.T, t = blockIdx.x - n_down;
     __shared__ float red[W/32][HCT_HC], ri[HCT_HC];
     float v[HCT_HC][D::NE/W];
     if (tid < W) {
@@ -394,11 +403,12 @@ static __global__ void __launch_bounds__(HCT_TPB*32) hct_down_mid(const hct_karg
 // JOIN: in hct_all, the weights asked for before the wait for hct_mid's blocks, what these wrote read past the L1
 template <typename D, int FT, bool JOIN>
 static __device__ __forceinline__ void hct_up_block(const hct_kargs & a, const int bx, unsigned * cnt, const int n_up) {
-    const int T = FT ? FT : a.T;
+    const int T = FT > 0 ? FT : a.T;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, U = bx*8 + warp;
     const int g = lane >> 2, t4 = lane & 3, st = g & 3;   // rows g and g + 8 of the tile: stream st, channels g >> 2 and (g >> 2) + 2
-    __shared__ __align__(16) half hs[HCT_MAX_T][D::NLO + 8];
-    __shared__ float ri[HCT_MAX_T][HCT_HC], sm[HCT_MAX_T][32];
+    constexpr int NG = FT < 0 ? 2 : 1, MT = 8*NG;
+    __shared__ __align__(16) half hs[MT][D::NLO + 8];
+    __shared__ float ri[MT][HCT_HC], sm[MT][32];
     uint4 w[D::UW];
     const uint4 * qp = a.uq + (size_t) U*D::UW*32 + lane;
 #pragma unroll
@@ -408,10 +418,10 @@ static __device__ __forceinline__ void hct_up_block(const hct_kargs & a, const i
     if constexpr (JOIN) {
         block_wait(cnt, T, n_up);
     }
-    float rr[4];
+    float rr[4*NG];
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        const int d = U*4 + (e >> 1)*2 + (g >> 2), tok = 2*t4 + (e & 1);
+    for (int e = 0; e < 4*NG; ++e) {
+        const int d = U*4 + ((e >> 1) & 1)*2 + (g >> 2), tok = (e >> 2)*8 + 2*t4 + (e & 1);
         rr[e] = tok < T ? hct_ldw<JOIN>(a.res_out + (size_t) tok*D::NIN + st*D::NE + d)*a.gamma[st*D::NE + d] : 0.0f;
     }
     if (tid < T*HCT_HC) {
@@ -420,7 +430,7 @@ static __device__ __forceinline__ void hct_up_block(const hct_kargs & a, const i
             a.inj_out[tid] = hct_ldw<JOIN>(a.zinj + tid);
         }
     }
-    constexpr int HV = D::NLO/8, IT = (HCT_MAX_T*HV + 255)/256;
+    constexpr int HV = D::NLO/8, IT = (MT*HV + 255)/256;
     uint4 hv[IT];
 #pragma unroll
     for (int i = 0; i < IT; ++i) {
@@ -430,29 +440,35 @@ static __device__ __forceinline__ void hct_up_block(const hct_kargs & a, const i
 #pragma unroll
     for (int i = 0; i < IT; ++i) {
         const int x = tid + i*256;
-        if (x < HCT_MAX_T*HV) {
+        if (x < MT*HV) {
             ((uint4 *) &hs[x/HV][0])[x % HV] = hv[i];
         }
     }
     __syncthreads();
-    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float acc[4*NG] = {};
     const half * sp = a.us + (size_t) U*D::UW*16;
 #pragma unroll
     for (int i = 0; i < D::UW; ++i) {
         const uint32_t ws[4] = { w[i].x, w[i].y, w[i].z, w[i].w };
-        float c[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float c[NG][4] = {};
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int k0 = (i*2 + h)*16 + 2*t4;
             const uint32_t aa[4] = { hct_s8x2(ws[2*h], 0), hct_s8x2(ws[2*h], 1), hct_s8x2(ws[2*h + 1], 0), hct_s8x2(ws[2*h + 1], 1) };
-            hct_mma(c, aa, *(const uint32_t *) &hs[g][k0], *(const uint32_t *) &hs[g][k0 + 8]);
+#pragma unroll
+            for (int q = 0; q < NG; ++q) {
+                hct_mma(c[q], aa, *(const uint32_t *) &hs[q*8 + g][k0], *(const uint32_t *) &hs[q*8 + g][k0 + 8]);
+            }
         }
         const float s0 = __half2float(sp[i*16 + g]), s1 = __half2float(sp[i*16 + g + 8]);
-        acc[0] += c[0]*s0; acc[1] += c[1]*s0; acc[2] += c[2]*s1; acc[3] += c[3]*s1;
+#pragma unroll
+        for (int q = 0; q < NG; ++q) {
+            acc[q*4] += c[q][0]*s0; acc[q*4 + 1] += c[q][1]*s0; acc[q*4 + 2] += c[q][2]*s1; acc[q*4 + 3] += c[q][3]*s1;
+        }
     }
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        const int dd = (e >> 1)*2 + (g >> 2), tok = 2*t4 + (e & 1);
+    for (int e = 0; e < 4*NG; ++e) {
+        const int dd = ((e >> 1) & 1)*2 + (g >> 2), tok = (e >> 2)*8 + 2*t4 + (e & 1);
         float m = tok < T ? rr[e]*ri[tok][st]/(1.0f + expf(-acc[e])) : 0.0f;
         m += __shfl_xor_sync(0xffffffff, m, 4, 32);
         m += __shfl_xor_sync(0xffffffff, m, 8, 32);
@@ -466,16 +482,16 @@ static __device__ __forceinline__ void hct_up_block(const hct_kargs & a, const i
         return;
     }
     __syncthreads();
-    if (warp < T) {
+    for (int q = 0, tok = warp; q < NG && tok < T; ++q, tok += 8) {
         // quantize_q8_1's arithmetic, a warp a token
-        const float v = sm[warp][lane];
+        const float v = sm[tok][lane];
         float amax = fabsf(v);
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o, 32));
         }
         const float sum = hct_sum32(v), d = amax/127.0f;
-        block_q8_1 & y = a.q8[(size_t) warp*(D::NE/32) + bx];
+        block_q8_1 & y = a.q8[(size_t) tok*(D::NE/32) + bx];
         y.qs[lane] = amax == 0.0f ? 0 : roundf(v/d);
         if (lane == 0) {
             y.ds = make_half2(d, sum);
@@ -493,7 +509,7 @@ static __global__ void __launch_bounds__(256, 1) hct_up(const hct_kargs a) {
 template <typename D, bool SH, int FT>
 static __global__ void __launch_bounds__(HCT_TPB*32) hct_all(const hct_kargs a, const int n_down) {
     unsigned * cnt = g_hct_cnt[a.slot];
-    const int T = FT ? FT : a.T, b = blockIdx.x;
+    const int T = FT > 0 ? FT : a.T, b = blockIdx.x;
     if (b < n_down + T) {
         hct_down_mid_block<D, SH, FT>(a, n_down);
         if (b >= n_down) {
@@ -1060,7 +1076,7 @@ static const hct_copy * hct_find(const ggml_tensor * w, const int device) {
 }
 
 bool ggml_cuda_hc_tiles_ready(int device, const ggml_cuda_hc_tiles_args & a) {
-    if (ggml_cuda_hc_tiles_min() == 0 || a.T < ggml_cuda_hc_tiles_min() || (a.n_embd != hct_q4::NE && a.T < 3 && !getenv("GGML_CUDA_HC_TILES")) || a.T > HCT_MAX_T || a.hc != HCT_HC || a.n_used > HCT_MAX_EXPERTS) {
+    if (ggml_cuda_hc_tiles_min() == 0 || a.T < ggml_cuda_hc_tiles_min() || (a.n_embd != hct_q4::NE && a.T < 3 && !getenv("GGML_CUDA_HC_TILES")) || a.T > ggml_cuda_step_rows(4) || a.hc != HCT_HC || a.n_used > HCT_MAX_EXPERTS) {
         return false;
     }
     std::lock_guard<std::mutex> lock(g_hct_mutex);
@@ -1141,7 +1157,13 @@ static void hct_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_tiles
             case 6:  run(sh, std::integral_constant<int, 6>()); break;
             case 7:  run(sh, std::integral_constant<int, 7>()); break;
             case 8:  run(sh, std::integral_constant<int, 8>()); break;
-            default: run(sh, std::integral_constant<int, 0>()); break;
+            default:
+                if (a.T > 8) {
+                    run(sh, std::integral_constant<int, -2>());
+                } else {
+                    run(sh, std::integral_constant<int, 0>());
+                }
+                break;
         }
     };
     if (k.sh) {
@@ -1201,7 +1223,7 @@ struct dnt_kargs {
     const float * x; int ldx, nb, m;
     // conv: channel c of the state's row (3 values a channel), the weights [c][4], silu(sum) in out [t][n_ch]; the state after token tail_col in each slot
     const float * state; const int32_t * ids; int64_t state_row; const float * w; float * out; int n_ch, n_slots;
-    float * slot[8]; int tail_col[8];
+    float * slot[DNT_MAX_T]; int tail_col[DNT_MAX_T];
     const float * dt, * a; float * g, * beta; int H;           // gates: softplus(alpha + dt) a, sigmoid(beta)
 };
 static __device__ __forceinline__ uint4 hct_ld(const uint4 * p) {
@@ -1214,10 +1236,11 @@ static __device__ __forceinline__ uint4 hct_ld(const uint4 * p) {
 #endif
 }
 // X16: the activation in FP16, every 64 values in the first half of their place in FP32 (its writers work on parts of a row, and may write over what they read)
-template <bool X16, bool S128>
+// NG: groups of 8 tokens, the weights read once for all
+template <bool X16, bool S128, int NG>
 static __global__ void dnt_mul(const dnt_kargs a) {
-    __shared__ float red[8][32][4];
-    __shared__ float val[16][8];
+    __shared__ float red[8][32][NG][4];
+    __shared__ float val[16][8*NG];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, npw = blockDim.x >> 5, g = lane >> 2, t4 = lane & 3, nu = a.nb/2, m = a.m;
     int ip = 0;
     while (ip + 1 < a.np && (int) blockIdx.x >= a.p[ip + 1].first) {
@@ -1227,11 +1250,14 @@ static __global__ void dnt_mul(const dnt_kargs a) {
     const int r = blockIdx.x - P.first, ub = warp*nu/npw, ue = (warp + 1)*nu/npw;
     const uint4 * qp = P.q + (size_t) r*a.nb*32 + lane;
     const half  * sp = P.s + (size_t) r*(S128 ? a.nb/4 : a.nb)*16 + g;
-    const bool act = g < m;
-    const float * xr = a.x + (size_t) (act ? g : 0)*a.ldx + (X16 ? 0 : 2*t4);
-    float gacc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };   // S128: the sums under the current scale
+    const float * xr[NG];
+#pragma unroll
+    for (int k = 0; k < NG; ++k) {
+        xr[k] = a.x + (size_t) (k*8 + g < m ? k*8 + g : 0)*a.ldx + (X16 ? 0 : 2*t4);
+    }
+    float gacc[NG][4] = {};   // S128: the sums under the current scale
     uint4 n0 = {}, n1 = {};
-    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float acc[NG][4] = {};
     if (ub < ue) {
         n0 = hct_ld(qp + (size_t) ub*64); n1 = hct_ld(qp + (size_t) ub*64 + 32);
     }
@@ -1244,44 +1270,53 @@ static __global__ void dnt_mul(const dnt_kargs a) {
         for (int i = 0; i < 2; ++i) {
             const int b = u*2 + i;
             const uint32_t ws[4] = { w[i].x, w[i].y, w[i].z, w[i].w };
-            float c[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            float c[NG][4] = {};
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const uint32_t aa[4] = { hct_s8x2(ws[2*h], 0), hct_s8x2(ws[2*h], 1), hct_s8x2(ws[2*h + 1], 0), hct_s8x2(ws[2*h + 1], 1) };
-                uint32_t b0 = 0, b1 = 0;
-                if (X16) {
-                    if (act) {
-                        const half * xh = (const half *) xr + 2*t4 + b*32 + (b >> 1)*64 + h*16;
-                        b0 = *(const uint32_t *) xh; b1 = *(const uint32_t *) (xh + 8);
+#pragma unroll
+                for (int k = 0; k < NG; ++k) {
+                    uint32_t b0 = 0, b1 = 0;
+                    if (k*8 + g < m) {
+                        if (X16) {
+                            const half * xh = (const half *) xr[k] + 2*t4 + b*32 + (b >> 1)*64 + h*16;
+                            b0 = *(const uint32_t *) xh; b1 = *(const uint32_t *) (xh + 8);
+                        } else {
+                            const float2 f0 = *(const float2 *) (xr[k] + b*32 + h*16), f1 = *(const float2 *) (xr[k] + b*32 + h*16 + 8);
+                            b0 = hct_h2(f0.x, f0.y); b1 = hct_h2(f1.x, f1.y);
+                        }
                     }
-                } else if (act) {
-                    const float2 f0 = *(const float2 *) (xr + b*32 + h*16), f1 = *(const float2 *) (xr + b*32 + h*16 + 8);
-                    b0 = hct_h2(f0.x, f0.y); b1 = hct_h2(f1.x, f1.y);
+                    hct_mma(c[k], aa, b0, b1);
                 }
-                hct_mma(c, aa, b0, b1);
             }
-            if (S128) {
+            const float s0 = S128 ? 0.0f : __half2float(sp[(size_t) b*16]), s1 = S128 ? 0.0f : __half2float(sp[(size_t) b*16 + 8]);
+#pragma unroll
+            for (int k = 0; k < NG; ++k) {
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    gacc[e] += c[e];
+                    if (S128) {
+                        gacc[k][e] += c[k][e];
+                    } else {
+                        acc[k][e] += c[k][e]*(e < 2 ? s0 : s1);
+                    }
                 }
-                continue;
             }
-            const float s0 = __half2float(sp[(size_t) b*16]), s1 = __half2float(sp[(size_t) b*16 + 8]);
-            acc[0] += c[0]*s0; acc[1] += c[1]*s0; acc[2] += c[2]*s1; acc[3] += c[3]*s1;
         }
         if (S128 && ((u & 1) || u + 1 == ue)) {
             const float s0 = __half2float(sp[(size_t) (u >> 1)*16]), s1 = __half2float(sp[(size_t) (u >> 1)*16 + 8]);
-            acc[0] += gacc[0]*s0; acc[1] += gacc[1]*s0; acc[2] += gacc[2]*s1; acc[3] += gacc[3]*s1;
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                gacc[e] = 0.0f;
+            for (int k = 0; k < NG; ++k) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    acc[k][e] += gacc[k][e]*(e < 2 ? s0 : s1);
+                    gacc[k][e] = 0.0f;
+                }
             }
         }
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        red[warp][lane][i] = acc[i];
+    for (int i = 0; i < 4*NG; ++i) {
+        red[warp][lane][i >> 2][i & 3] = acc[i >> 2][i & 3];
     }
     __syncthreads();
     if (warp != 0) {
@@ -1289,20 +1324,21 @@ static __global__ void dnt_mul(const dnt_kargs a) {
     }
     for (int k = 1; k < npw; ++k) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            acc[i] += red[k][lane][i];
+        for (int i = 0; i < 4*NG; ++i) {
+            acc[i >> 2][i & 3] += red[k][lane][i >> 2][i & 3];
         }
     }
     const int row = r*16;
 #pragma unroll
-    for (int n = 0; n < 2; ++n) {
-        const int tok = 2*t4 + n;
+    for (int j = 0; j < 2*NG; ++j) {
+        const int n = j & 1, tok = (j >> 1)*8 + 2*t4 + n;
+        const float * sum = acc[j >> 1];
         if (P.kind == DNT_PLAIN) {
             if (tok < m) {
-                P.y[(size_t) tok*P.ldy + row + g] = acc[n]; P.y[(size_t) tok*P.ldy + row + g + 8] = acc[2 + n];
+                P.y[(size_t) tok*P.ldy + row + g] = sum[n]; P.y[(size_t) tok*P.ldy + row + g + 8] = sum[2 + n];
             }
         } else {
-            val[g][tok] = acc[n]; val[g + 8][tok] = acc[2 + n];
+            val[g][tok] = sum[n]; val[g + 8][tok] = sum[2 + n];
         }
     }
     if (P.kind == DNT_PLAIN) {
@@ -1325,7 +1361,7 @@ static __global__ void dnt_mul(const dnt_kargs a) {
         return;
     }
     const float * st = a.state + (a.ids ? (int64_t) a.ids[0]*a.state_row : 0) + (int64_t) c*3;
-    float win[3 + HCT_MAX_T], wc[4];
+    float win[3 + 8*NG], wc[4];
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
         win[k] = st[k];
@@ -1335,11 +1371,11 @@ static __global__ void dnt_mul(const dnt_kargs a) {
         wc[k] = a.w[c*4 + k];
     }
 #pragma unroll
-    for (int t = 0; t < HCT_MAX_T; ++t) {
+    for (int t = 0; t < 8*NG; ++t) {
         win[3 + t] = t < m ? val[lane][t] : 0.0f;
     }
 #pragma unroll
-    for (int t = 0; t < HCT_MAX_T; ++t) {
+    for (int t = 0; t < 8*NG; ++t) {
         if (t < m) {
             const float s = win[t]*wc[0] + win[t + 1]*wc[1] + win[t + 2]*wc[2] + win[t + 3]*wc[3];
             a.out[(size_t) t*a.n_ch + c] = s/(1.0f + expf(-s));
@@ -1372,7 +1408,7 @@ static bool dnt_get(const ggml_tensor * w, const int device, dnt_part & p, int &
     return true;
 }
 static bool dnt_act(const ggml_tensor * x) {
-    return x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->nb[1] % 8 == 0 && (uintptr_t) x->data % 8 == 0 && x->ne[1] >= 1 && x->ne[1] <= HCT_MAX_T &&
+    return x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->nb[1] % 8 == 0 && (uintptr_t) x->data % 8 == 0 && x->ne[1] >= 1 && x->ne[1] <= ggml_cuda_step_rows(1) &&
         x->ne[2] == 1 && x->ne[3] == 1;
 }
 static void dnt_launch(ggml_backend_cuda_context & ctx, dnt_kargs & k, const ggml_tensor * x, const int blocks, const bool x16 = false, cudaStream_t stream = nullptr) {
@@ -1380,10 +1416,15 @@ static void dnt_launch(ggml_backend_cuda_context & ctx, dnt_kargs & k, const ggm
         stream = ctx.stream();
     }
     k.x = (const float *) x->data; k.ldx = (int) (x->nb[1]/sizeof(float)); k.nb = (int) (x->ne[0]/QK8_0); k.m = (int) x->ne[1];
-    if (x16) {
-        (dnt_s128() ? dnt_mul<true, true> : dnt_mul<true, false>)<<<blocks, blocks > 200 ? 128 : 256, 0, stream>>>(k);
+    const auto run = [&](auto ng) {
+        constexpr int NG = decltype(ng)::value;
+        const auto f = x16 ? (dnt_s128() ? dnt_mul<true, true, NG> : dnt_mul<true, false, NG>) : (dnt_s128() ? dnt_mul<false, true, NG> : dnt_mul<false, false, NG>);
+        f<<<blocks, blocks > 200 ? 128 : 256, 0, stream>>>(k);
+    };
+    if (k.m > 8) {
+        run(std::integral_constant<int, 2>());
     } else {
-        (dnt_s128() ? dnt_mul<false, true> : dnt_mul<false, false>)<<<blocks, blocks > 200 ? 128 : 256, 0, stream>>>(k);
+        run(std::integral_constant<int, 1>());
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1420,14 +1461,14 @@ static bool dnt_prompt_shape(const ggml_tensor * w, const ggml_tensor * x, const
         x->nb[1] % 8 == 0 && x->ne[2] == 1 && x->ne[3] == 1 && dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float);
 }
 bool ggml_cuda_dense_prompt_takes(const int device, const ggml_tensor * mm) {
-    return mm->src[1]->ne[1] > HCT_MAX_T && dnt_prompt_shape(mm->src[0], mm->src[1], mm) && ggml_cuda_dense_tiles_noted(mm->src[0]) &&
+    return mm->src[1]->ne[1] > ggml_cuda_step_rows(1) && dnt_prompt_shape(mm->src[0], mm->src[1], mm) && ggml_cuda_dense_tiles_noted(mm->src[0]) &&
         ggml_cuda_dense_prompt_ok(device, mm->src[0]->ne[0], mm->src[0]->ne[1]);
 }
 
 bool ggml_cuda_dense_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * dst) {
     dnt_kargs k = {};
     int tiles = 0;
-    if (x->ne[1] > HCT_MAX_T) {
+    if (x->ne[1] > ggml_cuda_step_rows(1)) {
         return dnt_prompt_shape(w, x, dst) && dnt_get(w, ctx.device, k.p[0], tiles) && ggml_cuda_dense_prompt(ctx, k.p[0].q, k.p[0].s, (int) w->ne[0], tiles*16,
             (const float *) x->data, (int) (x->nb[1]/sizeof(float)), (float *) dst->data, (int) (dst->nb[1]/sizeof(float)), (int) x->ne[1],
             dst->src[GGML_SCHED_SCRATCH_SRC]);
@@ -1478,7 +1519,7 @@ bool ggml_cuda_dense_tiles_gdn(ggml_backend_cuda_context & ctx, const ggml_cuda_
         k.p[i].first = blocks; k.p[i].kind = kind[i];
         blocks += tiles;
     }
-    if (!dnt_act(a.qkv->src[1]) || a.n_slots > 8 || a.alpha->src[0]->ne[1] != a.beta->src[0]->ne[1]) {
+    if (!dnt_act(a.qkv->src[1]) || a.n_slots > DNT_MAX_T || a.alpha->src[0]->ne[1] != a.beta->src[0]->ne[1]) {
         return false;
     }
     k.np = 4;

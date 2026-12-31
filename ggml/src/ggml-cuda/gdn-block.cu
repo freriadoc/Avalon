@@ -193,7 +193,7 @@ int ggml_cuda_gdn_block_on() {
 }
 
 bool ggml_cuda_gdn_block_usable(const int64_t H, const int64_t n_tokens, const int64_t n_seqs) {
-    return (ggml_cuda_gdn_block_on() & 2) && H <= 64 && n_tokens <= 8 && n_seqs == 1;
+    return (ggml_cuda_gdn_block_on() & 2) && H <= 64 && n_tokens <= ggml_cuda_step_rows(2) && n_seqs == 1;
 }
 
 void ggml_cuda_gdn_block_launch(const gated_delta_net_args & a, const ggml_cuda_gdn_norm_gate & g, cudaStream_t stream) {

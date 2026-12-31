@@ -92,7 +92,7 @@ bool ggml_cuda_dense_tiles_mul_multi(ggml_backend_cuda_context & ctx, const ggml
 struct ggml_cuda_dense_tiles_gdn_args {
     const ggml_tensor * qkv, * z, * alpha, * beta;             // the products' nodes; qkv's own output is not written
     const float * state; const int32_t * ids; int64_t state_row; const float * w; float * out;
-    int n_slots; float * slot[8]; int tail_col[8];
+    int n_slots; float * slot[16]; int tail_col[16];
     const float * dt, * a; float * g, * beta_out;
 };
 bool ggml_cuda_dense_tiles_gdn(ggml_backend_cuda_context & ctx, const ggml_cuda_dense_tiles_gdn_args & a);

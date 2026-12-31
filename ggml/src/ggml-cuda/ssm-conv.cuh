@@ -28,7 +28,11 @@ void ggml_cuda_ple_gate(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_arg
 void ggml_cuda_ple_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_args & a);
 
 #define GGML_CUDA_SSM_CONV_CACHED_MAX_T     16
-#define GGML_CUDA_SSM_CONV_CACHED_MAX_SLOTS 8   // n_rs_seq + 1: up to 7 drafts (4: the fused conv refused past 3)
+#ifdef GGML_USE_HIP
+#define GGML_CUDA_SSM_CONV_CACHED_MAX_SLOTS 8    // n_rs_seq + 1: up to 7 drafts (4: the fused conv refused past 3)
+#else
+#define GGML_CUDA_SSM_CONV_CACHED_MAX_SLOTS 16   // copies of 15 tokens
+#endif
 
 // rollback slots of a conv state in a recurrent cache: slot k's rows start at dst[k] (one row per
 // sequence, nb1[k] bytes apart) and take the window's columns from tail_col[k]

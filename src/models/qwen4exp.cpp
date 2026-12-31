@@ -518,7 +518,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     // rather than quantized: far more precise and, read by every row, half the f32 size; larger batches keep
     // the backend's batched product (see the gate below)
     const auto allow_f16 = [nt](ggml_tensor * mm) {
-        if (mm->op == GGML_OP_MUL_MAT && nt <= 8) {
+        if (mm->op == GGML_OP_MUL_MAT && nt <= 16) {
             ggml_prec_set_src(mm, GGML_PREC_F16, 1);
         }
     };
@@ -533,7 +533,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     allow_f16(lo);
     lo = ggml_silu(ctx0, ggml_scale(ctx0, lo, 1.0f / (float) hc));
     ggml_tensor * gate = build_lora_mm(w_up, lo);
-    if (gate->op == GGML_OP_MUL_MAT && nt <= 8) {
+    if (gate->op == GGML_OP_MUL_MAT && nt <= 16) {
         // lo (n_lo = 320 per token) not quantized for this product while decoding: more precise, and as fast
         // (the weights' bandwidth is the cost). Not for larger batches: a backend whose batched product
         // only quantizes would fall back to a slower one (prefill -1.2 % with hipBLAS in F32)

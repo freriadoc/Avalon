@@ -5545,12 +5545,12 @@ static bool ggml_cuda_match_conv_cached(const ggml_cgraph * cgraph, int ci, ggml
             ggml_nelements(root) != ggml_nelements(state)) {
         return false;
     }
-    int nodes[32] = { ci };
+    int nodes[64] = { ci };
     int n_nodes = 1;
     int outs[GGML_CUDA_SSM_CONV_CACHED_MAX_SLOTS + 1];   // a copy per slot, and the conv (or its SiLU)
     int n_outs = 0;
     m = {};
-    for (int k = ci + 1; k < cgraph->n_nodes && n_nodes < 30; k++) {
+    for (int k = ci + 1; k < cgraph->n_nodes && n_nodes < 62; k++) {
         ggml_tensor * n = cgraph->nodes[k];
         if (ggml_cuda_is_view_or_noop(n)) {
             if (n->view_src == cc) {
@@ -5601,7 +5601,7 @@ static bool ggml_cuda_match_conv_cached(const ggml_cgraph * cgraph, int ci, ggml
         return false;
     }
     outs[n_outs++] = m.last;
-    enum ggml_op ops[32];
+    enum ggml_op ops[64];
     for (int j = 0; j < n_nodes; j++) {
         ops[j] = cgraph->nodes[nodes[j]]->op;
     }
@@ -5673,7 +5673,7 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
     ggml_tensor * qkv = cgraph->nodes[i];
     const ggml_tensor * act = qkv->src[1];
     if (qkv->op != GGML_OP_MUL_MAT || qkv->src[0]->type != GGML_TYPE_Q8_0 || qkv->type != GGML_TYPE_F32 || act->type != GGML_TYPE_F32 ||
-            act->ne[1] < 2 || act->ne[1] > 8 || act->ne[2] != 1 || act->ne[3] != 1 || act->nb[0] != sizeof(float)) {
+            act->ne[1] < 2 || act->ne[1] > ggml_cuda_step_rows(2) || act->ne[2] != 1 || act->ne[3] != 1 || act->nb[0] != sizeof(float)) {
         return false;
     }
     const auto real = [&](int k) {
@@ -5782,7 +5782,7 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
         }
         h.nodes.push_back(j);
     }
-    if (h.gdn == nullptr || h.concat < 0 || h.g == nullptr || h.sig == nullptr || h.alpha == h.beta || h.conv.slots.n > 8) {
+    if (h.gdn == nullptr || h.concat < 0 || h.g == nullptr || h.sig == nullptr || h.alpha == h.beta || h.conv.slots.n > ggml_cuda_step_rows(2)) {
         GHF;
     }
     const ggml_tensor * out = h.conv.out;

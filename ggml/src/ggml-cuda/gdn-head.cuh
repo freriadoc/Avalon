@@ -8,6 +8,6 @@
 struct ggml_cuda_gdn_norm_gate { const float * w; const float * gate; float * out; int64_t sg1, sg2; float eps; bool o16;
                                  const char * pf; size_t pfb; };   // the next product's weights, asked into the L2 by the kernel's last instructions
 struct ggml_cuda_gdn_head { const float * out; const float * x; const float * state; const int32_t * ids; int64_t state_row;
-                            int64_t n_ch; int n_slots; float * slot[8]; int tail_col[8]; float eps, scale; ggml_cuda_gdn_norm_gate ng; const ggml_tensor * alive[3]; };
+                            int64_t n_ch; int n_slots; float * slot[16]; int tail_col[16]; float eps, scale; ggml_cuda_gdn_norm_gate ng; const ggml_tensor * alive[3]; };
 // the context's, emptied at the start of every graph
 std::unordered_map<const ggml_tensor *, ggml_cuda_gdn_head> & ggml_cuda_gdn_heads(const ggml_backend_cuda_context * ctx);

@@ -6,8 +6,10 @@
 // integer sum, exact up to the sum of 64 columns.
 // Here: our router product (router-thin.cu), our tensors' places, F32 activations quantized directly, the scratch inside the down's unwritten output.
 #include "moe-kf.cuh"
+#include "moe-kf-xh.cuh"
 #include "moe-cache.cuh"
 #include "router-thin.cuh"
+#include "gdn-block.cuh"
 
 #ifndef GGML_USE_HIP
 
@@ -689,6 +691,229 @@ __global__ void __launch_bounds__(H/8) k_kfp_sum(const kfp_slots slots, const in
     o[1] = make_float4(a[4]*XH, a[5]*XH, a[6]*XH, a[7]*XH);
 }
 
+// ---- a step of 9 to 16 tokens over KF4 tiles, as QEngine runs it (k_moe_gu_g, k_moe_dn_g: kernels/moe.cuh, same licence): a job computes the tokens that
+// chose its expert only, by tiles of 8, in the FP16 products of moe-kf.cu; the down adds up each token's experts itself, no slots and no sum afterwards
+constexpr int GT = 16;   // tokens
+__global__ void __launch_bounds__(256) k_kfg_input(const float * __restrict__ x, __half * __restrict__ xh) {   // a token a block
+    const float * s = x + (size_t) blockIdx.x*H;
+    const int p = threadIdx.x*8;
+    __half h[8];
+#pragma unroll
+    for (int i = 0; i < 8; i++) h[i] = __float2half_rn(fminf(fmaxf(s[kfp_col<0>(p + i)], -XH_CLAMP), XH_CLAMP)*(1.0f/XH));
+    *(uint4 *) (xh + (size_t) blockIdx.x*H + p) = *(const uint4 *) h;
+}
+
+template <int NT>
+__global__ void __launch_bounds__(128) k_kfg_gate_up(const pf_job * __restrict__ jobs, const int * __restrict__ njobs, const int * __restrict__ tl, const float * __restrict__ wl,
+        const __half * __restrict__ x, __half * __restrict__ act) {
+    __shared__ float red[4][NT][32][4];
+    const int nj = *njobs, r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+    constexpr int groups = H >> 7, chunks = H >> 6, GW = groups/4;
+    const int gb = warp*GW;
+    for (int job = blockIdx.y; job < nj; job += gridDim.y) {
+        const pf_job jb = jobs[job];
+        const int cnt = jb.n, nt = (cnt + 7) >> 3;
+        const bool s8 = ((uintptr_t) jb.gq & 1) != 0;
+        const uint4 * xr[NT];
+        float acc[NT][4];
+#pragma unroll
+        for (int j = 0; j < NT; j++) {
+            const int sl = 8*j + g;
+            xr[j] = (const uint4 *) (x + (size_t) tl[jb.off + (sl < cnt ? sl : 0)]*H + t4*16);
+            acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+        }
+        if (s8) {
+            const uint4 * q8 = (const uint4 *) ((uintptr_t) jb.gq & ~(uintptr_t) 1) + (size_t) r*(H/32)*32 + lane;
+            const uint16_t * sp = (const uint16_t *) jb.gs + (size_t) r*groups*16;
+            uint4 nw[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) nw[i] = __ldg(q8 + (size_t) (4*gb + i)*32);
+            uint16_t ns0 = sp[gb*16 + g], ns8 = sp[gb*16 + g + 8];
+#pragma unroll 1
+            for (int gi = gb; gi < gb + GW; gi++) {
+                const uint4 cw[4] = { nw[0], nw[1], nw[2], nw[3] };
+                const float sg = bf(ns0)*(16.f*XH), sg8 = bf(ns8)*(16.f*XH);
+                if (gi + 1 < gb + GW) {
+#pragma unroll
+                    for (int i = 0; i < 4; i++) nw[i] = __ldg(q8 + (size_t) (4*(gi + 1) + i)*32);
+                    ns0 = sp[(gi + 1)*16 + g]; ns8 = sp[(gi + 1)*16 + g + 8];
+                }
+#pragma unroll
+                for (int c = 0; c < 2; c++) {
+                    const size_t ch = 2*gi + c;
+                    const uint32_t w8[8] = { cw[2*c].x, cw[2*c].y, cw[2*c].z, cw[2*c].w, cw[2*c + 1].x, cw[2*c + 1].y, cw[2*c + 1].z, cw[2*c + 1].w };
+                    uint32_t h[NT][2];
+                    uint4 b0[NT], b1[NT];
+#pragma unroll
+                    for (int j = 0; j < NT; j++) {
+                        h[j][0] = h[j][1] = 0u;
+                        if (j < nt) { b0[j] = xr[j][ch*8]; b1[j] = xr[j][ch*8 + 1]; }
+                    }
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        uint32_t a[4];
+                        kfx::xh_dequant_w8(w8[2*q], w8[2*q + 1], a);
+#pragma unroll
+                        for (int j = 0; j < NT; j++) {
+                            if (j < nt) { const uint4 & b = (q >> 1) ? b1[j] : b0[j]; kfx::xh_mma(h[j], a, (q & 1) ? b.z : b.x, (q & 1) ? b.w : b.y); }
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < NT; j++) if (j < nt) kfx::xh_flush(acc[j], h[j], sg, sg8);
+                }
+            }
+        } else {   // all of the warp's weights and scales first: one round trip to the memory
+            const uint4 * qp = jb.gq + (size_t) r*chunks*32 + lane;
+            const __half * sp = jb.gs + (size_t) r*groups*16;
+            uint4 wv[GW][2];
+            float sg[GW][2];
+#pragma unroll
+            for (int i = 0; i < GW; i++) {
+                const int gi = gb + i;
+                wv[i][0] = __ldg(qp + (size_t) (2*gi)*32); wv[i][1] = __ldg(qp + (size_t) (2*gi + 1)*32);
+                sg[i][0] = __half2float(sp[gi*16 + g])*XH; sg[i][1] = __half2float(sp[gi*16 + g + 8])*XH;
+            }
+#pragma unroll
+            for (int i = 0; i < GW; i++) {
+#pragma unroll
+                for (int c = 0; c < 2; c++) {
+                    const size_t ch = 2*(gb + i) + c;
+                    const uint32_t words[4] = { wv[i][c].x, wv[i][c].y, wv[i][c].z, wv[i][c].w };
+                    uint32_t h[NT][2];
+                    uint4 b0[NT], b1[NT];
+#pragma unroll
+                    for (int j = 0; j < NT; j++) {
+                        h[j][0] = h[j][1] = 0u;
+                        if (j < nt) { b0[j] = xr[j][ch*8]; b1[j] = xr[j][ch*8 + 1]; }
+                    }
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        uint32_t a[4];
+                        kfx::xh_dequant_kf(words[q], a);
+#pragma unroll
+                        for (int j = 0; j < NT; j++) {
+                            if (j < nt) { const uint4 & b = (q >> 1) ? b1[j] : b0[j]; kfx::xh_mma(h[j], a, (q & 1) ? b.z : b.x, (q & 1) ? b.w : b.y); }
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < NT; j++) if (j < nt) kfx::xh_flush(acc[j], h[j], sg[i][0], sg[i][1]);
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NT; j++) {
+            if (j < nt) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) red[warp][j][lane][i] = acc[j][i];
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            __half * ab = act + (size_t) jb.aoff*GRP;
+            const int col = xh_pos(r*8 + g);
+#pragma unroll
+            for (int j = 0; j < NT; j++) {
+                if (j >= nt) break;
+#pragma unroll
+                for (int w = 1; w < 4; w++)
+#pragma unroll
+                    for (int i = 0; i < 4; i++) acc[j][i] += red[w][j][lane][i];
+                const int n0 = 8*j + 2*t4, n1 = n0 + 1;
+                if (n0 < cnt) store_at(ab + (size_t) n0*GRP, col, silu_(acc[j][0])*acc[j][2]*wl[jb.off + n0]);
+                if (n1 < cnt) store_at(ab + (size_t) n1*GRP, col, silu_(acc[j][1])*acc[j][3]*wl[jb.off + n1]);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// a block 16 output rows, 8 warps split the jobs; a token's sums by warp in shared memory, added up in the warps' order
+__global__ void __launch_bounds__(256) k_kfg_down(const pf_job * __restrict__ jobs, const int * __restrict__ njobs, const int * __restrict__ tl, const __half * __restrict__ act,
+        float * __restrict__ out, const int m) {
+    __shared__ float sacc[8][GT][16];
+    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+    for (int i = threadIdx.x; i < 8*GT*16; i += 256) (&sacc[0][0][0])[i] = 0.0f;
+    __syncthreads();
+    const int nj = *njobs, jb0 = warp*nj/8, jb1 = (warp + 1)*nj/8;
+    float (* sa)[16] = sacc[warp];
+    struct pre { uint4 w[4], b[4]; float s0, s8; int cnt, off, aoff, r0, r1; bool q8; };   // the next job's, asked for while this one computes
+    const auto rows = [&](const int aoff, const int sl, uint4 * b) {
+        const uint4 * xr = (const uint4 *) (act + (size_t) (aoff + sl)*GRP + t4*16);
+        b[0] = xr[0]; b[1] = xr[1]; b[2] = xr[8]; b[3] = xr[9];
+    };
+    const auto load = [&](const int jj, pre & p) {
+        const pf_job jb = jobs[jj];
+        p.q8 = ((uintptr_t) jb.gq & 1) != 0;
+        p.cnt = jb.n; p.off = jb.off; p.aoff = jb.aoff;
+        if (p.q8) {
+            const uint4 * q = jb.dq + (size_t) r*4*32 + lane;
+            const uint16_t * s = (const uint16_t *) jb.ds;
+            p.w[0] = __ldg(q); p.w[1] = __ldg(q + 32); p.w[2] = __ldg(q + 64); p.w[3] = __ldg(q + 96);
+            p.s0 = bf(s[r*16 + g])*(16.f*XH); p.s8 = bf(s[r*16 + g + 8])*(16.f*XH);
+        } else {
+            const uint4 * q = jb.dq + (size_t) r*2*32 + lane;
+            p.w[0] = __ldg(q); p.w[1] = __ldg(q + 32);
+            p.s0 = __half2float(jb.ds[r*16 + g])*XH; p.s8 = __half2float(jb.ds[r*16 + g + 8])*XH;
+        }
+        const int n0 = 2*t4;
+        p.r0 = n0 < p.cnt ? tl[p.off + n0] : -1; p.r1 = n0 + 1 < p.cnt ? tl[p.off + n0 + 1] : -1;
+        rows(p.aoff, g < p.cnt ? g : 0, p.b);
+    };
+    const auto tile = [&](const pre & p, const uint4 * b, const int row0, const int row1) {
+        float acc[4] = { row0 >= 0 ? sa[row0][g] : 0.f, row1 >= 0 ? sa[row1][g] : 0.f, row0 >= 0 ? sa[row0][g + 8] : 0.f, row1 >= 0 ? sa[row1][g + 8] : 0.f };
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            uint32_t h[2] = { 0u, 0u };
+            const uint4 b0 = b[2*c], b1 = b[2*c + 1];
+            if (p.q8) {
+                const uint4 wa = p.w[2*c], wb = p.w[2*c + 1];
+                const uint32_t w8[8] = { wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w };
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    uint32_t a[4];
+                    kfx::xh_dequant_w8(w8[2*q], w8[2*q + 1], a);
+                    const uint4 & bb = (q >> 1) ? b1 : b0;
+                    kfx::xh_mma(h, a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
+                }
+            } else {
+                const uint32_t words[4] = { p.w[c].x, p.w[c].y, p.w[c].z, p.w[c].w };
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    uint32_t a[4];
+                    kfx::xh_dequant_kf(words[q], a);
+                    const uint4 & bb = (q >> 1) ? b1 : b0;
+                    kfx::xh_mma(h, a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
+                }
+            }
+            kfx::xh_flush(acc, h, p.s0, p.s8);
+        }
+        if (row0 >= 0) { sa[row0][g] = acc[0]; sa[row0][g + 8] = acc[2]; }
+        if (row1 >= 0) { sa[row1][g] = acc[1]; sa[row1][g + 8] = acc[3]; }
+        __syncwarp();
+    };
+    pre cur, nxt;
+    if (jb0 < jb1) load(jb0, nxt);
+    for (int jj = jb0; jj < jb1; jj++) {
+        cur = nxt;
+        if (jj + 1 < jb1) load(jj + 1, nxt);
+        tile(cur, cur.b, cur.r0, cur.r1);
+        if (cur.cnt > 8) {
+            const int n0 = 8 + 2*t4;
+            uint4 b[4];
+            rows(cur.aoff, 8 + g < cur.cnt ? 8 + g : 0, b);
+            tile(cur, b, n0 < cur.cnt ? tl[cur.off + n0] : -1, n0 + 1 < cur.cnt ? tl[cur.off + n0 + 1] : -1);
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < m*16; i += 256) {
+        const int t = i >> 4, k = i & 15;
+        float v = sacc[0][t][k];
+#pragma unroll
+        for (int w = 1; w < 8; w++) v += sacc[w][t][k];
+        out[(size_t) t*H + r*16 + k] = v;
+    }
+}
+
 struct kfp_sizes {
     size_t xq, xqs, xq2, xqs2, act, slots, lg, sg, sel, wt, sh, tl, wl, inv, jobs, tab, total;
     int maxj;
@@ -791,10 +1016,18 @@ void ggml_cuda_moe_kf_prompt(ggml_backend_cuda_context & ctx, const ggml_cuda_mo
     for (int t0 = 0; t0 < a.T; t0 += CM) {
         const int C = std::min(CM, a.T - t0), maxj = kfp_sizes(C, iq).maxj;
         const float * x = a.x + (size_t) t0*H;
-        const bool ok = ggml_cuda_router_thin_launch(cc, x, H, a.router, NE, lg, NE, a.shared_router, false, sg, 1, C, H, st);
+        const bool ok = ((ggml_cuda_step_rows(8) == 16 && C <= 16) && ggml_cuda_router_few(cc, x, a.router, NE, lg, (const float *) a.shared_router, sg, C, H, st)) ||
+            ggml_cuda_router_thin_launch(cc, x, H, a.router, NE, lg, NE, a.shared_router, false, sg, 1, C, H, st);
         GGML_ASSERT(ok);
         k_kfp_topk<<<C, NE, 0, st>>>(lg, sg, sel, wt, sh);
         k_kfp_jobs<<<1, NE, 0, st>>>(C, base, sel, wt, sh, jobs, tl, wl, nj, inv);
+        if (!iq && C <= GT && slots.n0 >= C && ggml_cuda_step_rows(32) == GT) {
+            __half * xh = slots.p[0];
+            k_kfg_input<<<C, 256, 0, st>>>(x, xh);
+            k_kfg_gate_up<2><<<dim3(2*GRP/16, std::min(maxj, 320)), 128, 0, st>>>(jobs, nj, tl, wl, xh, act);
+            k_kfg_down<<<H/16, 256, 0, st>>>(jobs, nj, tl, act, a.out + (size_t) t0*H, C);
+            continue;
+        }
         f_xq<<<C, H/16, 0, st>>>(x, xq, xqs);
         if (iq) {
             f_xq2<<<C, H/16, 0, st>>>(x, xq2, xqs2);   // the shared expert's order

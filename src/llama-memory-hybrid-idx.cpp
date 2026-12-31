@@ -1284,7 +1284,7 @@ bool llama_memory_hybrid_idx_context::kpool_fixed(const llama_ubatch & ubatch) c
     // reads max(live, k) columns, the dead ones score -inf and are masked), which is the same attention
     static const bool fixed_short = !getenv("LLAMA_QSA_FIXED_SHORT") || atoi(getenv("LLAMA_QSA_FIXED_SHORT")) != 0;
     const uint32_t kpool = mem->get_kpool();
-    static const uint32_t fixed_max = getenv("LLAMA_QSA_FIXED_MAX") ? atoi(getenv("LLAMA_QSA_FIXED_MAX")) : LLAMA_QSA_FIXED_MAX_TOKENS;   // TEST
+    static const uint32_t fixed_max = getenv("LLAMA_QSA_FIXED_MAX") ? atoi(getenv("LLAMA_QSA_FIXED_MAX")) : LLAMA_QSA_FIXED_MAX_TOKENS;
     if (!enabled || ubatch.n_tokens > fixed_max || get_cell_pos_dev() == nullptr ||
         kpool == 0 || !kpool_layout_on_device(ubatch)) {
         return false;
