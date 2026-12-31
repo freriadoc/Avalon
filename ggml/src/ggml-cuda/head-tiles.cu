@@ -270,11 +270,12 @@ __device__ __forceinline__ uint32_t hs_key(const float x) {     // the order of 
 }
 
 // The screen: the 2 high bits of the tiles' codes alone, each code the middle of the 16 it may be; k_head_tiles' sums. A block a tile, its warps
-// split the groups of columns.
+// split the groups of columns. NT: groups of 8 tokens in one reading of the head, each with its own activation (nkb*144 uint4)
+template <int NT>
 __global__ void k_head_high(const uint4 * __restrict__ w, const uint4 * __restrict__ act, float * __restrict__ y, const int64_t ldy,
         const int nkb, const int T) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    __shared__ float red[4][32][4];
+    __shared__ float red[4][32][4*NT];
     const int tile = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5, g = lane >> 2, t = lane & 3;
     const int kb0 = warp*nkb/nw, kb1 = (warp + 1)*nkb/nw;
     struct Grp { uint4 s0, s1, c[2]; unsigned d; };
@@ -285,7 +286,11 @@ __global__ void k_head_high(const uint4 * __restrict__ w, const uint4 * __restri
         r.c[0] = hs_ldg_stream(b + 18 + lane); r.c[1] = hs_ldg_stream(b + 50 + lane);
         return r;
     };
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[4*NT];
+#pragma unroll
+    for (int i = 0; i < 4*NT; ++i) {
+        acc[i] = 0.0f;
+    }
     Grp nxt = load(kb0);
     for (int kb = kb0; kb < kb1; ++kb) {
         const Grp cur = nxt;
@@ -301,30 +306,42 @@ __global__ void k_head_high(const uint4 * __restrict__ w, const uint4 * __restri
         const float * xe = (const float *) ((const uint32_t *) act + nkb*16*32) + kb*16*4 + t;
 #pragma unroll
         for (int blk = 0; blk < 8; ++blk) {
-            int j0 = 0, j1 = 0, j2 = 0, j3 = 0;
+            int js[4*NT];
+#pragma unroll
+            for (int i = 0; i < 4*NT; ++i) {
+                js[i] = 0;
+            }
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int sb = 2*blk + h;
                 const uint32_t q = hi[sb];
                 // twice the code: 2 (16 h - 32 + 7.5)
-                const unsigned a0 = __vsub4(ht_pair4(q & 0xFFu) << 5, 0x31313131), a1 = __vsub4(ht_pair4(q >> 8) << 5, 0x31313131), b0 = __ldg(xa + sb*32);
+                const unsigned a0 = __vsub4(ht_pair4(q & 0xFFu) << 5, 0x31313131), a1 = __vsub4(ht_pair4(q >> 8) << 5, 0x31313131);
                 const int z = (int) (threadIdx.x >> 30);
-                int i0, i1, i2, i3;
-                asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
-                    : "=r"(i0), "=r"(i1), "=r"(i2), "=r"(i3) : "r"(a0), "r"(a1), "r"(b0), "r"(z));
                 const int c0 = s0[sb], c1 = s1[sb];
-                j0 += c0*i0; j1 += c0*i1; j2 += c1*i2; j3 += c1*i3;
+#pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    const unsigned b0 = __ldg(xa + (size_t) n*nkb*144*4 + sb*32);
+                    int i0, i1, i2, i3;
+                    asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
+                        : "=r"(i0), "=r"(i1), "=r"(i2), "=r"(i3) : "r"(a0), "r"(a1), "r"(b0), "r"(z));
+                    js[4*n] += c0*i0; js[4*n + 1] += c0*i1; js[4*n + 2] += c1*i2; js[4*n + 3] += c1*i3;
+                }
             }
-            const float e0 = 0.5f*__ldg(xe + (2*blk)*4), e1 = 0.5f*__ldg(xe + (2*blk + 1)*4);
-            acc[0] += dw.x*e0*(float) j0;
-            acc[1] += dw.x*e1*(float) j1;
-            acc[2] += dw.y*e0*(float) j2;
-            acc[3] += dw.y*e1*(float) j3;
+#pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                const float * xn = xe + (size_t) n*nkb*144*4;
+                const float e0 = 0.5f*__ldg(xn + (2*blk)*4), e1 = 0.5f*__ldg(xn + (2*blk + 1)*4);
+                acc[4*n]     += dw.x*e0*(float) js[4*n];
+                acc[4*n + 1] += dw.x*e1*(float) js[4*n + 1];
+                acc[4*n + 2] += dw.y*e0*(float) js[4*n + 2];
+                acc[4*n + 3] += dw.y*e1*(float) js[4*n + 3];
+            }
         }
     }
     if (nw > 1) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 4*NT; ++i) {
             red[warp][lane][i] = acc[i];
         }
         __syncthreads();
@@ -333,17 +350,17 @@ __global__ void k_head_high(const uint4 * __restrict__ w, const uint4 * __restri
         }
         for (int q = 1; q < nw; ++q) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 4*NT; ++i) {
                 acc[i] += red[q][lane][i];
             }
         }
     }
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const int tok = 2*t + i;
+    for (int i = 0; i < 2*NT; ++i) {
+        const int n = i >> 1, tok = 8*n + 2*t + (i & 1);
         if (tok < T) {
-            y[(size_t) tok*ldy + tile*16 + g]     = acc[i];
-            y[(size_t) tok*ldy + tile*16 + g + 8] = acc[2 + i];
+            y[(size_t) tok*ldy + tile*16 + g]     = acc[4*n + (i & 1)];
+            y[(size_t) tok*ldy + tile*16 + g + 8] = acc[4*n + 2 + (i & 1)];
         }
     }
 #else
@@ -797,25 +814,35 @@ int ggml_cuda_head_tiles_choose(ggml_backend_cuda_context & ctx, const ggml_cgra
     }
     cudaStream_t stream = ctx.stream();
     const int K = s.nkb*256, n_tiles = (int) (s.n_rows / 16);
-    ggml_cuda_pool_alloc<char>          act(ctx.pool(), (size_t) s.nkb*144*sizeof(uint4));
+    ggml_cuda_pool_alloc<char>          act(ctx.pool(), (size_t) (nrows > 8 ? 2 : 1)*s.nkb*144*sizeof(uint4));
     ggml_cuda_pool_alloc<float>         gmax(ctx.pool(), (size_t) 8*std::max(n_tiles, GGML_CUDA_PICK_GROUPS));
     static const int most = getenv("GGML_CUDA_HEAD_SCREEN_ROWS") ? std::max(16, std::min(384, atoi(getenv("GGML_CUDA_HEAD_SCREEN_ROWS")))) : 128;   // exact logits a token
     ggml_cuda_pool_alloc<int>           list(ctx.pool(), 8*GGML_CUDA_PICK_LD + 8);
-    // a launch's rows: the scores of the whole vocabulary in yj, then the exact ones of the best rows and the choice
+    // up to 16 rows, one reading of the head: the scores of the whole vocabulary in yj, then for each 8 the exact ones of the best rows and the choice
     const auto choose = [&](const int64_t j0, const int T, float * yj) {
-        k_head_tiles_act<<<dim3(s.nkb*8, 8, 1), 32, 0, stream>>>((const float *) x->data + j0*K, K, (uint4 *) act.get(), s.nkb, T);
+        const auto act_of = [&](const int o) { return (uint4 *) act.get() + (size_t) (o / 8)*s.nkb*144; };
+        for (int o = 0; o < T; o += 8) {
+            k_head_tiles_act<<<dim3(s.nkb*8, 8, 1), 32, 0, stream>>>((const float *) x->data + (j0 + o)*K, K, act_of(o), s.nkb, std::min(8, T - o));
+        }
+        if (T > 8) {
+            k_head_high<2><<<n_tiles, 64, 0, stream>>>((const uint4 *) s.w, (const uint4 *) act.get(), yj, ncols, s.nkb, T);
+        } else {
+            k_head_high<1><<<n_tiles, 64, 0, stream>>>((const uint4 *) s.w, (const uint4 *) act.get(), yj, ncols, s.nkb, T);
+        }
         int * count = list.get() + 8*GGML_CUDA_PICK_LD;
-        k_head_high<<<n_tiles, 64, 0, stream>>>((const uint4 *) s.w, (const uint4 *) act.get(), yj, ncols, s.nkb, T);
-        ggml_cuda_pick_lists(yj, gmax.get(), (int) ncols, T, most, list.get(), count, stream);
-        k_head_high_best<<<T, 512, 0, stream>>>((const uint4 *) s.w, (const uint4 *) act.get(), list.get(), GGML_CUDA_PICK_LD, count, (int) j0, dst);
+        for (int o = 0; o < T; o += 8) {
+            const int To = std::min(8, T - o);
+            ggml_cuda_pick_lists(yj + (size_t) o*ncols, gmax.get(), (int) ncols, To, most, list.get(), count, stream);
+            k_head_high_best<<<To, 512, 0, stream>>>((const uint4 *) s.w, act_of(o), list.get(), GGML_CUDA_PICK_LD, count, (int) j0 + o, dst);
+        }
     };
     if (hs_mode() == 2) {
         ggml_cuda_pool_alloc<float> full(ctx.pool(), (size_t) nrows*ncols);
         ggml_tensor d = *y;
         d.data = full.get();
         GGML_ASSERT(ggml_cuda_head_tiles_mul_mat(ctx, w, x, &d));
-        for (int64_t j0 = 0; j0 < nrows; j0 += 8) {
-            const int T = (int) std::min<int64_t>(8, nrows - j0);
+        for (int64_t j0 = 0; j0 < nrows; j0 += 16) {
+            const int T = (int) std::min<int64_t>(16, nrows - j0);
             float * yj = (float *) y->data + j0*ncols;
             choose(j0, T, yj);
             k_head_screen_check<<<T, 256, 0, stream>>>(full.get() + j0*ncols, ncols, (int) ncols, (int) j0, dst, s.stats);
@@ -823,8 +850,8 @@ int ggml_cuda_head_tiles_choose(ggml_backend_cuda_context & ctx, const ggml_cgra
         CUDA_CHECK(cudaGetLastError());
         return last - i;
     }
-    for (int64_t j0 = 0; j0 < nrows; j0 += 8) {
-        const int T = (int) std::min<int64_t>(8, nrows - j0);
+    for (int64_t j0 = 0; j0 < nrows; j0 += 16) {
+        const int T = (int) std::min<int64_t>(16, nrows - j0);
         float * yj = (float *) y->data + j0*ncols;
         choose(j0, T, yj);
     }
