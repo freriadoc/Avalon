@@ -5,6 +5,7 @@
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "vtiles.cuh"
 #include "argmax.cuh"
+#include "draw.cuh"
 #include <cfloat>
 #include <climits>
 #include <algorithm>
@@ -356,9 +357,9 @@ template <int NT, int NW, bool FULL> static __global__ void __launch_bounds__(NW
         for (int j = 0; j < 4; ++j) { const int tok = 8 * n + 2 * t + (j & 1); if (tok < a.T) vt::put(static_cast<float *>(a.p[0].dst) + tok * a.p[0].ld + tile * 16 + g + (j >> 1) * 8, o[j] * a.xs[tok - a.ldt]); }
     }
 }
-// each row's candidates exactly, from both planes of the split tile (heads, high plane, low plane), and the best of them
-template <int P> static __global__ void __launch_bounds__(XT) k_exact_best(const uint4 * __restrict__ w, const int8_t * __restrict__ q8, const float * __restrict__ xs, const int ldt,
-        const int * __restrict__ list, const int * __restrict__ count, const float s0, const float s1, const float cap, const ggml_cuda_softcap_dst dst, const int row0) {
+// each row's candidates exactly, from both planes of the split tile (heads, high plane, low plane), and the best of them; ALL: every one's value, in the list's order
+template <int P, bool ALL = false> static __global__ void __launch_bounds__(XT) k_exact_best(const uint4 * __restrict__ w, const int8_t * __restrict__ q8, const float * __restrict__ xs, const int ldt,
+        const int * __restrict__ list, const int * __restrict__ count, const float s0, const float s1, const float cap, const ggml_cuda_softcap_dst dst, const int row0, float * __restrict__ val) {
     __shared__ float part[XT / 32][KMOST], bz[XT / 32]; __shared__ int bi[XT / 32];
     const int tid = threadIdx.x, q = blockIdx.x, i = tid >> 4, c = tid >> 2 & 3, t = tid & 3, n = min(count[q], KMOST);
     list += (int64_t) q * PICK_MOST;
@@ -400,8 +401,10 @@ template <int P> static __global__ void __launch_bounds__(XT) k_exact_best(const
         float u = 0.f;
 #pragma unroll
         for (int k = 0; k < XT / 32; k++) u += part[k][e];
-        best_pick(mv, mi, tanhf(s1 * (s0 * u)) * cap, list[e]);
+        if (ALL) val[(int64_t) q * PICK_MOST + e] = tanhf(s1 * (s0 * u)) * cap;
+        else best_pick(mv, mi, tanhf(s1 * (s0 * u)) * cap, list[e]);
     }
+    if (ALL) return;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) best_pick(mv, mi, __shfl_xor_sync(0xffffffffu, mv, o), __shfl_xor_sync(0xffffffffu, mi, o));
     if ((tid & 31) == 0) bz[tid >> 5] = mv, bi[tid >> 5] = mi;
@@ -620,6 +623,15 @@ int ggml_cuda_head_planes_choose(ggml_backend_cuda_context & ctx, const ggml_cgr
     if (c.covered == 0 || c.write || c.nrows != T) {
         return 0;
     }
+    // GGML_CUDA_DRAW_SCREEN: a draw's candidates behind the same screen: tokens a row (default 384), 0: the whole head, 2: 384 and the check against the whole head
+    static const int draw_mode = getenv("GGML_CUDA_DRAW_SCREEN") ? atoi(getenv("GGML_CUDA_DRAW_SCREEN")) : 1;
+    const int draw_most = draw_mode > 2 ? std::min(draw_mode, scr::KMOST / 2) : scr::KMOST / 2;
+    if (c.draw != nullptr) {
+        const char * d0 = (const char *) c.draw->data, * z0 = (const char *) m->data;
+        if (draw_mode == 0 || ggml_get_op_params_i32(c.draw, 0) > draw_most / 3 || (d0 < z0 + ggml_nbytes(m) && z0 < d0 + ggml_nbytes(c.draw))) {
+            return 0;
+        }
+    }
     if (!ggml_cuda_head_planes_is(w)) {   // at the first evaluation of a graph, which is never captured
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(ctx.stream(), &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
@@ -631,17 +643,32 @@ int ggml_cuda_head_planes_choose(ggml_backend_cuda_context & ctx, const ggml_cgr
         }
         GGML_LOG_INFO("%s: %s in two planes of bits: the high one chooses each row's tokens, both score them\n", __func__, w->name);
     }
-    cudaStream_t st = ctx.stream(); const int most = want > 1 ? std::min(want, scr::KMOST / 2) : 128, parts = 5;
+    cudaStream_t st = ctx.stream(); const int most = c.draw != nullptr ? draw_most : want > 1 ? std::min(want, scr::KMOST / 2) : 128, parts = 5;
     ggml_cuda_pool_alloc<int8_t> q(ctx.pool()); ggml_cuda_pool_alloc<float> sc(ctx.pool());
     const int8_t * qp; float * xp; int ldt; float * z = (float *) m->data;
     planes_rows(ctx, x, q, sc, &qp, &xp, &ldt);   // before the others: the pool is a stack
     ggml_cuda_pool_alloc<float> gmx(ctx.pool(), 32 * scr::NG); ggml_cuda_pool_alloc<int> list(ctx.pool(), 32 * scr::PICK_MOST), count(ctx.pool(), 32);
+    ggml_cuda_pool_alloc<float> val(ctx.pool());
+    if (c.draw != nullptr) {
+        val.alloc(32 * scr::PICK_MOST);
+    }
     for (int t = 0; t < T; t += 32) {
         const int n = std::min(32, (int) T - t); const int8_t * qt = qp + (int64_t) t * w->ne[0];
         scr::planes_product((const uint4 *) w->data, (int) N / 16, n, ldt, qt, xp + t, z, N, false, st);
         scr::k_pick_max<><<<n * parts, 256, 0, st>>>(z, (int) N, parts, gmx.get());
         scr::k_pick_list<scr::KMOST><<<n, scr::TH, 0, st>>>(z, gmx.get(), (int) N, most, most, list.get(), count.get());
-        scr::k_exact_best<4><<<n, scr::XT, 0, st>>>((const uint4 *) w->data, qt, xp + t, ldt, list.get(), count.get(), c.s0, c.s1, c.cap, c.dst, t);
+        if (c.draw != nullptr) {
+            scr::k_exact_best<4, true><<<n, scr::XT, 0, st>>>((const uint4 *) w->data, qt, xp + t, ldt, list.get(), count.get(), c.s0, c.s1, c.cap, c.dst, t, val.get());
+            ggml_cuda_draw_lists(c.draw, list.get(), val.get(), count.get(), scr::PICK_MOST, n, t, st);
+        } else {
+            scr::k_exact_best<4><<<n, scr::XT, 0, st>>>((const uint4 *) w->data, qt, xp + t, ldt, list.get(), count.get(), c.s0, c.s1, c.cap, c.dst, t, nullptr);
+        }
+    }
+    if (c.draw != nullptr && draw_mode == 2) {
+        for (int t = 0; t < T; t += 32) {
+            scr::planes_product((const uint4 *) w->data, (int) N / 16, std::min(32, (int) T - t), ldt, qp + (int64_t) t * w->ne[0], xp + t, z + (int64_t) t * N, N, true, st);
+        }
+        ggml_cuda_draw_check(ctx, c.draw, z, c.s0, c.s1, c.cap);
     }
     CUDA_CHECK(cudaGetLastError());
     return 1 + c.covered;

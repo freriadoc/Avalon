@@ -240,6 +240,11 @@ ggml_cuda_softcap_info ggml_cuda_softcap_match(const ggml_cgraph * cgraph, int i
         if (n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE) {
             continue;
         }
+        if (n->op == GGML_OP_DRAW && last == 0 && n->src[0] == y) {
+            r.draw = n;
+            last = j;
+            break;
+        }
         if (n->op != GGML_OP_ARGMAX) {
             break;
         }
@@ -256,7 +261,8 @@ ggml_cuda_softcap_info ggml_cuda_softcap_match(const ggml_cgraph * cgraph, int i
     }
     // the graph says that its samplers read each row's best token only (llm_graph_context::build_sampling), no node behind reads the logits: 19 MB a step of 24 rows not written
     static const bool skip = !getenv("GGML_CUDA_SOFTCAP_SKIP") || atoi(getenv("GGML_CUDA_SOFTCAP_SKIP")) != 0;
-    bool write = !skip || ((const int32_t *) y->op_params)[4] != 1;
+    const int32_t best = ((const int32_t *) y->op_params)[4];   // how many of a row's best tokens they read, 0: any
+    bool write = !skip || (r.draw ? best <= 0 : best != 1);
     for (int j = last + 1; j < cgraph->n_nodes && !write; ++j) {
         if (!(cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
             continue;   // the chains of rows that this step does not have
@@ -273,7 +279,7 @@ ggml_cuda_softcap_info ggml_cuda_softcap_match(const ggml_cgraph * cgraph, int i
 
 int ggml_cuda_softcap_argmax(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     const ggml_cuda_softcap_info m = ggml_cuda_softcap_match(cgraph, i);
-    if (m.covered == 0) {
+    if (m.covered == 0 || m.draw != nullptr) {
         return 0;
     }
     const ggml_tensor * y = cgraph->nodes[i + 3];

@@ -8,5 +8,6 @@ int ggml_cuda_softcap_argmax(ggml_backend_cuda_context & ctx, const ggml_cgraph 
 // row's token; write: somebody reads the capped logits; covered: 0, not that graph
 constexpr int GGML_CUDA_SOFTCAP_ROWS = 64;
 struct ggml_cuda_softcap_dst { int32_t * p[GGML_CUDA_SOFTCAP_ROWS]; };
-struct ggml_cuda_softcap_info { int covered = 0, nrows = 0; bool write = true; float s0 = 0, s1 = 0, cap = 0; ggml_cuda_softcap_dst dst = {}; };
+struct ggml_cuda_softcap_info { int covered = 0, nrows = 0; bool write = true; float s0 = 0, s1 = 0, cap = 0; ggml_cuda_softcap_dst dst = {};
+    const ggml_tensor * draw = nullptr; };   // draw: a GGML_OP_DRAW of every row in the place of the greedy choices
 ggml_cuda_softcap_info ggml_cuda_softcap_match(const ggml_cgraph * cgraph, int i);
