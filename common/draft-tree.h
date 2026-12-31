@@ -218,12 +218,18 @@ private:
     size_t worth(float deep, const float * measured) const {
         static constexpr float table[8] = { 20.75f, 20.95f, 21.4f, 21.6f, 22.5f, 22.8f, 23.9f, 23.9f }, unit[8] = { 0.55f, 0.7f, 1.0f, 1.4f, 1.9f, 2.0f, 2.55f, 2.7f };
         const float * step = measured ? measured : table;
+        // LLAMA_DFLASH_TREE_RATE: the tokens that the time of a step of 16 rows is worth. A row more must bring its share of them, on an easy step as
+        // on a hard one; the best tokens per ms of the step alone (0: that rule) kept too many rows where the text is hard to guess. Imposed texts,
+        // RTX 3090, 31 Dec.: 3.3, 4.1, 4.9, 6.2 and 8.2 tried at 14k; 4.9: +0.4 % at 14k, +0.5 to +2.2 % from 42k to 240k, -0.6 % on short texts
+        static const float worth_16 = getenv("LLAMA_DFLASH_TREE_RATE") ? (float) atof(getenv("LLAMA_DFLASH_TREE_RATE")) : 4.9f;
+        const float rate = worth_16/step[std::clamp((int) (nodes.size() + 1)/4 - 1, 0, 3)];
         size_t keep = nodes.size();
         float e = 1.0f, best_v = 0.0f;
         for (size_t n = 1; n <= nodes.size() && n < 32; ++n) {   // n + 1 rows
             e += nodes[n - 1].p;
             if ((n + 1) % 4 == 0 || n == nodes.size()) {
-                const float v = e/(step[n/4] + deep*unit[n/4]);
+                const float ms = step[n/4] + deep*unit[n/4];
+                const float v  = rate > 0.0f ? e - rate*ms + 100.0f : e/ms;
                 if (v > best_v) { best_v = v; keep = n; }
             }
         }

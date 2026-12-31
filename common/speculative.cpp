@@ -1561,7 +1561,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // LLAMA_DFLASH_TREE_GAIN: tokens that 8 drafts past the 15th must promise to be taken (common_draft_tree::build). By default 0: always tree_n (0.22 and 0.3 were slower than 31 fixed)
     float          tree_gain = getenv("LLAMA_DFLASH_TREE_GAIN") ? (float) atof(getenv("LLAMA_DFLASH_TREE_GAIN")) : 0.0f;
     // LLAMA_DFLASH_TREE_DEEP: ns that a token of history adds to a step for one unit of rows of the tree (common_draft_tree::worth); 0: always tree_n. RTX 3090,
-    // 24 rows behind 214k tokens: 6.5 ms of global attention. Below 24k tokens the whole tree (a tree of variable size gained nothing there, 27 Dec.)
+    // 24 rows behind 214k tokens: 6.5 ms of global attention. Below 12k tokens the whole tree (one of variable size loses 0.6 % there, 31 Dec.)
     float          tree_deep = (getenv("LLAMA_DFLASH_TREE_DEEP") ? (float) atof(getenv("LLAMA_DFLASH_TREE_DEEP")) : 15.3f)*1e-6f;
     // What a step takes by fours of rows of its tree, on this machine: timed at load by the server, then fixed. TIMED steps of each size,
     // the last two kept (a new shape's graphs are captured in the first two; after them a step repeats to 0.1 ms), once with greedy
@@ -1598,7 +1598,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         s.last = -1;
         return 4 * (s.next++ / TIMED % n) + 3;
     }
-    int            tree_from = getenv("LLAMA_DFLASH_TREE_FROM") ? atoi(getenv("LLAMA_DFLASH_TREE_FROM")) : 24000;   // the history from which it applies
+    int            tree_from = getenv("LLAMA_DFLASH_TREE_FROM") ? atoi(getenv("LLAMA_DFLASH_TREE_FROM")) : 12000;   // the history from which it applies
     std::vector<char> fixed_last;      // the sequence's last draft was a fixed one (the server's warm-up)
     citron_window  cw;
     double         conf = 0.0;   // LLAMA_DFLASH_CONF: Strata's rule alone (our rule off)
