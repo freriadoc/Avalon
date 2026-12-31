@@ -847,8 +847,8 @@ __global__ void __launch_bounds__(256, 2) k_iq_down(const kf_job * __restrict__ 
             if (t == n0 || t == n1) {
                 const volatile float * v = h_res + (size_t) cpu->r[i]*KH + row;
                 const float v0 = v[0], v8 = v[8];
-                acc[t - n0]     += cpu->w[i]*v0;
-                acc[t - n0 + 2] += cpu->w[i]*v8;
+                if (t == n0) { acc[0] += cpu->w[i]*v0; acc[2] += cpu->w[i]*v8; }   // an index known at compile time: acc stays in registers
+                else         { acc[1] += cpu->w[i]*v0; acc[3] += cpu->w[i]*v8; }
             }
         }
     }

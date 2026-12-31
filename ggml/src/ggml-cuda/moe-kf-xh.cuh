@@ -79,25 +79,28 @@ template <int B> __host__ __device__ __forceinline__ int iqr_pos(const int k) { 
     return (k & ~255) + 64*(i >> 2) + 16*(u & 3) + 4*(i & 3) + s;
 }
 template <int B> constexpr int IQR_BB = B == 4 ? 144 : B == 5 ? 176 : 212;
-template <int B> struct iqr_row { uint32_t de, d; uint4 hd; uint4 q[2]; uint4 h[2]; };   // de: d, extra; hd: iq4, iq5 the block's first 16 bytes, iq6 the scales
+template <int B> struct iqr_row { uint32_t d, s; uint4 q[2]; uint4 h[2]; };   // d: the block's scale, then the extra bits, the lane's first; s: piece t's two scales then t + 4's, a byte each (iq4: their low nibbles, then the high bits). Two words: with five, iq5's gate + up spilled
 __device__ __forceinline__ uint4 ld4(const char * p) { const uint32_t * u = (const uint32_t *) p; return make_uint4(__ldg(u), __ldg(u + 1), __ldg(u + 2), __ldg(u + 3)); }
 __device__ __forceinline__ uint4 sr4(const uint4 v, const int n) { return make_uint4(v.x >> n, v.y >> n, v.z >> n, v.w >> n); }
-// hd afterwards: x, y the scales of pieces t and t + 4 (iq4, iq5: a nibble or a byte apart; iq6: bytes), z their high bits; de: extra, the lane's bits first
 template <int B> __device__ __forceinline__ void iqr_load(const char * b, const int t, iqr_row<B> & r) {
-    uint4 hd;
     if (B == 6) {
-        r.d = __ldg((const uint32_t *) b); r.de = r.d >> (16 + 4*(t >> 1) + (t & 1));
-        const uint32_t * s = (const uint32_t *) (b + 4) + (t >> 1); hd.x = __ldg(s) >> (8*(t & 1)); hd.y = __ldg(s + 2) >> (8*(t & 1)); hd.z = hd.w = 0;
+        const uint32_t d = __ldg((const uint32_t *) b); r.d = (d & 0xffffu) | ((d >> (4*(t >> 1) + (t & 1))) & 0xffff0000u);
+        const uint32_t * s = (const uint32_t *) (b + 4) + (t >> 1); r.s = kf_prmt(__ldg(s) >> (8*(t & 1)), __ldg(s + 2) >> (8*(t & 1)), 0x6420u);
         r.q[0] = ld4(b + 20 + 16*t); r.q[1] = ld4(b + 84 + 16*t);
         r.h[0] = sr4(ld4(b + 148 + 16*(t & 1)), 4*(t >> 1)); r.h[1] = sr4(ld4(b + 180 + 16*(t & 1)), 4*(t >> 1));
     } else {
-        const uint4 v = __ldg((const uint4 *) b); r.d = v.x;
+        const uint4 v = __ldg((const uint4 *) b);
         const int i0 = B == 4 ? 2*t : 4*(t >> 1) + (t & 1);   // the piece's first scale
-        r.de = v.x >> (16 + i0); hd.x = v.z >> (4*i0); hd.y = v.w >> (4*i0); hd.z = v.y >> (2*i0); hd.w = 0;
+        r.d = (v.x & 0xffffu) | ((v.x >> i0) & 0xffff0000u);
+        const uint32_t x = v.z >> (4*i0), y = v.w >> (4*i0), z = v.y >> (2*i0);   // the low 4 bits of the scales, the high 2
+        r.s = B == 4 ? (x & 0xffu) | ((y & 0xffu) << 16) | ((z & 0x000f000fu) << 8)
+                     : (x & 0x0f0fu) | ((y & 0x0f0fu) << 16) | ((z & 0x00030003u) << 4) | ((z & 0x00300030u) << 8);
         r.q[0] = __ldg((const uint4 *) (b + 16 + 16*t)); r.q[1] = __ldg((const uint4 *) (b + 80 + 16*t));
-        if (B == 5) r.h[0] = sr4(__ldg((const uint4 *) (b + 144 + 16*(t & 1))), 2*(t >> 1));
+        if (B == 5) {   // half of these bits are the lane's: two words in one
+            const uint4 u = sr4(__ldg((const uint4 *) (b + 144 + 16*(t & 1))), 2*(t >> 1));
+            r.h[0].x = (u.x & 0x33333333u) | ((u.y & 0x33333333u) << 2); r.h[0].y = (u.z & 0x33333333u) | ((u.w & 0x33333333u) << 2);
+        }
     }
-    r.hd = hd;
 }
 __device__ __forceinline__ uint32_t w4(const uint4 & v, const int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
 // the two fragment words (bytes 0, 2 and 1, 3) of a row for piece e, word w, nibble h
@@ -105,13 +108,12 @@ template <int B> __device__ __forceinline__ void iqr_dequant(const iqr_row<B> & 
     constexpr float U = B == 6 ? 1.0f/8192.0f : 1.0f/2048.0f;
     const uint32_t q = w4(r.q[e], w);
     constexpr int HS = B == 4 ? 1 : 2;   // from nibble 0's scale to nibble 1's
-    const uint32_t ex = (r.de >> (8*e + HS*h)) & 1u;
+    const uint32_t ex = (r.d >> (16 + 8*e + HS*h)) & 1u;
+    const uint32_t s = B == 4 ? ((r.s >> (16*e + 4*h)) & 15u) | (((r.s >> (16*e + 8 + 2*h)) & 3u) << 4) : (r.s >> (16*e + 8*h)) & 0xffu;
     __half2 ls;
     if (B == 6) {
-        const uint32_t s = ((e ? r.hd.y : r.hd.x) >> (16*h)) & 0xffu;
         ls = __hfma2(u2h((s ^ 0x80u)*0x00010001u | 0x64006400u), __float2half2_rn(U), __float2half2_rn(-1152.0f*U));
     } else {
-        const uint32_t s = (((e ? r.hd.y : r.hd.x) >> (4*HS*h)) & 15u) | (((r.hd.z >> (16*e + 2*HS*h)) & 3u) << 4);
         ls = __hfma2(u2h(s*0x00010001u | 0x64006400u), __float2half2_rn(U), __float2half2_rn(-1056.0f*U));
     }
     if (B == 4) {
@@ -125,7 +127,7 @@ template <int B> __device__ __forceinline__ void iqr_dequant(const iqr_row<B> & 
         uint32_t raw[2];
 #pragma unroll
         for (int o = 0; o < 2; o++) {
-            if (B == 5) raw[o] = (iq_sh(q, 3 - 4*h - 8*o) & 0x00780078u) | 0x64006400u | (iq_sh(w4(r.h[0], w), 7 - (4*e + h + 8*o)) & 0x00800080u);
+            if (B == 5) raw[o] = (iq_sh(q, 3 - 4*h - 8*o) & 0x00780078u) | 0x64006400u | (iq_sh((w >> 1) ? r.h[0].y : r.h[0].x, 7 - (4*e + h + 8*o) - 2*(w & 1)) & 0x00800080u);
             else        raw[o] = (iq_sh(q, 2 - 4*h - 8*o) & 0x003c003cu) | 0x64006400u | (iq_sh(w4(r.h[e], w), 6 - (2*h + 8*o)) & 0x00c000c0u);
         }
         a0 = iq_poly<B == 6 ? 6 : 5>(raw[0], mg, ls, of);
