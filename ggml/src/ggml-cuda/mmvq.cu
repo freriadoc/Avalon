@@ -2643,16 +2643,21 @@ struct mmvq_gu_down_args {
     unsigned * chunk_cnt; uint32_t gx, dx, gy, target_gu, target_dn;
 };
 
-#if defined(GGML_USE_HIP) && HIP_VERSION < 10020000
-#define MMVQ_GU_DOWN_VGPR __attribute__((amdgpu_num_vgpr(144)))   // 10 waves per SIMD, as the separate up / gate kernel
-#elif defined(GGML_USE_HIP)
-#define MMVQ_GU_DOWN_VGPR
+#if defined(GGML_USE_HIP)
+#define MMVQ_GU_DOWN_VGPR __attribute__((amdgpu_num_vgpr(144)))   // 10 waves per SIMD (Wave32), as the separate up / gate kernel
 #else
 #define MMVQ_GU_DOWN_VGPR
 #endif
 template <ggml_type gtype, ggml_type dtype, bool ghalf, bool gsmem>
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
 __launch_bounds__(MMVQ_ENTRY_MAX_WARPS*ggml_cuda_get_physical_warp_size(), 1) MMVQ_GU_DOWN_VGPR
 static __global__ void mul_mat_vec_q_moe_gu_down(const mmvq_gu_down_args a, const ggml_cuda_mm_fusion_args_device fa) {
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
     const uint32_t ng = a.gx*a.gy;
     if (blockIdx.x < ng) {
         // ghalf: up / gate as mul_mat_vec_q_moe_grouped_half (half-warp rows), else as mul_mat_vec_q_moe_grouped (a warp per
