@@ -5724,7 +5724,8 @@ static void moe_cache_rewarm_feed_locked(moe_cache_session & session, moe_cache_
 // What the arena holds instead (not registered in place) is left to the queued restoration, which takes over. Called
 // by the fill worker (moe_cache_worker) with the session lock held, released during the copies; asked for by the first
 // hosted layer of the pass (moe_hosted_plan).
-// Off by default (GGML_CUDA_MOE_REWARM_BULK=1 turns it on): no gain measured on the replay bench, and steps a little longer
+// Off by default (GGML_CUDA_MOE_REWARM_BULK=1 turns it on): Qwen4 on a 3090, the first token 0.2 s later after a long prompt for
+// 0.03 - 0.1 s won over 700 tokens; no gain measured on the replay bench, and steps a little longer
 // at the server after long prompts (not explained); a lead, to restore only the entries the loan evicted.
 static bool moe_cache_rewarm_bulk_on() {
     static const bool on = getenv("GGML_CUDA_MOE_REWARM_BULK") && atoi(getenv("GGML_CUDA_MOE_REWARM_BULK")) != 0;
@@ -5907,8 +5908,11 @@ static int moe_cache_lookup_or_queue_locked(
     }
     demand->expert_size = expert_size;
     demand->count += demand->count < freq_cap;
+    // the card's address tables (moe_cache_tab_set): a layer with one absent expert waits for the host, so an expert enters at
+    // its first demand. MEASURED (3090, Qwen4 IQ4_K, imposed texts): half the absent experts a pass; 8.35 -> 8.10 ms a step
+    // behind 206k tokens, 10.46 -> 10.17 behind 588k; short prompts and the 7900 XT the same
     const int initial_admit_after =
-        pool.covers_all_entries && !session.config.admit_after_explicit
+        (pool.covers_all_entries || !pool.tabs.empty()) && !session.config.admit_after_explicit
             ? 1 : session.config.admit_after;
     const bool contest = session.config.lfu && pool.free_slots.empty();
     const int admit_after = pool.free_slots.empty() && !contest
