@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "ggml-kf4.h"
 #include "llama-q4g-repack.h"
 
 #include "ggml-alloc.h"
@@ -922,6 +923,17 @@ llama_model_loader::llama_model_loader(
             if (get_key(LLM_KV_GENERAL_FILE_TYPE, ftype_val, false)) {
                 ftype = (llama_ftype) ftype_val;
             }
+        }
+
+        // routed experts in the tiles of the CUDA kernels: nothing else reads them
+        bool kf4_tiles = false;
+        if (get_key("avalon.kf4_tiles", kf4_tiles, false) && kf4_tiles) {
+            ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+            auto has_tiles = reg ? (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_has_kf4_tiles") : nullptr;
+            if (!has_tiles || !has_tiles()) {
+                throw std::runtime_error("the experts of this KF4 file are laid out for NVIDIA cards from the RTX 30 series on: use an IQ4_K file on this machine");
+            }
+            ggml_set_kf4_tiles(true);
         }
 
         LLAMA_LOG_INFO("%s: Dumping metadata keys/values. Note: KV overrides do not apply in this output.\n", __func__);

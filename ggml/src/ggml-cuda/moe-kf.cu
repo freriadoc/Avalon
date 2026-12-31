@@ -3,6 +3,7 @@
 // intermediate rows, a job a group, the tokens the 8 columns of an FP16 MMA, a job's activations weighted by the routing before one down over all
 // jobs. Here: our router and top-k, our tensors' places, the shared expert re-quantized with a scale per 128 (INT8, a copy: 3.2 MB a layer).
 #include "block-wait.cuh"
+#include "ggml-kf4.h"
 #include "hc-tiles.cuh"
 #include "moe-kf.cuh"
 #include "moe-kf-xh.cuh"
@@ -1019,8 +1020,7 @@ bool ggml_cuda_moe_kf_prompt_on() {
 }
 
 bool ggml_cuda_moe_kf_file_tiled() {
-    static const bool on = getenv("GGML_KF4_FILE_TILES") && atoi(getenv("GGML_KF4_FILE_TILES")) != 0;
-    return on;
+    return ggml_kf4_tiles();
 }
 
 void ggml_cuda_moe_kf_note(const ggml_tensor * t) {

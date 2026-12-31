@@ -2,6 +2,7 @@
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
 #include "ggml-version.h"
+#include "ggml-kf4.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
 #include "ggml-threading.h"
@@ -510,6 +511,21 @@ void ggml_fp32_to_bf16_row(const float * x, ggml_bf16_t * y, int64_t n) {
 
 bool ggml_guid_matches(ggml_guid_t guid_a, ggml_guid_t guid_b) {
     return memcmp(guid_a, guid_b, sizeof(ggml_guid)) == 0;
+}
+
+static bool g_kf4_tiles = false;
+
+bool ggml_kf4_tiles(void) {
+    static int env = -1;
+    if (env < 0) {
+        const char * e = getenv("GGML_KF4_FILE_TILES");
+        env = e && atoi(e) != 0;
+    }
+    return g_kf4_tiles || env > 0;
+}
+
+void ggml_set_kf4_tiles(bool tiles) {
+    g_kf4_tiles = tiles;
 }
 
 const char * ggml_version(void) {

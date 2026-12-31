@@ -2,6 +2,7 @@
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
 #include "ggml-backend-impl.h"
+#include "ggml-kf4.h"
 #include "ggml-backend.h"
 #include "traits.h"
 #include "ggml-cpu-impl.h"
@@ -1931,6 +1932,9 @@ static void ggml_compute_forward_mul_mat_id_impl(
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
+    if (dst->src[0]->type == GGML_TYPE_KF4 && ggml_kf4_tiles()) {
+        GGML_ABORT("the experts of this KF4 file are in tiles, which the CPU does not read: they need the expert cache or the card");
+    }
     if (ggml_mul_mat_id_is_sum(dst)) {
         // ggml_mul_mat_id_sum: the products into the end of the work buffer (ggml_graph_plan), then each token's rows
         // weighted and summed in the order of its slots, as the graph's mul and adds would

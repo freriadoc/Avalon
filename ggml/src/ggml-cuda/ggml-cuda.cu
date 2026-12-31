@@ -14580,6 +14580,17 @@ static size_t ggml_backend_cuda_dev_weight_extra_bytes(ggml_backend_dev_t dev, c
 }
 
 // whether q4_g products run by the tile kernels here (one NVIDIA GPU, Ampere on): the loader then turns q4_K into q4_g
+// every card reads KF4 experts in tiles (moe-kf.cu)
+static bool ggml_backend_cuda_has_kf4_tiles() {
+    const ggml_cuda_device_info & info = ggml_cuda_info();
+    for (int i = 0; i < info.device_count; i++) {
+        if (!GGML_CUDA_CC_IS_NVIDIA(info.devices[i].cc) || ggml_cuda_highest_compiled_arch(info.devices[i].cc) < GGML_CUDA_CC_AMPERE) {
+            return false;
+        }
+    }
+    return info.device_count > 0;
+}
+
 static bool ggml_backend_cuda_has_q4g_tiles() {
     return ggml_cuda_info().device_count == 1 &&
         ggml_cuda_q4g_tiles_class(GGML_TYPE_Q4_G, ggml_cuda_info().devices[0].cc, 6656, 6656);
@@ -14613,6 +14624,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_runtime_is_hrx") == 0) {
         return (void *)ggml_cuda_runtime_is_hrx;
+    }
+    if (strcmp(name, "ggml_backend_cuda_has_kf4_tiles") == 0) {
+        return (void *)ggml_backend_cuda_has_kf4_tiles;
     }
     if (strcmp(name, "ggml_backend_cuda_has_q4g_tiles") == 0) {
         return (void *)ggml_backend_cuda_has_q4g_tiles;
