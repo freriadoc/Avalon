@@ -694,12 +694,13 @@ __global__ void __launch_bounds__(H/8) k_kfp_sum(const kfp_slots slots, const in
 // ---- a step of 9 to 16 tokens over KF4 tiles, as QEngine runs it (k_moe_gu_g, k_moe_dn_g: kernels/moe.cuh, same licence): a job computes the tokens that
 // chose its expert only, by tiles of 8, in the FP16 products of moe-kf.cu; the down adds up each token's experts itself, no slots and no sum afterwards
 constexpr int GT = 16;   // tokens
+template <int O>
 __global__ void __launch_bounds__(256) k_kfg_input(const float * __restrict__ x, __half * __restrict__ xh) {   // a token a block
     const float * s = x + (size_t) blockIdx.x*H;
     const int p = threadIdx.x*8;
     __half h[8];
 #pragma unroll
-    for (int i = 0; i < 8; i++) h[i] = __float2half_rn(fminf(fmaxf(s[kfp_col<0>(p + i)], -XH_CLAMP), XH_CLAMP)*(1.0f/XH));
+    for (int i = 0; i < 8; i++) h[i] = __float2half_rn(fminf(fmaxf(s[kfp_col<O>(p + i)], -XH_CLAMP), XH_CLAMP)*(1.0f/XH));
     *(uint4 *) (xh + (size_t) blockIdx.x*H + p) = *(const uint4 *) h;
 }
 
@@ -914,6 +915,184 @@ __global__ void __launch_bounds__(256) k_kfg_down(const pf_job * __restrict__ jo
     }
 }
 
+// the same over the rows of IQ4_K, IQ5_K, IQ6_K experts (moe-kf.cu's k_iq_gate_up and k_iq_down, by job): a warp 256 columns, the shared expert's INT8 tiles as above.
+// A job's place in its expert's activations is the down's order, which goes from a group to another
+template <int B, int BD>
+__global__ void __launch_bounds__(256) k_iqg_gate_up(const pf_job * __restrict__ jobs, const int * __restrict__ njobs, const int * __restrict__ tl, const float * __restrict__ wl,
+        const __half * __restrict__ x, __half * __restrict__ act) {
+    constexpr int NT = GT/8, GW = (H >> 7)/8; constexpr size_t RB = (size_t) H/256*kfx::IQ_ROW<B>;
+    __shared__ float red[8][NT][32][4];
+    const int nj = *njobs, r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+    for (int job = blockIdx.y; job < nj; job += gridDim.y) {
+        const pf_job jb = jobs[job];
+        const int cnt = jb.n, nt = (cnt + 7) >> 3;
+        const uint4 * xr[NT];
+        float acc[NT][4];
+#pragma unroll
+        for (int j = 0; j < NT; j++) {
+            const int sl = 8*j + g;
+            xr[j] = (const uint4 *) (x + (size_t) tl[jb.off + (sl < cnt ? sl : 0)]*H + t4*16);
+            acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+        }
+        const auto chunk = [&](const int ch, const auto & weights, const float s0, const float s8) {   // 64 columns
+            uint32_t h[NT][2];
+            uint4 b0[NT], b1[NT];
+#pragma unroll
+            for (int j = 0; j < NT; j++) {
+                h[j][0] = h[j][1] = 0u;
+                if (j < nt) { b0[j] = xr[j][ch*8]; b1[j] = xr[j][ch*8 + 1]; }
+            }
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                uint32_t a[4];
+                weights(q, a);
+#pragma unroll
+                for (int j = 0; j < NT; j++) {
+                    if (j < nt) { const uint4 & b = (q >> 1) ? b1[j] : b0[j]; kfx::xh_mma(h[j], a, (q & 1) ? b.z : b.x, (q & 1) ? b.w : b.y); }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NT; j++) if (j < nt) kfx::xh_flush(acc[j], h[j], s0, s8);
+        };
+        if (((uintptr_t) jb.gq & 1) != 0) {
+            const uint4 * q8 = (const uint4 *) ((uintptr_t) jb.gq & ~(uintptr_t) 1) + (size_t) r*(H/32)*32 + lane;
+            const uint16_t * sp = (const uint16_t *) jb.gs + (size_t) r*(H >> 7)*16;
+#pragma unroll
+            for (int i = 0; i < 2*GW; i++) {
+                const int ch = warp*2*GW + i;
+                const uint4 wa = __ldg(q8 + (size_t) (2*ch)*32), wb = __ldg(q8 + (size_t) (2*ch + 1)*32);
+                const uint32_t w8[8] = { wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w };
+                chunk(ch, [&](const int q, uint32_t * a) { kfx::xh_dequant_w8(w8[2*q], w8[2*q + 1], a); }, bf(sp[(ch >> 1)*16 + g])*(16.f*XH), bf(sp[(ch >> 1)*16 + g + 8])*(16.f*XH));
+            }
+        } else {
+            const size_t o = (size_t) (r*8 + g)*RB + (size_t) warp*kfx::IQ_ROW<B>;
+            kfx::iqr_row<B> ra, rb;
+            kfx::iqr_load<B>((const char *) jb.gq + o, t4, ra); kfx::iqr_load<B>((const char *) jb.gs + o, t4, rb);
+            constexpr float U = XH*(B == 6 ? 8192.0f : 2048.0f);
+            const float da = __half2float(__low2half(kfx::u2h(ra.d)))*U, db = __half2float(__low2half(kfx::u2h(rb.d)))*U;
+#pragma unroll
+            for (int c = 0; c < 4; c++) {
+                chunk(4*warp + c, [&](const int q, uint32_t * a) {
+                    const int ii = 4*c + q;
+                    kfx::iqr_dequant<B>(ra, t4, ii >> 3, (ii >> 1) & 3, ii & 1, a[0], a[2]);
+                    kfx::iqr_dequant<B>(rb, t4, ii >> 3, (ii >> 1) & 3, ii & 1, a[1], a[3]);
+                }, da, db);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NT; j++) {
+            if (j < nt) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) red[warp][j][lane][i] = acc[j][i];
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int gr = job & (NG - 1), at = kfp_pos<BD == 6 ? 5 : BD>(gr*GRP + r*8 + g), col = at & (GRP - 1);
+            __half * ab = act + (size_t) (jb.aoff + (at/GRP - gr)*cnt)*GRP;
+#pragma unroll
+            for (int j = 0; j < NT; j++) {
+                if (j >= nt) break;
+#pragma unroll
+                for (int w = 1; w < 8; w++)
+#pragma unroll
+                    for (int i = 0; i < 4; i++) acc[j][i] += red[w][j][lane][i];
+                const int n0 = 8*j + 2*t4, n1 = n0 + 1;
+                if (n0 < cnt) store_at(ab + (size_t) n0*GRP, col, silu_(acc[j][0])*acc[j][2]*wl[jb.off + n0]);
+                if (n1 < cnt) store_at(ab + (size_t) n1*GRP, col, silu_(acc[j][1])*acc[j][3]*wl[jb.off + n1]);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// a block 16 output rows; the warps split the experts' halves of 256 columns, the last four take the shared expert's groups
+template <int B>
+__global__ void __launch_bounds__(256) k_iqg_down(const pf_job * __restrict__ jobs, const int * __restrict__ njobs, const int * __restrict__ tl, const __half * __restrict__ act,
+        float * __restrict__ out, const int m) {
+    constexpr int NT = GT/8; constexpr size_t RB = (size_t) 2*kfx::IQ_ROW<B>;
+    __shared__ float sacc[8][GT][16];
+    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+    for (int i = threadIdx.x; i < 8*GT*16; i += 256) (&sacc[0][0][0])[i] = 0.0f;
+    __syncthreads();
+    const int ni = (*njobs - NG)/2, i0 = warp*ni/8, i1 = (warp + 1)*ni/8;
+    float (* sa)[16] = sacc[warp];
+    // nc chunks of 64 columns of an expert's activations from group g0 on, added to the sums of its tokens
+    const auto item = [&](const pf_job & jb, const int g0, const auto NC, const auto & weights, const float s0, const float s8) {
+        const int cnt = jb.n, nt = (cnt + 7) >> 3;
+        int row[NT][2];
+        float acc[NT][4];
+#pragma unroll
+        for (int j = 0; j < NT; j++) {
+            const int n0 = 8*j + 2*t4;
+            row[j][0] = n0 < cnt ? tl[jb.off + n0] : -1; row[j][1] = n0 + 1 < cnt ? tl[jb.off + n0 + 1] : -1;
+            acc[j][0] = row[j][0] >= 0 ? sa[row[j][0]][g] : 0.f; acc[j][2] = row[j][0] >= 0 ? sa[row[j][0]][g + 8] : 0.f;
+            acc[j][1] = row[j][1] >= 0 ? sa[row[j][1]][g] : 0.f; acc[j][3] = row[j][1] >= 0 ? sa[row[j][1]][g + 8] : 0.f;
+        }
+#pragma unroll
+        for (int c = 0; c < decltype(NC)::value; c++) {
+            uint32_t h[NT][2];
+            uint4 b0[NT], b1[NT];
+#pragma unroll
+            for (int j = 0; j < NT; j++) {
+                h[j][0] = h[j][1] = 0u;
+                const int sl = 8*j + g;
+                if (j < nt) {
+                    const uint4 * xr = (const uint4 *) (act + (size_t) (jb.aoff + (g0 + (c >> 1))*cnt + (sl < cnt ? sl : 0))*GRP + t4*16) + (c & 1)*8;
+                    b0[j] = xr[0]; b1[j] = xr[1];
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                uint32_t a[4];
+                weights(c, q, a);
+#pragma unroll
+                for (int j = 0; j < NT; j++) {
+                    if (j < nt) { const uint4 & b = (q >> 1) ? b1[j] : b0[j]; kfx::xh_mma(h[j], a, (q & 1) ? b.z : b.x, (q & 1) ? b.w : b.y); }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NT; j++) if (j < nt) kfx::xh_flush(acc[j], h[j], s0, s8);
+        }
+#pragma unroll
+        for (int j = 0; j < NT; j++) {
+            if (row[j][0] >= 0) { sa[row[j][0]][g] = acc[j][0]; sa[row[j][0]][g + 8] = acc[j][2]; }
+            if (row[j][1] >= 0) { sa[row[j][1]][g] = acc[j][1]; sa[row[j][1]][g + 8] = acc[j][3]; }
+        }
+        __syncwarp();
+    };
+    for (int i = i0; i < i1; i++) {
+        const pf_job jb = jobs[NG*(i >> 1)];
+        const char * p = (const char *) jb.dq + (size_t) (r*16 + g)*RB + (size_t) (i & 1)*kfx::IQ_ROW<B>;
+        kfx::iqr_row<B> ra, rb;
+        kfx::iqr_load<B>(p, t4, ra); kfx::iqr_load<B>(p + 8*RB, t4, rb);
+        constexpr float U = XH*(B == 6 ? 8192.0f : 2048.0f);
+        item(jb, 2*(i & 1), std::integral_constant<int, 4>(), [&](const int c, const int q, uint32_t * a) {
+            const int ii = 4*c + q;
+            kfx::iqr_dequant<B>(ra, t4, ii >> 3, (ii >> 1) & 3, ii & 1, a[0], a[2]);
+            kfx::iqr_dequant<B>(rb, t4, ii >> 3, (ii >> 1) & 3, ii & 1, a[1], a[3]);
+        }, __half2float(__low2half(kfx::u2h(ra.d)))*U, __half2float(__low2half(kfx::u2h(rb.d)))*U);
+    }
+    if (warp >= 4) {
+        const pf_job jb = jobs[2*ni + warp - 4];   // its aoff: this group's
+        const uint4 * q = jb.dq + (size_t) r*4*32 + lane;
+        const uint4 w[4] = { __ldg(q), __ldg(q + 32), __ldg(q + 64), __ldg(q + 96) };
+        const uint16_t * s = (const uint16_t *) jb.ds;
+        item(jb, 0, std::integral_constant<int, 2>(), [&](const int c, const int q_, uint32_t * a) {
+            const uint32_t w8[8] = { w[2*c].x, w[2*c].y, w[2*c].z, w[2*c].w, w[2*c + 1].x, w[2*c + 1].y, w[2*c + 1].z, w[2*c + 1].w };
+            kfx::xh_dequant_w8(w8[2*q_], w8[2*q_ + 1], a);
+        }, bf(s[r*16 + g])*(16.f*XH), bf(s[r*16 + g + 8])*(16.f*XH));
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < m*16; i += 256) {
+        const int t = i >> 4, k = i & 15;
+        float v = sacc[0][t][k];
+#pragma unroll
+        for (int w = 1; w < 8; w++) v += sacc[w][t][k];
+        out[(size_t) t*H + r*16 + k] = v;
+    }
+}
+
 struct kfp_sizes {
     size_t xq, xqs, xq2, xqs2, act, slots, lg, sg, sel, wt, sh, tl, wl, inv, jobs, tab, total;
     int maxj;
@@ -942,6 +1121,12 @@ void kfp_pick(const int g, const int d, kfp_gu_fn & gu, kfp_dn_fn & dn) {
         case 66: kfp_set<6, 6>(gu, dn); break;
         default: GGML_ABORT("moe-kf-prompt: types");
     }
+}
+typedef void (*kfg_gu_fn)(const pf_job *, const int *, const int *, const float *, const __half *, __half *);
+typedef void (*kfg_dn_fn)(const pf_job *, const int *, const int *, const __half *, float *, int);
+void kfg_pick(const int g, const int d, kfg_gu_fn & gu, kfg_dn_fn & dn) {
+    dn = d == 0 ? k_kfg_down : d == 4 ? k_iqg_down<4> : d == 5 ? k_iqg_down<5> : k_iqg_down<6>;
+    gu = g == 0 ? k_kfg_gate_up<GT/8> : g == 4 ? (d == 4 ? k_iqg_gate_up<4, 4> : k_iqg_gate_up<4, 5>) : g == 5 ? (d == 4 ? k_iqg_gate_up<5, 4> : k_iqg_gate_up<5, 5>) : k_iqg_gate_up<6, 5>;   // iq6's columns go in iq5's order
 }
 int kfp_bits(const ggml_type t) { return t == GGML_TYPE_IQ4_K ? 4 : t == GGML_TYPE_IQ5_K ? 5 : t == GGML_TYPE_IQ6_K ? 6 : 0; }
 } // namespace
@@ -1021,11 +1206,13 @@ void ggml_cuda_moe_kf_prompt(ggml_backend_cuda_context & ctx, const ggml_cuda_mo
         GGML_ASSERT(ok);
         k_kfp_topk<<<C, NE, 0, st>>>(lg, sg, sel, wt, sh);
         k_kfp_jobs<<<1, NE, 0, st>>>(C, base, sel, wt, sh, jobs, tl, wl, nj, inv);
-        if (!iq && C <= GT && slots.n0 >= C && ggml_cuda_step_rows(32) == GT) {
+        if (C <= GT && slots.n0 >= C && ggml_cuda_step_rows(32) == GT) {
             __half * xh = slots.p[0];
-            k_kfg_input<<<C, 256, 0, st>>>(x, xh);
-            k_kfg_gate_up<2><<<dim3(2*GRP/16, std::min(maxj, 320)), 128, 0, st>>>(jobs, nj, tl, wl, xh, act);
-            k_kfg_down<<<H/16, 256, 0, st>>>(jobs, nj, tl, act, a.out + (size_t) t0*H, C);
+            kfg_gu_fn g_gu; kfg_dn_fn g_dn;
+            kfg_pick(bg, bd, g_gu, g_dn);
+            (bg == 0 ? k_kfg_input<0> : bg == 4 ? k_kfg_input<4> : k_kfg_input<5>)<<<C, 256, 0, st>>>(x, xh);
+            g_gu<<<dim3(2*GRP/16, std::min(maxj, 320)), iq ? 256 : 128, 0, st>>>(jobs, nj, tl, wl, xh, act);
+            g_dn<<<H/16, 256, 0, st>>>(jobs, nj, tl, act, a.out + (size_t) t0*H, C);
             continue;
         }
         f_xq<<<C, H/16, 0, st>>>(x, xq, xqs);
