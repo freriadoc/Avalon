@@ -8039,7 +8039,7 @@ static bool ggml_cuda_attn_raw_products(ggml_backend_cuda_context & ctx, const g
 static int ggml_cuda_ple_match(const ggml_cgraph * cgraph, const int i, ggml_cuda_ple_args & a, ggml_tensor ** gather) {
     static const bool on = !getenv("GGML_CUDA_PLE_DEC") || atoi(getenv("GGML_CUDA_PLE_DEC")) != 0;
     const ggml_tensor * first = cgraph->nodes[i];
-    if (!on || first->op != GGML_OP_RMS_NORM || first->ne[2] > 8 || first->ne[1] < 2 || first->ne[3] != 1) {
+    if (!on || first->op != GGML_OP_RMS_NORM || first->ne[2] > ggml_cuda_step_rows(2) || first->ne[1] < 2 || first->ne[3] != 1) {
         return -1;
     }
     const int64_t E = first->ne[0], hc = first->ne[1], T = first->ne[2];
@@ -8129,7 +8129,7 @@ static int ggml_cuda_ple_match(const ggml_cgraph * cgraph, const int i, ggml_cud
         if (ggml_cuda_is_view_or_noop(n) || own.count(n)) {
             continue;
         }
-        if (n->op == GGML_OP_CPY && n->src[0]->view_src == pad && n->src[0]->nb[1] == pad->nb[1] && n->src[0]->ne[0] == hist && f32(n, hist*E*hc) && a.n_slots < 8 &&
+        if (n->op == GGML_OP_CPY && n->src[0]->view_src == pad && n->src[0]->nb[1] == pad->nb[1] && n->src[0]->ne[0] == hist && f32(n, hist*E*hc) && a.n_slots < 16 &&
                 n->src[0]->view_offs % sizeof(float) == 0 && n->src[0]->view_offs/sizeof(float) <= (size_t) T) {
             a.slot[a.n_slots] = (float *) n->data;
             a.slot_col[a.n_slots++] = (int) (n->src[0]->view_offs/sizeof(float));

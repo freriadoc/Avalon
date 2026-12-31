@@ -691,13 +691,14 @@ static __global__ void __launch_bounds__(256) k_ple_dec_gate(const ggml_cuda_ple
 }
 // Second: a thread a channel: its window (the state, then the normed gated values), the dilated convolution, the output, and the
 // window's tail in every rollback slot. Every read of hidden precedes the write of its place
-static constexpr int PLE_DEC_HIST = 9, PLE_DEC_T = 8;
+static constexpr int PLE_DEC_HIST = 9;
+template <int TM>   // tokens at most
 static __global__ void __launch_bounds__(256) k_ple_dec_conv(const ggml_cuda_ple_args a) {
     const int c = blockIdx.x*256 + threadIdx.x, E = a.E, T = a.T, h = c / E, e = c - h*E;
     if (c >= a.hc*E) {
         return;
     }
-    float x[PLE_DEC_HIST + PLE_DEC_T], v[PLE_DEC_T], w[4];
+    float x[PLE_DEC_HIST + TM], v[TM], w[4];
 #pragma unroll
     for (int j = 0; j < PLE_DEC_HIST; ++j) {
         x[j] = a.state[(size_t) c*PLE_DEC_HIST + j];
@@ -710,12 +711,12 @@ static __global__ void __launch_bounds__(256) k_ple_dec_conv(const ggml_cuda_ple
     }
     const float wn = a.w_conv[c];
 #pragma unroll
-    for (int t = 0; t < PLE_DEC_T; ++t) {
+    for (int t = 0; t < TM; ++t) {
         v[t] = t < T ? a.value[(size_t) t*E + e] : 0.0f;
         x[PLE_DEC_HIST + t] = t < T ? v[t]*a.sc[2*((size_t) t*a.hc + h) + 1]*wn : 0.0f;
     }
 #pragma unroll
-    for (int t = 0; t < PLE_DEC_T; ++t) {
+    for (int t = 0; t < TM; ++t) {
         if (t < T) {
             const float y = w[0]*x[t] + w[1]*x[t + 3] + w[2]*x[t + 6] + w[3]*x[t + 9];
             const size_t o = ((size_t) t*a.hc + h)*E + e;
@@ -737,7 +738,11 @@ void ggml_cuda_ple_gate(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_arg
     CUDA_CHECK(cudaGetLastError());
 }
 void ggml_cuda_ple_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_args & a) {
-    GGML_ASSERT(a.kern == 4 && a.dil == 3 && a.T <= PLE_DEC_T);
-    k_ple_dec_conv<<<(a.hc*a.E + 255)/256, 256, 0, ctx.stream()>>>(a);
+    GGML_ASSERT(a.kern == 4 && a.dil == 3 && a.T <= 16);
+    if (a.T <= 8) {
+        k_ple_dec_conv<8><<<(a.hc*a.E + 255)/256, 256, 0, ctx.stream()>>>(a);
+    } else {
+        k_ple_dec_conv<16><<<(a.hc*a.E + 255)/256, 256, 0, ctx.stream()>>>(a);
+    }
     CUDA_CHECK(cudaGetLastError());
 }

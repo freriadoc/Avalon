@@ -19,7 +19,7 @@ struct ggml_cuda_ple_args {
     const float * w_key, * w_query, * w_conv;          // [hc][E]
     const void * conv_w; int conv_type;                // [hc*E][kern]
     float * out;                                       // hidden's place exactly, or elsewhere
-    float * slot[8]; int slot_col[8]; int n_slots;     // the rollback slots of the state and the window's column each starts from
+    float * slot[16]; int slot_col[16]; int n_slots;   // the rollback slots of the state and the window's column each starts from
     float * sc;                                        // [T*hc][2], set by the first launch
     float eps, score_scale, clamp_min;
     int E, hc, T, kern, dil;
