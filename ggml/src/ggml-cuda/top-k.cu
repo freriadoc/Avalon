@@ -1729,8 +1729,316 @@ static __global__ void __launch_bounds__(TOP_K_SEG_THR) k_top_k_seg(const float 
     write(m, [&](const int i) { return __ldcg(cand + place(i)); });
 }
 
+// The same past a few thousand columns, the blocks of a row together: a histogram summed over them finds the bin of the k-th largest key and the
+// keys of that bin alone are ranked (after QEngine's k_idx_sel_h, MIT, licenses/LICENSE-qengine). k_top_k_seg ranked its own columns in every block
+// (4 passes), then the candidates of all. A row that fits in one block stays there. The same columns at the same places (3090, 3 rows of 62 000:
+// 24.5 us, now 15.4; of 122 000: 35.4, now 16.5). The blocks of a launch wait for each other: all of them must be resident
+#define TOP_K_HIST_BINS 1024
+#define TOP_K_HIST_LIST 1024
+#define TOP_K_HIST_G    32
+struct top_k_hist_state {   // a row's, zero between launches
+    uint32_t hist[TOP_K_HIST_BINS];
+    uint32_t arrived, claimed, written, done, thr, thr_ok, pad[2];
+    uint32_t list[TOP_K_HIST_LIST];    // the keys of the threshold's bin
+    uint32_t count[TOP_K_HIST_G];      // a block's: 1 << 31 | columns above the threshold << 16 | at it
+};
+static __device__ top_k_hist_state g_top_k_hist[top_k_radix_fused_max_rows];
+static __device__ __forceinline__ int top_k_hist_bin(const uint32_t key) {   // 32 bins an octave from 2^-12 to 2^20, the ends open; monotone in the key
+    return min(max((int) (key >> 18) - (0x2000 + (127 - 12)*32), 0), TOP_K_HIST_BINS - 1);
+}
+static __device__ __forceinline__ uint32_t top_k_hist_ld(const uint32_t * p) { return *(const volatile uint32_t *) p; }
+
+static __global__ void __launch_bounds__(TOP_K_SEG_THR) k_top_k_hist(const float * src, int * dst, const int ncols, const int k, const int cap, const int * n_live) {
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+    extern __shared__ uint32_t keys[];   // cap: a short row, or a block's share of the longest
+    __shared__ __align__(16) uint32_t hist[TOP_K_HIST_BINS];
+    __shared__ uint32_t gm[TOP_K_SEG_RUNS], em[TOP_K_SEG_RUNS], offs[TOP_K_SEG_RUNS], warp_tot[TOP_K_SEG_THR/32], sel[4];
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, s = blockIdx.x, S = gridDim.x, row = blockIdx.y;
+    const uint32_t below = (1u << lane) - 1;
+    const float * row_src = src + (size_t) row*ncols;
+    int * row_dst = dst + (size_t) row*k;
+    if (*n_live <= k) {   // top_k_qsa_tail::all_live
+        for (int c = tid; s == 0 && c < k; c += TOP_K_SEG_THR) {
+            row_dst[c] = c;
+        }
+        return;
+    }
+    const int live = min(*n_live, ncols);
+    const bool one = live <= cap;   // a short row: its first block alone
+    if (one && s > 0) {
+        return;
+    }
+    const int lo = one ? 0 : (int) ((long long) live*s/S), n = (one ? live : (int) ((long long) live*(s + 1)/S)) - lo;
+    top_k_hist_state & st = g_top_k_hist[row];
+    for (int i = tid; !one && i < TOP_K_HIST_BINS; i += TOP_K_SEG_THR) {
+        hist[i] = 0;
+    }
+    {
+        uint32_t x[8];
+        for (int base = tid; base < n; base += 8*TOP_K_SEG_THR) {
+#pragma unroll
+            for (int u = 0; u < 8; u++) {
+                const int i = base + u*TOP_K_SEG_THR;
+                x[u] = i < n ? top_k_float_to_ordered(row_src[lo + i]) : 0;
+            }
+#pragma unroll
+            for (int u = 0; u < 8; u++) {
+                const int i = base + u*TOP_K_SEG_THR;
+                if (i < n) {
+                    keys[i] = x[u];
+                }
+            }
+        }
+    }
+    __syncthreads();
+    int rank = k;        // what is left to take among the keys at the threshold
+    uint32_t kth;
+    if (one) {
+        kth = top_k_seg_kth([&](const int i) { return keys[i]; }, n, rank, hist, sel);
+    } else {
+        // the row's histogram, summed over its blocks, finds the bin of the k-th largest key; the keys of that bin alone are ranked
+        for (int i = tid; i < n; i += TOP_K_SEG_THR) {
+            atomicAdd(&hist[top_k_hist_bin(keys[i])], 1u);
+        }
+        __syncthreads();
+        for (int i = tid; i < TOP_K_HIST_BINS; i += TOP_K_SEG_THR) {
+            if (hist[i]) {
+                atomicAdd(&st.hist[i], hist[i]);
+            }
+        }
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            atomicAdd(&st.arrived, 1u);
+            while (top_k_hist_ld(&st.arrived) != (uint32_t) S) {
+                __nanosleep(20);
+            }
+            __threadfence();
+        }
+        __syncthreads();
+        if (tid < 256) {   // thread t: bins 1023 - 4 t down to 1020 - 4 t
+            uint32_t h[4], c = 0;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                h[i] = __ldcg(st.hist + 1023 - 4*tid - i);
+                c += h[i];
+            }
+            uint32_t incl = c;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const uint32_t v = __shfl_up_sync(0xffffffffu, incl, o);
+                incl += lane >= o ? v : 0;
+            }
+            if (lane == 31) {
+                warp_tot[warp] = incl;
+            }
+            offs[tid] = incl;
+            gm[tid]   = c;
+        }
+        __syncthreads();
+        if (tid < 256) {
+            uint32_t hi = offs[tid];
+#pragma unroll
+            for (int w = 0; w < 8; w++) {
+                hi += w < warp ? warp_tot[w] : 0;
+            }
+            uint32_t acc = hi - gm[tid];
+            if (acc < (uint32_t) k && hi >= (uint32_t) k) {
+                int b = 1023 - 4*tid;
+                uint32_t h = __ldcg(st.hist + b);
+                while (acc + h < (uint32_t) k) {
+                    acc += h;
+                    h = __ldcg(st.hist + --b);
+                }
+                sel[0] = b;
+                sel[1] = acc;
+                sel[2] = h;
+            }
+        }
+        __syncthreads();
+        const int bin = sel[0], nb = sel[2];
+        rank = k - (int) sel[1];
+        __syncthreads();
+        if (nb <= TOP_K_HIST_LIST) {
+            uint32_t mine = 0;
+            for (int i = tid; i < n; i += TOP_K_SEG_THR) {
+                mine += top_k_hist_bin(keys[i]) == bin;
+            }
+            if (mine) {
+                uint32_t at = atomicAdd(&st.claimed, mine);
+                for (int i = tid; i < n; i += TOP_K_SEG_THR) {
+                    if (top_k_hist_bin(keys[i]) == bin) {
+                        st.list[at++] = keys[i];
+                    }
+                }
+                __threadfence();
+                atomicAdd(&st.written, mine);
+            }
+            if (tid == 0) {
+                while (top_k_hist_ld(&st.written) != (uint32_t) nb) {
+                    __nanosleep(20);
+                }
+                __threadfence();
+            }
+            __syncthreads();
+            // bit by bit from the top: how many of the keys that share the answer's bits so far have a one next
+            for (int i = tid; i < nb; i += TOP_K_SEG_THR) {
+                hist[i] = __ldcg(st.list + i);
+            }
+            __syncthreads();
+            const int hi_bit = bin == 0 || bin == TOP_K_HIST_BINS - 1 ? 31 : 17;
+            const uint32_t x0 = tid < nb ? hist[tid] : 0, x1 = tid + TOP_K_SEG_THR < nb ? hist[tid + TOP_K_SEG_THR] : 0;
+            kth = hi_bit == 31 ? 0 : hist[0] >> 18 << 18;
+            for (int b = hi_bit; b >= 0; b--) {
+                const uint32_t want = (kth >> b) | 1u;
+                int c = __syncthreads_count(tid < nb && (x0 >> b) == want);
+                if (nb > TOP_K_SEG_THR) {
+                    c += __syncthreads_count(tid + TOP_K_SEG_THR < nb && (x1 >> b) == want);
+                }
+                if (c >= rank) {
+                    kth |= 1u << b;
+                } else {
+                    rank -= c;
+                }
+            }
+        } else {   // many near keys: the row's first block ranks them all
+            if (s == 0) {
+                rank = k;
+                kth  = top_k_seg_kth([&](const int i) { return top_k_float_to_ordered(row_src[i]); }, live, rank, hist, sel);
+                if (tid == 0) {
+                    st.thr = kth;
+                    st.claimed = rank;
+                    __threadfence();
+                    atomicExch(&st.thr_ok, 1u);
+                }
+            } else {
+                if (tid == 0) {
+                    while (top_k_hist_ld(&st.thr_ok) == 0) {
+                        __nanosleep(32);
+                    }
+                    __threadfence();
+                    sel[0] = __ldcg(&st.thr);
+                    sel[1] = __ldcg(&st.claimed);
+                }
+                __syncthreads();
+                kth  = sel[0];
+                rank = sel[1];
+            }
+        }
+        __syncthreads();
+    }
+    for (int base = 0; base < n; base += TOP_K_SEG_THR) {
+        const int i = base + tid;
+        const uint32_t x = i < n ? keys[i] : 0;
+        const uint32_t g = __ballot_sync(0xffffffffu, i < n && x > kth), e = __ballot_sync(0xffffffffu, i < n && x == kth);
+        const int run = base/32 + warp;
+        if (lane == 0 && run*32 < n) {
+            gm[run] = g;
+            em[run] = e;
+        }
+    }
+    __syncthreads();
+    top_k_seg_scan(gm, em, (n + 31)/32, offs, warp_tot);
+    int g0 = 0, e0 = 0;   // the columns of the blocks before this one: above the threshold, at it
+    if (!one) {
+        const int last = (n + 31)/32 - 1;
+        if (tid == 0) {
+            atomicExch(&st.count[s], 1u << 31 | (((offs[last] >> 16) + __popc(gm[last])) << 16) | (uint32_t) min((int) (offs[last] & 0xffff) + __popc(em[last]), k));
+        }
+        uint32_t c = 0;
+        if (tid < s) {   // s < 32
+            while (((c = top_k_hist_ld(&st.count[tid])) >> 31) == 0) {
+                __nanosleep(20);
+            }
+            c &= 0x7fffffffu;
+        }
+        if (tid < 32) {
+#pragma unroll
+            for (int o = 16; o; o >>= 1) {
+                c += __shfl_xor_sync(0xffffffffu, c, o);   // (at most k above in all; at the threshold up to 31 k: 15872 < 65536)
+            }
+        }
+        if (tid == 0) {
+            sel[0] = c;
+        }
+        __syncthreads();
+        g0 = sel[0] >> 16;
+        e0 = sel[0] & 0xffff;
+    }
+    // the row's columns: those above the k-th key in their order, then the first ones at it
+    for (int run = warp; run*32 < n; run += TOP_K_SEG_THR/32) {
+        const uint32_t g = gm[run], e = em[run], off = offs[run];
+        if ((g >> lane) & 1) {
+            row_dst[g0 + (off >> 16) + __popc(g & below)] = lo + run*32 + lane;
+        } else if ((e >> lane) & 1) {
+            const int eb = e0 + (int) (off & 0xffff) + __popc(e & below);
+            if (eb < rank) {
+                row_dst[k - rank + eb] = lo + run*32 + lane;
+            }
+        }
+    }
+    if (one) {
+        return;
+    }
+    // the row's last block leaves the state as it found it
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        sel[0] = atomicAdd(&st.done, 1u) == (uint32_t) S - 1;
+    }
+    __syncthreads();
+    if (sel[0]) {
+        for (int i = tid; i < TOP_K_HIST_BINS; i += TOP_K_SEG_THR) {
+            st.hist[i] = 0;
+        }
+        if (tid < TOP_K_HIST_G) {
+            st.count[tid] = 0;
+        }
+        if (tid == 0) {
+            st.arrived = st.claimed = st.written = st.done = st.thr_ok = 0;
+        }
+    }
+}
+
 static int top_k_seg_chunk(const int ncols) { return std::max(TOP_K_SEG_COLS, GGML_PAD((ncols + TOP_K_SEG_MAX - 1)/TOP_K_SEG_MAX, 32)); }
 static int top_k_seg_count(const int ncols) { return (ncols + top_k_seg_chunk(ncols) - 1)/top_k_seg_chunk(ncols); }
+
+// false if not launched (GGML_CUDA_TOPK_HIST=0: never)
+static bool top_k_hist_cuda(const float * src, int * dst, const int ncols, const int nrows, const int k, const int * n_live, cudaStream_t stream) {
+    static const bool on = !getenv("GGML_CUDA_TOPK_HIST") || atoi(getenv("GGML_CUDA_TOPK_HIST")) != 0;
+    if (!on || !n_live || nrows > top_k_radix_fused_max_rows || k > 512 || k >= ncols) {
+        return false;
+    }
+    int device = 0, n_sm = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&n_sm, cudaDevAttrMultiProcessorCount, device));
+    // the most blocks a row such that two launches of two streams are resident together (each would wait for its own blocks for ever)
+    for (int S = TOP_K_HIST_G; S >= 8; S -= 4) {
+        const int cap = std::max(TOP_K_SEG_COLS, (int) GGML_PAD((ncols + S - 1)/S, 32));
+        if (cap > TOP_K_SEG_RUNS*32) {
+            return false;
+        }
+        const size_t smem = cap*sizeof(uint32_t);
+        static size_t smem_max[GGML_CUDA_MAX_DEVICES] = {};
+        if (smem > smem_max[device]) {
+            if (cudaFuncSetAttribute(k_top_k_hist, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            smem_max[device] = smem;
+        }
+        int per_sm = 0;
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_top_k_hist, TOP_K_SEG_THR, smem));
+        if (S*nrows*2 <= per_sm*n_sm) {
+            k_top_k_hist<<<dim3(S, nrows), TOP_K_SEG_THR, smem, stream>>>(src, dst, ncols, k, cap, n_live);
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+    }
+    return false;
+}
 
 // false if not launched (GGML_CUDA_TOPK_SEG=0: never)
 static bool top_k_seg_cuda(char * scratch, const size_t scratch_bytes, const float * src, int * dst, const int ncols, const int nrows,
@@ -1773,6 +2081,9 @@ void ggml_cuda_top_k_live(ggml_cuda_pool & pool, const float * src, int * dst, i
         cudaStream_t stream, char * scratch) {
 #if !defined(GGML_USE_HIP)
     if (nrows <= top_k_radix_fused_max_rows) {
+        if (top_k_hist_cuda(src, dst, ncols, nrows, k, n_live, stream)) {
+            return;
+        }
         const size_t need = top_k_live_scratch_bytes(ncols, nrows);
         ggml_cuda_pool_alloc<char> tmp(pool);
         if (!scratch) {
