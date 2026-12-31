@@ -114,6 +114,7 @@ bool ggml_cuda_host_rows_node(ggml_backend_cuda_context & ctx, ggml_tensor * nod
 
 // EXL3 weights are not part of this tree: every path below that tests for them is dead.
 int64_t ggml_cuda_qattn_query_min_kv();   // qattn-i8.cu
+cudaError_t ggml_cuda_memory_info(int device, size_t * free, size_t * total);   // ggml-cuda.cu: cudaMemGetInfo less what the driver announces and never gives
 bool ggml_cuda_qsa_list(int type_k, int type_v, int d_head, int n_head_q, int n_head_kv);   // qattn-i8.cu
 
 static inline bool ggml_type_is_exl3(ggml_type) { return false; }
@@ -2729,7 +2730,7 @@ static bool moe_cache_prepare_budget(
     ggml_cuda_moe_kf_reserve();
     size_t free_memory = 0;
     size_t total_memory = 0;
-    cudaError_t error = cudaMemGetInfo(&free_memory, &total_memory);
+    cudaError_t error = ggml_cuda_memory_info(device.logical, &free_memory, &total_memory);
     if (!moe_cache_cuda_ok(device, error, "memory query", false)) {
         device.dead.store(true);
         return false;

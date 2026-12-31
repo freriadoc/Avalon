@@ -232,6 +232,63 @@ void ggml_cuda_vtrack_free(void * ptr) {
 }
 #endif
 
+// The driver can announce as free memory it never gives: 158 MiB on an RTX 3090 under 595.91.07, the card empty or full. A cache sized
+// on the announced figure left that much less than its reserve: captured graphs refused, then the server stopped for 2 MiB. Asked for
+// once a card, at the first reading (14 ms there): the largest block given, freed at once
+static size_t ggml_cuda_memory_withheld(int device, size_t free) {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static std::mutex mutex;
+    static std::map<int, size_t> known;
+    constexpr size_t MiB = 1024 * 1024, step = 16 * MiB, most = 512 * MiB;
+    const int physical = ggml_cuda_get_physical_device(device);
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto it = known.find(physical);
+    if (it != known.end()) {
+        return it->second;
+    }
+    int integrated = 0;
+    if (free < 2 * most || cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, physical) != cudaSuccess || integrated) {
+        return 0;
+    }
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = physical;
+    size_t granularity = 0;
+    size_t withheld = 0;
+    if (cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS && granularity > 0) {
+        for (size_t k = 0; k <= most; k += step) {
+            CUmemGenericAllocationHandle handle;
+            const CUresult result = cuMemCreate(&handle, (free - k) / granularity * granularity, &prop, 0);
+            if (result == CUDA_SUCCESS) {
+                CU_CHECK(cuMemRelease(handle));
+                withheld = k;
+                break;
+            }
+            if (result != CUDA_ERROR_OUT_OF_MEMORY) {
+                break;
+            }
+        }
+    }
+    known[physical] = withheld;
+    if (withheld > 0) {
+        GGML_LOG_INFO("%s: device %d: %zu MiB announced as free are never given by the driver, not counted\n", __func__, physical, withheld / MiB);
+    }
+    return withheld;
+#else
+    (void) device; (void) free;
+    return 0;
+#endif
+}
+
+cudaError_t ggml_cuda_memory_info(int device, size_t * free, size_t * total) {
+    const cudaError_t err = cudaMemGetInfo(free, total);
+    if (err == cudaSuccess) {
+        *free -= std::min(*free, ggml_cuda_memory_withheld(device, *free));
+    }
+    return err;
+}
+
 // virtual devices sharing one physical GPU: from the physical free / total memory, those of logical device `device`
 // as if it were a card of its own of total/N: its share of the total, minus what it allocated, minus its share of what
 // nobody counted (runtime, queues, other processes)
@@ -4953,7 +5010,7 @@ static bool ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, gg
     bool low = false;
 #if !defined(GGML_USE_HIP)
     size_t mem_free = 0, mem_total = 0;
-    low = cudaMemGetInfo(&mem_free, &mem_total) == cudaSuccess && mem_free < (size_t) 48 << 20;
+    low = ggml_cuda_memory_info(cuda_ctx->device, &mem_free, &mem_total) == cudaSuccess && mem_free < (size_t) 48 << 20;
 #endif
     while (true) {
         const cudaError_t err = low ? cudaErrorMemoryAllocation : cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
@@ -13546,7 +13603,7 @@ static int ggml_cuda_physical_device_share_count(int device) {
 void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total) {
     ggml_cuda_set_device(device);
 
-    CUDA_CHECK(cudaMemGetInfo(free, total));
+    CUDA_CHECK(ggml_cuda_memory_info(device, free, total));
 
     // virtual devices sharing one physical GPU: each reports the memory of a card of its own of total/N
     ggml_cuda_virtual_memory(device, free, total);
@@ -13692,7 +13749,7 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
 static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     ggml_cuda_set_device(ctx->device);
-    cudaError_t err = cudaMemGetInfo(free, total);
+    cudaError_t err = ggml_cuda_memory_info(ctx->device, free, total);
     if (err != cudaSuccess) {
         (void)cudaGetLastError();
         GGML_LOG_WARN("%s: cudaMemGetInfo failed (%s), returning 0/0\n", __func__, cudaGetErrorString(err));
