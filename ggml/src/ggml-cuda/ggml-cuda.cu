@@ -10813,7 +10813,7 @@ static int ggml_cuda_moe4_match(ggml_backend_cuda_context & ctx, const ggml_cgra
             return -1;
         }
         const ggml_tensor * ns[4] = { gate_n, up_n, down_n, act_n };   // outputs nobody writes, kept apart by graph_optimize
-        for (const int k : { 0, 2, 1, 3 }) {   // the down first: past 4,096 rows it may lie where up's was
+        for (const int k : { 0, 2, 1, 3 }) {   // the down first
             bool ok = ns[k] && apart(ns[k], x) && apart(ns[k], out);
             for (int j = 0; j < 4; j++) {
                 ok = ok && (!a.scratch[j] || apart(ns[k], ns[j]));
@@ -12436,13 +12436,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         ggml_cuda_router_thin_reorder(cuda_ctx->device, cgraph);
     }
     if (kf_prompt) {   // moe-kf-prompt.cu: the block's input read, and its scratch (the down's output) used, until the block's output is written
-        ggml_tensor * x = nullptr, * down = nullptr, * gate = nullptr, * more[2] = { nullptr, nullptr };   // more: up's and the activation's, up to 4,096 rows only (under the largest batch's memory)
+        ggml_tensor * x = nullptr, * down = nullptr, * gate = nullptr, * more[2] = { nullptr, nullptr };   // more: up's and the activation's: with them a pass takes 8,192 tokens, with the gate's alone 4/9 of the batch
         for (int i = 0; i < cgraph->n_nodes; i++) {
             ggml_tensor * n = cgraph->nodes[i];
             if      (n->op == GGML_OP_MUL_MAT && strncmp(n->name, "ffn_moe_logits-", 15) == 0)    { x = n->src[1]; down = gate = more[0] = more[1] = nullptr; }
             else if (n->op == GGML_OP_MUL_MAT_ID && strncmp(n->name, "ffn_moe_gate-", 13) == 0) { gate = n; }
-            else if (n->op == GGML_OP_MUL_MAT_ID && strncmp(n->name, "ffn_moe_up-", 11) == 0 && n->ne[2] <= 4096) { more[0] = n; }
-            else if (strncmp(n->name, "ffn_moe_swiglu-", 15) == 0 && n->ne[2] <= 4096) { more[1] = n; }
+            else if (n->op == GGML_OP_MUL_MAT_ID && strncmp(n->name, "ffn_moe_up-", 11) == 0) { more[0] = n; }
+            else if (strncmp(n->name, "ffn_moe_swiglu-", 15) == 0) { more[1] = n; }
             else if (n->op == GGML_OP_MUL_MAT_ID && strncmp(n->name, "ffn_moe_down-", 13) == 0) { down = n; }
             else if (x && down && n->op == GGML_OP_ADD && strncmp(n->name, "ffn_out-", 8) == 0) {
                 params->add_alloc_dep(params->user_data, x, n);
