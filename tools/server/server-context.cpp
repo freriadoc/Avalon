@@ -2462,7 +2462,7 @@ private:
             timed_tokens.push_back(timed_tokens[timed_tokens.size() - n_text]);
         }
         for (const bool greedy : { true, false }) {
-            if (n_timed == 0 || (!greedy && params_base.sampling.temp <= 0.0f)) {
+            if (n_timed == 0 || (!greedy && (params_base.sampling.temp <= 0.0f || params_base.speculative.draft.copy_timed))) {   // the copies' length: greedy alone
                 continue;
             }
             json body = { { "cache_prompt", false }, { "n_predict", n_timed*(n_max + 1) } };
@@ -5590,9 +5590,6 @@ private:
                     }
                     GGML_ASSERT(kept && "the last batch was not the tree");
                     slot.spec_parent.clear();
-                    if (slot.timed_n > 0 && --slot.timed_n == 0) {
-                        slot.n_predict_max = std::min(slot.n_predict_max, (int32_t) (slot.stats.n_gen + accepted.size()));
-                    }
                     if (g_spec_timing.on) g_spec_timing.add_x(4, sa0);
                 } else if (slot.warm_k >= 0) {
                     // the warm-up: every draft accepted, so that the injection of k + 1 tokens follows the verification
@@ -5622,6 +5619,10 @@ private:
                 slot.spec_i_batch.clear();
 
                 GGML_ASSERT(accepted.size() >= 1);
+
+                if (slot.timed_n > 0 && --slot.timed_n == 0) {
+                    slot.n_predict_max = std::min(slot.n_predict_max, (int32_t) (slot.stats.n_gen + accepted.size()));
+                }
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
