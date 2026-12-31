@@ -1167,9 +1167,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SSM_CONV_DIL",
     "PLE_MIX",
     "DFLASH_CONV",
+    "DRAW",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1289,9 +1290,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "ssm_conv_dil(x)",
     "ple_mix(x)",
     "dflash_conv(x)",
+    "draw(x)",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6865,6 +6867,48 @@ struct ggml_tensor * ggml_win_attn(
     result->src[6] = kv_v;
     result->src[7] = cells;
 
+    return result;
+}
+
+struct ggml_tensor * ggml_draw(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * logits,
+        struct ggml_tensor  * u,
+        int32_t               k,
+        float                 top_p,
+        float                 min_p,
+        float                 temp) {
+    const int64_t n = ggml_nrows(logits);
+    GGML_ASSERT(logits->type == GGML_TYPE_F32 && u->type == GGML_TYPE_F32 && ggml_nelements(u) >= n);
+    GGML_ASSERT(k >= 1 && k <= logits->ne[0] && temp > 0.0f);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n*(1 + 3*(int64_t) k));
+
+    ggml_set_op_params_i32(result, 0, k);
+    ggml_set_op_params_f32(result, 1, top_p);
+    ggml_set_op_params_f32(result, 2, min_p);
+    ggml_set_op_params_f32(result, 3, temp);
+
+    result->op     = GGML_OP_DRAW;
+    result->src[0] = logits;
+    result->src[1] = u;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_draw_part(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * draw,
+        int32_t               part,
+        int64_t               row) {
+    GGML_ASSERT(draw->op == GGML_OP_DRAW && part >= 0 && part <= 3);
+    const int64_t n = ggml_nrows(draw->src[0]), k = ggml_get_op_params_i32(draw, 0);
+    const int64_t at = part == 0 ? row : n + ((part - 1)*n + row)*k;
+
+    struct ggml_tensor * result = ggml_view_1d(ctx, draw, part == 0 ? 1 : k, at*sizeof(int32_t));
+    if (part >= 2) {
+        result->type = GGML_TYPE_F32;   // (words of the same size)
+    }
     return result;
 }
 

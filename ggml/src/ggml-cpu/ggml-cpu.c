@@ -2373,6 +2373,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 GGML_ABORT("GGML_OP_WIN_ATTN has no CPU implementation");
             } break;
+        case GGML_OP_DRAW:
+            {
+                GGML_ABORT("GGML_OP_DRAW has no CPU implementation");
+            } break;
         case GGML_OP_DSV4_HC_COMB:
             {
                 ggml_compute_forward_dsv4_hc_comb(params, tensor);
@@ -2732,6 +2736,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_QSA_SELECT:
         case GGML_OP_QSA_DECODE:
         case GGML_OP_WIN_ATTN:
+        case GGML_OP_DRAW:
             {
                 n_tasks = 1;
             } break;

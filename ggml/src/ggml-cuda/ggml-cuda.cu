@@ -64,6 +64,7 @@
 #include "ggml-cuda/scale.cuh"
 #include "ggml-cuda/snake.cuh"
 #include "ggml-cuda/softcap.cuh"
+#include "ggml-cuda/draw.cuh"
 #include "ggml-cuda/softmax.cuh"
 #include "ggml-cuda/ssm-conv.cuh"
 #include "ggml-cuda/dflash-conv.cuh"
@@ -4170,6 +4171,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_QSA_DECODE:
             ggml_cuda_op_qsa_decode(ctx, dst);
+            break;
+        case GGML_OP_DRAW:
+            ggml_cuda_op_draw(ctx, dst);
             break;
         case GGML_OP_WIN_ATTN:
             if (ggml_get_op_params_i32(dst, 0) == 1) {
@@ -14343,6 +14347,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return true;
         case GGML_OP_QSA_DECODE:
             return ggml_cuda_qsa_decode_supported(op);
+        case GGML_OP_DRAW:
+            return ggml_cuda_draw_supported(op);
         case GGML_OP_WIN_ATTN:
             return ggml_get_op_params_i32(op, 0) == 2 ? ggml_cuda_draft_attn_supported(dev_ctx->device, op) :
                    ggml_get_op_params_i32(op, 0) == 1 ? ggml_cuda_glob_attn_supported(dev_ctx->device, op) : ggml_cuda_win_attn_supported(dev_ctx->device, op);

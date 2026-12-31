@@ -4512,3 +4512,54 @@ int32_t llama_sampler_backend_head_k(const llama_sampler * sampler) {
     }
     return 0;
 }
+
+ggml_tensor * llama_sampler_backend_draw(const llama_sampler * sampler, ggml_context * ctx, ggml_tensor * logits) {
+    static const bool on = !getenv("LLAMA_DRAW") || atoi(getenv("LLAMA_DRAW")) != 0;
+    if (!on || sampler == nullptr || sampler->iface != &llama_sampler_chain_i || logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(logits)) {
+        return nullptr;
+    }
+    const auto * chain = (const llama_sampler_chain *) sampler->ctx;
+    int32_t k = 0;
+    int     stage = 0;   // 1: top-k, 2: top-p, 3: min-p, 4: the temperature, 5: dist; each at most once, in this order
+    float   top_p = 1.0f, min_p = 0.0f, temp = 1.0f;
+    ggml_tensor * u = nullptr;
+    for (const auto & e : chain->samplers) {
+        const llama_sampler * s = e.ptr;
+        if (!e.is_backend) {
+            return nullptr;
+        }
+        if (s->iface == &llama_sampler_empty_i || (s->iface == &llama_sampler_penalties_i && ((const llama_sampler_penalties *) s->ctx)->is_disabled())) {
+            continue;
+        }
+        int at = 0;
+        if (s->iface == &llama_sampler_top_k_i) {
+            at = 1;
+            k  = ((const llama_sampler_top_k *) s->ctx)->k;
+        } else if (s->iface == &llama_sampler_top_p_i) {
+            at    = 2;
+            top_p = ((const llama_sampler_top_p *) s->ctx)->p;
+        } else if (s->iface == &llama_sampler_min_p_i) {
+            at    = 3;
+            min_p = ((const llama_sampler_min_p *) s->ctx)->p;
+        } else if (s->iface == &llama_sampler_temp_i) {
+            at   = 4;
+            temp = ((const llama_sampler_temp *) s->ctx)->temp;
+        } else if (s->iface == &llama_sampler_temp_ext_i && ((const llama_sampler_temp_ext *) s->ctx)->delta <= 0.0f) {
+            at   = 4;
+            temp = ((const llama_sampler_temp_ext *) s->ctx)->temp;
+        } else if (s->iface == &llama_sampler_dist_i) {
+            at = 5;
+            u  = ((const llama_sampler_dist *) s->ctx)->inp_uniform;
+        }
+        if (at <= stage || (stage == 0 && at != 1)) {
+            return nullptr;
+        }
+        stage = at;
+    }
+    if (stage != 5 || k < 1 || k > logits->ne[0] || !(temp > 0.0f) || ggml_nelements(u) < ggml_nrows(logits)) {
+        return nullptr;
+    }
+    ggml_tensor * draw = ggml_draw(ctx, logits, u, k, top_p, min_p, temp);
+    auto * device = chain->init_buft ? ggml_backend_buft_get_device(chain->init_buft) : nullptr;
+    return device && ggml_backend_dev_supports_op(device, draw) ? draw : nullptr;
+}

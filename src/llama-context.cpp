@@ -2613,6 +2613,26 @@ static void copy_tensor_async_rows(
                 continue;
             }
         }
+        if (counts) {   // the rows of one node's result, one behind the other (ggml_draw): one copy
+            size_t n = 1;
+            while (i + n < tensors.size() && tensors[i + n] && tensors[i + n]->view_src && tensors[i + n]->view_src == tensor->view_src &&
+                    ggml_nelements(tensors[i + n]) == (int64_t) n_elements &&
+                    (char *) tensors[i + n]->data == (char *) tensor->data + n*n_elements*sizeof(T)) {
+                n++;
+            }
+            if (n >= 2) {
+                GGML_ASSERT((size_t) (row + n - 1)*stride + n_elements <= dst.size && row + n <= counts->size());
+                ggml_tensor span = *tensor;
+                span.type = GGML_TYPE_I8;
+                span.ne[0] = (int64_t) (n*n_elements*sizeof(T));
+                span.nb[0] = 1;
+                span.nb[1] = span.nb[2] = span.nb[3] = span.ne[0];
+                ggml_backend_tensor_get_2d_async(backend, &span, row_ptr, 0, n_elements*sizeof(T), n, n_elements*sizeof(T), stride*sizeof(T));
+                std::fill_n(counts->begin() + row, n, (uint32_t) n_elements);
+                i += n - 1;
+                continue;
+            }
+        }
         ggml_backend_tensor_get_async(backend, tensor, row_ptr, 0, ggml_nbytes(tensor));
 
         if (counts) {

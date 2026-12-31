@@ -616,6 +616,7 @@ extern "C" {
         GGML_OP_SSM_CONV_DIL,
         GGML_OP_PLE_MIX,
         GGML_OP_DFLASH_CONV,
+        GGML_OP_DRAW,
 
         GGML_OP_COUNT,
     };
@@ -2926,6 +2927,24 @@ extern "C" {
             int32_t               layer,
             float                 q_scale,
             float                 freq_base);
+
+    // GGML_OP_DRAW: the token of every row of logits (F32 [n_vocab, n], contiguous): the k best, of those top-p, then min-p, the temperature, and
+    // the draw u (F32, one a row, in [0, 1)). The result, 4-byte words: tokens [n] | candidates [k, n] | logits [k, n] | probabilities [k, n],
+    // which ggml_draw_part views (part 0 to 3 of a row; I32, I32, F32, F32). Built for a backend that supports it only
+    GGML_API struct ggml_tensor * ggml_draw(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * logits,
+            struct ggml_tensor  * u,
+            int32_t               k,
+            float                 top_p,
+            float                 min_p,
+            float                 temp);
+
+    GGML_API struct ggml_tensor * ggml_draw_part(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * draw,
+            int32_t               part,
+            int64_t               row);
 
     GGML_API struct ggml_tensor * ggml_qsa_decode(
             struct ggml_context * ctx,

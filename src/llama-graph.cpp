@@ -4393,6 +4393,21 @@ void llm_graph_context::build_sampling() const {
         ((int32_t *) res->t_logits->op_params)[4] = all ? k_max : 0;   // ggml_set_op_params_i32 is ggml-internal
     }
 
+    // one sequence, a usual chain: every row's draw in one node
+    if (samplers.size() == 1 && n_rows > 0 && sampling_rows.size() == 1 && sampling_rows.begin()->first == samplers.begin()->first &&
+            ggml_nrows(res->t_logits) == n_rows) {
+        if (ggml_tensor * draw = llama_sampler_backend_draw(samplers.begin()->second, ctx0, res->t_logits)) {
+            ggml_set_output(draw);
+            for (uint32_t row = 0; row < n_rows; ++row) {
+                ggml_build_forward_expand(gf, res->t_sampled[row]        = ggml_draw_part(ctx0, draw, 0, row));
+                ggml_build_forward_expand(gf, res->t_candidates[row]     = ggml_draw_part(ctx0, draw, 1, row));
+                ggml_build_forward_expand(gf, res->t_sampled_logits[row] = ggml_draw_part(ctx0, draw, 2, row));
+                ggml_build_forward_expand(gf, res->t_sampled_probs[row]  = ggml_draw_part(ctx0, draw, 3, row));
+            }
+            return;
+        }
+    }
+
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
     // (only when the ubatch outputs no row: a copy of all the logits otherwise, 19.6 us for 5 rows of 248,320 on RDNA3)
     ggml_tensor * logits_t = res->t_logits->ne[1] > 0 ? res->t_logits : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
