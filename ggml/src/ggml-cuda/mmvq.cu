@@ -3596,7 +3596,7 @@ static void ggml_cuda_head_screen_check(const ggml_cuda_head_screen_state & s, c
 // (hp_full) or, when the sampler takes its k best rows, pruned
 //
 // 1: on (no byte more of VRAM: each row's planes take the row's own bytes; a small buffer for the candidates and the list);
-// 2: the pruned output checked against hp_full's (hp_check). On by default under HIP, off on NVIDIA (not measured there). A product is pruned when llama
+// 2: the pruned output checked against hp_full's (hp_check). On by default. A product is pruned when llama
 // marks it (op_params[4] = k, build_sampling: every output row sampled on the device by a greedy or a top-k).
 // Every product with the head goes through the planes (ggml_cuda_mul_mat routes it here, chunks of <= 8 columns; no
 // fusion); a read of its bytes (ggml_backend_tensor_get: the MTP draft's head cut from it) gets the Q8_0 rows back
@@ -3608,7 +3608,7 @@ static int ggml_cuda_head_prune_mode() {
 #if defined(GGML_USE_HIP)
         return env ? atoi(env) : 1;   // RX 7900 XT, Qwen4 + MTP: the step -2.9 % (greedy), -1.5 % (top-k 20), -0.9 % (no -bs)
 #else
-        return env ? atoi(env) : 0;   // NVIDIA: not measured (mmvq's own Q8_0 head paths)
+        return env ? atoi(env) : 1;   // RTX 3090, Qwen4 IQ4_K + DFlash2: the step 7.95 -> 7.52 ms
 #endif // defined(GGML_USE_HIP)
     }();
     return mode;
