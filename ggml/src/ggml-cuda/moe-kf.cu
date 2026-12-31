@@ -776,6 +776,58 @@ __global__ void __launch_bounds__(256, 3) k_iq_gate_up(const kf_job * __restrict
     if (n1 < m) store_at(ab + (size_t) n1*KG, col, kf_silu(acc[1])*acc[3]*jw[(job >> 2)*KT + n1]);
 }
 
+// iq4: blocks that stay and take the tiles in turn, a warp two blocks of 256 columns, FP16 sums (3090, cold weights, 1 / 2 / 3 / 4 / 6 rows: 15.5 / 22.6 / 29.7 / 35.3 / 46.7 ->
+// 14.6 / 21.7 / 28.7 / 34.4 / 46.4 us; iq5: 18.5 / 27.3 / 35.9 / 42.9 / 56.6 -> 18.1 / 27.1 / 35.9 / 42.7 / 57.7, left as it is)
+constexpr int IQ_RUN = 4;   // blocks a multiprocessor
+template <int B, int BD>
+__global__ void __launch_bounds__(128, IQ_RUN) k_iq_gate_up_run(const kf_job * __restrict__ jobs, const int * __restrict__ njobs, const float * __restrict__ jw,
+        const __half * __restrict__ x, __half * __restrict__ acth, const int m) {
+    const int nt = 16*(*njobs - KNG), warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+    constexpr int nwarps = 4, SB = KH/256/nwarps; constexpr size_t RB = (size_t) KH/256*IQ_ROW<B>;
+    const uint4 * xr = (const uint4 *) (x + (size_t) (g < m ? g : 0)*KH + t4*16);
+    __shared__ float red[2][nwarps][32][4];   // two, in turn: one barrier a tile
+    int k = 0;
+    for (int tile = blockIdx.x; tile < nt; tile += gridDim.x, k ^= 1) {
+        const int z = tile & 63, job = 4*(tile >> 6) + (z & 3), r = z >> 2;
+        const kf_job jb = jobs[job];
+        float acc[4] = { 0.f, 0.f, 0.f, 0.f };
+        iqr_row<B> ra[SB], rb[SB];
+#pragma unroll
+        for (int i = 0; i < SB; i++) { const size_t o = (size_t) (r*8 + g)*RB + (size_t) (warp*SB + i)*IQ_ROW<B>; iqr_load<B>((const char *) jb.gq + o, t4, ra[i]); iqr_load<B>((const char *) jb.gs + o, t4, rb[i]); }
+#pragma unroll
+        for (int i = 0; i < SB; i++) {
+            constexpr float U = XH_SCALE*(B == 6 ? 8192.0f : 2048.0f);
+            const float da = __half2float(__low2half(u2h(ra[i].d)))*U, db = __half2float(__low2half(u2h(rb[i].d)))*U;
+#pragma unroll
+            for (int c = 0; c < 4; c++) {
+                const int ch = 4*(warp*SB + i) + c;
+                const uint4 b0 = xr[(size_t) ch*8], b1 = xr[(size_t) ch*8 + 1];
+                uint32_t h[2] = { 0u, 0u };
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    const int ii = 4*c + q; uint32_t a[4];
+                    iqr_dequant<B>(ra[i], t4, ii >> 3, (ii >> 1) & 3, ii & 1, a[0], a[2]);
+                    iqr_dequant<B>(rb[i], t4, ii >> 3, (ii >> 1) & 3, ii & 1, a[1], a[3]);
+                    const uint4 & bb = (q >> 1) ? b1 : b0;
+                    xh_mma(h, a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
+                }
+                xh_flush(acc, h, da, db);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) red[k][warp][lane][i] = acc[i];
+        __syncthreads();
+        if (warp != 0) continue;
+        for (int w2 = 1; w2 < nwarps; w2++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) acc[i] += red[k][w2][lane][i];
+        const int at = kf_pos<KF_O<BD>>((job & 3)*KG + r*8 + g), col = at & (KG - 1), n0 = 2*t4, n1 = n0 + 1;
+        __half * ab = acth + ((size_t) (job & ~3) + at/KG)*KT*KG;
+        if (n0 < m) store_at(ab + (size_t) n0*KG, col, kf_silu(acc[0])*acc[2]*jw[(job >> 2)*KT + n0]);
+        if (n1 < m) store_at(ab + (size_t) n1*KG, col, kf_silu(acc[1])*acc[3]*jw[(job >> 2)*KT + n1]);
+    }
+}
+
 // down: a job a block of 256 columns of an expert, 8 warps split them; then the shared expert's 4 groups (INT8 tiles), a warp each; then the CPU's rows
 template <int B>
 __global__ void __launch_bounds__(256, B == 5 ? 2 : 3) k_iq_down(const kf_job * __restrict__ jobs, const int * __restrict__ njobs, const __half * __restrict__ acth, float * __restrict__ out, const int m,
@@ -928,8 +980,9 @@ bool iq_ok(const ggml_cuda_moe4_args & a, const int cc) {
 typedef void (*iq_route_fn)(const float *, const void *, const float *, float *, __half *, int *, float *, int *, const int, const kf_base, kf_job *, __half *, const int, const kf_host);
 typedef void (*iq_gu_fn)(const kf_job *, const int *, const float *, const __half *, __half *, const int);
 typedef void (*iq_dn_fn)(const kf_job *, const int *, const __half *, float *, const int, const int, kf_cpu *, const float *, const uint32_t *);
-struct iq_fns { iq_route_fn route[2][2]; iq_gu_fn gu; iq_dn_fn dn; };
-template <int G, int D> iq_fns iq_of() { return { { { k_kf_route<false, true, false, G, D>, k_kf_route<false, true, true, G, D> }, { k_kf_route<true, true, false, G, D>, k_kf_route<true, true, true, G, D> } }, k_iq_gate_up<G, D>, k_iq_down<D> }; }
+struct iq_fns { iq_route_fn route[2][2]; iq_gu_fn gu; iq_dn_fn dn; bool run; };
+template <int G, int D> iq_gu_fn iq_gu_of() { if constexpr (G == 4) return k_iq_gate_up_run<G, D>; else return k_iq_gate_up<G, D>; }
+template <int G, int D> iq_fns iq_of() { return { { { k_kf_route<false, true, false, G, D>, k_kf_route<false, true, true, G, D> }, { k_kf_route<true, true, false, G, D>, k_kf_route<true, true, true, G, D> } }, iq_gu_of<G, D>(), k_iq_down<D>, G == 4 }; }
 iq_fns iq_pick(const int g, const int d) {
     switch (10*g + d) {
         case 44: return iq_of<4, 4>();
@@ -1098,7 +1151,8 @@ void ggml_cuda_moe_kf(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args
         const iq_fns f = iq_pick(bg, iq_bits(a.down_type));
         const int G = (T + 3)/4, nb = KH/128*G/2 + ((KE + 1)*G + 1)/2 + KNG*(2*KG/16)/2 + 1;
         f.route[a.router_bf16][a.hplan != nullptr]<<<nb, 256, 0, st>>>(a.x, a.router, a.shared_router, lg, xh, ex, jw, nj, T, base, jobs, act, slot, host);
-        f.gu<<<dim3(2*KG/16, maxj - KNG), 256, 0, st>>>(jobs, nj, jw, xh, act, T);
+        const int tiles = 2*KG/16*(maxj - KNG);
+        f.gu<<<f.run ? dim3(std::min(tiles, IQ_RUN*ggml_cuda_info().devices[ctx.device].nsm)) : dim3(2*KG/16, maxj - KNG), f.run ? 128 : 256, 0, st>>>(jobs, nj, jw, xh, act, T);
         f.dn<<<KH/16, 256, 0, st>>>(jobs, nj, act, a.out, T, KNG*KU*T, a.direct ? nullptr : cpu, a.h_res, a.h_flag);
         return;
     }
