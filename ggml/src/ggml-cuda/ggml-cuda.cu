@@ -4528,6 +4528,25 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
         return;
     }
 
+#if defined(GGML_USE_HIP)
+    // while a hosted MoE block is queued, never the DMA engine, however small (a drafted batch's sampled tokens, 4 bytes each: the copy
+    // waited for the graph on the SDMA ring, a fill of the cache behind it, the graph's next plan for that fill): a kernel, or a copy a
+    // row, which ROCm makes by a kernel up to 16 KiB
+    if (cuda_ctx->split_wait_queued) {
+        ggml_cuda_set_device(cuda_ctx->device);
+        if (void * dev = ggml_cuda_pinned_device_ptr(data)) {
+            k_ggml_cuda_host_copy_rows<<<size * n_copies <= 4096 ? 1 : ggml_cuda_host_copy_kernel_blocks, 256, 0, cuda_ctx->stream()>>>(
+                (const char *) tensor->data + offset, (char *) dev, size, stride_tensor, stride_data, n_copies);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        for (size_t i = 0; i < n_copies; i++) {
+            CUDA_CHECK(cudaMemcpyAsync((char *) data + i * stride_data, (const char *) tensor->data + offset + i * stride_tensor, size,
+                                       cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+        }
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
