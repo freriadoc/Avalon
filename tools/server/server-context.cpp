@@ -334,6 +334,7 @@ struct server_slot {
 
     // the server's warm-up (post_spec_warmup): the next step's draft length, n_max down to 0, all accepted; -1 otherwise
     int warm_k = -1;
+    int timed_n = 0;   // the steps left to time (server_task::spec_timed)
     int warm_n = 0;    // its steps so far: each length twice (a CUDA graph is captured at the second call of its shape)
 
     llama_context * ctx_tgt = nullptr;
@@ -846,6 +847,7 @@ struct server_slot {
     void release() {
         if (g_spec_timing.on) g_spec_timing.release();
         warm_k = -1;
+        timed_n = 0;
         if (is_processing()) {
             GGML_ASSERT(task);
 
@@ -2452,6 +2454,28 @@ private:
             }
         }
         SRV_INF("speculative warm-up: draft lengths %d to 0 once each%s\n", n_max, both ? ", sampled and greedy chains" : "");
+        const int32_t n_timed = slots.size() == 1 ? common_speculative_timed_steps(spec.get()) : 0;
+        // timed behind a full attention window: an empty one hides part of what a row costs (Glimmer, 3090: 1.1 ms from 8 to 24 rows for 1.8)
+        llama_tokens timed_tokens = common_tokenize(vocab, text, true, true);
+        const size_t n_text = timed_tokens.size(), n_want = std::min<size_t>(llama_model_n_swa(model_tgt) + 128, slots[0].n_ctx / 2);
+        while (n_timed > 0 && n_text > 0 && timed_tokens.size() < n_want) {
+            timed_tokens.push_back(timed_tokens[timed_tokens.size() - n_text]);
+        }
+        for (const bool greedy : { true, false }) {
+            if (n_timed == 0 || (!greedy && params_base.sampling.temp <= 0.0f)) {
+                continue;
+            }
+            json body = { { "cache_prompt", false }, { "n_predict", n_timed*(n_max + 1) } };
+            if (greedy) {
+                body["temperature"] = 0.0;
+            }
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id         = queue_tasks.get_new_id();
+            task.spec_timed = true;
+            task.tokens     = server_tokens(timed_tokens, false);
+            task.params     = server_schema::eval_llama_cmpl_schema(vocab, params_base, params_base.sampling.logit_bias_eog, body);
+            queue_tasks.post(std::move(task));
+        }
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
@@ -2570,6 +2594,7 @@ private:
 
         slot.warm_k = task.spec_warm && spec ? common_speculative_n_max(spec.get()) : -1;
         slot.warm_n = 0;
+        slot.timed_n = task.spec_timed && spec ? common_speculative_timed_steps(spec.get()) : 0;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
@@ -2701,7 +2726,7 @@ private:
             }
         }
 
-        if (llama_vocab_is_eog(vocab, result.tok) && slot.warm_k < 0) {
+        if (llama_vocab_is_eog(vocab, result.tok) && slot.warm_k < 0 && slot.timed_n == 0) {
             slot.stop           = STOP_TYPE_EOS;
             slot.has_next_token = false;
 
@@ -4233,6 +4258,7 @@ private:
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
                         common_speculative_get_draft_params(spec.get(), slot.id).fixed = slot.warm_k >= 0;
+                        common_speculative_get_draft_params(spec.get(), slot.id).timed = slot.timed_n > 0;
                         // one slot, memories that hold branches and whose rows go without a checkpoint
                         if (slots.size() == 1 && slot.warm_k < 0 && !use_ckpt_tgt && !use_ckpt_dft &&
                                 ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
@@ -5564,6 +5590,9 @@ private:
                     }
                     GGML_ASSERT(kept && "the last batch was not the tree");
                     slot.spec_parent.clear();
+                    if (slot.timed_n > 0 && --slot.timed_n == 0) {
+                        slot.n_predict_max = std::min(slot.n_predict_max, (int32_t) (slot.stats.n_gen + accepted.size()));
+                    }
                     if (g_spec_timing.on) g_spec_timing.add_x(4, sa0);
                 } else if (slot.warm_k >= 0) {
                     // the warm-up: every draft accepted, so that the injection of k + 1 tokens follows the verification

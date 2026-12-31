@@ -221,6 +221,7 @@ struct common_speculative_impl {
     virtual void skip(llama_seq_id /*seq_id*/) {}
 
     // draft() reads the prompt's tokens (common_speculative_draft_params::prompt): the n-gram drafters only
+    virtual int32_t timed_steps() const { return 0; }   // common_speculative_timed_steps
     virtual bool reads_prompt() const { return false; }
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
@@ -1561,6 +1562,41 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // LLAMA_DFLASH_TREE_DEEP: ns that a token of history adds to a step for one unit of rows of the tree (common_draft_tree::worth); 0: always tree_n. RTX 3090,
     // 24 rows behind 214k tokens: 6.5 ms of global attention. Below 24k tokens the whole tree (a tree of variable size gained nothing there, 27 Dec.)
     float          tree_deep = (getenv("LLAMA_DFLASH_TREE_DEEP") ? (float) atof(getenv("LLAMA_DFLASH_TREE_DEEP")) : 15.3f)*1e-6f;
+    // What a step takes by fours of rows of its tree, on this machine: timed at load by the server, then fixed. TIMED steps of each size,
+    // the last two kept (a new shape's graphs are captured in the first two; after them a step repeats to 0.1 ms), once with greedy
+    // samplers and once with drawn tokens, which cost more a row. A table goes stale with each kernel made faster: QEngine's, ~1.2 ms
+    // above our steps, kept 13 drafts behind 240k tokens where 11 were faster. LLAMA_DFLASH_TREE_TIMED=0: the table
+    static constexpr int TIMED = 4;
+    struct timed_step {
+        bool    known = false;
+        float   ms[8] = {};
+        int     seen[8] = {};
+        int     next = 0, last = -1;
+        int64_t t0 = 0;
+    } timed[2];   // greedy, drawn
+    int  timed_sizes() const { return std::min((tree_n + 1) / 4, 8); }
+    int32_t timed_steps() const override {
+        static const bool on = !getenv("LLAMA_DFLASH_TREE_TIMED") || atoi(getenv("LLAMA_DFLASH_TREE_TIMED")) != 0;
+        return on && tree_n > 0 && tree_deep > 0.0f ? timed_sizes() * TIMED + 1 : 0;
+    }
+    int timed_size(timed_step & s, const char * how) {   // the drafts of the next step to time; the time since the last call is that of the step before
+        const int64_t t = ggml_time_us();
+        if (s.last >= 0 && ++s.seen[s.last] > TIMED - 2) {
+            s.ms[s.last] += (t - s.t0) * 1e-3f / 2;
+        }
+        const int n = timed_sizes();
+        if (s.next == n * TIMED) {
+            s.known = std::all_of(s.seen, s.seen + n, [](int k) { return k == TIMED; });   // a tree short of its size: the table stays
+            std::string text;
+            for (int i = 0; i < n; ++i) {
+                text += string_format(" %.2f", s.ms[i]);
+            }
+            LOG_INF("%s: a step by fours of rows of its tree, %s:%s ms%s\n", __func__, how, text.c_str(), s.known ? "" : " (incomplete, not used)");
+        }
+        s.t0   = t;
+        s.last = -1;
+        return 4 * (s.next++ / TIMED % n) + 3;
+    }
     int            tree_from = getenv("LLAMA_DFLASH_TREE_FROM") ? atoi(getenv("LLAMA_DFLASH_TREE_FROM")) : 24000;   // the history from which it applies
     std::vector<char> fixed_last;      // the sequence's last draft was a fixed one (the server's warm-up)
     citron_window  cw;
@@ -2298,7 +2334,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (!dp.drafting) {
                 continue;
             }
-            if (copy_n && dp.result_parent && dp.prompt && !dp.fixed) {
+            if (copy_n && dp.result_parent && dp.prompt && !dp.fixed && !dp.timed) {
                 static const bool alone = !getenv("LLAMA_DFLASH_RECITE") || atoi(getenv("LLAMA_DFLASH_RECITE")) != 0;
                 copy[seq_id] = &copies[seq_id].look(*dp.prompt, dp.id_last, copy_n);
                 if (alone && copies[seq_id].recites() && (int) copy[seq_id]->size() >= block_size) {
@@ -2363,8 +2399,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
                 // a tree of tree_n drafts over all the places of the lattice (common/draft-tree.h) instead of the chain
                 if (tree_n > 0 && dp.result_parent && !fixed) {
+                    if (dp.timed) {
+                        const int n = timed_size(timed[dp.temp > 0.0f], dp.temp > 0.0f ? "drawn" : "greedy");
+                        common_draft_tree::build(lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec, selector_top_k, n_block_tokens - 1, n, 24, result, *dp.result_parent);
+                        timed[dp.temp > 0.0f].last = (int) result.size() == n ? n / 4 : -1;
+                    } else
                     common_draft_tree::build(lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec, selector_top_k,
-                            n_block_tokens - 1, tree_n, 24, result, *dp.result_parent, tree_gain, copy[seq_id], copy_n, dp.pos0 >= tree_from ? tree_deep*std::max<float>(dp.pos0, 1.0f) : 0.0f);
+                            n_block_tokens - 1, tree_n, 24, result, *dp.result_parent, tree_gain, copy[seq_id], copy_n, dp.pos0 >= tree_from ? tree_deep*std::max<float>(dp.pos0, 1.0f) : 0.0f,
+                            timed[dp.temp > 0.0f].known ? timed[dp.temp > 0.0f].ms : nullptr);
                     nat.stat_p.clear();
                     if (adapt_on) {
                         adapt.no_draft(seq_id);
@@ -4195,6 +4237,14 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
     }
 
     return n_max;
+}
+
+int32_t common_speculative_timed_steps(const common_speculative * spec) {
+    int32_t n = 0;
+    for (size_t i = 0; spec != nullptr && i < spec->impls.size(); ++i) {
+        n = std::max(n, spec->impls[i]->timed_steps());
+    }
+    return n;
 }
 
 int32_t common_speculative_n_max(const common_speculative * spec) {
