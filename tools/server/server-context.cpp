@@ -4943,10 +4943,11 @@ private:
                     // a chat's next turn, a new part of at most N tokens after a cached prefix, is read by the graphs of the drafter's
                     // verifications (1 to n_max + 1 tokens, an output each), kept since the start: a length of its own was a graph built,
                     // placed and launched by the host, dearer than the tokens up to ~65 of them (RTX 3090, RX 7900 XT).
-                    // LLAMA_SHORT_READ=0: off
-                    static const int32_t short_env = getenv("LLAMA_SHORT_READ") ? atoi(getenv("LLAMA_SHORT_READ")) : 64;
+                    // Not a dense model, whose pass of 8 tokens costs what one of 32 does (Muse Glimmer, RTX 3090: 27 to 35 tokens 72 to 92 ms
+                    // in passes of 8, 25 in one). LLAMA_SHORT_READ=N: at most N tokens on any model, 0: off
+                    static const int32_t short_env = getenv("LLAMA_SHORT_READ") ? atoi(getenv("LLAMA_SHORT_READ")) : -1;
                     const int32_t short_max  = spec ? std::min(8, common_speculative_n_max(spec.get()) + 1) : 0;
-                    const int32_t short_read = short_max >= 4 && slot.can_speculate() ? short_env : 0;
+                    const int32_t short_read = short_max >= 4 && slot.can_speculate() ? (short_env >= 0 ? short_env : dense_tgt ? 0 : 64) : 0;
                     const bool short_win = short_read > 0 && slot.stats.n_prompt_cached > 0 && params_base.n_parallel == 1 && !has_mtmd &&
                         slot.task->n_tokens() - slot.stats.n_prompt_cached <= short_read;
                     if (short_win) {
