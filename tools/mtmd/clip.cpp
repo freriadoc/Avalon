@@ -2,6 +2,7 @@
 #include "clip-impl.h"
 #include "clip-model.h"
 #include "clip-graph.h"
+#include "clip-moe-guest.h"
 #include "models/models.h"
 
 #include "ggml.h"
@@ -164,6 +165,7 @@ struct clip_ctx {
     ggml_backend_sched_ptr sched;
     clip_flash_attn_type flash_attn_type = CLIP_FLASH_ATTN_TYPE_AUTO;
     bool is_allocated = false;
+    clip_moe_guest moe_guest; // the compute buffer is borrowed per encode (clip_share_moe_cache)
 
     bool debug_output_embeddings = false;
 
@@ -229,6 +231,8 @@ struct clip_ctx {
     }
 
     ~clip_ctx() {
+        // the scheduler uses the backends (and may give buffers back through them)
+        sched.reset();
         ggml_backend_free(backend);
         if (backend != backend_cpu) {
             ggml_backend_free(backend_cpu);
@@ -4249,6 +4253,20 @@ void clip_free(clip_ctx * ctx) {
     delete ctx;
 }
 
+bool clip_share_moe_cache(clip_ctx * ctx, void * session, void (*quiesce)(void * owner), void * owner) {
+    if (!session || ctx->backend == ctx->backend_cpu) {
+        return false;
+    }
+    ggml_backend_sched_share_moe_cache(ctx->sched.get(), session);
+    ctx->moe_guest = {}; // the old owner no longer applies, even if the new session cannot lend
+    // the session's buffer type, or the plain one when the session does not hold this GPU
+    if (ggml_backend_sched_get_buffer_type(ctx->sched.get(), ctx->backend) == ggml_backend_get_default_buffer_type(ctx->backend)) {
+        return false;
+    }
+    ctx->moe_guest = { session, quiesce, owner };
+    return true;
+}
+
 const char * clip_patch_merge_type(const struct clip_ctx * ctx) {
     return ctx->model.hparams.mm_patch_merge_type == PATCH_MERGE_SPATIAL_UNPAD ? "spatial_unpad" : "flat";
 }
@@ -4671,6 +4689,9 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
         return false;
     }
 
+    // Lazy warmup can already borrow compute buffers from the owner.
+    clip_moe_loan loan(ctx->sched.get(), ctx->moe_guest);
+
     // if buffers are not allocated, we need to do a warmup run to allocate them
     if (!ctx->is_allocated) {
         clip_model_loader::warmup(*ctx, *params->imgs);
@@ -4687,6 +4708,12 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
     if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), gf)) {
         LOG_ERR("%s: failed to allocate compute graph\n", __func__);
         return false;
+    }
+    if (loan.sched) {
+        const size_t size = ggml_backend_sched_get_buffer_size(ctx->sched.get(), ctx->backend);
+        const size_t lent = loan.lent();
+        LOG_INF("%s: compute buffer %.2f MiB, MoE cache loan %.2f MiB (%s)\n", __func__, size / 1048576.0, lent / 1048576.0,
+                lent >= size ? "borrowed" : lent > 0 ? "partly borrowed" : "fallback");
     }
 
     // set inputs

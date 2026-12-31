@@ -1380,13 +1380,14 @@ private:
         ctx_dft   = nullptr;
         model_dft = nullptr;
 
+        // before the target context: the encoders may be guests of its MoE cache
+        mtmd_free(mctx);
+        mctx = nullptr;
+
         llama_init.reset();
 
         ctx_tgt = nullptr;
         model_tgt = nullptr;
-
-        mtmd_free(mctx);
-        mctx = nullptr;
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -1659,6 +1660,11 @@ private:
                 return false;
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+
+            // the encoders borrow their compute buffers from the target's MoE cache per image (LLAMA_MTMD_MOE_GUEST=0: off)
+            if (mtmd_set_moe_cache_owner(mctx, ctx_tgt) == 0) {
+                SRV_INF("%s", "multimodal encoders borrow their compute buffers from the MoE expert cache\n");
+            }
 
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;

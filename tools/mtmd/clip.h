@@ -73,6 +73,12 @@ int clip_get_image_max_tokens(const struct clip_ctx * ctx);
 
 void clip_free(struct clip_ctx * ctx);
 
+// the encoder's compute buffer borrowed from a MoE cache session (llama_moe_cache_session) per encode and given back
+// after it, quiesce(owner) called first, instead of a buffer of its own. The session's owner must outlive ctx.
+// false with no GPU: nothing changes. false when the session does not hold the encoder's GPU: the warmup's buffer and
+// the encoder's own session are gone all the same, the next encode allocates a plain buffer again and keeps it
+bool clip_share_moe_cache(struct clip_ctx * ctx, void * session, void (*quiesce)(void * owner), void * owner);
+
 // TODO: should be enum, not string
 const char * clip_patch_merge_type(const struct clip_ctx * ctx);
 

@@ -134,6 +134,8 @@ struct llama_context {
             ggml_backend_event_t ev_ready);
     bool mtp_h_rows_record(ggml_backend_t backend, ggml_backend_event_t ev);
     bool share_moe_cache(llama_context & owner);                                            // llama_share_moe_cache
+    void * moe_cache_session() const;                                                       // llama_moe_cache_session
+    void moe_cache_quiesce();                                                               // llama_moe_cache_quiesce
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_tail(uint32_t n_tail);                                    // llama_set_embeddings_layer_inp_tail
     void set_embeddings_layer_inp_dev_only(bool dev_only) { cparams.embeddings_layer_inp_dev_only = dev_only; }
