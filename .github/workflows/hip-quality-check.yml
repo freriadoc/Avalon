@@ -2,6 +2,11 @@ name: HIP quality check
 
 on:
   workflow_dispatch: # allows manual triggering
+    inputs:
+      gpu_targets:
+        description: 'GPU target(s) to compile for'
+        type: string
+        default: 'gfx1100'
   push:
     branches:
       - master
@@ -11,7 +16,7 @@ on:
       '**/*.cuh',
       'ggml/src/ggml-hip/CMakeLists.txt',
       'ggml/src/ggml-cuda/vendors/hip.h',
-      'scripts/hip/gcn-cdna-vgpr-check.py'
+      'scripts/hip/check-hip-vgpr.py'
     ]
 
   pull_request:
@@ -22,7 +27,7 @@ on:
       '**/*.cuh',
       'ggml/src/ggml-hip/CMakeLists.txt',
       'ggml/src/ggml-cuda/vendors/hip.h',
-      'scripts/hip/gcn-cdna-vgpr-check.py'
+      'scripts/hip/check-hip-vgpr.py'
     ]
 
 cache-mode: none
@@ -97,10 +102,10 @@ jobs:
         run: |
           cmake -B build -S . \
             -DCMAKE_HIP_COMPILER="$(hipconfig -l)/clang" \
-            -DGPU_TARGETS=gfx1100 \
+            -DGPU_TARGETS=${{ inputs.gpu_targets || 'gfx1100' }} \
             -DGGML_HIP=ON \
             -DGGML_HIP_EXPORT_METRICS=On \
-            -DCMAKE_HIP_FLAGS="-Werror -Wno-tautological-compare -Wno-unused-value -Wno-unused-result -Wno-pass-failed" \
+            -DCMAKE_HIP_FLAGS="-Werror -Wno-tautological-compare -Wno-unused-value -Wno-unused-result -Wno-pass-failed -Wno-cuda-compat" \
             -DCMAKE_BUILD_TYPE=Release
           cd build
           set -o pipefail
@@ -109,7 +114,7 @@ jobs:
       - name: Check for major VGPR spills
         id: vgpr_check
         run: |
-          python3 scripts/hip/gcn-cdna-vgpr-check.py build/metrics.log
+          python3 scripts/hip/check-hip-vgpr.py build/metrics.log
 
       - name: Upload VGPR metrics log
         if: always()
