@@ -441,119 +441,14 @@ ggml_cuda_q4g_tiles_plain::~ggml_cuda_q4g_tiles_plain() {
     }
 }
 
+// where the word of the columns 4 k .. 4 k + 3 of an INT8 row lies: in a group of 64 columns [k % 4][k / 4] for NVIDIA's fragments, in its place on RDNA3
+static __device__ __forceinline__ int q4g_word(const int k) {
 #if defined(GGML_USE_HIP)
-// ---- RDNA3 (vtiles-amd.cuh): one kernel for a pass and for a prompt, blocks of 16, 32 or 64 tokens
-static constexpr int Q4G_LDT = 64, Q4G_ACT_K = 33280;
-static constexpr size_t Q4G_ACT_Q = (size_t) Q4G_LDT * Q4G_ACT_K, Q4G_ACT_SIZE = Q4G_ACT_Q + (Q4G_ACT_K / 256 + 1) * Q4G_LDT * sizeof(float);
-static int q4g_ldt(const int64_t T) { return (int) ((T + 63) / 64 * 64); }
-template <int NB, bool GLU> static void q4g_launch(const vt::Args & a, cudaStream_t stream) {
-    unsigned tiles = 0;
-    for (int m = 0; m < (GLU ? 1 : a.np); m++) {
-        tiles += a.p[m].tiles;
-    }
-    constexpr int NW = GLU && NB == 1 ? 1 : 2;   // measured on a 7900 XT (7.3 ms for 2,048 tokens by 19,968 x 6,656; 110 us for 16)
-    vt::vt_small<NB, NW, GLU><<<dim3(tiles, (unsigned) ((a.T + 16 * NB - 1) / (16 * NB))), NW * (GLU ? 64 : 32), 0, stream>>>(a);
-    CUDA_CHECK(cudaGetLastError());
-}
-bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * const * w, float * const * dst, const int64_t * ld,
-        const int n, const ggml_tensor * src1, const bool glu, const float * bias, const int64_t ldb, const ggml_tensor *) {
-    const int64_t K = src1->ne[0], T = src1->ne[1];
-    if (n < 1 || n > 4 || (glu && n != 2) || T < 1 || T > 65536 || src1->type != GGML_TYPE_F32 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
-            src1->nb[0] != sizeof(float) || (uintptr_t) src1->data % 16 != 0 || src1->nb[1] % 16 != 0 || K % 512 != 0) {
-        return false;
-    }
-    for (int m = 0; m < n; m++) {
-        if (w[m]->ne[0] != K || (glu && w[m]->ne[1] != w[0]->ne[1]) || !ggml_cuda_q4g_tiles_is(w[m])) {
-            return false;
-        }
-    }
-    cudaStream_t stream = ctx.stream();
-    const int ldt = q4g_ldt(T);
-    vt::Args a{};
-    a.np = n; a.K = (int) K; a.groups = a.K / 256; a.T = (int) T; a.ldt = ldt; a.ldq = K; a.glu = glu;
-    for (int m = 0; m < n; m++) {
-        a.p[m].w = (const uint4 *) w[m]->data; a.p[m].dst = dst[glu ? 0 : m]; a.p[m].ld = ld[glu ? 0 : m]; a.p[m].tiles = (int) (w[m]->ne[1] / 16);
-    }
-    a.p[0].bias = bias; a.p[0].ldb = ldb;
-    // the INT8 rows, kept for the products that read the same tensor next
-    ggml_cuda_pool_alloc<int8_t> q(ctx.pool());
-    ggml_cuda_pool_alloc<float>  sc(ctx.pool());
-    const bool keep = ctx.q4g_act_buf && T <= Q4G_LDT && K <= Q4G_ACT_K && !ggml_cuda_q4g_tiles_check();
-    int8_t * const qb = keep ? (int8_t *) ctx.q4g_act_buf : q.alloc((size_t) T * K);
-    float *  const xb = (keep ? (float *) (qb + Q4G_ACT_Q) : sc.alloc((size_t) vt::scales_len((int) K, ldt))) + ldt;
-    if (!keep || ctx.q4g_act != src1) {
-        vt::vt_quantize((const float *) src1->data, src1->nb[1] / sizeof(float), (int) K, (int) T, qb, xb, ldt, stream);
-        CUDA_CHECK(cudaGetLastError());
-    }
-    if (keep) {
-        ctx.q4g_act = src1;
-    }
-    a.q = qb; a.xs = xb;
-    if (glu) { if (T <= 16) { q4g_launch<1, true>(a, stream); } else if (T <= 32) { q4g_launch<2, true>(a, stream); } else { q4g_launch<4, true>(a, stream); } }
-    else     { if (T <= 16) { q4g_launch<1, false>(a, stream); } else if (T <= 32) { q4g_launch<2, false>(a, stream); } else { q4g_launch<4, false>(a, stream); } }
-    return true;
-}
-void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context & ctx) {
-    ctx.q4g_act = nullptr;
-    if (!ctx.q4g_act_buf && q4g_on() && ggml_cuda_q4g_tiles_epoch() != 0 && cudaMalloc(&ctx.q4g_act_buf, Q4G_ACT_SIZE) != cudaSuccess) {
-        (void) cudaGetLastError();
-        ctx.q4g_act_buf = nullptr;
-    }
-}
-bool ggml_cuda_q4g_tiles_chunk_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, ggml_tensor * glu, bool) {
-    const ggml_tensor * x = up->src[1];
-    const char * x0 = (const char *) x->data, * y0 = (const char *) glu->data;
-    if (gate->op != GGML_OP_MUL_MAT || up->op != GGML_OP_MUL_MAT || gate->src[1] != x || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->type != GGML_TYPE_F32 ||
-            glu->nb[0] != sizeof(float) || glu->ne[2] != 1 || glu->ne[3] != 1 || !(x0 + ggml_nbytes(x) <= y0 || y0 + ggml_nbytes(glu) <= x0) ||
-            !((int) ggml_cuda_q4g_tiles_get(ctx, gate->src[0]) & (int) ggml_cuda_q4g_tiles_get(ctx, up->src[0]))) {
-        return false;
-    }
-    const ggml_tensor * w[2] = { gate->src[0], up->src[0] };
-    float * d = (float *) glu->data;
-    const int64_t ld = glu->nb[1] / sizeof(float);
-    return ggml_cuda_q4g_tiles_mul(ctx, w, &d, &ld, 2, x, true, nullptr, 0, nullptr);
-}
-bool ggml_cuda_q4g_half_plan(ggml_backend_cuda_context &, const ggml_tensor *) { return false; }
-void ggml_cuda_q4g_half_restore(ggml_backend_cuda_context &) {}
-bool ggml_cuda_q4g_tiles_parts(ggml_backend_cuda_context &, const ggml_tensor * const *, int, const ggml_tensor *) { return false; }
-bool ggml_cuda_q4g_tiles_act(ggml_backend_cuda_context &, int64_t, int64_t, int8_t **, float **, int *) { return false; }
-bool ggml_cuda_q4g_tiles_mul_raw(ggml_backend_cuda_context &, const ggml_tensor * const *, int, const ggml_tensor *, void *, const int *, const bool *, int64_t) { return false; }
-bool ggml_cuda_q4g_tiles_conv(ggml_backend_cuda_context &, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, bool) { return false; }
-bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor * const *, int, bool) { return false; }
+    return k;
 #else
-template <int NW, bool GLU, bool SPAN, class O = float> static void q4g_launch_nw(const vt::Args & a, const unsigned grid, cudaStream_t stream) {
-    if (a.T > 24) {
-        vt::vt_small<4, NW, GLU, SPAN, O><<<grid, NW * (GLU ? 64 : 32), 0, stream>>>(a);
-    } else if (a.T > 16) {
-        vt::vt_small<3, NW, GLU, SPAN, O><<<grid, NW * (GLU ? 64 : 32), 0, stream>>>(a);
-    } else if (a.T > 8) {
-        vt::vt_small<2, NW, GLU, SPAN, O><<<grid, NW * (GLU ? 64 : 32), 0, stream>>>(a);
-    } else {
-        vt::vt_small<1, NW, GLU, SPAN, O><<<grid, NW * (GLU ? 64 : 32), 0, stream>>>(a);
-    }
+    return (k & ~15) + (k & 3)*4 + ((k >> 2) & 3);
+#endif
 }
-template <bool SPAN> static void q4g_launch(const vt::Args & a, const int nw, const bool glu, cudaStream_t stream) {
-    unsigned grid = (unsigned) a.p[0].tiles;   // vt::tiles_of
-    for (int i = 1; i < a.np && !glu; ++i) {
-        grid += (unsigned) a.p[i].tiles;
-    }
-    if (glu) {
-        if (a.amax) {
-            if (nw == 2) { q4g_launch_nw<2, true, SPAN, __nv_bfloat16>(a, grid, stream); } else { q4g_launch_nw<4, true, SPAN, __nv_bfloat16>(a, grid, stream); }
-        } else {
-            if (nw == 2) { q4g_launch_nw<2, true, SPAN>(a, grid, stream); } else { q4g_launch_nw<4, true, SPAN>(a, grid, stream); }
-        }
-    } else if (nw == 2) {
-        q4g_launch_nw<2, false, SPAN>(a, grid, stream);
-    } else if (nw == 4) {
-        q4g_launch_nw<4, false, SPAN>(a, grid, stream);
-    } else {
-        q4g_launch_nw<8, false, SPAN>(a, grid, stream);
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
-
 // The weights the next products ask for first, into the L2 beside a row kernel that leaves the DRAM idle (QEngine's warm_up): the launch gets a block an SM, those
 // past its rows load the first group of 256 columns of each warp's share, tile after tile, 2 MiB in all. Real loads, one in flight a thread. GGML_CUDA_Q4G_WARM=0: none
 struct q4g_warm { const uint4 * w[4]; int tiles[4]; int n, parts, G; };
@@ -576,6 +471,10 @@ static __device__ __forceinline__ void q4g_warm_up(const q4g_warm & a, const int
     }
 }
 static unsigned q4g_warm_set(q4g_warm & a, const ggml_tensor * const * w, const int n, const int64_t T, const int device) {   // the blocks of the launch
+#if defined(GGML_USE_HIP)
+    a.n = 0;
+    return (unsigned) T;
+#else
     static const bool on = !getenv("GGML_CUDA_Q4G_WARM") || atoi(getenv("GGML_CUDA_Q4G_WARM")) != 0;
     static int sms = 0;   // one device only (ggml_cuda_q4g_tiles_class)
     if (sms == 0) {
@@ -595,6 +494,7 @@ static unsigned q4g_warm_set(q4g_warm & a, const ggml_tensor * const * w, const 
         left -= a.tiles[a.n++];
     }
     return a.n > 0 ? (unsigned) sms : (unsigned) T;
+#endif
 }
 // ggml_cuda_q4g_tiles_residual: a block a token, 4 columns a thread and a pass (VPT passes), the sums in the order of rms_norm_f32
 struct q4g_residual_args {
@@ -637,7 +537,7 @@ template <int BS, int VPT> static __device__ __forceinline__ void q4g_put(const 
                 sum += c;
                 c4  |= (uint32_t) (c & 255) << 8*b;
             }
-            ((uint32_t *) (q + (int64_t) row*K))[(i & ~15) + (i & 3)*4 + ((i >> 2) & 3)] = c4;
+            ((uint32_t *) (q + (int64_t) row*K))[q4g_word(i)] = c4;
         }
         sum = warp_reduce_sum(sum);
         if ((tid & 31) == 0) {
@@ -753,7 +653,7 @@ template <int NW> static __device__ __forceinline__ void q4g_put16(const float4 
             sum[i >> 1] += c;
             c4 |= (uint32_t) (c & 255) << 8*b;
         }
-        o[(k & ~15) + (k & 3)*4 + ((k >> 2) & 3)] = c4;
+        o[q4g_word(k)] = c4;
     }
     const int s0 = warp_reduce_sum(sum[0]), s1 = warp_reduce_sum(sum[1]);
     if ((threadIdx.x & 31) == 0) {
@@ -853,6 +753,51 @@ static void q4g_residual_launch(const q4g_residual_args & a, const unsigned T, c
         q4g_residual<1024, 4><<<T, 1024, 0, stream>>>(a);
     }
 }
+#if defined(GGML_USE_HIP)
+// ---- RDNA3 (vtiles-amd.cuh): one kernel for a pass and for a prompt, blocks of 16, 32 or 64 tokens
+static constexpr int Q4G_LDT = 64, Q4G_ACT_K = 19968, Q4G_CHUNK_ROWS = 8192;
+static int q4g_ldt(const int64_t T) { return (int) ((T + 63) / 64 * 64); }
+static bool q4g_ring_on() { return true; }   // the rows of several matrices side by side (ggml_cuda_q4g_tiles_parts)
+static constexpr size_t Q4G_XS = (size_t) vt::scales_len(Q4G_ACT_K, Q4G_LDT) * sizeof(float), Q4G_ACT_SIZE = (size_t) Q4G_LDT * Q4G_ACT_K + Q4G_XS + Q4G_LDT * sizeof(float),
+        Q4G_CAT_OFF = Q4G_ACT_SIZE, Q4G_CAT_SIZE = (size_t) Q4G_LDT * Q4G_CAT_K + (size_t) vt::scales_len(Q4G_CAT_K, Q4G_LDT) * sizeof(float);
+// a prompt's: the largest values of its rows, then the scales and the sums
+static constexpr size_t Q4G_CHUNK_CTR = 0, Q4G_CHUNK_XS = Q4G_CHUNK_ROWS * sizeof(float), Q4G_CHUNK_WS = Q4G_CHUNK_XS + 131 * 2048 * sizeof(float);
+static_assert(vt::scales_len(6656, Q4G_CHUNK_ROWS) <= 131 * 2048);
+static float * q4g_amax(void * act_buf) { return (float *) ((char *) act_buf + (size_t) Q4G_LDT * Q4G_ACT_K + Q4G_XS); }
+#else
+template <int NW, bool GLU, bool SPAN, class O = float> static void q4g_launch_nw(const vt::Args & a, const unsigned grid, cudaStream_t stream) {
+    if (a.T > 24) {
+        vt::vt_small<4, NW, GLU, SPAN, O><<<grid, NW * (GLU ? 64 : 32), 0, stream>>>(a);
+    } else if (a.T > 16) {
+        vt::vt_small<3, NW, GLU, SPAN, O><<<grid, NW * (GLU ? 64 : 32), 0, stream>>>(a);
+    } else if (a.T > 8) {
+        vt::vt_small<2, NW, GLU, SPAN, O><<<grid, NW * (GLU ? 64 : 32), 0, stream>>>(a);
+    } else {
+        vt::vt_small<1, NW, GLU, SPAN, O><<<grid, NW * (GLU ? 64 : 32), 0, stream>>>(a);
+    }
+}
+template <bool SPAN> static void q4g_launch(const vt::Args & a, const int nw, const bool glu, cudaStream_t stream) {
+    unsigned grid = (unsigned) a.p[0].tiles;   // vt::tiles_of
+    for (int i = 1; i < a.np && !glu; ++i) {
+        grid += (unsigned) a.p[i].tiles;
+    }
+    if (glu) {
+        if (a.amax) {
+            if (nw == 2) { q4g_launch_nw<2, true, SPAN, __nv_bfloat16>(a, grid, stream); } else { q4g_launch_nw<4, true, SPAN, __nv_bfloat16>(a, grid, stream); }
+        } else {
+            if (nw == 2) { q4g_launch_nw<2, true, SPAN>(a, grid, stream); } else { q4g_launch_nw<4, true, SPAN>(a, grid, stream); }
+        }
+    } else if (nw == 2) {
+        q4g_launch_nw<2, false, SPAN>(a, grid, stream);
+    } else if (nw == 4) {
+        q4g_launch_nw<4, false, SPAN>(a, grid, stream);
+    } else {
+        q4g_launch_nw<8, false, SPAN>(a, grid, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+
 static constexpr int Q4G_ACT_K = 16384, Q4G_LDT = 64;
 static int q4g_ldt(const int64_t T) { return T > 32 ? Q4G_LDT : T > 16 ? 32 : T > 8 ? 16 : 8; }
 // q4g_act_buf: INT8 rows, their scales and sums, the largest values of a GLU's rows, then the ring's counters (at 0 between two launches) and its partial sums
@@ -966,6 +911,7 @@ static void q4g_ring_launch(const vt::Args & a, const int sms, char * mem, cudaS
     }
     CUDA_CHECK(cudaGetLastError());
 }
+#endif
 // A DFlash2 convolution (dflash-conv.cu: the same operations, each rounded on its own) and what follows it, a block a token. RES: res = conv + add,
 // h = rms_norm(res) * wpre and h's INT8 rows; otherwise h = conv and its INT8 rows (QEngine's k_sub_in and k_conv_in)
 struct q4g_conv_args {
@@ -1208,53 +1154,6 @@ bool ggml_cuda_q4g_tiles_parts(ggml_backend_cuda_context & ctx, const ggml_tenso
     (chunk ? ctx.q4g_act : ctx.q4g_glu) = cat;
     return true;
 }
-// Q, K, V and the gate of a prompt in bf16: rows packed, not at the places of the fp32 ones. GGML_CUDA_Q4G_PACK4=0: at those places
-bool ggml_cuda_q4g_pack4() {
-    static const bool on = !getenv("GGML_CUDA_Q4G_PACK4") || atoi(getenv("GGML_CUDA_Q4G_PACK4")) != 0;
-    return on;
-}
-bool ggml_cuda_q4g_half_plan(ggml_backend_cuda_context & ctx, const ggml_tensor * y) {
-    static const bool on = !getenv("GGML_CUDA_Q4G_HALF") || atoi(getenv("GGML_CUDA_Q4G_HALF")) != 0;   // 0: fp32 rows
-    ctx.q4g_half_next = on && ctx.q4g_chunk_buf && y->type == GGML_TYPE_F32 && y->ne[0] == Q4G_HALF_K && y->ne[1] > ggml_cuda_q4g_tiles_tmax() && y->ne[1] <= Q4G_CHUNK_ROWS && ggml_is_contiguous(y) &&
-            y->ne[2] == 1 && y->ne[3] == 1 && q4g_rows16() && ggml_cuda_q4g_tiles_chunk(y->src[0], y->ne[1]) ? y : nullptr;
-    return ctx.q4g_half_next != nullptr;
-}
-bool ggml_cuda_q4g_tiles_act(ggml_backend_cuda_context & ctx, const int64_t K, const int64_t T, int8_t ** q, float ** xs, int * ldt) {
-    if (!ctx.q4g_act_buf || T < 1 || T > ggml_cuda_q4g_tiles_tmax() || K % 512 != 0 || K > Q4G_ACT_K) {
-        return false;
-    }
-    *ldt = q4g_ldt(T);   // as ggml_cuda_q4g_tiles_mul reads them
-    *q = (int8_t *) ctx.q4g_act_buf; *xs = (float *) (*q + Q4G_LDT * Q4G_ACT_K) + *ldt;
-    return true;
-}
-void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context & ctx) {
-    ctx.q4g_act = ctx.q4g_glu = ctx.q4g_half = ctx.q4g_half_next = ctx.q4g_att = nullptr;
-    if (ctx.q4g_act_buf || !q4g_on() || ggml_cuda_q4g_tiles_epoch() == 0) {
-        return;
-    }
-    {
-        int sms = 0;
-        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ctx.device));
-        if (cudaMalloc(&ctx.q4g_chunk_buf, Q4G_CHUNK_WS + (size_t) std::min(sms, Q4G_CHUNK_SMS) * q4g_chunk::PART * 16) != cudaSuccess) {
-            (void) cudaGetLastError();
-            ctx.q4g_chunk_buf = nullptr;   // MMQ
-        } else {
-            CUDA_CHECK(cudaMemset(ctx.q4g_chunk_buf, 0, Q4G_CHUNK_CTR));
-            CUDA_CHECK(cudaStreamSynchronize(nullptr));   // as below
-        }
-    }
-    if (cudaMalloc(&ctx.q4g_act_buf, q4g_ring_on() ? Q4G_CAT_OFF + Q4G_CAT_SIZE : Q4G_ACT_SIZE) != cudaSuccess) {
-        (void) cudaGetLastError();
-        ctx.q4g_act_buf = nullptr;
-        return;
-    }
-    if (q4g_ring_on()) {
-        CUDA_CHECK(cudaMemset((char *) ctx.q4g_act_buf + Q4G_ACT_SIZE, 0, Q4G_RING_CTR));
-        CUDA_CHECK(cudaStreamSynchronize(nullptr));   // our streams do not wait for the default one: a ring that starts on other counters loses units
-        CUDA_CHECK(cudaFuncSetAttribute(vt::vt_ring<2, 2, 8, 1, true, __nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, q4g_ring::SMEM));
-        CUDA_CHECK(cudaFuncSetAttribute(vt::vt_ring<2, 2, 8, 1, true, float>, cudaFuncAttributeMaxDynamicSharedMemorySize, q4g_ring::SMEM));
-    }
-}
 bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_tensor * norm1, const ggml_tensor * mul1, ggml_tensor * res,
         const ggml_tensor * norm2, ggml_tensor * h, const ggml_tensor * const * nexts, int n_next, bool rows_only) {
     const ggml_tensor * next = nexts[0];
@@ -1333,6 +1232,164 @@ bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_te
     return true;
 }
 
+#if defined(GGML_USE_HIP)
+bool ggml_cuda_q4g_half_plan(ggml_backend_cuda_context &, const ggml_tensor *) { return false; }
+bool ggml_cuda_q4g_tiles_act(ggml_backend_cuda_context &, int64_t, int64_t, int8_t **, float **, int *) { return false; }
+bool ggml_cuda_q4g_tiles_mul_raw(ggml_backend_cuda_context &, const ggml_tensor * const *, int, const ggml_tensor *, void *, const int *, const bool *, int64_t) { return false; }
+void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context & ctx) {
+    ctx.q4g_act = ctx.q4g_glu = ctx.q4g_half = ctx.q4g_half_next = nullptr;
+    if (ctx.q4g_act_buf || !q4g_on() || ggml_cuda_q4g_tiles_epoch() == 0) {
+        return;
+    }
+    if (cudaMalloc(&ctx.q4g_act_buf, Q4G_CAT_OFF + Q4G_CAT_SIZE) != cudaSuccess) {
+        (void) cudaGetLastError();
+        ctx.q4g_act_buf = nullptr;
+        return;
+    }
+    if (cudaMalloc(&ctx.q4g_chunk_buf, Q4G_CHUNK_WS) != cudaSuccess) {
+        (void) cudaGetLastError();
+        ctx.q4g_chunk_buf = nullptr;
+    }
+}
+template <int NB, bool GLU, class O> static void q4g_launch(const vt::Args & a, cudaStream_t stream) {
+    unsigned tiles = 0;
+    for (int m = 0; m < (GLU ? 1 : a.np); m++) {
+        tiles += a.p[m].tiles;
+    }
+    constexpr int NW = GLU && NB == 1 ? 1 : 2;   // measured on a 7900 XT (7.3 ms for 2,048 tokens by 19,968 x 6,656; 110 us for 16)
+    vt::vt_small<NB, NW, GLU, O><<<dim3(tiles, (unsigned) ((a.T + 16 * NB - 1) / (16 * NB))), NW * (GLU ? 64 : 32), 0, stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+}
+template <bool GLU, class O> static void q4g_launch_any(const vt::Args & a, cudaStream_t stream) {
+    if (a.T <= 16) { q4g_launch<1, GLU, O>(a, stream); } else if (a.T <= 32) { q4g_launch<2, GLU, O>(a, stream); } else { q4g_launch<4, GLU, O>(a, stream); }
+}
+bool ggml_cuda_q4g_tiles_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * const * w, float * const * dst, const int64_t * ld,
+        const int n, const ggml_tensor * src1, const bool glu, const float * bias, const int64_t ldb, const ggml_tensor * glu_rows) {
+    const int64_t K = src1->ne[0], T = src1->ne[1];
+    if (n < 1 || n > 4 || (glu && n != 2) || T < 1 || T > 65536 || src1->type != GGML_TYPE_F32 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            src1->nb[0] != sizeof(float) || (uintptr_t) src1->data % 16 != 0 || src1->nb[1] % 16 != 0 || K % 512 != 0) {
+        return false;
+    }
+    for (int m = 0; m < n; m++) {
+        if (w[m]->ne[0] != K || (glu && w[m]->ne[1] != w[0]->ne[1]) || !ggml_cuda_q4g_tiles_is(w[m])) {
+            return false;
+        }
+    }
+    cudaStream_t stream = ctx.stream();
+    const bool chunk = T > ggml_cuda_q4g_tiles_tmax();
+    const int  ldt   = q4g_ldt(T);
+    vt::Args a{};
+    a.np = n; a.K = (int) K; a.groups = a.K / 256; a.T = (int) T; a.ldt = ldt; a.ldq = K; a.glu = glu;
+    for (int m = 0; m < n; m++) {
+        a.p[m].w = (const uint4 *) w[m]->data; a.p[m].dst = dst[glu ? 0 : m]; a.p[m].ld = ld[glu ? 0 : m]; a.p[m].tiles = (int) (w[m]->ne[1] / 16);
+    }
+    a.p[0].bias = bias; a.p[0].ldb = ldb;
+    float * const amax = chunk ? (float *) ((char *) ctx.q4g_chunk_buf + Q4G_CHUNK_CTR) : ctx.q4g_act_buf ? q4g_amax(ctx.q4g_act_buf) : nullptr;
+    ggml_cuda_pool_alloc<int8_t> q(ctx.pool());
+    ggml_cuda_pool_alloc<float>  sc(ctx.pool());
+    const auto own = [&]() {
+        a.q = q.alloc((size_t) T * K); a.xs = sc.alloc((size_t) vt::scales_len((int) K, ldt)) + ldt;
+    };
+    if (ctx.q4g_act == src1 && chunk) {          // ggml_cuda_q4g_tiles_residual or _parts wrote them in the place of src1's rows
+        a.q = (const int8_t *) src1->data; a.ldq = src1->nb[1]; a.xs = (const float *) ((const char *) ctx.q4g_chunk_buf + Q4G_CHUNK_XS) + ldt;
+    } else if (ctx.q4g_act == src1) {            // beside them, or kept below
+        a.q = (const int8_t *) ctx.q4g_act_buf; a.xs = (const float *) (a.q + (size_t) Q4G_LDT * Q4G_ACT_K) + ldt;
+    } else if (ctx.q4g_glu == src1 && src1->op == GGML_OP_CONCAT) {
+        a.q = (const int8_t *) ctx.q4g_act_buf + Q4G_CAT_OFF; a.xs = (const float *) (a.q + (size_t) Q4G_LDT * Q4G_CAT_K) + Q4G_LDT; a.ldt = Q4G_LDT;
+    } else if (ctx.q4g_glu == src1) {            // the SwiGLU's bf16 rows, whose largest values are known
+        own();
+        vt::vt_quant_cols<<<dim3((unsigned) T, (unsigned) (K / 512)), 32, 0, stream>>>((const __nv_bfloat16 *) src1->data, src1->nb[1] / sizeof(float), (int) K,
+                (int8_t *) a.q, (float *) a.xs, amax, ldt);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        const bool keep = ctx.q4g_act_buf && !chunk && K <= Q4G_ACT_K && !ggml_cuda_q4g_tiles_check();   // for the products that read the same tensor next
+        if (keep) {
+            a.q = (const int8_t *) ctx.q4g_act_buf; a.xs = (const float *) (a.q + (size_t) Q4G_LDT * Q4G_ACT_K) + ldt;
+            ctx.q4g_act = src1;
+            ctx.q4g_glu_done = true;             // no row kernel has cleared the largest values
+        } else {
+            own();
+        }
+        vt::vt_quantize((const float *) src1->data, src1->nb[1] / sizeof(float), (int) K, (int) T, (int8_t *) a.q, (float *) a.xs, ldt, stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    ctx.q4g_glu = nullptr;
+    if (!glu) {
+        q4g_launch_any<false, float>(a, stream);
+    } else if (glu_rows && !bias && amax && T <= Q4G_CHUNK_ROWS) {   // read by products on tiles alone: bf16 rows and their largest values
+        a.amax = amax;
+        if (ctx.q4g_act != src1 || ctx.q4g_glu_done) {
+            CUDA_CHECK(cudaMemsetAsync(a.amax, 0, (size_t) T * sizeof(float), stream));
+        }
+        ctx.q4g_glu = glu_rows;
+        ctx.q4g_glu_done = true;
+        q4g_launch_any<true, __nv_bfloat16>(a, stream);
+    } else {
+        q4g_launch_any<true, float>(a, stream);
+    }
+    return true;
+}
+bool ggml_cuda_q4g_tiles_chunk_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, ggml_tensor * glu, const bool rows_only) {
+    const ggml_tensor * x = up->src[1];
+    const char * x0 = (const char *) x->data, * y0 = (const char *) glu->data;
+    if (gate->op != GGML_OP_MUL_MAT || up->op != GGML_OP_MUL_MAT || gate->src[1] != x || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->type != GGML_TYPE_F32 ||
+            glu->nb[0] != sizeof(float) || glu->ne[2] != 1 || glu->ne[3] != 1 || !(x0 + ggml_nbytes(x) <= y0 || y0 + ggml_nbytes(glu) <= x0) ||
+            !((int) ggml_cuda_q4g_tiles_get(ctx, gate->src[0]) & (int) ggml_cuda_q4g_tiles_get(ctx, up->src[0]))) {
+        return false;
+    }
+    const ggml_tensor * w[2] = { gate->src[0], up->src[0] };
+    float * d = (float *) glu->data;
+    const int64_t ld = glu->nb[1] / sizeof(float);
+    return ggml_cuda_q4g_tiles_mul(ctx, w, &d, &ld, 2, x, true, nullptr, 0, rows_only ? glu : nullptr);
+}
+#else
+// Q, K, V and the gate of a prompt in bf16: rows packed, not at the places of the fp32 ones. GGML_CUDA_Q4G_PACK4=0: at those places
+bool ggml_cuda_q4g_pack4() {
+    static const bool on = !getenv("GGML_CUDA_Q4G_PACK4") || atoi(getenv("GGML_CUDA_Q4G_PACK4")) != 0;
+    return on;
+}
+bool ggml_cuda_q4g_half_plan(ggml_backend_cuda_context & ctx, const ggml_tensor * y) {
+    static const bool on = !getenv("GGML_CUDA_Q4G_HALF") || atoi(getenv("GGML_CUDA_Q4G_HALF")) != 0;   // 0: fp32 rows
+    ctx.q4g_half_next = on && ctx.q4g_chunk_buf && y->type == GGML_TYPE_F32 && y->ne[0] == Q4G_HALF_K && y->ne[1] > ggml_cuda_q4g_tiles_tmax() && y->ne[1] <= Q4G_CHUNK_ROWS && ggml_is_contiguous(y) &&
+            y->ne[2] == 1 && y->ne[3] == 1 && q4g_rows16() && ggml_cuda_q4g_tiles_chunk(y->src[0], y->ne[1]) ? y : nullptr;
+    return ctx.q4g_half_next != nullptr;
+}
+bool ggml_cuda_q4g_tiles_act(ggml_backend_cuda_context & ctx, const int64_t K, const int64_t T, int8_t ** q, float ** xs, int * ldt) {
+    if (!ctx.q4g_act_buf || T < 1 || T > ggml_cuda_q4g_tiles_tmax() || K % 512 != 0 || K > Q4G_ACT_K) {
+        return false;
+    }
+    *ldt = q4g_ldt(T);   // as ggml_cuda_q4g_tiles_mul reads them
+    *q = (int8_t *) ctx.q4g_act_buf; *xs = (float *) (*q + Q4G_LDT * Q4G_ACT_K) + *ldt;
+    return true;
+}
+void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context & ctx) {
+    ctx.q4g_act = ctx.q4g_glu = ctx.q4g_half = ctx.q4g_half_next = ctx.q4g_att = nullptr;
+    if (ctx.q4g_act_buf || !q4g_on() || ggml_cuda_q4g_tiles_epoch() == 0) {
+        return;
+    }
+    {
+        int sms = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ctx.device));
+        if (cudaMalloc(&ctx.q4g_chunk_buf, Q4G_CHUNK_WS + (size_t) std::min(sms, Q4G_CHUNK_SMS) * q4g_chunk::PART * 16) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ctx.q4g_chunk_buf = nullptr;   // MMQ
+        } else {
+            CUDA_CHECK(cudaMemset(ctx.q4g_chunk_buf, 0, Q4G_CHUNK_CTR));
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));   // as below
+        }
+    }
+    if (cudaMalloc(&ctx.q4g_act_buf, q4g_ring_on() ? Q4G_CAT_OFF + Q4G_CAT_SIZE : Q4G_ACT_SIZE) != cudaSuccess) {
+        (void) cudaGetLastError();
+        ctx.q4g_act_buf = nullptr;
+        return;
+    }
+    if (q4g_ring_on()) {
+        CUDA_CHECK(cudaMemset((char *) ctx.q4g_act_buf + Q4G_ACT_SIZE, 0, Q4G_RING_CTR));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));   // our streams do not wait for the default one: a ring that starts on other counters loses units
+        CUDA_CHECK(cudaFuncSetAttribute(vt::vt_ring<2, 2, 8, 1, true, __nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, q4g_ring::SMEM));
+        CUDA_CHECK(cudaFuncSetAttribute(vt::vt_ring<2, 2, 8, 1, true, float>, cudaFuncAttributeMaxDynamicSharedMemorySize, q4g_ring::SMEM));
+    }
+}
 // raw_perm: the rows in bf16 (ggml_cuda_q4g_tiles_mul_raw)
 static bool q4g_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * const * w, float * const * dst, const int64_t * ld,
         int n, const ggml_tensor * src1, bool glu, const float * bias, int64_t ldb, const ggml_tensor * glu_rows, const bool * raw_perm);
@@ -1525,7 +1582,7 @@ bool ggml_cuda_q4g_tiles_chunk_glu(ggml_backend_cuda_context & ctx, const ggml_t
     const int64_t ld = glu->nb[1] / sizeof(float);
     return ggml_cuda_q4g_tiles_mul(ctx, w, &d, &ld, 2, x, true, nullptr, 0, rows_only && x->ne[1] <= Q4G_CHUNK_ROWS && glu->ne[0] == 19968 ? glu : nullptr);
 }
-#endif // the kernels: HIP or CUDA
+#endif // the products: HIP or CUDA
 #else
 bool ggml_cuda_q4g_tiles_chunk(const ggml_tensor *, int64_t) { return false; }
 bool ggml_cuda_q4g_tiles_chunk_glu(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, bool) { return false; }

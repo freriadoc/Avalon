@@ -12478,7 +12478,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 params->add_alloc_dep(params->user_data, t, until);
             }
         };
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
         // a DFlash2 convolution fused with the residual, the norm and the INT8 rows that follow (ggml_cuda_q4g_tiles_conv): a block
         // reads the rows before its own, so what it reads lives until the last output
         for (int i = 0; i < cgraph->n_nodes; ++i) {
@@ -12497,7 +12497,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 keep(conv->src[1], cgraph->nodes[k]);
             }
         }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_MUSA)
         // GGML_CUDA_MOE_SHEXP_STREAM=1: the nodes between a hosted MoE block and the first reader of its output
         // (the shared expert) run on a second stream from the block's publication (moe-cache.cu): what the block's kernels
         // read or write meanwhile (glu, the activations, the ids and the routing they come from) is kept alive until that
