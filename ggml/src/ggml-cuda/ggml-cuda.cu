@@ -9862,6 +9862,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
+        {
+            const ggml_tensor * mul = cgraph->nodes[i + 1];
+            int j = i + 2;
+            while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                j++;
+            }
+            const ggml_tensor * mm = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+            if (mm && mm->op == GGML_OP_MUL_MAT && mm->src[1] == mul && mm->src[0]->type == GGML_TYPE_Q4_G && !(mul->flags & (GGML_TENSOR_FLAG_HALF | GGML_TENSOR_FLAG_ELIDED)) &&
+                    ggml_cuda_q4g_tiles_gated(*cuda_ctx, node, cgraph->nodes[i + 1], mm->src[0], ggml_cuda_q4g_rows_only(cgraph, i + 1))) {
+                return 1;
+            }
+        }
         ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }
@@ -11068,10 +11080,12 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     // will cover (the nodes after it that depend on it) conflicts with them; anything else runs after them
                     // the kind of unit it may start, and the operations its following nodes may have
                     enum { MK_NONE, MK_SELECT, MK_FWHT_SR, MK_ROPE, MK_CONV, MK_GATES, MK_GDN, MK_NORM_GATE, MK_GATHER, MK_FILL, MK_SR_PAD,
-                           MK_GR_MEAN } kind = MK_NONE;
+                           MK_GR_MEAN, MK_SR_F16 } kind = MK_NONE;
                     int mk_gr_mean_group = 0;
                     if (node->op == GGML_OP_QSA_SELECT) {
                         kind = MK_SELECT;
+                    } else if (node->op == GGML_OP_SET_ROWS && ggml_cuda_mk_takes_set_rows_f16(cuda_ctx->mk, node)) {
+                        kind = MK_SR_F16;
                     } else if (node->op == GGML_OP_FILL && ggml_cuda_set_rows_padded_match(cgraph, i) > 0) {
                         kind = MK_SR_PAD;
                     } else if (node->op == GGML_OP_GET_ROWS && ggml_cuda_get_rows_mean_match(cgraph, i, &mk_gr_mean_group) > 0) {

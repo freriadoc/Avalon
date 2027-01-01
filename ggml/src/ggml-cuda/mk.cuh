@@ -39,10 +39,19 @@ enum ggml_cuda_mk_kind {
     GGML_CUDA_MK_FILL,      // fill_kernel<float>
     GGML_CUDA_MK_SR_Q8,     // k_set_rows_quant into Q8_0, rows padded with zeros (idx-key-body.cuh)
     GGML_CUDA_MK_GR_MEAN,   // k_get_rows_mean (idx-key-body.cuh), a thread per pair of values
+    GGML_CUDA_MK_ROPE_H,    // rms_norm_mul_rope_f32<256, false, half> into a cache's rows (k_mk_qkv only)
+    GGML_CUDA_MK_SR_F16,    // k_set_rows<float, int64_t, half>, rows of a multiple of 128 (k_mk_qkv only)
 };
 
 struct mk_fill_args {
     float * dst; int64_t n; float value;
+};
+
+// rows of values into the rows idx of a F16 cache: n_rows rows of 128 a token
+struct set_rows_f16_args {
+    const float * src; const int64_t * idx; half * dst;
+    int64_t s_src, s_dst;   // values between two tokens, two rows of the cache
+    int n_rows, n_tok;
 };
 
 #define GGML_CUDA_MK_MAX_STAGES 4
@@ -59,6 +68,7 @@ union ggml_cuda_mk_payload {
     mk_fill_args           fill;
     set_rows_q8_args       sr_q8;
     get_rows_mean_args     gr_mean;
+    set_rows_f16_args      sr_f16;
     ggml_cuda_mk_payload() {}
 };
 
@@ -112,6 +122,12 @@ struct ggml_cuda_mk {
 
 // a task recorded (true), or not (false: the caller launches it): the recorder is full
 bool ggml_cuda_mk_add_rope(ggml_cuda_mk * mk, const rms_norm_mul_rope_args & a, bool has_ff);
+// the rope of K into its F16 cache, and the rows of V into theirs: on RDNA3, with the rope of Q pending or alone, for heads of 128 whose rope pairs
+// neighbours (Muse Glimmer): one launch for the three, a wave a row of 128 (k_mk_qkv). GGML_CUDA_MK_QKV=0: three launches
+bool ggml_cuda_mk_add_rope_h(ggml_cuda_mk * mk, const rms_norm_mul_rope_args & a);
+bool ggml_cuda_mk_add_set_rows_f16(ggml_cuda_mk * mk, const ggml_tensor * set_rows);
+// whether the pending tasks would take these rows (set_rows, F32 into F16) in their launch
+bool ggml_cuda_mk_takes_set_rows_f16(const ggml_cuda_mk * mk, const ggml_tensor * set_rows);
 bool ggml_cuda_mk_add_fwht_set_rows(ggml_cuda_mk * mk, const fwht_set_rows_args & a);
 bool ggml_cuda_mk_add_qsa_select(ggml_cuda_mk * mk, const qsa_select_args & a);
 bool ggml_cuda_mk_add_ssm_conv(ggml_cuda_mk * mk, const ssm_conv_cached_args & a);

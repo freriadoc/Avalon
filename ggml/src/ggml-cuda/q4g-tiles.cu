@@ -1154,6 +1154,59 @@ bool ggml_cuda_q4g_tiles_parts(ggml_backend_cuda_context & ctx, const ggml_tenso
     (chunk ? ctx.q4g_act : ctx.q4g_glu) = cat;
     return true;
 }
+// sigmoid(g) x, an attention's gated output, as the INT8 rows of the product that reads it (and its fp32 rows, out not null): a block a token, 16 columns a thread
+static __global__ void __launch_bounds__(256) q4g_gated(const float * g, const float * x, float * out, const int64_t ldg, const int64_t ldx, const int K, int8_t * q, float * xs, const int ldt) {
+    __shared__ float sm[32];
+    const int row = blockIdx.x, j = threadIdx.x;
+    float u[16], v[16], m = 0.f;
+    vt::ld16f(g + row * ldg + j * 16, u);
+    vt::ld16f(x + row * ldx + j * 16, v);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        v[i] *= 1.0f / (1.0f + expf(-u[i]));   // op_sigmoid
+        m = fmaxf(m, fabsf(v[i]));
+    }
+    const float scale = vt::tok_scale(vt::row_max(m, sm));   // (its barrier: every load of the row is behind it)
+    if (j == 0) {
+        xs[row - ldt] = scale;
+    }
+    if (out) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            ((float4 *) (out + (int64_t) row * K + j * 16))[i] = make_float4(v[4*i], v[4*i + 1], v[4*i + 2], v[4*i + 3]);
+        }
+    }
+    vt::put_tok(v, 1.f / scale, j, q + (int64_t) row * K, xs, ldt, row);
+}
+bool ggml_cuda_q4g_tiles_gated(ggml_backend_cuda_context & ctx, const ggml_tensor * sig, ggml_tensor * mul, const ggml_tensor * next, const bool rows_only) {
+    static const bool on = !getenv("GGML_CUDA_Q4G_GATED") || atoi(getenv("GGML_CUDA_Q4G_GATED")) != 0;
+    const ggml_tensor * g = sig->src[0], * x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    const int64_t K = mul->ne[0], T = mul->ne[1];
+    if (!on || !ctx.q4g_act_buf || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || K != 4096 || K > Q4G_ACT_K || T < 1 || T > ggml_cuda_q4g_tiles_tmax() || next->ne[0] != K ||
+            !ggml_cuda_q4g_tiles_is(next)) {
+        return false;
+    }
+    for (const ggml_tensor * t : { g, x, (const ggml_tensor *) mul }) {
+        if (t->type != GGML_TYPE_F32 || t->ne[0] != K || t->ne[1] != T || t->ne[2] != 1 || t->ne[3] != 1 || t->nb[0] != sizeof(float) || t->nb[1] % 16 != 0 || (uintptr_t) t->data % 16 != 0) {
+            return false;
+        }
+        const char * a0 = (const char *) t->data, * b0 = (const char *) mul->data;
+        if (!rows_only && t != mul && (t->nb[1] != mul->nb[1] || a0 != b0) && a0 < b0 + ggml_nbytes(mul) && b0 < a0 + ggml_nbytes(t)) {
+            return false;   // a row is read whole before it is written: on an input exactly, or nowhere on it
+        }
+    }
+    if (!ggml_is_contiguous(mul)) {
+        return false;
+    }
+    const int ldt = q4g_ldt(T);
+    int8_t * q = (int8_t *) ctx.q4g_act_buf;
+    q4g_gated<<<(unsigned) T, 256, 0, ctx.stream()>>>((const float *) g->data, (const float *) x->data, rows_only ? nullptr : (float *) mul->data, (int64_t) (g->nb[1] / sizeof(float)),
+            (int64_t) (x->nb[1] / sizeof(float)), (int) K, q, (float *) (q + (size_t) Q4G_LDT * Q4G_ACT_K) + ldt, ldt);
+    CUDA_CHECK(cudaGetLastError());
+    ctx.q4g_act = mul;
+    ctx.q4g_glu_done = true;   // the largest values of a SwiGLU not cleared here
+    return true;
+}
 bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context & ctx, const ggml_tensor * norm1, const ggml_tensor * mul1, ggml_tensor * res,
         const ggml_tensor * norm2, ggml_tensor * h, const ggml_tensor * const * nexts, int n_next, bool rows_only) {
     const ggml_tensor * next = nexts[0];
@@ -1606,6 +1659,7 @@ bool ggml_cuda_q4g_tiles_mul_raw(ggml_backend_cuda_context &, const ggml_tensor 
 void ggml_cuda_q4g_tiles_residual_prepare(ggml_backend_cuda_context &) {}
 bool ggml_cuda_q4g_tiles_conv(ggml_backend_cuda_context &, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, bool) { return false; }
 bool ggml_cuda_q4g_tiles_residual(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor * const *, int, bool) { return false; }
+bool ggml_cuda_q4g_tiles_gated(ggml_backend_cuda_context &, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, bool) { return false; }
 bool ggml_cuda_q4g_tiles_any(const ggml_tensor *) { return false; }
 bool ggml_cuda_head_planes_is(const ggml_tensor *) { return false; }
 bool ggml_cuda_head_planes_make(ggml_backend_cuda_context &, const ggml_tensor *) { return false; }

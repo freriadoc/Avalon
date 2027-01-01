@@ -81,6 +81,8 @@ bool ggml_cuda_q4g_tiles_act(ggml_backend_cuda_context & ctx, int64_t K, int64_t
 // y, a prompt's product that the residual launch alone reads, comes next: its rows may be written in bf16 (ctx.q4g_half), half the bytes left in the L2 and read back.
 // _restore: rows the residual did not take, back in fp32
 bool ggml_cuda_q4g_half_plan(ggml_backend_cuda_context & ctx, const ggml_tensor * y);
+// sigmoid(g) x and the INT8 rows of the product by next that reads it in one launch; rows_only: nobody reads the fp32 rows. GGML_CUDA_Q4G_GATED=0: apart
+bool ggml_cuda_q4g_tiles_gated(ggml_backend_cuda_context & ctx, const ggml_tensor * sig, ggml_tensor * mul, const ggml_tensor * next, bool rows_only);
 bool ggml_cuda_q4g_pack4();   // NVIDIA
 void ggml_cuda_q4g_half_restore(ggml_backend_cuda_context & ctx);
 // The INT8 rows of cat, n matrices of as many columns side by side, from the matrices: cat itself is not written (every reader a product by a weight in

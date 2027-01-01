@@ -436,6 +436,10 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src0->type == GGML_TYPE_F32 || (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16));
     GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
 
+    if (ctx.mk && ggml_cuda_mk_add_set_rows_f16(ctx.mk, dst)) {
+        return;
+    }
+
     if (src0->type == GGML_TYPE_F32) {
         if (src1->type == GGML_TYPE_I64) {
             set_rows_cuda<float, int64_t>(ctx, src0, src1, dst);

@@ -79,8 +79,14 @@ static __global__ void k_mk(const ggml_cuda_mk_tasks T) {
 // task classes: the generic kernel's blocks of 256 threads (A), the chain kernel's of 128 (B), either (C)
 static bool mk_class_a(int k) {
     return k == GGML_CUDA_MK_ROPE || k == GGML_CUDA_MK_ROPE_FF || k == GGML_CUDA_MK_FWHT_SR || k == GGML_CUDA_MK_QSA_SEL ||
-           k == GGML_CUDA_MK_GATHER || k == GGML_CUDA_MK_FILL || k == GGML_CUDA_MK_SR_Q8 || k == GGML_CUDA_MK_GR_MEAN;
+           k == GGML_CUDA_MK_GATHER || k == GGML_CUDA_MK_FILL || k == GGML_CUDA_MK_SR_Q8 || k == GGML_CUDA_MK_GR_MEAN ||
+           k == GGML_CUDA_MK_ROPE_H || k == GGML_CUDA_MK_SR_F16;
 }
+// the kinds k_mk_qkv alone runs: they join, and are joined by, the tasks it takes only
+static bool mk_class_qkv(int k) {
+    return k == GGML_CUDA_MK_ROPE_H || k == GGML_CUDA_MK_SR_F16;
+}
+static bool mk_qkv_takes(const ggml_cuda_mk_task & t);
 static bool mk_class_b(int k) {
     return k == GGML_CUDA_MK_GDN || k == GGML_CUDA_MK_NORM_GATE;
 }
@@ -392,12 +398,125 @@ static void mk_launch_chain256(const ggml_cuda_mk_tasks & T, int n_stages, cudaS
 
 static bool mk_class_chain256(int k);
 
+// Q, K and V of an attention of heads of 128 whose rope pairs neighbours: rows of 128 values, a wave each, normed and rotated (Q in F32, K into its F16
+// cache) or only copied (V into its own). Lane l holds the values 4l to 4l + 3. Muse Glimmer on a 7900 XT: three launches of 13 us and two waits, one here
+#define GGML_CUDA_MK_QKV_TASKS 4
+struct mk_qkv_task {
+    const float * x; const float * mul; const int32_t * pos; const int64_t * idx; void * dst;
+    int64_t s_tok, s_row;     // of x
+    int64_t d_tok, d_row;     // of dst; with idx, d_tok a row of the cache
+    float eps, theta_scale, freq_scale, attn_factor;
+    int n_rows, n_tok, end;   // end: its last row + 1 in the launch
+};
+struct mk_qkv_args {
+    int n;
+    mk_qkv_task t[GGML_CUDA_MK_QKV_TASKS];
+};
+
+static __global__ void __launch_bounds__(GGML_CUDA_MK_THREADS) k_mk_qkv(const mk_qkv_args A) {
+    const int lane = threadIdx.x % WARP_SIZE;
+    int r = blockIdx.x*(GGML_CUDA_MK_THREADS/WARP_SIZE) + threadIdx.x/WARP_SIZE;
+    int i = 0;
+    while (i < A.n && r >= A.t[i].end) {
+        i++;
+    }
+    if (i == A.n) {
+        return;
+    }
+    const mk_qkv_task & t = A.t[i];
+    r -= i == 0 ? 0 : A.t[i - 1].end;
+    const int tok = r / t.n_rows, row = r % t.n_rows;
+    float4 v = *(const float4 *) (t.x + tok*t.s_tok + row*t.s_row + 4*lane);
+    if (t.pos) {
+        const float scale = rsqrtf(warp_reduce_sum(v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w)/128 + t.eps);
+        const float4 m = *(const float4 *) (t.mul + 4*lane);
+        v = make_float4(scale*v.x*m.x, scale*v.y*m.y, scale*v.z*m.z, scale*v.w*m.w);
+        const float p = t.pos[tok];
+        const float a0 = t.freq_scale*(p*powf(t.theta_scale, 2*lane)), a1 = t.freq_scale*(p*powf(t.theta_scale, 2*lane + 1));
+        const float c0 = cosf(a0)*t.attn_factor, s0 = sinf(a0)*t.attn_factor, c1 = cosf(a1)*t.attn_factor, s1 = sinf(a1)*t.attn_factor;
+        v = make_float4(v.x*c0 - v.y*s0, v.x*s0 + v.y*c0, v.z*c1 - v.w*s1, v.z*s1 + v.w*c1);
+    }
+    const int64_t d = (t.idx ? t.idx[tok] : tok)*t.d_tok + row*t.d_row + 4*lane;
+    if (t.idx) {
+        half * o = (half *) t.dst + d;
+        o[0] = __float2half(v.x); o[1] = __float2half(v.y); o[2] = __float2half(v.z); o[3] = __float2half(v.w);
+    } else {
+        *(float4 *) ((float *) t.dst + d) = v;
+    }
+}
+
+static bool mk_qkv_on() {
+#if defined(GGML_USE_HIP)
+    static const bool on = (!getenv("GGML_CUDA_MK_QKV") || atoi(getenv("GGML_CUDA_MK_QKV")) != 0) &&
+        GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+    return on;
+#else
+    return false;
+#endif
+}
+
+static bool mk_qkv_takes(const ggml_cuda_mk_task & t) {
+    const auto al = [](const void * p) { return (uintptr_t) p % 16 == 0; };
+    if (t.kind == GGML_CUDA_MK_SR_F16) {
+        return true;   // checked before it is recorded
+    }
+    if (t.kind != GGML_CUDA_MK_ROPE && t.kind != GGML_CUDA_MK_ROPE_H) {
+        return false;
+    }
+    const rms_norm_mul_rope_args & a = t.p.rope;
+    return a.ncols == 128 && a.n_dims == 128 && !a.is_neox && a.mrope == 0 && a.ext_factor == 0.0f && a.freq_factors == nullptr && a.fwht_scale == 0.0f &&
+        a.dst_q8 == nullptr && a.n_samples == 1 && a.mul_rows == 1 && al(a.x) && al(a.mul) && a.s01 % 4 == 0 && a.s02 % 4 == 0 && a.s1 % 4 == 0 && a.s2 % 4 == 0 &&
+        (t.kind == GGML_CUDA_MK_ROPE_H ? a.set_rows_stride != 0 : a.set_rows_stride == 0 && al(a.dst));
+}
+
+static void mk_launch_qkv(const ggml_cuda_mk_tasks & T, cudaStream_t stream) {
+    mk_qkv_args A = {};
+    A.n = T.n;
+    int rows = 0;
+    for (int i = 0; i < T.n; i++) {
+        mk_qkv_task & q = A.t[i];
+        if (T.t[i].kind == GGML_CUDA_MK_SR_F16) {
+            const set_rows_f16_args & a = T.t[i].p.sr_f16;
+            q.x = a.src; q.idx = a.idx; q.dst = a.dst; q.s_tok = a.s_src; q.s_row = 128; q.d_tok = a.s_dst; q.d_row = 128;
+            q.n_rows = a.n_rows; q.n_tok = a.n_tok;
+        } else {
+            const rms_norm_mul_rope_args & a = T.t[i].p.rope;
+            q.x = a.x; q.mul = a.mul; q.pos = a.pos; q.dst = a.dst; q.s_tok = a.s02; q.s_row = a.s01; q.d_row = a.s1;
+            q.idx = T.t[i].kind == GGML_CUDA_MK_ROPE_H ? a.row_indices : nullptr;
+            q.d_tok = q.idx ? a.set_rows_stride : a.s2;
+            q.eps = a.eps; q.theta_scale = a.theta_scale; q.freq_scale = a.freq_scale; q.attn_factor = a.attn_factor;
+            q.n_rows = a.n_rows; q.n_tok = a.n_channels;
+        }
+        rows += q.n_rows*q.n_tok;
+        q.end = rows;
+    }
+    const int per = GGML_CUDA_MK_THREADS/WARP_SIZE;
+    k_mk_qkv<<<(rows + per - 1)/per, GGML_CUDA_MK_THREADS, 0, stream>>>(A);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static bool mk_add(ggml_cuda_mk * mk, int kind, int n_blocks, size_t smem, const ggml_cuda_mk_payload & p) {
     if (mk->tasks.n >= GGML_CUDA_MK_MAX_TASKS || n_blocks <= 0) {
         return false;
     }
     for (int i = 0; i < mk->tasks.n; i++) {   // the classes do not mix (a kernel of 256 or of 128 threads)
         if ((mk_class_a(kind) && mk_class_b(mk->tasks.t[i].kind)) || (mk_class_b(kind) && mk_class_a(mk->tasks.t[i].kind))) {
+            return false;
+        }
+    }
+    bool qkv = mk_class_qkv(kind);
+    for (int i = 0; i < mk->tasks.n; i++) {
+        qkv = qkv || mk_class_qkv(mk->tasks.t[i].kind);
+    }
+    if (qkv) {
+        ggml_cuda_mk_task t;
+        t.kind = kind;
+        t.p    = p;
+        bool ok = mk->n_stages == 1 && mk->tasks.n < GGML_CUDA_MK_QKV_TASKS && mk_qkv_takes(t);
+        for (int i = 0; i < mk->tasks.n; i++) {
+            ok = ok && mk_qkv_takes(mk->tasks.t[i]);
+        }
+        if (!ok) {
             return false;
         }
     }
@@ -415,6 +534,45 @@ static bool mk_add(ggml_cuda_mk * mk, int kind, int n_blocks, size_t smem, const
     mk->n_blocks += n_blocks;
     mk->smem      = std::max(mk->smem, smem);
     return true;
+}
+
+bool ggml_cuda_mk_add_rope_h(ggml_cuda_mk * mk, const rms_norm_mul_rope_args & a) {
+    if (!mk_qkv_on()) {
+        return false;
+    }
+    ggml_cuda_mk_payload p;
+    p.rope = a;
+    return mk_add(mk, GGML_CUDA_MK_ROPE_H, a.n_rows * a.n_channels * a.n_samples, 0, p);
+}
+
+bool ggml_cuda_mk_takes_set_rows_f16(const ggml_cuda_mk * mk, const ggml_tensor * t) {
+    if (!mk_qkv_on() || mk->n_stages != 1 || mk->tasks.n == 0 || mk->tasks.n >= GGML_CUDA_MK_QKV_TASKS) {
+        return false;
+    }
+    bool k = false;   // behind a K of its own kind: another model's rows keep their launch
+    for (int i = 0; i < mk->tasks.n; i++) {
+        k = k || mk->tasks.t[i].kind == GGML_CUDA_MK_ROPE_H;
+        if (!mk_qkv_takes(mk->tasks.t[i])) {
+            return false;
+        }
+    }
+    const ggml_tensor * s = t->src[0], * idx = t->src[1];
+    return k && t->type == GGML_TYPE_F16 && s->type == GGML_TYPE_F32 && idx->type == GGML_TYPE_I64 && ggml_is_contiguous(idx) && s->ne[0] % 128 == 0 &&
+        s->ne[2]*s->ne[3] == 1 && t->ne[2]*t->ne[3] == 1 && idx->ne[1]*idx->ne[2]*idx->ne[3] == 1 && idx->ne[0] == s->ne[1] && s->nb[0] == sizeof(float) &&
+        s->nb[1] % 16 == 0 && (uintptr_t) s->data % 16 == 0 && t->nb[0] == sizeof(half) && t->ne[0] == s->ne[0];
+}
+
+bool ggml_cuda_mk_add_set_rows_f16(ggml_cuda_mk * mk, const ggml_tensor * t) {
+    if (!ggml_cuda_mk_takes_set_rows_f16(mk, t)) {
+        return false;
+    }
+    ggml_cuda_mk_payload p;
+    set_rows_f16_args a;
+    a.src = (const float *) t->src[0]->data; a.idx = (const int64_t *) t->src[1]->data; a.dst = (half *) t->data;
+    a.s_src = t->src[0]->nb[1]/sizeof(float); a.s_dst = t->nb[1]/sizeof(half);
+    a.n_rows = (int) (t->src[0]->ne[0]/128); a.n_tok = (int) t->src[0]->ne[1];
+    p.sr_f16 = a;
+    return mk_add(mk, GGML_CUDA_MK_SR_F16, a.n_rows*a.n_tok, 0, p);
 }
 
 bool ggml_cuda_mk_add_rope(ggml_cuda_mk * mk, const rms_norm_mul_rope_args & a, bool has_ff) {
@@ -841,7 +999,13 @@ static void mk_launch(ggml_cuda_mk * mk, const ggml_cuda_mk_tasks & T, int n_blo
         n_stages = std::max(n_stages, T.t[i].stage + 1);
         chain = chain || mk_class_b(T.t[i].kind);
     }
-    if (T.n == 1) {
+    bool qkv = false;
+    for (int i = 0; i < T.n; i++) {
+        qkv = qkv || mk_class_qkv(T.t[i].kind);
+    }
+    if (qkv) {
+        mk_launch_qkv(T, stream);
+    } else if (T.n == 1) {
         mk_launch_single(T.t[0], stream);
     } else if (n_stages > 1 && mk_class_chain256(T.t[0].kind)) {
         mk_launch_chain256(T, n_stages, stream);
