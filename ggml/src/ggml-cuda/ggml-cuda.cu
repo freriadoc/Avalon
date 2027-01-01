@@ -1368,6 +1368,25 @@ static void ggml_cuda_kv4t_io(const ggml_tensor * tensor, void * out, const void
             const size_t  run  = std::min(p0 + n - p, (size_t) (rec ? 80 - b : 64 - b));
             char * t = tiles.data() + (ggml_cuda_kv4t_at(plane, cell, (int) (r/80), rec) - b0) + (rec ? b - 64 : b);
             const size_t i = done + (p - p0);
+#if defined(GGML_USE_HIP)
+            if (plane == 1 && !rec) {   // V's codes by columns
+                for (size_t j = 0; j < run; j++) {
+                    const int d = ggml_cuda_kv4t_dim((int) (b + j));
+                    int s0, s1;
+                    uint8_t & lo = (uint8_t &) tiles[ggml_cuda_kv4t_vcode(cell, (int) (r/80), d, s0) - b0];
+                    uint8_t & hi = (uint8_t &) tiles[ggml_cuda_kv4t_vcode(cell, (int) (r/80), d + 16, s1) - b0];
+                    if (out != nullptr) {
+                        ((uint8_t *) out)[i + j] = (uint8_t) ((lo >> s0 & 15) | (hi >> s1 & 15) << 4);
+                    } else {
+                        const uint8_t v = in != nullptr ? ((const uint8_t *) in)[i + j] : value;
+                        lo = (uint8_t) ((lo & ~(15 << s0)) | (v & 15) << s0);
+                        hi = (uint8_t) ((hi & ~(15 << s1)) | (v >> 4) << s1);
+                    }
+                }
+                p += run;
+                continue;
+            }
+#endif
             if (out != nullptr) {
                 memcpy((char *) out + i, t, run);
             } else if (in != nullptr) {

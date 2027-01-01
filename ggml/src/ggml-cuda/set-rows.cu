@@ -133,6 +133,22 @@ static __global__ void k_set_rows_kv4t(const float * __restrict__ src0, const id
     quantize_f32_kv4_block(src0 + row*s01 + head*128, &b);
     uint8_t  * qs = (uint8_t *) t4 + ggml_cuda_kv4t_at(plane, cell, head, false);
     uint32_t * r  = (uint32_t *) (t4 + ggml_cuda_kv4t_at(plane, cell, head, true));
+#if defined(GGML_USE_HIP)
+    if (plane == 1) {   // four bits among those of eight cells: other threads write theirs
+        for (int d = 0; d < 128; d += 4) {
+            int sh;
+            uint32_t * w0 = nullptr;
+            for (int j = 0; j < 4; j++) {
+                const size_t at = ggml_cuda_kv4t_vcode(cell, head, d + j, sh);
+                w0 = (uint32_t *) (t4 + (at & ~(size_t) 3));
+                const int s = (int) (at & 3)*8 + sh, i = (d + j) & 31;
+                const uint32_t c = b.qs[((i >> 2) & 3)*16 + ((d + j) >> 5)*4 + (i & 3)] >> (i & 16 ? 4 : 0) & 15;
+                atomicAnd(w0, ~(15u << s));
+                atomicOr(w0, c << s);
+            }
+        }
+    } else
+#endif
     for (int j = 0; j < 64; j++) {
         qs[j] = b.qs[j];
     }

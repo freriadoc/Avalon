@@ -243,7 +243,8 @@ llama_kv_cache::llama_kv_cache(
         if (has_k && has_v && type_k == GGML_TYPE_KV4 && type_v == GGML_TYPE_KV4 && offload && n_stream == 1 && !v_trans && kv_size % 64 == 0 &&
                 n_embd_k_gqa == 256 && n_embd_v_gqa == 256) {
             auto * dev = model.dev_layer(il);
-            kv4_tiles = dev != nullptr && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
+            const char * reg = dev != nullptr ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
+            kv4_tiles = strcmp(reg, "CUDA") == 0 || strcmp(reg, "ROCm") == 0;
         }
         if (kv4_tiles) {
             ggml_tensor * kv = ggml_new_tensor_2d(ctx, type_k, n_embd_k_gqa, 2*(int64_t) kv_size);

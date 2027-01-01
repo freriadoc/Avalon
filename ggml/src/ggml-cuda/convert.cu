@@ -890,6 +890,19 @@ static __global__ void k_kv4t_to_f16(const char * __restrict__ t4, const int pla
     const int64_t ib = blockIdx.x, cell = cell0 + ib/GGML_CUDA_KV4T_HEADS;
     const int head = (int) (ib % GGML_CUDA_KV4T_HEADS), iqs = threadIdx.x;
     float2 v;
+#if defined(GGML_USE_HIP)
+    if (plane == 1) {
+        const uint32_t * r = (const uint32_t *) (t4 + ggml_cuda_kv4t_at(plane, cell, head, true));
+        const float u = __uint_as_float(((r[0] >> 13 & 7) | (r[1] >> 13 & 7) << 3 | (r[2] >> 13 & 7) << 6 | (r[3] >> 13 & 7) << 9) << 19)*(1.0f/256.0f);
+        for (int j = 0; j < 2; j++) {
+            const int d = iqs + 64*j;
+            int sh;
+            const uint8_t b = *((const uint8_t *) t4 + ggml_cuda_kv4t_vcode(cell, head, d, sh));
+            y[ib*128 + d] = (float) ((int) (b >> sh & 15)*(int) (r[d >> 5] & 0x1fff) + ((int) r[d >> 5] >> 16) - 128)*u;
+        }
+        return;
+    }
+#endif
     dequantize_kv4_at((const uint8_t *) t4 + ggml_cuda_kv4t_at(plane, cell, head, false), (const uint32_t *) (t4 + ggml_cuda_kv4t_at(plane, cell, head, true)), iqs, v);
     y[ib*128 + iqs]      = v.x;
     y[ib*128 + iqs + 64] = v.y;

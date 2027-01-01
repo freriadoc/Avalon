@@ -134,6 +134,80 @@ static __global__ void __launch_bounds__(256) k_wa_import(const half * __restric
     d[0] = v[0]; d[16] = v[1]; d[32] = v[2]; d[48] = v[3];
 }
 
+// a block's last part: o [8][8] of each wave (o[d][r], lane: dim 16 d + 2 r + lane / 16 of query lane % 16) summed and divided by the sums of P in sh, times the gate:
+// the token's fp32 row, or its INT8 row by the second of its two blocks
+static __device__ __forceinline__ void wa_end(const wa_v8f (&o)[8], float (&sh)[WA_NW][32], float (&so)[4][64][32], const int tok, const int hk, const float * gate, const int64_t sg,
+        float * out, float * ys, float * peak, int * done, int8_t * q, float * xs, const int ldt) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    // the waves' sums, four at a time, in a fixed order: the same bits at every run
+#pragma unroll
+    for (int g = 0; g < WA_NW/4; ++g) {
+        if (wave >> 2 == g) {
+#pragma unroll
+            for (int d = 0; d < 8; ++d)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) so[wave & 3][d*8 + r][lane] = g == 0 ? o[d][r] : so[wave & 3][d*8 + r][lane] + o[d][r];
+        }
+        __syncthreads();
+    }
+    // 16 x 128 values over 512 threads, 4 side by side each, times the gate
+    const int at = 4*threadIdx.x, a = at >> 7, d = at & 127;
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < WA_NW; ++w) tot += sh[w][a];
+    const float inv = 1.0f/tot;
+    const float4 g4 = reinterpret_cast<const float4 *>(gate + tok*sg + hk*2048)[threadIdx.x];
+    const float g[4] = { g4.x, g4.y, g4.z, g4.w };
+    float y[4], m = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float x = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) x += so[w][(d + j) >> 1][((d + j) & 1)*16 + a];
+        y[j] = x*inv*(1.0f/(1.0f + __expf(-g[j])));
+        m = fmaxf(m, fabsf(y[j]));
+    }
+    float * to = (out ? out : ys) + (size_t) tok*4096;
+    *reinterpret_cast<float4 *>(to + hk*2048 + at) = make_float4(y[0], y[1], y[2], y[3]);
+    if (out) {
+        return;
+    }
+    // the second of a token's two blocks to finish makes its INT8 row
+#pragma unroll
+    for (int i = 16; i; i >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, i, 32));
+    __syncthreads();
+    sh[wave][lane] = m;
+    __syncthreads();
+    __shared__ int last;
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int w = 1; w < WA_NW; ++w) m = fmaxf(m, sh[w][0]);
+        peak[2*tok + hk] = m;
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        last = atomicAdd(done + tok, 1);
+    }
+    __syncthreads();
+    if (last == 0) {
+        return;
+    }
+    __threadfence();
+    if (threadIdx.x == 0) {
+        done[tok] = 0;
+    }
+    if (threadIdx.x >= 256) {
+        return;
+    }
+    const float scale = vt::tok_scale(fmaxf(peak[2*tok], peak[2*tok + 1]));
+    float u[16];
+    vt::ld16f(to + threadIdx.x*16, u);
+    if (threadIdx.x == 0) {
+        xs[tok - ldt] = scale;
+    }
+    vt::put_tok(u, 1.0f/scale, threadIdx.x, q + (size_t) tok*4096, xs, ldt, tok);
+}
 struct wa_args {
     const wa_step * step; const wa_ring * ring; const wa_own * own; wa_rows * rows;
     const float * gate; int64_t sg;
@@ -238,72 +312,5 @@ static __global__ void __launch_bounds__(WA_TH) k_wa(const wa_args A) {
     }
     __syncthreads();
     sh[wave][lane] = sum + __shfl_xor_sync(0xffffffffu, sum, 16, 32);
-    // the waves' sums, four at a time, in a fixed order: the same bits at every run
-#pragma unroll
-    for (int g = 0; g < WA_NW/4; ++g) {
-        if (wave >> 2 == g) {
-#pragma unroll
-            for (int d = 0; d < 8; ++d)
-#pragma unroll
-                for (int r = 0; r < 8; ++r) so[wave & 3][d*8 + r][lane] = g == 0 ? o[d][r] : so[wave & 3][d*8 + r][lane] + o[d][r];
-        }
-        __syncthreads();
-    }
-    // 16 x 128 values over 512 threads, 4 side by side each, times the gate
-    const int at = 4*threadIdx.x, a = at >> 7, d = at & 127;
-    float tot = 0.0f;
-#pragma unroll
-    for (int w = 0; w < WA_NW; ++w) tot += sh[w][a];
-    const float inv = 1.0f/tot;
-    const float4 g4 = reinterpret_cast<const float4 *>(A.gate + tok*A.sg + hk*2048)[threadIdx.x];
-    const float g[4] = { g4.x, g4.y, g4.z, g4.w };
-    float y[4], m = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        float x = 0.0f;
-#pragma unroll
-        for (int w = 0; w < 4; ++w) x += so[w][(d + j) >> 1][((d + j) & 1)*16 + a];
-        y[j] = x*inv*(1.0f/(1.0f + __expf(-g[j])));
-        m = fmaxf(m, fabsf(y[j]));
-    }
-    float * to = (A.out ? A.out : A.rows->y) + (size_t) tok*4096;
-    *reinterpret_cast<float4 *>(to + hk*2048 + at) = make_float4(y[0], y[1], y[2], y[3]);
-    if (A.out) {
-        return;
-    }
-    // the second of a token's two blocks to finish makes its INT8 row
-#pragma unroll
-    for (int i = 16; i; i >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, i, 32));
-    __syncthreads();
-    sh[wave][lane] = m;
-    __syncthreads();
-    __shared__ int last;
-    if (threadIdx.x == 0) {
-#pragma unroll
-        for (int w = 1; w < WA_NW; ++w) m = fmaxf(m, sh[w][0]);
-        A.rows->peak[2*tok + hk] = m;
-    }
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        last = atomicAdd(A.rows->done + tok, 1);
-    }
-    __syncthreads();
-    if (last == 0) {
-        return;
-    }
-    __threadfence();
-    if (threadIdx.x == 0) {
-        A.rows->done[tok] = 0;
-    }
-    if (threadIdx.x >= 256) {
-        return;
-    }
-    const float scale = vt::tok_scale(fmaxf(A.rows->peak[2*tok], A.rows->peak[2*tok + 1]));
-    float u[16];
-    vt::ld16f(to + threadIdx.x*16, u);
-    if (threadIdx.x == 0) {
-        A.xs[tok - A.ldt] = scale;
-    }
-    vt::put_tok(u, 1.0f/scale, threadIdx.x, A.q + (size_t) tok*4096, A.xs, A.ldt, tok);
+    wa_end(o, sh, so, tok, hk, A.gate, A.sg, A.out, A.rows->y, A.rows->peak, A.rows->done, A.q, A.xs, A.ldt);
 }

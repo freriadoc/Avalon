@@ -18,10 +18,183 @@
 
 #if defined(GGML_USE_HIP)
 
-bool ggml_cuda_glob_attn_supported(int, const ggml_tensor *) { return false; }
-void ggml_cuda_op_glob_attn(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("ggml_glob_attn: NVIDIA only"); }
-void ggml_cuda_glob_attn_step(int, const int32_t *, int) {}
-void ggml_cuda_glob_attn_release(const ggml_backend_cuda_context *) {}
+#include "glob-attn-amd.cuh"
+
+#include <cstring>
+#include <mutex>
+
+namespace {
+
+struct ga_state {
+    bool tried = false, ok = false;
+    ga_rows * rows = nullptr;
+    ga_step * step = nullptr;
+    int n = 0;                        // of the pass whose tables the device holds, 0: none
+    static constexpr int SLOTS = 8;   // passes are queued with the host ahead (win-attn.cu)
+    ga_step * h_step[SLOTS] = {}; cudaEvent_t h_done[SLOTS] = {}; int slot = 0;
+    cudaStream_t stream = nullptr;
+    const ggml_backend_cuda_context * owner_ctx = nullptr;
+};
+ga_state g_ga[GGML_CUDA_MAX_DEVICES];
+std::mutex g_ga_lock;
+
+void ga_free(ga_state & s) {
+    for (void * p : { (void *) s.rows, (void *) s.step }) {
+        if (p != nullptr) {
+            CUDA_CHECK(cudaFree(p));
+        }
+    }
+    for (int i = 0; i < ga_state::SLOTS; ++i) {
+        if (s.h_step[i] != nullptr) {
+            CUDA_CHECK(cudaFreeHost(s.h_step[i]));
+            CUDA_CHECK(cudaEventDestroy(s.h_done[i]));
+        }
+    }
+}
+
+ga_state & ga_init(int device) {
+    std::lock_guard<std::mutex> lock(g_ga_lock);
+    ga_state & s = g_ga[device];
+    if (s.tried) {
+        return s;
+    }
+    s.tried = true;
+    if (!GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc)) {
+        return s;
+    }
+    ggml_cuda_set_device(device);
+    void * p[2] = {};
+    const bool ok = cudaMalloc(&p[0], sizeof(ga_rows)) == cudaSuccess && cudaMemset(p[0], 0, sizeof(ga_rows)) == cudaSuccess &&
+                    cudaMalloc(&p[1], sizeof(ga_step)) == cudaSuccess && cudaMemset(p[1], 0, sizeof(ga_step)) == cudaSuccess;
+    s.rows = (ga_rows *) p[0]; s.step = (ga_step *) p[1];
+    if (!ok) {
+        (void) cudaGetLastError();
+        ga_free(s);
+        s = ga_state();
+        s.tried = true;
+        return s;
+    }
+    for (int i = 0; i < ga_state::SLOTS; ++i) {
+        CUDA_CHECK(cudaMallocHost((void **) &s.h_step[i], sizeof(ga_step)));
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.h_done[i], cudaEventDisableTiming));
+    }
+    s.ok = true;
+    return s;
+}
+
+}   // namespace
+
+bool ggml_cuda_glob_attn_supported(int device, const ggml_tensor * op) {
+    static const bool on = !getenv("GGML_CUDA_GLOB_ATTN") || atoi(getenv("GGML_CUDA_GLOB_ATTN")) != 0;
+    if (!on || device < 0 || device >= GGML_CUDA_MAX_DEVICES || ggml_get_op_params_i32(op, 3) != 0) {
+        return false;
+    }
+    const ggml_tensor * q = op->src[0], * kk = op->src[5], * kv = op->src[6];
+    const int64_t T = ggml_nelements(q)/4096;
+    const int layer = ggml_get_op_params_i32(op, 1);
+    if (T < 1 || T > WA_T || ggml_nelements(q) != T*4096 || ggml_nelements(op->src[1]) != T*256 || ggml_nelements(op->src[2]) != T*256 || ggml_nelements(op->src[3]) != T*4096 ||
+            ggml_nelements(op->src[4]) != GGML_GLOB_ATTN_STEP_WORDS(T) || kk->type != GGML_TYPE_KV4 || kv->type != GGML_TYPE_KV4 || ggml_nelements(kk) % (256*64) != 0 ||
+            ggml_nelements(kk) != ggml_nelements(kv) || layer < 0 || layer >= GA_LAYERS || !ga_init(device).ok) {
+        return false;
+    }
+    if ((kk->view_src ? kk->view_src->buffer : kk->buffer) == nullptr) {
+        return true;   // (asked before the cache is allocated: can a card take the op at all)
+    }
+    return ggml_cuda_kv4t_root(kk) != nullptr && ggml_cuda_kv4t_root(kk) == ggml_cuda_kv4t_root(kv);
+}
+
+void ggml_cuda_glob_attn_release(const ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lock(g_ga_lock);
+    for (int device = 0; device < GGML_CUDA_MAX_DEVICES; ++device) {
+        ga_state & s = g_ga[device];
+        if (!s.ok || (s.owner_ctx != ctx && s.owner_ctx != nullptr)) {
+            continue;
+        }
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        ga_free(s);
+        s = ga_state();
+    }
+}
+
+void ggml_cuda_glob_attn_step(int device, const int32_t * d, int count) {
+    ga_state & s = ga_init(device);
+    if (!s.ok) {
+        return;
+    }
+    int n = 0;
+    ggml_cuda_set_device(device);
+    const int slot = (s.slot + 1) % ga_state::SLOTS;
+    CUDA_CHECK(cudaEventSynchronize(s.h_done[slot]));
+    ga_step & h = *s.h_step[slot];
+    const auto add = [&](const int m, const int used, const int tail0, const int32_t * cells, const int32_t * vis) {
+        for (int i = 0; i < m; ++i, ++n) {
+            h.cell[n] = cells[i]; h.used[n] = used; h.tail0[n] = tail0;
+            for (int w = 0; w < 2; ++w) {
+                h.vis[n][w] = (uint64_t) (uint32_t) vis[4*i + 2*w] | (uint64_t) (uint32_t) vis[4*i + 2*w + 1] << 32;
+            }
+        }
+    };
+    if (count <= 3 + 5*32) {
+        GGML_ASSERT(d[0] >= 1 && count == 3 + 5*d[0]);
+        add(d[0], d[1], d[2], d + 3, d + 3 + d[0]);
+    } else {   // records of at most 16 rows: each sees the rows of those before it, all stored before the scores here
+        int all = 0;
+        for (int j = 0; j < d[0]; ++j) {
+            all += d[1 + j*GGML_GLOB_ATTN_RECORD];
+        }
+        if (all > WA_T) {
+            s.n = 0;
+            return;   // (a prompt's: no op of it comes here)
+        }
+        for (int j = 0; j < d[0]; ++j) {
+            const int32_t * r = d + 1 + j*GGML_GLOB_ATTN_RECORD;
+            add(r[0], r[1], r[2], r + 3, r + 19);
+        }
+    }
+    h.n = s.n = n;
+    s.slot = slot;
+    CUDA_CHECK(cudaMemcpyAsync(s.step, &h, sizeof(h), cudaMemcpyHostToDevice, s.stream));
+    CUDA_CHECK(cudaEventRecord(s.h_done[slot], s.stream));
+    if (!s.stream) {
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    }
+}
+
+void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ga_state & s = ga_init(ctx.device);
+    GGML_ASSERT(s.ok);
+    s.owner_ctx = &ctx;
+    cudaStream_t stream = ctx.stream();
+    s.stream = stream;
+    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * g = dst->src[3];
+    const int T = (int) (ggml_nelements(q)/4096);
+    const ggml_tensor * root = ggml_cuda_kv4t_root(dst->src[5]);
+    GGML_ASSERT(s.n == T && "ggml_glob_attn: no plan for this step");
+    GGML_ASSERT(ggml_is_contiguous(dst) && root != nullptr && dst->src[5]->data == root->data);
+    const auto step = [](const ggml_tensor * t, int per) { return (int64_t) ((t->ne[0] == per ? t->nb[1] : t->nb[2])/sizeof(float)); };   // [per, T] or [128, heads, T]
+    ga_prep_args p;
+    p.q = (const float *) q->data; p.k = (const float *) k->data; p.v = (const float *) v->data;
+    p.sq = step(q, 4096); p.sk = step(k, 256); p.sv = step(v, 256);
+    p.step = s.step; p.rows = s.rows; p.t4 = (char *) root->data;
+    p.qscale = ggml_get_op_params_f32(dst, 2)/sqrtf(128.0f); p.T = T;
+    k_ga_prep<<<(36*T + 7)/8, 256, 0, stream>>>(p);
+
+    const bool rows_only = ctx.wz_rows_only;
+    ctx.wz_rows_only = false;
+    ga_args a = {};
+    a.step = s.step; a.rows = s.rows; a.t4 = p.t4;
+    a.gate = (const float *) g->data; a.sg = step(g, 4096);
+    const bool img = rows_only && ggml_cuda_q4g_tiles_act(ctx, 4096, T, &a.q, &a.xs, &a.ldt);
+    a.out = img ? nullptr : (float *) dst->data;
+    k_ga<<<2*T, WA_TH, 0, stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+    if (img) {
+        ctx.q4g_act = dst;   // ggml_cuda_q4g_tiles_mul takes them for this tensor
+        ctx.q4g_glu_done = true;
+    }
+}
+
 bool ggml_cuda_win_chunk_supported(int) { return false; }
 bool ggml_cuda_chunk_fixed(int, int64_t) { return false; }
 void ggml_cuda_win_chunk_step(int, int, int) {}

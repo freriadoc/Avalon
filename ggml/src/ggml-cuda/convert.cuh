@@ -13,6 +13,17 @@
 static __host__ __device__ __forceinline__ size_t ggml_cuda_kv4t_at(const int plane, const int64_t cell, const int head, const bool rec) {
     return (size_t) ((cell >> 6)*GGML_CUDA_KV4T_HEADS + head)*GGML_CUDA_KV4T_TILE + (rec ? 8192 + plane*1024 + (cell & 63)*16 : plane*4096 + (cell & 63)*64);
 }
+#if defined(GGML_USE_HIP)
+// On AMD the V codes lie by columns, for the product by P (glob-attn-amd.cuh): [4 groups of 16 keys][dim % 16][dim / 16][8 B: keys 0 to 7 of the group in the
+// low halves, 8 to 15 in the high ones]. The byte of a cell's value (from the tensor's first) and the shift of its four bits
+static __host__ __device__ __forceinline__ size_t ggml_cuda_kv4t_vcode(const int64_t cell, const int head, const int dim, int & shift) {
+    const int e = (int) (cell & 15);
+    shift = e & 8 ? 4 : 0;
+    return (size_t) ((cell >> 6)*GGML_CUDA_KV4T_HEADS + head)*GGML_CUDA_KV4T_TILE + 4096 + (size_t) ((cell & 63) >> 4)*1024 + (dim & 15)*64 + (dim >> 4)*8 + (e & 7);
+}
+// the value in the low half of byte b of a row's 64 B of codes; the one in the high half is 16 further
+static __host__ __device__ __forceinline__ int ggml_cuda_kv4t_dim(const int b) { return ((b >> 2) & 3)*32 + (b >> 4)*4 + (b & 3); }
+#endif
 // the tiled tensor that t is or is a view of, null: none
 static inline const ggml_tensor * ggml_cuda_kv4t_root(const ggml_tensor * t) {
     const ggml_tensor * r = t == nullptr ? nullptr : t->view_src ? t->view_src : t;
