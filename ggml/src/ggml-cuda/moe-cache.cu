@@ -11406,8 +11406,8 @@ static int moe_small_pass_max() {
     return v;
 }
 
-// GGML_CUDA_MOE_TAIL_SKIP=R (Strata's STRATA_ROUTE_TAIL_SKIP, the same rule; default 7 as Strata, 0 turns it off; changes
-// the output): a missed expert that every token of the pass routes only at rank R or lower (its position in the top-k, by
+// GGML_CUDA_MOE_TAIL_SKIP=R (Strata's STRATA_ROUTE_TAIL_SKIP, the same rule; off by default, as Strata since 0.2.17, 7 turns it
+// on; changes the output): a missed expert that every token of the pass routes only at rank R or lower (its position in the top-k, by
 // weight; R from 1 to 9) is neither moved to the GPU nor computed: its rows are zero, the other experts keep the weights the
 // router gave them (no renormalisation). The main model's layers only, as Strata (not the MTP draft's).
 // Returns the CPU rows kept; counted as Strata reports them (missed experts skipped, rows skipped).
@@ -11422,7 +11422,7 @@ static void moe_cache_cpu_counts(uint64_t * rows, uint64_t * experts, uint64_t *
 static int moe_hosted_tail_skip(moe_hosted_state & st, moe_hosted_layer & layer, int rows, int32_t * cpu_rows, int n_cpu) {
     static const int rank = [] {
         const char * v = getenv("GGML_CUDA_MOE_TAIL_SKIP");
-        const int r = v ? atoi(v) : 7;
+        const int r = v ? atoi(v) : 0;
         return r > 0 && r < 10 ? r : 0;
     }();
     if (rank == 0 || n_cpu == 0 || rows > moe_small_pass_max() * layer.n_used) {
