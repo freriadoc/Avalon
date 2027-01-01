@@ -1063,13 +1063,16 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
     return cur;
 }
 
-// whether q4_K tensors are loaded as q4_g where every block allows it: LLAMA_Q4K_AS_Q4G=1 / 0, by default where an NVIDIA GPU has
-// the kernels of q4_g tiles
+// whether q4_K tensors are loaded as q4_g where every block allows it: LLAMA_Q4K_AS_Q4G=1 / 0, by default where the GPU has the
+// kernels of q4_g tiles (NVIDIA from Ampere on, RDNA3)
 static bool q4g_enabled(const char * name) {
     if (const char * env = getenv(name)) {
         return atoi(env) != 0;
     }
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    if (!reg) {
+        reg = ggml_backend_reg_by_name("ROCm");
+    }
     auto has_tiles = reg ? (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_has_q4g_tiles") : nullptr;
     return has_tiles && has_tiles();
 }

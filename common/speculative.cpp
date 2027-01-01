@@ -4251,8 +4251,12 @@ void common_speculative_tree_default(common_params & params) {
     }
     draft.n_copy = copy ? atoi(copy) : 7;   // a step of 8 rows, which every card's kernels take (common_speculative_impl_copy)
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    const bool rocm = !reg;
+    if (rocm) {
+        reg = ggml_backend_reg_by_name("ROCm");
+    }
     auto has_tiles = reg ? (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_has_q4g_tiles") : nullptr;
-    if (!has_tiles || !has_tiles()) {
+    if (!has_tiles || !has_tiles() || (rocm && !dflash)) {   // ROCm: the tiles alone take 16 rows at the price of one, an MTP's target has none
         return;
     }
     if (!copy) {   // the kernels that take 16 rows; timed at load
@@ -4276,7 +4280,8 @@ void common_speculative_tree_default(common_params & params) {
         return;
     }
     // RTX 3090, 4 series of 48 texts on two cards: 23 drafts +0.9 to +3.3 % of tokens/s against 15; 31 no better than 15
-    constexpr int32_t n_tree = 23;
+    // RX 7900 XT: a step of 32.4 ms up to 16 rows, 38.3 from 17 on (a second block of 16 tokens a product): 15
+    const int32_t n_tree = rocm ? 15 : 23;
     // LLAMA_DFLASH_COPY=n, 0: never. 32 rows: the kernels of a step stop there
     const int32_t n_copy = getenv("LLAMA_DFLASH_COPY") ? atoi(getenv("LLAMA_DFLASH_COPY")) : 63;
     if (!draft.n_max_set) {

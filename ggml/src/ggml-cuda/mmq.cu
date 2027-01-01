@@ -600,7 +600,7 @@ void ggml_cuda_mul_mat_q(
     if (!ids && ggml_cuda_q4g_tiles_get(ctx, src0)) {
         const int64_t ld = dst->nb[1] / ts_dst;
         float * d = (float *) dst->data;
-        if (ne11 <= ggml_cuda_q4g_tiles_tmax() && ne12 == 1 && ne13 == 1 && ggml_cuda_q4g_tiles_mul(ctx, &src0, &d, &ld, 1, src1, false, nullptr, 0)) {
+        if ((ne11 <= ggml_cuda_q4g_tiles_tmax() || (GGML_CUDA_CC_IS_AMD(cc) && ggml_cuda_q4g_tiles_chunk(src0, ne11))) && ne12 == 1 && ne13 == 1 && ggml_cuda_q4g_tiles_mul(ctx, &src0, &d, &ld, 1, src1, false, nullptr, 0)) {
             ggml_cuda_f16_image_lost(dst, src1);
             ctx.mmq_scratch_last = nullptr;
             ctx.kx_planes = nullptr;
