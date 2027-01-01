@@ -51,7 +51,7 @@ struct ggml_cuda_moe4_args {
     const void * gate; const void * up; ggml_type gu_type; uint64_t gate_nb2, up_nb2;
     const void * down; ggml_type down_type; uint64_t down_nb2;
     const void * sgate; const void * sup; const void * sdown;
-    float * out; int T;
+    float * out; int T; int n_used;
     char * scratch[4]; size_t scratch_size[4];   // a prompt (T > 8, moe-kf-prompt.cu): the outputs of gate, up, down and the activation, apart from each other (nullptr: not), which nothing writes or reads
     // with the expert cache (moe-cache.cu, ggml_cuda_moe4_cache_args): the card plans from the entries the host publishes
     // (table[expert]: the entry's address, 0 when not resident; role offsets up, gate, down), hands the host the ids and
@@ -72,7 +72,7 @@ struct ggml_cuda_moe4_args {
     const uint64_t * hplan2; const uint32_t * split_flag;   // SPLIT with the host's plan (2 tokens or more)
     unsigned long long * tl;   // DIAGNOSTIC: GGML_CUDA_MOE_TIMELINE's stamps (host plan only)   // the pass's first layer (cache): the previous pass's admissions landed when 0
 };
-bool ggml_cuda_moe4_supported(ggml_type gu_type, ggml_type down_type);
+bool ggml_cuda_moe4_supported(int64_t n_embd, int64_t n_ff, int64_t n_expert, int64_t n_used, ggml_type gu_type, ggml_type down_type);
 void ggml_cuda_moe4(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a);
 // the cache's part of the arguments for these expert tensors (host weights); false when the cache cannot serve them
 bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,

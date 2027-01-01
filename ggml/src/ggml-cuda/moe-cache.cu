@@ -11708,7 +11708,7 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
             }
         }
     }
-    // mailbox dev: 0 the hosted kernels, 2 the MOE4 kernels (GGML_CUDA_MOE4 with the cache: no tail skip, SPLIT without
+    // mailbox dev: 0 the hosted kernels, 2 the MOE4 kernels (GGML_CUDA_MOE4 with the cache: the tail skip from 10 experts a token on, SPLIT without
     // the kernel copy)
     const uint32_t mode = __atomic_load_n(&st->h_mail->dev, __ATOMIC_RELAXED);
     st->device->moe4 = mode != 0;   // read by moe_hosted_plan and moe_hosted_admit_deferred
@@ -11727,7 +11727,7 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
         moe_hosted_plan_tail(*st);
     }
     const int64_t ppa = moe_pp_on() ? ggml_time_us() : 0;
-    if (mode == 0) {
+    if (mode == 0 || layer->n_used > 8) {
         n_cpu = moe_hosted_tail_skip(*st, *layer, rows, cpu_rows.data(), n_cpu);
     }
     const int64_t ppb = moe_pp_on() ? ggml_time_us() : 0;
@@ -15710,8 +15710,8 @@ bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tenso
         return false;
     }
     int slot = -1;
-    moe_hosted_layer * layer = moe_hosted_register(*st, device, gate, up, down, 8, slot);
-    if (!layer || 8 * n_tokens > moe_hosted_max_rows()) {
+    moe_hosted_layer * layer = moe_hosted_register(*st, device, gate, up, down, a.n_used, slot);
+    if (!layer || a.n_used * n_tokens > moe_hosted_max_rows()) {
         return false;
     }
     {

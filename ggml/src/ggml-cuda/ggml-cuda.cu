@@ -10727,8 +10727,8 @@ static int ggml_cuda_moe4_match(ggml_backend_cuda_context & ctx, const ggml_cgra
     const std::string il = lg->name + 15;
     const ggml_tensor * x = lg->src[1], * router = lg->src[0];
     const int64_t T = lg->ne[1];
-    if (T < 1 || (T > 8 && !ggml_cuda_moe_kf_prompt_on()) || lg->ne[0] != 256 || lg->ne[2] != 1 || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
-            x->ne[0] != 2048 || (router->type != GGML_TYPE_BF16 && router->type != GGML_TYPE_F32) || !ggml_is_contiguous(router) ||
+    if (T < 1 || (T > 8 && !ggml_cuda_moe_kf_prompt_on()) || (lg->ne[0] != 256 && lg->ne[0] != 512) || lg->ne[2] != 1 || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
+            (T > 8 && lg->ne[0] != 256) || (router->type != GGML_TYPE_BF16 && router->type != GGML_TYPE_F32) || !ggml_is_contiguous(router) ||
             ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
         return -1;
     }
@@ -10776,12 +10776,13 @@ static int ggml_cuda_moe4_match(ggml_backend_cuda_context & ctx, const ggml_cgra
     };
     // experts in host memory: served by the expert cache (the card plans from its table), all three or none
     const bool cached = host(gate) && host(up) && host(down);
+    const int64_t E = x->ne[0], F = gate->ne[1], N = lg->ne[0], U = gate_n->src[2]->ne[0];
     if (((host(gate) || host(up) || host(down)) && !cached) || host(sg) || host(su) || host(sd) || host(sr) || host(router) ||
-            gate->type != up->type || !ggml_cuda_moe4_supported(gate->type, down->type) ||
+            gate->type != up->type || !ggml_cuda_moe4_supported(E, F, N, U, gate->type, down->type) ||
             sg->type != GGML_TYPE_Q8_0 || su->type != GGML_TYPE_Q8_0 || sd->type != GGML_TYPE_Q8_0 || sr->type != GGML_TYPE_F32 ||
-            !rows_ok(gate, 2048, 512, 256) || !rows_ok(up, 2048, 512, 256) || !rows_ok(down, 512, 2048, 256) ||
-            !rows_ok(sg, 2048, 512, 1) || !rows_ok(su, 2048, 512, 1) || !rows_ok(sd, 512, 2048, 1) || ggml_nelements(sr) != 2048 ||
-            out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) || out->ne[0] != 2048 || out->ne[1] != T) {
+            !rows_ok(gate, E, F, N) || !rows_ok(up, E, F, N) || !rows_ok(down, F, E, N) ||
+            !rows_ok(sg, E, F, 1) || !rows_ok(su, E, F, 1) || !rows_ok(sd, F, E, 1) || ggml_nelements(sr) != E ||
+            out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) || out->ne[0] != E || out->ne[1] != T) {
         return -1;
     }
     a = {};
@@ -10790,7 +10791,7 @@ static int ggml_cuda_moe4_match(ggml_backend_cuda_context & ctx, const ggml_cgra
     a.gate = gate->data; a.up = up->data; a.gu_type = gate->type; a.gate_nb2 = gate->nb[2]; a.up_nb2 = up->nb[2];
     a.down = down->data; a.down_type = down->type; a.down_nb2 = down->nb[2];
     a.sgate = sg->data; a.sup = su->data; a.sdown = sd->data;
-    a.out = (float *) out->data; a.T = (int) T;
+    a.out = (float *) out->data; a.T = (int) T; a.n_used = (int) U;
     if (cached && T > 8) {
         if (ctx.rescue_pool) {   // a capture: the check above found every layer on the generic products, a fill since then changes nothing
             return -1;
