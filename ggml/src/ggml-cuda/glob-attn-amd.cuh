@@ -93,6 +93,9 @@ static __global__ void __launch_bounds__(256) k_ga_prep(const ga_prep_args a) {
     }
 }
 
+#ifndef GA_NW
+#define GA_NW 24            // waves of a block: six a SIMD is what 256 registers leave room for
+#endif
 struct ga_args {
     const ga_step * step; ga_rows * rows; const char * t4;
     const float * gate; int64_t sg;
@@ -100,8 +103,8 @@ struct ga_args {
 };
 static __device__ __forceinline__ uint32_t ga_get(const uint4 & v, const int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
 
-static __global__ void __launch_bounds__(WA_TH) k_ga(const ga_args A) {
-    __shared__ float sh[WA_NW][32];
+static __global__ void __launch_bounds__(GA_NW*32) k_ga(const ga_args A) {
+    __shared__ float sh[GA_NW][32];
     __shared__ float so[4][64][32];
     const int tok = blockIdx.x >> 1, hk = blockIdx.x & 1;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, half_ = lane >> 4, i16 = lane & 15;
@@ -113,12 +116,13 @@ static __global__ void __launch_bounds__(WA_TH) k_ga(const ga_args A) {
     for (int j = 0; j < 8; ++j) Q[j] = reinterpret_cast<const uint4 *>(A.rows->q + (size_t) qi*128)[j];
     const int4 qg4 = A.rows->qg[qi];
     const int qg[4] = { qg4.x, qg4.y, qg4.z, qg4.w };
-    const float qsc = A.rows->qs[qi];
+    const float qsc = A.rows->qs[qi]*(1.0f/256.0f);
+    const int qoff = 128*(qg[0] + qg[1] + qg[2] + qg[3]);
     wa_v8f o[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) o[j] = 0.0f;
-    float mx = -INFINITY, sum = 0.0f, og[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    for (int u = wave; u < total; u += WA_NW) {
+    float mx = -INFINITY, sum = 0.0f, sp = 0.0f, og[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int u = wave; u < total; u += GA_NW) {
         uint32_t m = 0xffffu;
         if (u >= tail) {
             m = u >= tail + 8 ? 0u : (uint32_t) (vis[(u - tail) >> 2] >> (16*(u & 3))) & 0xffffu;
@@ -138,8 +142,10 @@ static __global__ void __launch_bounds__(WA_TH) k_ga(const ga_args A) {
         for (int j = 0; j < 4; ++j) V[j] = reinterpret_cast<const uint4 *>(b + 4096 + e0*64 + i16*64)[j];
 #pragma unroll
         for (int r = 0; r < 8; ++r) rv[r] = reinterpret_cast<const uint4 *>(b + 9216)[e0 + 2*r + half_];
-        const auto unit = [](const uint4 & r) { return __uint_as_float(((r.x >> 13 & 7) | (r.y >> 13 & 7) << 3 | (r.z >> 13 & 7) << 6 | (r.w >> 13 & 7) << 9) << 19)*(1.0f/256.0f); };
-        int si[8] = {};
+        const auto unit = [](const uint4 & r) { return __uint_as_float(((r.x >> 13 & 7) | (r.y >> 13 & 7) << 3 | (r.z >> 13 & 7) << 6 | (r.w >> 13 & 7) << 9) << 19); };   // (x 256)
+        int si[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) si[r] = -qoff;
 #pragma unroll
         for (int G = 0; G < 4; ++G) {
             uint32_t lo[4], hi[4];
@@ -149,7 +155,7 @@ static __global__ void __launch_bounds__(WA_TH) k_ga(const ga_args A) {
             c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, *reinterpret_cast<const wa_v4i *>(lo), true, *reinterpret_cast<const wa_v4i *>(&Q[2*G]), c, false);
             c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, *reinterpret_cast<const wa_v4i *>(hi), true, *reinterpret_cast<const wa_v4i *>(&Q[2*G + 1]), c, false);
 #pragma unroll
-            for (int r = 0; r < 8; ++r) { const uint32_t w = ga_get(rk[r], G); si[r] += __mul24((int) (w & 0x1fff), c[r]) + __mul24(((int) w >> 16) - 128, qg[G]); }
+            for (int r = 0; r < 8; ++r) { const uint32_t w = ga_get(rk[r], G); si[r] = __mul24((int) (w & 0x1fff), c[r]) + si[r]; si[r] = (int) (int16_t) (w >> 16)*(int) (int16_t) qg[G] + si[r]; }
         }
         float s[8], top = -INFINITY;
 #pragma unroll
@@ -163,9 +169,12 @@ static __global__ void __launch_bounds__(WA_TH) k_ga(const ga_args A) {
             mx = n;
 #pragma unroll
             for (int d = 0; d < 8; ++d) o[d] *= f;
-            sum *= f;
+            sum *= f; sp *= f;
 #pragma unroll
             for (int G = 0; G < 4; ++G) og[G] *= f;
+        }
+        if (__builtin_amdgcn_ballot_w32(top > mx - 20.0f) == 0) {
+            continue;   // no query gives a key here e^-20 of its largest weight: 131,072 of them are 3e-4 of it
         }
         float p[8];
 #pragma unroll
@@ -173,6 +182,7 @@ static __global__ void __launch_bounds__(WA_TH) k_ga(const ga_args A) {
             p[r] = __expf(s[r] - mx);
             sum += p[r];
             p[r] *= unit(rv[r]);
+            sp += p[r];
         }
 #pragma unroll
         for (int G = 0; G < 4; ++G) {
@@ -181,7 +191,7 @@ static __global__ void __launch_bounds__(WA_TH) k_ga(const ga_args A) {
             for (int r = 0; r < 8; ++r) {
                 const uint32_t x = ga_get(rv[r], G);
                 w[r] = p[r]*(float) (x & 0x1fff);
-                og[G] += p[r]*(float) (((int) x >> 16) - 128);
+                og[G] += p[r]*(float) ((int) x >> 16);
                 big = fmaxf(big, w[r]);
             }
             big = fmaxf(big, __shfl_xor_sync(0xffffffffu, big, 16, 32));
@@ -209,12 +219,12 @@ static __global__ void __launch_bounds__(WA_TH) k_ga(const ga_args A) {
     __syncthreads();
     float all = mx;
 #pragma unroll
-    for (int w = 0; w < WA_NW; ++w) all = fmaxf(all, sh[w][lane]);
+    for (int w = 0; w < GA_NW; ++w) all = fmaxf(all, sh[w][lane]);
     const float f = mx == -INFINITY ? 0.0f : __expf(mx - all);
 #pragma unroll
     for (int G = 0; G < 4; ++G) {
-        const float g = og[G] + __shfl_xor_sync(0xffffffffu, og[G], 16, 32);
-        o[2*G] = (o[2*G] + g)*f; o[2*G + 1] = (o[2*G + 1] + g)*f;
+        const float z = og[G] - 128.0f*sp, g = z + __shfl_xor_sync(0xffffffffu, z, 16, 32);
+        o[2*G] = (o[2*G] + g)*(f*(1.0f/256.0f)); o[2*G + 1] = (o[2*G + 1] + g)*(f*(1.0f/256.0f));
     }
     __syncthreads();
     sh[wave][lane] = (sum + __shfl_xor_sync(0xffffffffu, sum, 16, 32))*f;

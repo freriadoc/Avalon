@@ -17,9 +17,9 @@ typedef int   wa_v8i __attribute__((vector_size(32)));
 #define WA_WIN    2048
 #define WA_LAYERS 39
 #define WA_T      64            // rows of a pass
-#define WA_NW     16
+#define WA_NW     24
 #define WA_TH     (WA_NW*32)
-#define WA_TILES  9             // of a wave: 129 tiles of the window and 4 of the pass by 16 waves
+#define WA_TILES  6             // of a wave: 129 tiles of the window and 4 of the pass by 24 waves
 
 struct wa_step {
     int pos0, n, odd, n_take;   // odd: which of the two buffers of rows this pass writes
@@ -136,12 +136,13 @@ static __global__ void __launch_bounds__(256) k_wa_import(const half * __restric
 
 // a block's last part: o [8][8] of each wave (o[d][r], lane: dim 16 d + 2 r + lane / 16 of query lane % 16) summed and divided by the sums of P in sh, times the gate:
 // the token's fp32 row, or its INT8 row by the second of its two blocks
-static __device__ __forceinline__ void wa_end(const wa_v8f (&o)[8], float (&sh)[WA_NW][32], float (&so)[4][64][32], const int tok, const int hk, const float * gate, const int64_t sg,
+template <int NW>
+static __device__ __forceinline__ void wa_end(const wa_v8f (&o)[8], float (&sh)[NW][32], float (&so)[4][64][32], const int tok, const int hk, const float * gate, const int64_t sg,
         float * out, float * ys, float * peak, int * done, int8_t * q, float * xs, const int ldt) {
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     // the waves' sums, four at a time, in a fixed order: the same bits at every run
 #pragma unroll
-    for (int g = 0; g < WA_NW/4; ++g) {
+    for (int g = 0; g < NW/4; ++g) {
         if (wave >> 2 == g) {
 #pragma unroll
             for (int d = 0; d < 8; ++d)
@@ -150,11 +151,14 @@ static __device__ __forceinline__ void wa_end(const wa_v8f (&o)[8], float (&sh)[
         }
         __syncthreads();
     }
-    // 16 x 128 values over 512 threads, 4 side by side each, times the gate
+    // 16 x 128 values over the first 512 threads, 4 side by side each, times the gate
+    if (NW > 16 && threadIdx.x >= 512) {
+        return;   // (a barrier does not wait for waves that ended)
+    }
     const int at = 4*threadIdx.x, a = at >> 7, d = at & 127;
     float tot = 0.0f;
 #pragma unroll
-    for (int w = 0; w < WA_NW; ++w) tot += sh[w][a];
+    for (int w = 0; w < NW; ++w) tot += sh[w][a];
     const float inv = 1.0f/tot;
     const float4 g4 = reinterpret_cast<const float4 *>(gate + tok*sg + hk*2048)[threadIdx.x];
     const float g[4] = { g4.x, g4.y, g4.z, g4.w };
@@ -181,7 +185,7 @@ static __device__ __forceinline__ void wa_end(const wa_v8f (&o)[8], float (&sh)[
     __shared__ int last;
     if (threadIdx.x == 0) {
 #pragma unroll
-        for (int w = 1; w < WA_NW; ++w) m = fmaxf(m, sh[w][0]);
+        for (int w = 1; w < 16; ++w) m = fmaxf(m, sh[w][0]);
         peak[2*tok + hk] = m;
     }
     __threadfence();

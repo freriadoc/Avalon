@@ -187,7 +187,7 @@ void ggml_cuda_op_glob_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     a.gate = (const float *) g->data; a.sg = step(g, 4096);
     const bool img = rows_only && ggml_cuda_q4g_tiles_act(ctx, 4096, T, &a.q, &a.xs, &a.ldt);
     a.out = img ? nullptr : (float *) dst->data;
-    k_ga<<<2*T, WA_TH, 0, stream>>>(a);
+    k_ga<<<2*T, GA_NW*32, 0, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
     if (img) {
         ctx.q4g_act = dst;   // ggml_cuda_q4g_tiles_mul takes them for this tensor
