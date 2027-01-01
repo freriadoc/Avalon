@@ -1265,8 +1265,8 @@ static bool qwen4_hc_match_k3(const ggml_cgraph * cgraph, int i, qwen4_hc_span &
 // K1 at i, K2 and K3 after it, only views in between, nothing but the new residual, the inject and the mixed rows (and
 // views of them) read after the run. Fills the spans, returns the run's last node, -1 if it does not match. norm: the place of
 // K1's norm after i ; 0: nothing to combine before it (the first layer, the one that adds the per-layer embedding)
-static int qwen4_hc_tiles_match(const ggml_cgraph * cgraph, int i, qwen4_hc_span & span2, qwen4_hc_span & span3, int norm = 4) {
-    const int min_t = ggml_cuda_hc_tiles_min();
+static int qwen4_hc_tiles_match(const ggml_cgraph * cgraph, int i, qwen4_hc_span & span2, qwen4_hc_span & span3, int norm = 4,
+        const int min_t = ggml_cuda_hc_tiles_min()) {
     const ggml_tensor * post = norm > 0 ? cgraph->nodes[i + 3] : cgraph->nodes[i]->src[0];
     const ggml_tensor * mul  = cgraph->nodes[i + norm + 1];
     if (min_t == 0 || post->ne[2] < min_t) {
@@ -1517,6 +1517,143 @@ static void qwen4_hc_k2_launch(ggml_backend_cuda_context & ctx, const ggml_cgrap
             (int) x->ne[1], ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1), stream);
 }
 
+// ---------------------------------------------------------------- K1 -> K2 -> K3 in one launch (RDNA3)
+#if defined(GGML_USE_HIP)
+// K1's workgroups, K2's behind a counter of them, K3's behind a counter of K2's: each waits only for workgroups of lower index,
+// as in qwen4_hc_k1_k2. K3 multiplies lo in FP16 (v_dot2, sums in FP32). At most 96 registers: two workgroups of 1024 threads a
+// WGP. RX 7900 XT, standalone bench, us a boundary at 1 / 3 / 5 / 8 tokens: n_embd 2048 15.35 / 17.56 / 20.48 / 27.26 ->
+// 14.13 / 16.51 / 18.91 / 22.58. The mixed rows' NMSE against f64: 9e-10 (4e-10 with lo in FP32)
+template <int T>
+static __device__ __forceinline__ void qwen4_hc_up_f16_body(const qwen4_hc_k3_args & a, const int bx, half * xs) {
+    const int warp = threadIdx.x / WARP_SIZE, lane = threadIdx.x % WARP_SIZE, c = lane >> 3, k = lane & 7, e = bx*QK8_1 + warp;
+    const int nb = a.n_lo / QK8_0;
+    float xv[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        xv[t] = k == 0 ? a.xn[((size_t) t*a.hc + c)*a.n_embd + e] : 0.0f;
+    }
+    constexpr int ROUNDS = (T*QWEN4_HC_K3_MAX_LO + 1023) / 1024;
+    float v[ROUNDS];
+#pragma unroll
+    for (int r = 0; r < ROUNDS; ++r) {
+        const int i = threadIdx.x + r*1024;
+        v[r] = i < T*a.n_lo ? a.lo[i] : 0.0f;
+    }
+#pragma unroll
+    for (int r = 0; r < ROUNDS; ++r) {
+        const int i = threadIdx.x + r*1024;
+        if (i < T*a.n_lo) {
+            xs[i] = __float2half(v[r]);
+        }
+    }
+    __syncthreads();
+    float * sq = (float *) (xs + T*a.n_lo);   // the workgroup's outputs, [t][channel]
+    const block_q8_0 * w = (const block_q8_0 *) a.w + (size_t) (e + c*a.n_embd)*nb;
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        acc[t] = 0.0f;
+    }
+#pragma unroll 2
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d  = __half2float(w[ib].d);
+        const int   wi = get_int_b2(w[ib].qs, k);
+        const half2 w0 = make_half2(__int2half_rn((int8_t) wi), __int2half_rn((int8_t) (wi >> 8)));
+        const half2 w1 = make_half2(__int2half_rn((int8_t) (wi >> 16)), __int2half_rn((int8_t) (wi >> 24)));
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const int2 q = *(const int2 *) (xs + t*a.n_lo + ib*QK8_0 + 4*k);
+            half2 x0, x1;
+            memcpy(&x0, &q.x, 4);
+            memcpy(&x1, &q.y, 4);
+            acc[t] += d*qwen4_hc_dot2(w1, x1, qwen4_hc_dot2(w0, x0, 0.0f));
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float g = warp_reduce_sum<8>(acc[t]);
+        float m = k == 0 ? xv[t] / (1.0f + expf(-g)) : 0.0f;
+        m += __shfl_xor_sync(0xffffffff, m, 8, WARP_SIZE);
+        m += __shfl_xor_sync(0xffffffff, m, 16, WARP_SIZE);
+        if (lane == 0) {
+            a.mixed[(size_t) t*a.n_embd + e] = a.scale * m;
+            sq[t*QK8_1 + warp] = a.scale * m;
+        }
+    }
+    if (a.mixed_q8_1) {   // as qwen4_hc_up_pre_body
+        __syncthreads();
+        if (warp < T) {
+            const float q    = sq[warp*QK8_1 + lane];
+            const float amax = warp_reduce_max<QK8_1>(fabsf(q));
+            const float sum  = warp_reduce_sum<QK8_1>(q);
+            const float d    = amax / 127.0f;
+            block_q8_1 & y = a.mixed_q8_1[((size_t) warp*a.n_embd + bx*QK8_1) / QK8_1];
+            y.qs[lane] = amax == 0.0f ? 0 : roundf(q / d);
+            if (lane == 0) {
+                y.ds = make_half2(d, sum);
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ void qwen4_hc_wait(const unsigned * c, const unsigned n) {
+    if (threadIdx.x == 0) {
+        while (ggml_cuda_load_relaxed_device(c) < n) {
+            ggml_cuda_poll_pause();
+        }
+    }
+    __syncthreads();
+    ggml_cuda_fence_acquire_device();
+}
+
+static __device__ __forceinline__ void qwen4_hc_signal(unsigned * c) {
+    ggml_cuda_fence_release_device();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        atomicAdd(c, 1u);
+    }
+}
+
+template <int T>
+static __global__ void __attribute__((amdgpu_num_vgpr(96))) __launch_bounds__(QWEN4_HC_K1_THREADS, 1) qwen4_hc_k1_k2_k3(
+        const qwen4_hc_k1_args a1, const qwen4_hc_k2_args a2, const qwen4_hc_k3_args a3, const int n_k2) {
+    extern __shared__ __align__(16) half qwen4_hc_k123_smem[];
+    const int n_k1 = a1.hc * T, b = blockIdx.x;
+    if (b < n_k1) {
+        qwen4_hc_combine_norm_body(a1, b % a1.hc, b / a1.hc);
+        qwen4_hc_signal(&g_qwen4_hc_k12[0]);
+    } else if (b < n_k1 + n_k2) {
+        __shared__ float partial[QWEN4_HC_K12_ROWS][QWEN4_HC_K2_WARPS][T];
+        qwen4_hc_wait(&g_qwen4_hc_k12[0], n_k1);
+        const int g = threadIdx.x / (QWEN4_HC_K2_WARPS*WARP_SIZE), row = (b - n_k1)*QWEN4_HC_K12_ROWS + g;
+        qwen4_hc_down_inject_body<T, GGML_TYPE_Q8_0>(a2, row, threadIdx.x % (QWEN4_HC_K2_WARPS*WARP_SIZE), partial[g], row < a2.n_a + a2.n_b);
+        qwen4_hc_signal(&g_qwen4_hc_k12[32]);
+    } else {
+        qwen4_hc_wait(&g_qwen4_hc_k12[32], n_k2);
+        qwen4_hc_up_f16_body<T>(a3, b - n_k1 - n_k2, qwen4_hc_k123_smem);
+    }
+    if (threadIdx.x == 0 && atomicAdd(&g_qwen4_hc_k12[64], 1u) == gridDim.x - 1) {
+        g_qwen4_hc_k12[0]  = 0;
+        g_qwen4_hc_k12[32] = 0;
+        g_qwen4_hc_k12[64] = 0;
+        __threadfence();
+    }
+}
+
+template <int T>
+static void qwen4_hc_k1_k2_k3_launch(const qwen4_hc_k1_args & a1, const qwen4_hc_k2_args & a2, const qwen4_hc_k3_args & a3, int T_run, cudaStream_t stream) {
+    if constexpr (T > 1) {
+        if (T_run < T) {
+            qwen4_hc_k1_k2_k3_launch<T - 1>(a1, a2, a3, T_run, stream);
+            return;
+        }
+    }
+    const int n_k2 = (a2.n_a + a2.n_b + QWEN4_HC_K12_ROWS - 1) / QWEN4_HC_K12_ROWS;
+    const size_t smem = (size_t) T*(a3.n_lo*sizeof(half) + QK8_1*sizeof(float));
+    qwen4_hc_k1_k2_k3<T><<<a1.hc*T + n_k2 + a3.n_embd/QK8_1, QWEN4_HC_K1_THREADS, smem, stream>>>(a1, a2, a3, n_k2);
+}
+#endif // defined(GGML_USE_HIP)
+
 // K1 at nodes i .. i + 5 (and K2 right after it when it matches). red: the block output is computed by K1 from the
 // weighted reduction that produces it (its tensors given in red_ins, checked like the other inputs), nullptr: read.
 // A workgroup per (stream, token) reads all of its stream's inputs before writing its stream's outputs: an output may
@@ -1608,6 +1745,33 @@ static int qwen4_hc_fuse_k1(ggml_backend_cuda_context & ctx, ggml_cgraph * cgrap
             (int) mm_b->src[0]->ne[1], ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1) };
         bool sig = false;
 #if defined(GGML_USE_HIP)
+        // K3 too (GGML_CUDA_HC_ONE=0: two launches)
+        static const bool one = getenv("GGML_CUDA_HC_ONE") == nullptr || atoi(getenv("GGML_CUDA_HC_ONE")) != 0;
+        qwen4_hc_span s2, s3;
+        const int last = one && GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ctx.device].cc) && mm_a->src[0]->type == GGML_TYPE_Q8_0 &&
+            mm_b->src[0]->type == GGML_TYPE_Q8_0 && n_embd % QK8_1 == 0 && hc == 4 ? qwen4_hc_tiles_match(cgraph, i, s2, s3, 4, 1) : -1;
+        if (last >= 0 && cgraph->nodes[s3.idx[0]]->src[0]->type == GGML_TYPE_Q8_0) {
+            ggml_tensor * pre = cgraph->nodes[last];
+            if (!qwen4_hc_overlap(pre, mul) && !qwen4_hc_overlap(pre, post) && !qwen4_hc_overlap(pre, mm_a)) {
+                // the mixed rows may have lo's memory, which nothing else reads: lo goes to the pool then
+                ggml_cuda_pool_alloc<float> lo(ctx.pool());
+                qwen4_hc_k2_args b2 = a2;
+                if (qwen4_hc_overlap(pre, silu)) {
+                    b2.out_b = lo.alloc(ggml_nelements(silu));
+                }
+                const qwen4_hc_k3_args a3 = { cgraph->nodes[s3.idx[0]]->src[0]->data, b2.out_b, (const float *) mul->data, (float *) pre->data,
+                    a2.n_b, n_embd, hc, ggml_get_op_params_f32(pre, 0), (block_q8_1 *) ggml_cuda_q8_1_produce(ctx, cgraph, last) };
+                qwen4_hc_chain_drop("the boundary in one launch");
+                qwen4_hc_k1_k2_k3_launch<QWEN4_HC_MAX_TOKENS>(a1, b2, a3, T, stream);
+                CUDA_CHECK(cudaGetLastError());
+                static bool said = false;
+                if (!said) {
+                    said = true;
+                    GGML_LOG_INFO("%s: the hyper-connection boundary in one launch\n", __func__);
+                }
+                return last - i;
+            }
+        }
         static const bool chain = getenv("GGML_CUDA_HC_CHAIN") != nullptr && atoi(getenv("GGML_CUDA_HC_CHAIN")) != 0;
         qwen4_hc_chain_drop("another K1K2 first");
         if (chain && T > 1 && ctx.curr_stream_no == 0 && ctx.stream_context().concurrent_events.empty()) {
