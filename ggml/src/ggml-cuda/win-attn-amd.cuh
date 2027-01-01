@@ -134,11 +134,8 @@ static __global__ void __launch_bounds__(256) k_wa_import(const half * __restric
     d[0] = v[0]; d[16] = v[1]; d[32] = v[2]; d[48] = v[3];
 }
 
-// a block's last part: o [8][8] of each wave (o[d][r], lane: dim 16 d + 2 r + lane / 16 of query lane % 16) summed and divided by the sums of P in sh, times the gate:
-// the token's fp32 row, or its INT8 row by the second of its two blocks
 template <int NW>
-static __device__ __forceinline__ void wa_end(const wa_v8f (&o)[8], float (&sh)[NW][32], float (&so)[4][64][32], const int tok, const int hk, const float * gate, const int64_t sg,
-        float * out, float * ys, float * peak, int * done, int8_t * q, float * xs, const int ldt) {
+static __device__ __forceinline__ void wa_join(const wa_v8f (&o)[8], float (&so)[4][64][32]) {
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     // the waves' sums, four at a time, in a fixed order: the same bits at every run
 #pragma unroll
@@ -151,6 +148,14 @@ static __device__ __forceinline__ void wa_end(const wa_v8f (&o)[8], float (&sh)[
         }
         __syncthreads();
     }
+}
+// a block's last part: o [8][8] of each wave (o[d][r], lane: dim 16 d + 2 r + lane / 16 of query lane % 16) summed and divided by the sums of P in sh, times the gate:
+// the token's fp32 row, or its INT8 row by the second of its two blocks
+template <int NW>
+static __device__ __forceinline__ void wa_end(const wa_v8f (&o)[8], float (&sh)[NW][32], float (&so)[4][64][32], const int tok, const int hk, const float * gate, const int64_t sg,
+        float * out, float * ys, float * peak, int * done, int8_t * q, float * xs, const int ldt) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    wa_join<NW>(o, so);
     // 16 x 128 values over the first 512 threads, 4 side by side each, times the gate
     if (NW > 16 && threadIdx.x >= 512) {
         return;   // (a barrier does not wait for waves that ended)
@@ -218,58 +223,35 @@ struct wa_args {
     float * out;                       // the fp32 rows, or null: the INT8 rows q, xs of the product that alone reads them
     int8_t * q; float * xs; int ldt;
 };
-static __global__ void __launch_bounds__(WA_TH) k_wa(const wa_args A) {
-    __shared__ float sh[WA_NW][32];
-    __shared__ float so[4][64][32];
-    const int tok = blockIdx.x >> 1, hk = blockIdx.x & 1;
+// 16 queries of a wave of lanes (Q: a lane's 128 dims, query lane % 16) on `total` tiles of 16 keys, K in INT8 and V in F16 by columns: P x V in o (wa_end), each
+// wave's sum of P in sh. where(u, k, c, v): tile u's rows, scales and values; seen(u): the keys of it that the lane's query sees, a bit each
+template <int TILES, class W, class M>
+static __device__ __forceinline__ void wa_core(const uint4 (&Q)[8], const float qsc, const int total, const W & where, const M & seen, wa_v8f (&o)[8], float (&sh)[WA_NW][32]) {
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, half_ = lane >> 4, i16 = lane & 15;
-    const int pos0 = A.step->pos0, nrows = A.step->n;
-    const uint64_t see = A.step->see[tok];
-    const wa_own & own = A.own[A.step->odd];
-    const int lo = max(0, A.step->pos[tok] - (WA_WIN - 1)), t0 = lo >> 4, nt = pos0 > lo ? ((pos0 - 1) >> 4) - t0 + 1 : 0, total = nt + ((nrows + 15) >> 4);
     const int nmax = (total + WA_NW - 1)/WA_NW;
-    uint4 Q[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) Q[j] = reinterpret_cast<const uint4 *>(A.rows->q + (size_t) (tok*32 + hk*16 + i16)*128)[j];
-    const float qsc = A.rows->qs[tok*32 + hk*16 + i16];
-    float s[WA_TILES][8], mx = -INFINITY;
+    float s[TILES][8], mx = -INFINITY;
     uint4 K[2][8]; float4 ks[2][2];
-    const auto tile = [&](const int i, bool & mine) -> size_t {   // (past the last: any, its keys masked)
-        const int u = wave + i*WA_NW;
-        mine = u >= nt;
-        return u >= total ? 0 : mine ? u - nt : (t0 + u) & (WA_RING/16 - 1);
-    };
     const auto load = [&](const int i, const int b) {
-        bool mine; const size_t t = tile(i, mine);
-        const int8_t * k = (mine ? own.k[hk] : A.ring->k[hk]) + t*2048 + i16*128;
-        const float  * c = (mine ? own.s[hk] : A.ring->s[hk]) + t*16 + half_*8;
+        const int8_t * k; const float * c; const half * v;
+        where(wave + i*WA_NW, k, c, v);
+        k += i16*128; c += half_*8;
 #pragma unroll
         for (int j = 0; j < 8; ++j) K[b][j] = reinterpret_cast<const uint4 *>(k)[j];
 #pragma unroll
         for (int j = 0; j < 2; ++j) ks[b][j] = reinterpret_cast<const float4 *>(c)[j];
     };
-    const auto seen = [&](const int i) -> uint32_t {   // the keys of a tile the token sees
-        const int u = wave + i*WA_NW;
-        if (u >= total) return 0;
-        if (u >= nt) return (uint32_t) (see >> (16*(u - nt))) & 0xffffu;
-        const int a = (t0 + u)*16;
-        uint32_t m = 0xffffu;
-        if (lo > a) m &= 0xffffu << (lo - a);
-        if (pos0 < a + 16) m &= 0xffffu >> (a + 16 - pos0);
-        return m;
-    };
     load(0, 0);
 #pragma unroll
-    for (int i = 0; i < WA_TILES; ++i) {
+    for (int i = 0; i < TILES; ++i) {
         const int b = i & 1;
 #pragma unroll
         for (int r = 0; r < 8; ++r) s[i][r] = -INFINITY;
         if (i < nmax) {
-            if (i + 1 < WA_TILES) load(i + 1, b ^ 1);   // ahead of the products
+            if (i + 1 < TILES) load(i + 1, b ^ 1);   // ahead of the products
             wa_v8i c = {};
 #pragma unroll
             for (int j = 0; j < 8; ++j) c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *reinterpret_cast<const wa_v4i *>(&K[b][j]), true, *reinterpret_cast<const wa_v4i *>(&Q[j]), c, false);   // c[r]: key 2 r + half, query i16
-            const uint32_t m = seen(i) >> half_;
+            const uint32_t m = seen(wave + i*WA_NW) >> half_;
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const float4 & k4 = ks[b][r >> 2];
@@ -284,23 +266,23 @@ static __global__ void __launch_bounds__(WA_TH) k_wa(const wa_args A) {
     __syncthreads();
 #pragma unroll
     for (int w = 0; w < WA_NW; ++w) mx = fmaxf(mx, sh[w][lane]);
-    wa_v8f o[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) o[j] = 0.0f;
     float sum = 0.0f;
     uint4 V[2][16];
     const auto loadv = [&](const int i, const int b) {
-        bool mine; const size_t t = tile(i, mine);
-        const half * v = (mine ? own.v[hk] : A.ring->v[hk]) + t*2048 + i16*16;
+        const int8_t * k; const float * c; const half * v;
+        where(wave + i*WA_NW, k, c, v);
+        v += i16*16;
 #pragma unroll
         for (int d = 0; d < 8; ++d) { V[b][2*d] = reinterpret_cast<const uint4 *>(v + d*256)[0]; V[b][2*d + 1] = reinterpret_cast<const uint4 *>(v + d*256)[1]; }
     };
     loadv(0, 0);
 #pragma unroll
-    for (int i = 0; i < WA_TILES; ++i) {
+    for (int i = 0; i < TILES; ++i) {
         const int b = i & 1;
         if (i < nmax) {
-            if (i + 1 < WA_TILES) loadv(i + 1, b ^ 1);
+            if (i + 1 < TILES) loadv(i + 1, b ^ 1);
             uint32_t pk[8];
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
@@ -316,5 +298,35 @@ static __global__ void __launch_bounds__(WA_TH) k_wa(const wa_args A) {
     }
     __syncthreads();
     sh[wave][lane] = sum + __shfl_xor_sync(0xffffffffu, sum, 16, 32);
+}
+static __global__ void __launch_bounds__(WA_TH) k_wa(const wa_args A) {
+    __shared__ float sh[WA_NW][32];
+    __shared__ float so[4][64][32];
+    const int tok = blockIdx.x >> 1, hk = blockIdx.x & 1;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, half_ = lane >> 4, i16 = lane & 15;
+    const int pos0 = A.step->pos0, nrows = A.step->n;
+    const uint64_t see = A.step->see[tok];
+    const wa_own & own = A.own[A.step->odd];
+    const int lo = max(0, A.step->pos[tok] - (WA_WIN - 1)), t0 = lo >> 4, nt = pos0 > lo ? ((pos0 - 1) >> 4) - t0 + 1 : 0, total = nt + ((nrows + 15) >> 4);
+    uint4 Q[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) Q[j] = reinterpret_cast<const uint4 *>(A.rows->q + (size_t) (tok*32 + hk*16 + i16)*128)[j];
+    const float qsc = A.rows->qs[tok*32 + hk*16 + i16];
+    const auto where = [&](const int u, const int8_t * & k, const float * & c, const half * & v) {   // (past the last: any, its keys masked)
+        const bool mine = u >= nt;
+        const size_t t = u >= total ? 0 : mine ? u - nt : (t0 + u) & (WA_RING/16 - 1);
+        k = (mine ? own.k[hk] : A.ring->k[hk]) + t*2048; c = (mine ? own.s[hk] : A.ring->s[hk]) + t*16; v = (mine ? own.v[hk] : A.ring->v[hk]) + t*2048;
+    };
+    const auto seen = [&](const int u) -> uint32_t {
+        if (u >= total) return 0;
+        if (u >= nt) return (uint32_t) (see >> (16*(u - nt))) & 0xffffu;
+        const int a = (t0 + u)*16;
+        uint32_t m = 0xffffu;
+        if (lo > a) m &= 0xffffu << (lo - a);
+        if (pos0 < a + 16) m &= 0xffffu >> (a + 16 - pos0);
+        return m;
+    };
+    wa_v8f o[8];
+    wa_core<WA_TILES>(Q, qsc, total, where, seen, o, sh);
     wa_end(o, sh, so, tok, hk, A.gate, A.sg, A.out, A.rows->y, A.rows->peak, A.rows->done, A.q, A.xs, A.ldt);
 }

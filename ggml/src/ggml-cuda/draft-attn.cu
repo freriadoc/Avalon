@@ -14,10 +14,178 @@
 
 #if defined(GGML_USE_HIP)
 
-bool ggml_cuda_draft_attn_supported(int, const ggml_tensor *) { return false; }
-void ggml_cuda_op_draft_attn(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("ggml_draft_attn: NVIDIA only"); }
-void ggml_cuda_draft_attn_step(int, const int32_t *, int) {}
-void ggml_cuda_draft_attn_release(const ggml_backend_cuda_context *) {}
+#include "draft-attn-amd.cuh"
+#include "q4g-tiles.cuh"
+
+#include <cstring>
+#include <mutex>
+
+namespace {
+
+struct da_state {
+    bool tried = false, ok = false;
+    da_ring * ring = nullptr;      // by layer
+    da_rows * rows = nullptr;
+    int32_t * step = nullptr;      // the message of the pass: {n, first position, imp first, imp n, cells}
+    int n = 0;
+    static constexpr int SLOTS = 8;   // as win-attn.cu
+    void * h_step[SLOTS] = {}; cudaEvent_t h_done[SLOTS] = {}; int slot = 0;
+    cudaStream_t stream = nullptr;
+    ggml_backend_buffer_t owner_kv = nullptr;
+    const ggml_backend_cuda_context * owner_ctx = nullptr;
+};
+da_state g_da[GGML_CUDA_MAX_DEVICES];
+std::mutex g_da_lock;
+
+ggml_backend_buffer_t da_kv_of(const ggml_tensor * op) {
+    const ggml_tensor * kk = op->src[5];
+    return kk == nullptr ? nullptr : kk->view_src ? kk->view_src->buffer : kk->buffer;
+}
+
+void da_free(da_state & s) {
+    for (void * p : { (void *) s.ring, (void *) s.rows, (void *) s.step }) {
+        if (p != nullptr) {
+            CUDA_CHECK(cudaFree(p));
+        }
+    }
+    for (int i = 0; i < da_state::SLOTS; ++i) {
+        if (s.h_step[i] != nullptr) {
+            CUDA_CHECK(cudaFreeHost(s.h_step[i]));
+            CUDA_CHECK(cudaEventDestroy(s.h_done[i]));
+        }
+    }
+}
+
+// (g_da_lock held)
+da_state & da_init(int device) {
+    da_state & s = g_da[device];
+    if (s.tried) {
+        return s;
+    }
+    s.tried = true;
+    if (!GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc)) {
+        return s;
+    }
+    ggml_cuda_set_device(device);
+    const size_t sz[3] = { sizeof(da_ring)*DA_LAYERS, sizeof(da_rows), DA_WORDS*sizeof(int32_t) };
+    void * p[3] = {};
+    bool ok = true;
+    for (int i = 0; i < 3 && ok; ++i) {
+        ok = cudaMalloc(&p[i], sz[i]) == cudaSuccess && cudaMemset(p[i], 0, sz[i]) == cudaSuccess;
+    }
+    s.ring = (da_ring *) p[0]; s.rows = (da_rows *) p[1]; s.step = (int32_t *) p[2];
+    if (!ok) {
+        (void) cudaGetLastError();
+        da_free(s);
+        s = da_state();
+        s.tried = true;
+        GGML_LOG_WARN("%s: no memory for the drafter's keys (%.0f MiB): the op is not offered\n", __func__, sz[0]/1048576.0);
+        return s;
+    }
+    for (int i = 0; i < da_state::SLOTS; ++i) {
+        CUDA_CHECK(cudaMallocHost(&s.h_step[i], sz[2]));
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.h_done[i], cudaEventDisableTiming));
+    }
+    s.ok = true;
+    GGML_LOG_INFO("%s: the drafter's attention in two launches a layer, %.0f MiB of keys\n", __func__, sz[0]/1048576.0);
+    return s;
+}
+
+}   // namespace
+
+bool ggml_cuda_draft_attn_supported(int device, const ggml_tensor * op) {
+    static const bool on = !getenv("GGML_CUDA_DRAFT_ATTN") || atoi(getenv("GGML_CUDA_DRAFT_ATTN")) != 0;
+    if (!on || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    const ggml_tensor * q = op->src[0], * k = op->src[1], * v = op->src[2], * kk = op->src[5], * kv = op->src[6];
+    const int64_t T = q->ne[1];
+    const int layer = ggml_get_op_params_i32(op, 1);
+    if (T < 1 || T > DA_T || q->ne[0] != 4096 || k->ne[0] != 1024 || v->ne[0] != 1024 || ggml_nelements(op->src[3]) != 128 || ggml_nelements(op->src[7]) != 128 ||
+            op->src[3]->type != GGML_TYPE_F32 || op->src[7]->type != GGML_TYPE_F32 || ggml_nelements(op->src[4]) != DA_WORDS ||
+            kk->type != GGML_TYPE_F16 || kv->type != GGML_TYPE_F16 || ggml_nelements(kk) % 1024 != 0 || ggml_nelements(kk) != ggml_nelements(kv) ||
+            layer < 0 || layer >= DA_LAYERS || ggml_get_op_params_f32(op, 3) <= 1.0f) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_da_lock);
+    da_state & s = da_init(device);
+    if (!s.ok) {
+        return false;
+    }
+    const ggml_backend_buffer_t buf = da_kv_of(op);
+    if (buf == nullptr) {
+        return true;   // (asked before the cache is allocated: can a card take the op at all)
+    }
+    if (s.owner_kv == nullptr) {
+        s.owner_kv = buf;
+    }
+    return s.owner_kv == buf;
+}
+
+void ggml_cuda_draft_attn_release(const ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lock(g_da_lock);
+    for (int device = 0; device < GGML_CUDA_MAX_DEVICES; ++device) {
+        da_state & s = g_da[device];
+        if (!s.ok || (s.owner_ctx != ctx && s.owner_ctx != nullptr)) {
+            continue;
+        }
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        da_free(s);
+        s = da_state();
+    }
+}
+
+void ggml_cuda_draft_attn_step(int device, const int32_t * d, int count) {
+    da_state & s = g_da[device];
+    if (!s.ok) {
+        return;
+    }
+    GGML_ASSERT(count == DA_WORDS && d[0] >= 1 && d[0] <= DA_T && d[1] >= 0 && d[3] >= 0 && d[3] <= GGML_CUDA_DRAFT_ATTN_IMP && d[2] + d[3] <= d[1]);
+    ggml_cuda_set_device(device);
+    s.slot = (s.slot + 1) % da_state::SLOTS;
+    CUDA_CHECK(cudaEventSynchronize(s.h_done[s.slot]));
+    memcpy(s.h_step[s.slot], d, (4 + d[3])*sizeof(int32_t));
+    CUDA_CHECK(cudaMemcpyAsync(s.step, s.h_step[s.slot], (4 + d[3])*sizeof(int32_t), cudaMemcpyHostToDevice, s.stream));
+    CUDA_CHECK(cudaEventRecord(s.h_done[s.slot], s.stream));
+    if (!s.stream) {
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    }
+    s.n = d[0];
+}
+
+void ggml_cuda_op_draft_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    da_state & s = g_da[ctx.device];
+    GGML_ASSERT(s.ok && s.owner_kv == da_kv_of(dst) && "ggml_draft_attn: the keys serve another KV cache");
+    s.owner_ctx = &ctx;
+    cudaStream_t stream = ctx.stream();
+    s.stream = stream;
+    const int layer = ggml_get_op_params_i32(dst, 1);
+    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2];
+    const int T = (int) q->ne[1];
+    GGML_ASSERT(s.n == T && ggml_is_contiguous(dst) && "ggml_draft_attn: no plan for this step");
+    da_prep_args p;
+    p.q = (const float *) q->data; p.k = (const float *) k->data; p.v = (const float *) v->data;
+    p.sq = q->nb[1]/sizeof(float); p.sk = k->nb[1]/sizeof(float); p.sv = v->nb[1]/sizeof(float);
+    p.qn = (const float *) dst->src[3]->data; p.kn = (const float *) dst->src[7]->data;
+    p.k16 = (const half *) dst->src[5]->data; p.v16 = (const half *) dst->src[6]->data;
+    p.step = s.step; p.ring = s.ring + layer; p.rows = s.rows;
+    p.theta_scale = powf(ggml_get_op_params_f32(dst, 3), -2.0f/128); p.qscale = ggml_get_op_params_f32(dst, 2)/sqrtf(128.0f); p.T = T;
+    k_da_prep<<<(DA_IMP_WAVES + 48*T + 7)/8, 256, 0, stream>>>(p);
+
+    const bool rows_only = ctx.wz_rows_only;
+    ctx.wz_rows_only = false;
+    da_args a = {};
+    a.step = s.step; a.ring = p.ring; a.rows = s.rows; a.T = T;
+    const bool img = rows_only && ggml_cuda_q4g_tiles_act(ctx, 4096, T, &a.q, &a.xs, &a.ldt);
+    a.out = img ? nullptr : (float *) dst->data;
+    k_da<<<8*((T + 3)/4), WA_TH, 0, stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+    if (img) {
+        ctx.q4g_act = dst;   // ggml_cuda_q4g_tiles_mul takes them for this tensor
+        ctx.q4g_glu_done = true;
+    }
+}
 
 #else
 
