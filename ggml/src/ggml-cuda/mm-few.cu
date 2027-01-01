@@ -3,8 +3,67 @@
 // columns, writes its sums apart, and the last block of 16 rows to finish adds them in the order of the columns (the same bits at every
 // run), in the same launch.
 #include "mm-few.cuh"
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+#if defined(GGML_USE_MUSA)
 bool ggml_cuda_mul_mat_few(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) { return false; }
+#elif defined(GGML_USE_HIP)
+#include <cstdlib>
+// A BF16 matrix stored by rows times up to 16 vectors, on RDNA3: v_wmma_f32_16x16x16_bf16. A block takes 16 rows, its NW waves the columns in turn by 64.
+// Element (row, token) of a product lies in register row / 2, lane token + 16 (row % 2); a lane holds the 16 columns of its row (lane % 16).
+typedef short  mb_v16 __attribute__((vector_size(32)));
+typedef float  mb_v8f __attribute__((ext_vector_type(8)));
+template <int NW> static __global__ void __launch_bounds__(NW * 32) mul_mat_bf16_rows(const uint16_t * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst, const int K, const int T,
+        const int64_t ldy, const int64_t ldd) {
+    __shared__ float part[NW][8][32];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, half = lane >> 4, i16 = lane & 15;
+    const uint16_t * xr = x + (int64_t) (blockIdx.x * 16 + i16) * K;
+    const float    * yr = y + (int64_t) (i16 < T ? i16 : 0) * ldy;
+    mb_v8f c = 0.0f;
+    for (int k0 = wave * 64; k0 < K; k0 += NW * 64) {
+        uint4 a[8]; float4 b[8][2];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) a[j] = reinterpret_cast<const uint4 *>(xr + k0)[j];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { const float4 * p = reinterpret_cast<const float4 *>(yr + k0) + 2 * j; b[j][0] = p[0]; b[j][1] = p[1]; }
+#pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            const auto r   = [](const float v) { const uint32_t u = __float_as_uint(v); return u + 0x7fffu + ((u >> 16) & 1u); };   // to nearest, ties to even, in the high half
+            const auto two = [&](const float p, const float q) { return (r(p) >> 16) | (r(q) & 0xffff0000u); };
+            uint4 va[2] = { a[j], a[j + 1] }, vb[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) vb[h] = make_uint4(two(b[j + h][0].x, b[j + h][0].y), two(b[j + h][0].z, b[j + h][0].w), two(b[j + h][1].x, b[j + h][1].y), two(b[j + h][1].z, b[j + h][1].w));
+#if defined(RDNA3)
+            c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(*reinterpret_cast<const mb_v16 *>(va), *reinterpret_cast<const mb_v16 *>(vb), c);
+#endif
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) part[wave][r][lane] = c[r];
+    __syncthreads();
+    if (wave || i16 >= T) return;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) s += part[w][r][lane];
+        dst[(int64_t) i16 * ldd + blockIdx.x * 16 + 2 * r + half] = s;
+    }
+}
+
+// every BF16 matrix of long rows by 2 to 16 vectors (DFlash2's convolutions and selector): 6,656 x 1,664 by 16 on a 7900 XT, 73 us in hipBLAS and a
+// conversion around it, 37 here. GGML_CUDA_MM_FEW=0: hipBLAS
+bool ggml_cuda_mul_mat_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int64_t K = src0->ne[0], R = src0->ne[1], T = src1->ne[1];
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_MM_FEW"); return !e || atoi(e) != 0; }();
+    if (!on || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ctx.device].cc) || src0->type != GGML_TYPE_BF16 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            K < 2048 || K > 65536 || K % 64 != 0 || R % 16 != 0 || T < 2 || T > 16 || src0->ne[2]*src0->ne[3]*src1->ne[2]*src1->ne[3] != 1 || !ggml_is_contiguous(src0) ||
+            src1->nb[0] != 4 || dst->nb[0] != 4 || src1->nb[1] % 16 != 0 || (uintptr_t) src1->data % 16 != 0 || (uintptr_t) src0->data % 16 != 0) {
+        return false;
+    }
+    mul_mat_bf16_rows<8><<<(unsigned) (R/16), 8*32, 0, ctx.stream()>>>((const uint16_t *) src0->data, (const float *) src1->data, (float *) dst->data, (int) K, (int) T,
+            (int64_t) (src1->nb[1]/4), (int64_t) (dst->nb[1]/4));
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
 #else
 #include <algorithm>
 #include <cstdlib>

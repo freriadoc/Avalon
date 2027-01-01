@@ -3473,6 +3473,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
             return;
         case GGML_CUDA_MM_CUBLAS:
+#if defined(GGML_USE_HIP)
+            if (ggml_cuda_mul_mat_few(ctx, src0, src1, dst)) {
+                return;
+            }
+#endif
             // RDNA3, a prompt batch against BF16 weights: the FP16 product (dense-f16.cu), its FP16 weight in the scratch
             if (ggml_cuda_dense_f16_applies(ggml_cuda_info().devices[ctx.device].cc, src0, src1, dst)) {
                 const ggml_tensor * scratch_t = dst->src[GGML_SCHED_SCRATCH_SRC];
@@ -9666,9 +9671,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             }
             v = n++;
         }
-        const auto tiles_read = [&](const int m, const ggml_tensor * x) {
+        const auto tiles_read = [&](const int m, const ggml_tensor * x, const bool bf16 = false) {   // bf16: the next convolution's weights, by a product that reads fp32 rows
             const ggml_tensor * mm = m < cgraph->n_nodes ? cgraph->nodes[m] : nullptr;
-            return mm && mm->op == GGML_OP_MUL_MAT && mm->src[1] == x && mm->src[0]->type == GGML_TYPE_Q4_G && !(x->flags & (GGML_TENSOR_FLAG_HALF | GGML_TENSOR_FLAG_ELIDED));
+            return mm && mm->op == GGML_OP_MUL_MAT && mm->src[1] == x && (mm->src[0]->type == GGML_TYPE_Q4_G || (bf16 && mm->src[0]->type == GGML_TYPE_BF16)) && !(x->flags & (GGML_TENSOR_FLAG_HALF | GGML_TENSOR_FLAG_ELIDED));
         };
         if (tiles_read(k[0], node) && ggml_cuda_q4g_tiles_conv(*cuda_ctx, node, nullptr, nullptr, node, cgraph->nodes[k[0]]->src[0], ggml_cuda_q4g_rows_only(cgraph, i))) {
             return 0;   // no other node taken: ggml_cuda_compute_forward sees it done (q4g_act)
@@ -9678,7 +9683,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const int out[2] = { k[0], k[2] }, nodes[4] = { i, k[0], k[1], k[2] };
             const enum ggml_op ops[4] = { GGML_OP_DFLASH_CONV, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
             if (add->op == GGML_OP_ADD && (add->src[0] == node) != (add->src[1] == node) && norm->op == GGML_OP_RMS_NORM && norm->src[0] == add && mul->op == GGML_OP_MUL &&
-                    (mul->src[0] == norm) != (mul->src[1] == norm) && !(add->flags & (GGML_TENSOR_FLAG_HALF | GGML_TENSOR_FLAG_ELIDED)) && tiles_read(k[3], mul) &&
+                    (mul->src[0] == norm) != (mul->src[1] == norm) && !(add->flags & (GGML_TENSOR_FLAG_HALF | GGML_TENSOR_FLAG_ELIDED)) && tiles_read(k[3], mul, true) &&
                     ggml_can_fuse_subgraph_ext(cgraph, nodes, 4, ops, out, 2) &&
                     ggml_cuda_q4g_tiles_conv(*cuda_ctx, node, add, norm, mul, cgraph->nodes[k[3]]->src[0], ggml_cuda_q4g_rows_only(cgraph, k[2]))) {
                 return k[2] - i;

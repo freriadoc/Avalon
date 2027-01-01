@@ -1044,7 +1044,7 @@ bool ggml_cuda_q4g_tiles_conv(ggml_backend_cuda_context & ctx, const ggml_tensor
     const ggml_tensor * wpre = !res ? nullptr : h->src[0] == norm ? h->src[1] : h->src[0];
     const int64_t K = conv->ne[0], T = conv->ne[1];
     // K: the rms_norm's blocks (rms_norm_f32_dispatch), so its sums
-    if (!on || !ctx.q4g_act_buf || T < 1 || T > ggml_cuda_q4g_tiles_tmax() || K % 512 != 0 || K <= 4096 || K > 8192 || next->ne[0] != K || !ggml_cuda_q4g_tiles_is(next)) {
+    if (!on || !ctx.q4g_act_buf || T < 1 || T > ggml_cuda_q4g_tiles_tmax() || K % 512 != 0 || K <= 4096 || K > 8192 || next->ne[0] != K || (next->type == GGML_TYPE_BF16 ? !res || rows_only : !ggml_cuda_q4g_tiles_is(next))) {
         return false;
     }
     for (const ggml_tensor * t : { y, add, (const ggml_tensor *) res, (const ggml_tensor *) h }) {
