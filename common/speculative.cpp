@@ -1507,11 +1507,33 @@ static void * df2_native_create(const char * pack, const llama_model * model_tgt
         LOG_ERR("%s: LLAMA_DFLASH_PACK: the target's token table cannot be read as floats\n", __func__);
         return nullptr;
     }
+    // the draft vocabulary's rows of the head, read through the backend: GGML_CUDA_HEAD_PRUNE rewrites the head in place as bit
+    // planes, and only ggml_backend_tensor_get gives its Q8_0 rows back
+    const size_t rb = head->nb[1];
+    std::vector<uint8_t> head_rows(vocab.size() * rb), part;
+    std::vector<std::vector<size_t>> by_part((head->ne[1] + 4095) / 4096);
+    for (size_t i = 0; i < vocab.size(); ++i) {
+        if (vocab[i] < 0 || vocab[i] >= head->ne[1]) {
+            LOG_ERR("%s: LLAMA_DFLASH_PACK: token %d of the draft's vocabulary is not in the target's head\n", __func__, vocab[i]);
+            return nullptr;
+        }
+        by_part[vocab[i] / 4096].push_back(i);
+    }
+    for (size_t k = 0; k < by_part.size(); ++k) {
+        if (by_part[k].empty()) {
+            continue;
+        }
+        part.resize((size_t) std::min<int64_t>(4096, head->ne[1] - (int64_t) k * 4096) * rb);
+        ggml_backend_tensor_get(head, part.data(), k * 4096 * rb, part.size());
+        for (const size_t i : by_part[k]) {
+            std::memcpy(head_rows.data() + i * rb, part.data() + (vocab[i] - k * 4096) * rb, rb);
+        }
+    }
     char err[512] = {};
     // the block's rows attend causally among themselves when the drafter says so (Qwen4's: dflash.attention.causal)
     char cbuf[16] = {};
     const int causal = llama_model_meta_val_str(model_dft, "dflash.attention.causal", cbuf, sizeof(cbuf)) >= 0 && strcmp(cbuf, "true") == 0;
-    void * d = init(0, pack, head->data, (int64_t) head->nb[1], vocab.data(), (int64_t) vocab.size(), mask.data(), causal, err, sizeof(err));
+    void * d = init(0, pack, head_rows.data(), (int64_t) rb, vocab.data(), (int64_t) vocab.size(), mask.data(), causal, err, sizeof(err));
     if (!d) {
         LOG_ERR("%s: LLAMA_DFLASH_PACK: %s\n", __func__, err);
     }
