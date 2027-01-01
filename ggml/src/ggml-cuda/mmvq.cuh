@@ -35,6 +35,15 @@ void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
 void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0, ggml_tensor * const * dst,
         int n, const ggml_tensor * src1);
 
+// HIP only. GGML_CUDA_GDN_HEAD: the products qkv and z of an activation (Q8_0, 2 to 8 columns), a row of qkv convolved (d_conv 4,
+// state: 3 floats a channel, row ids[0] or 0) by the warp that computed it, and SiLU, into conv_out; the products
+// themselves are written too
+bool ggml_cuda_mul_mat_vec_q_conv_supported(const ggml_tensor * qkv, const ggml_tensor * z);
+void ggml_cuda_mul_mat_vec_q_conv(ggml_backend_cuda_context & ctx, const ggml_tensor * qkv, const ggml_tensor * z,
+        const float * state, const int32_t * ids, int64_t state_row, const float * w, float * conv_out);
+
+int ggml_cuda_head_prune_choose(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+
 void ggml_cuda_op_mul_mat_vec_q(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,

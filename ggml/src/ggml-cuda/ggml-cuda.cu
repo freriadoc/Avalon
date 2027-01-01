@@ -5693,7 +5693,12 @@ struct ggml_cuda_gdn_head_match {
 };
 
 static bool ggml_cuda_gdn_head_on() {
+#if defined(GGML_USE_HIP)
+    static const bool on = getenv("GGML_CUDA_GDN_HEAD") == nullptr || atoi(getenv("GGML_CUDA_GDN_HEAD")) != 0;
+    return on;   // on the Q8_0 rows
+#else
     return (ggml_cuda_dense_tiles_on() & 1) != 0;   // on mul_mat_vec_q's rows it loses: 67.2 us a layer against 54.1 (RTX 3090)
+#endif // defined(GGML_USE_HIP)
 }
 
 static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_head_match & h, bool layout_only) {
@@ -5726,7 +5731,12 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
     h.z = cgraph->nodes[k[0]];
     h.z_idx = k[0];
     ggml_tensor * p1 = cgraph->nodes[k[1]], * p2 = cgraph->nodes[k[2]];
-    if (!ggml_cuda_dense_tiles_noted(qkv->src[0]) || !ggml_are_same_shape(p1, p2) || act->ne[0] % 256 != 0) {
+#if defined(GGML_USE_HIP)
+    const bool q_ok = act->ne[1] <= 8 && p1->src[0]->type == GGML_TYPE_BF16 && ggml_cuda_mul_mat_vec_q_conv_supported(qkv, h.z);
+#else
+    const bool q_ok = ggml_cuda_dense_tiles_noted(qkv->src[0]);
+#endif // defined(GGML_USE_HIP)
+    if (!q_ok || !ggml_are_same_shape(p1, p2) || act->ne[0] % 256 != 0) {
         return false;
     }
     h.nodes = { k[1], k[2] };
@@ -5809,7 +5819,7 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
         }
         h.nodes.push_back(j);
     }
-    if (h.gdn == nullptr || h.concat < 0 || h.g == nullptr || h.sig == nullptr || h.alpha == h.beta || h.conv.slots.n > ggml_cuda_step_rows(2)) {
+    if (h.gdn == nullptr || h.concat < 0 || h.g == nullptr || h.sig == nullptr || h.alpha == h.beta || h.conv.slots.n > std::min(ggml_cuda_step_rows(2), act->ne[1] <= 8 ? 8 : 16)) {
         return false;
     }
     const ggml_tensor * out = h.conv.out;
@@ -5883,6 +5893,15 @@ static bool ggml_cuda_gdn_head_run(ggml_backend_cuda_context * cuda_ctx, ggml_cg
     d.scale = h.scale;
     d.ng = {};
     d.alive[0] = h.conv.out; d.alive[1] = h.g; d.alive[2] = h.sig;
+#if defined(GGML_USE_HIP)
+    // the conv state's slots are left to the delta rule's kernel (d.n_slots)
+    ggml_cuda_mul_mat_vec_q_conv(*cuda_ctx, qkv, h.z, d.state, d.ids, d.state_row, (const float *) h.conv.w->data, (float *) h.conv.out->data);
+    // the gates' kernel reads nothing the products' writes: no barrier between them (ggml_cuda_mm_ao_mark)
+    unsigned long long id = 0;
+    g_ggml_cuda_launch_ao = ggml_cuda_mm_ao_on() && cuda_ctx->curr_stream_no == 0 && cuda_ctx->stream_context().concurrent_events.empty() &&
+                            ggml_cuda_capture_tail(cuda_ctx->stream(), &id) != nullptr;
+    ggml_cuda_gdn_ab_gates(*cuda_ctx, h.alpha, h.beta, (const float *) h.dt->data, (const float *) h.a->data, (float *) h.g->data, (float *) h.sig->data);
+#else
     ggml_cuda_dense_tiles_gdn_args ta = {};
     ta.qkv = qkv; ta.z = h.z; ta.alpha = h.alpha; ta.beta = h.beta;
     ta.state = d.state; ta.ids = d.ids; ta.state_row = d.state_row; ta.w = (const float *) h.conv.w->data; ta.out = (float *) h.conv.out->data;
@@ -5896,6 +5915,7 @@ static bool ggml_cuda_gdn_head_run(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         return false;
     }
     d.n_slots = 0;   // the conv state is written
+#endif // defined(GGML_USE_HIP)
     for (int q : h.nodes) {
         cuda_ctx->absorbed.insert(cgraph->nodes[q]);
     }
@@ -10049,6 +10069,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 #endif
+    if (node->op == GGML_OP_ARGMAX) {   // the greedy choice of every row of a screened head
+        if (const int covered = ggml_cuda_head_prune_choose(*cuda_ctx, cgraph, i); covered >= 0) {
+            return covered;
+        }
+    }
     if (node->op == GGML_OP_SCALE) {   // the logits' softcap and the greedy choice of every row
         if (const int covered = ggml_cuda_softcap_argmax(*cuda_ctx, cgraph, i)) {
             return covered;

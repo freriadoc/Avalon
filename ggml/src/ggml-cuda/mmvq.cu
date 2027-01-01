@@ -3791,6 +3791,10 @@ static int ggml_cuda_head_prune_k(const ggml_tensor * dst) {
 struct ggml_cuda_head_prune_x { const float * x = nullptr; int64_t ldx = 0; void * scratch = nullptr; int col = -1; };
 static thread_local ggml_cuda_head_prune_x g_head_prune_x;
 
+// the last product screened by this thread: where its rows are listed (ggml_cuda_head_prune_choose)
+struct ggml_cuda_head_prune_last { const float * out = nullptr; int stride = 0, ncols = 0, k = 0; const int * list = nullptr; };
+static thread_local ggml_cuda_head_prune_last g_head_prune_last;
+
 static int hp_grid(const ggml_cuda_head_prune_state & s) {
     static const int grid_mul = getenv("GGML_CUDA_HEAD_PRUNE_GRID") ? atoi(getenv("GGML_CUDA_HEAD_PRUNE_GRID")) : 16;
     const int tiles = (int) hp_tiles(s.n_rows);
@@ -3849,6 +3853,7 @@ static void ggml_cuda_head_prune_launch(const ggml_cuda_head_prune_state & s, co
             out, stride_col_dst, list);
     hp_rows<N_IN, T><<<16 * nsm, HP_THREADS, 0, stream>>>(wp, y, stride_col_y, list, out, stride_col_dst);
     CUDA_CHECK(cudaGetLastError());
+    g_head_prune_last = { out, stride_col_dst, T, k, list };
 }
 
 template <int N_IN>
@@ -3884,6 +3889,63 @@ static void ggml_cuda_head_prune_check(const ggml_cuda_head_prune_state & s, con
     hp_check<<<1, 1024, 0, stream>>>(full, pruned, (int) s.n_rows, ncols, stride_col_dst,
             (const float *) (s.mem + hp_tau_offset(s)), k, ggml_cuda_head_prune_wide(k), stats);
     CUDA_CHECK(cudaGetLastError());
+}
+
+// node i is the first greedy choice of a screened product's rows, one node a row, nothing else since the product: all of them in
+// one launch among the rows listed. The nodes covered after i, -1: not that graph. GGML_CUDA_HEAD_PICK=0: off
+int ggml_cuda_head_prune_choose(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+#if defined(GGML_USE_HIP)   // not measured on NVIDIA
+    static const bool on = getenv("GGML_CUDA_HEAD_PICK") == nullptr || atoi(getenv("GGML_CUDA_HEAD_PICK")) != 0;
+    const ggml_cuda_head_prune_last & h = g_head_prune_last;
+    const ggml_tensor * a0 = cgraph->nodes[i]->src[0], * y = a0->view_src ? a0->view_src : a0;
+    if (!on || ggml_cuda_head_prune_mode() != 1 || h.out == nullptr || h.k != 1 || y->op != GGML_OP_MUL_MAT || (const float *) y->data != h.out || y->ne[1] != h.ncols ||
+            y->ne[2] != 1 || y->ne[3] != 1 || y->nb[1] != h.stride*sizeof(float) || ggml_cuda_head_prune_k(y) != 1) {
+        return -1;
+    }
+    const auto skip = [](const ggml_tensor * n) { return n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0; };
+    int q = i - 1;
+    while (q >= 0 && skip(cgraph->nodes[q])) {
+        q--;
+    }
+    if (q < 0 || cgraph->nodes[q] != y) {
+        return -1;
+    }
+    hp_pick_dst dst = {};
+    unsigned seen = 0;
+    int last = i;
+    for (int j = i; j < cgraph->n_nodes && seen != (1u << h.ncols) - 1; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (skip(n)) {
+            continue;
+        }
+        const ggml_tensor * a = n->src[0];
+        if (n->op != GGML_OP_ARGMAX || (a->view_src != y && a != y) || a->ne[0] != y->ne[0] || ggml_nrows(a) != 1) {
+            return -1;
+        }
+        const int64_t off = (const char *) a->data - (const char *) y->data, row = off / (int64_t) y->nb[1];
+        const char * d = (const char *) n->data, * y0 = (const char *) y->data;
+        if (off < 0 || off % (int64_t) y->nb[1] != 0 || row >= h.ncols || (seen >> row & 1) || (d < y0 + ggml_nbytes(y) && y0 < d + ggml_nbytes(n))) {
+            return -1;
+        }
+        dst.p[row] = (int32_t *) n->data;
+        seen |= 1u << row;
+        last = j;
+    }
+    if (seen != (1u << h.ncols) - 1 || last == i) {   // (one row: 0 node covered would read as no fusion)
+        return -1;
+    }
+    static bool said = false;
+    if (!said) {
+        said = true;
+        GGML_LOG_INFO("%s: %d choices in one launch, among the rows of %s\n", __func__, h.ncols, y->src[0]->name);
+    }
+    hp_pick<<<h.ncols, 256, 0, ctx.stream()>>>(h.out, h.stride, h.list, dst);
+    CUDA_CHECK(cudaGetLastError());
+    return last - i;
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(cgraph); GGML_UNUSED(i);
+    return -1;
+#endif // defined(GGML_USE_HIP)
 }
 
 // A product with the head in planes and more than MMVQ_MAX_BATCH_SIZE columns (or another path than mmvq): mmvq's entry
@@ -4529,6 +4591,116 @@ void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, const ggml_t
         1,     1,    1,   0,            0,            0,
         1,           1,   0,            0,            0, 0, stream, ctx.nt_weights);
 }
+
+#if defined(GGML_USE_HIP)   // NVIDIA has its own on tiles (hc-tiles.cu, ggml_cuda_dense_tiles_gdn)
+// one row a block of one warp, as mul_mat_vec_q for Q8_0. The conv's epilogue: lane t does token t. Not the conv state's
+// slots: written by these scattered warps (12 bytes a row and slot) they cost 6 us of the kernel's 38 (RX 7900 XT)
+template <int ncols_dst, bool nt_w>
+__launch_bounds__(32, 1)
+static __global__ void mul_mat_vec_q_conv(const block_q8_0 * __restrict__ wx, const block_q8_0 * __restrict__ wz,
+        const block_q8_1 * __restrict__ y, float * __restrict__ dx, float * __restrict__ dz, const int n_ch, const int n_z,
+        const int nb, const int stride_col_y, const float * __restrict__ state, const int32_t * __restrict__ ids,
+        const int64_t state_row, const float * __restrict__ cw, float * __restrict__ out) {
+    static_assert(ncols_dst <= 8, "a lane a token");
+    const int  lane = threadIdx.x;
+    const bool conv = (int) blockIdx.x < n_ch;
+    const int  row  = conv ? blockIdx.x : blockIdx.x - n_ch;
+    const block_q8_0 * w = conv ? wx : wz;
+    float win0[3] = {0.0f}, k[4] = {0.0f};
+    if (conv) {   // in flight with the first weights
+        const float * s = state + (ids != nullptr ? (int64_t) ids[0] * state_row : 0) + (int64_t) row * 3;
+#pragma unroll
+        for (int i = 0; i < 3; i++) {
+            win0[i] = s[i];
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            k[i] = cw[(int64_t) row * 4 + i];
+        }
+    }
+    float tmp[ncols_dst] = {0.0f};
+    for (int kbx = lane / 4; kbx < nb; kbx += 8) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            if constexpr (nt_w) {
+                tmp[j] += vec_dot_q8_0_q8_1_nt(w, &y[j*stride_col_y + kbx], row*nb + kbx, 2 * (lane % 4));
+            } else {
+                tmp[j] += vec_dot_q8_0_q8_1(w, &y[j*stride_col_y + kbx], row*nb + kbx, 2 * (lane % 4));
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        tmp[j] = warp_reduce_sum(tmp[j]);
+    }
+    if (lane >= ncols_dst) {
+        return;
+    }
+    float win[3 + ncols_dst];
+#pragma unroll
+    for (int i = 0; i < 3; i++) {
+        win[i] = win0[i];
+    }
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        win[3 + j] = tmp[j];
+    }
+    float v[4] = {0.0f};
+#pragma unroll
+    for (int t = 0; t < ncols_dst; t++) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            v[i] = lane == t ? win[t + i] : v[i];
+        }
+    }
+    if (!conv) {
+        dz[(int64_t) lane * n_z + row] = v[3];
+        return;
+    }
+    dx[(int64_t) lane * n_ch + row] = v[3];
+    float sumf = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        sumf += v[i] * k[i];
+    }
+    sumf += 0.0f;   // as ssm_conv_cached_body
+    out[(int64_t) lane * n_ch + row] = ggml_cuda_op_silu_single(sumf);
+}
+
+bool ggml_cuda_mul_mat_vec_q_conv_supported(const ggml_tensor * qkv, const ggml_tensor * z) {
+    const ggml_tensor * a = qkv->src[0], * b = z->src[0];
+    return a->type == GGML_TYPE_Q8_0 && b->type == GGML_TYPE_Q8_0 && a->ne[0] == b->ne[0] && a->ne[0] % 256 == 0 &&
+           qkv->src[1]->ne[1] >= 2 && qkv->src[1]->ne[1] <= 8 && ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
+           GGML_PAD(a->ne[0], MATRIX_ROW_PADDING) == a->ne[0] && ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size == 32;
+}
+
+void ggml_cuda_mul_mat_vec_q_conv(ggml_backend_cuda_context & ctx, const ggml_tensor * qkv, const ggml_tensor * z,
+        const float * state, const int32_t * ids, int64_t state_row, const float * w, float * conv_out) {
+    cudaStream_t stream = ctx.stream();
+    const ggml_tensor * src1 = qkv->src[1];
+    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1], s11 = src1->nb[1] / sizeof(float);
+    ggml_cuda_pool_alloc<char> tmp(ctx.pool());
+    const void * y = ggml_cuda_q8_1_reuse(ctx, (const float *) src1->data, ne10, s11, s11*ne11, s11*ne11, ne10, ne11, 1, 1, stream);
+    if (!y) {
+        tmp.alloc(ne11*ne10 * sizeof(block_q8_1)/QK8_1);
+        quantize_row_q8_1_cuda((const float *) src1->data, nullptr, tmp.get(), GGML_TYPE_Q8_0, ne10, s11, s11*ne11, s11*ne11,
+                               ne10, ne11, 1, 1, stream);
+        y = tmp.get();
+    }
+    const int n_ch = (int) qkv->src[0]->ne[1], n_z = (int) z->src[0]->ne[1], nb = (int) (ne10 / QK8_0);
+    const ggml_cuda_kernel_launch_params lp(dim3(n_ch + n_z), dim3(32), 0, stream);
+#define MVQC(T, NT) ggml_cuda_kernel_launch(mul_mat_vec_q_conv<T, NT>, lp, (const block_q8_0 *) qkv->src[0]->data, \
+        (const block_q8_0 *) z->src[0]->data, (const block_q8_1 *) y, (float *) qkv->data, (float *) z->data, n_ch, n_z, nb, nb, \
+        state, ids, state_row, w, conv_out)
+#define MVQC_T(T) case T: if (ctx.nt_weights) MVQC(T, true); else MVQC(T, false); break
+    switch (ne11) {
+        MVQC_T(2); MVQC_T(3); MVQC_T(4); MVQC_T(5); MVQC_T(6); MVQC_T(7); MVQC_T(8);
+        default: GGML_ABORT("%s: %d columns", __func__, (int) ne11);
+    }
+#undef MVQC_T
+#undef MVQC
+}
+#endif // defined(GGML_USE_HIP)
 
 void ggml_cuda_op_mul_mat_vec_q(
     ggml_backend_cuda_context & ctx,

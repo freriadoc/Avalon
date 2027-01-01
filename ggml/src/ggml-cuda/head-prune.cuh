@@ -857,6 +857,51 @@ static __global__ void __launch_bounds__(HP_THREADS) hp_rows(
     }
 }
 
+// The greedy choice of every column among the rows just listed (the others are -inf), a block a column: argmax_f32_split and
+// argmax_f32_merge read the whole column, a pair of launches a column. Ties go to the smaller row, as there.
+struct hp_pick_dst { int32_t * p[HP_MAX_COLS]; };
+static __global__ void __launch_bounds__(256) hp_pick(const float * __restrict__ out, const int stride_col_dst,
+        const int * __restrict__ list, const hp_pick_dst dst) {
+    const float * x = out + (size_t) blockIdx.x * stride_col_dst;
+    const int n = list[0], warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float best = -FLT_MAX;
+    int   row  = INT_MAX;
+    const auto take = [&](const float v, const int r) {
+        if (v > best || (v == best && r < row)) {
+            best = v;
+            row  = r;
+        }
+    };
+    for (int i = threadIdx.x; i < n; i += 256) {
+        const int r = list[1 + i];
+        take(x[r], r);
+    }
+    const auto reduce = [&] {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float v = __shfl_xor_sync(0xffffffff, best, o, 32);
+            const int   r = __shfl_xor_sync(0xffffffff, row, o, 32);
+            take(v, r);
+        }
+    };
+    reduce();
+    __shared__ float wb[8];
+    __shared__ int   wr[8];
+    if (lane == 0) {
+        wb[warp] = best;
+        wr[warp] = row;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        best = lane < 8 ? wb[lane] : -FLT_MAX;
+        row  = lane < 8 ? wr[lane] : INT_MAX;
+        reduce();
+        if (lane == 0) {
+            *dst.p[blockIdx.x] = row == INT_MAX ? -1 : row;
+        }
+    }
+}
+
 // GGML_CUDA_HEAD_PRUNE=2: the whole head (hp_full) against the pruned output, one block. stats: calls, columns, rows
 // computed, rows past their column's threshold left out (must stay 0), the largest |pruned - mmvq|; a summary every 64
 // calls, a line per miss.

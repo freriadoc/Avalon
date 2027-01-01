@@ -6,6 +6,7 @@
 #include "gdn-block.cuh"
 #include "mmf.cuh"
 #include "convert.cuh"
+#include "gdn-gates-body.cuh"
 
 template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false>
 static __global__ void mul_mat_vec_f(
@@ -1193,3 +1194,71 @@ void ggml_cuda_mul_mat_vec_f_multi(ggml_backend_cuda_context & ctx, const ggml_t
     }
 #undef MMVF_MULTI
 }
+
+#if defined(GGML_USE_HIP)
+// GGML_CUDA_GDN_HEAD: the gate products alpha and beta of a gated delta net (BF16, one activation, 2 to 8 columns) and
+// their activations in one kernel: g = softplus(alpha + dt) * a, sigmoid(beta); a block of 256 threads a row
+template <int ncols>
+static __global__ void k_gdn_ab_gates(const nv_bfloat16 * __restrict__ wa, const nv_bfloat16 * __restrict__ wb,
+        const float * __restrict__ x, const int64_t stride_x, const int n_in, const int H, const float * __restrict__ dt,
+        const float * __restrict__ a, float * __restrict__ g, float * __restrict__ beta) {
+    const bool is_b = (int) blockIdx.x >= H;
+    const int  h    = is_b ? blockIdx.x - H : blockIdx.x;
+    const int  tid  = threadIdx.x;
+    const nv_bfloat16 * w = (is_b ? wb : wa) + (int64_t) h * n_in;
+    __shared__ float part[ncols][8];
+    float s[ncols] = {0.0f};
+    // the loads and the order of the sums of mul_mat_vec_f (BF16, four values a load): the same bits
+    const int2 * w4 = (const int2 *) w;
+    for (int c4 = tid; c4 < n_in / 4; c4 += 256) {
+        const int2 t = w4[c4];
+#pragma unroll
+        for (int j = 0; j < ncols; j++) {
+            const float4 y = *(const float4 *) (x + j * stride_x + (int64_t) c4 * 4);
+            ggml_cuda_mad(s[j], ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&t.x)[0]), y.x);
+            ggml_cuda_mad(s[j], ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&t.x)[1]), y.y);
+            ggml_cuda_mad(s[j], ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&t.y)[0]), y.z);
+            ggml_cuda_mad(s[j], ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&t.y)[1]), y.w);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < ncols; j++) {
+        s[j] = warp_reduce_sum(s[j]);
+        if (tid % WARP_SIZE == 0) {
+            part[j][tid / WARP_SIZE] = s[j];
+        }
+    }
+    __syncthreads();
+    if (tid >= WARP_SIZE) {
+        return;
+    }
+#pragma unroll
+    for (int j = 0; j < ncols; j++) {
+        s[j] = warp_reduce_sum(tid < 8 ? part[j][tid] : 0.0f);
+    }
+    if (tid >= ncols) {   // a thread a token
+        return;
+    }
+    const float v = s[tid];
+    if (is_b) {
+        beta[tid * H + h] = gdn_gates_sigmoid(v);
+    } else {
+        g[tid * H + h] = gdn_gates_softplus(v + dt[h]) * a[h];
+    }
+}
+
+void ggml_cuda_gdn_ab_gates(ggml_backend_cuda_context & ctx, const ggml_tensor * alpha, const ggml_tensor * beta, const float * dt,
+        const float * a, float * g_out, float * beta_out) {
+    const ggml_tensor * x = alpha->src[1];
+    const int H = (int) alpha->src[0]->ne[1];
+    const ggml_cuda_kernel_launch_params lp(dim3(2 * H), dim3(256), 0, ctx.stream());
+#define GABG(T) case T: ggml_cuda_kernel_launch(k_gdn_ab_gates<T>, lp, (const nv_bfloat16 *) alpha->src[0]->data, \
+        (const nv_bfloat16 *) beta->src[0]->data, (const float *) x->data, (int64_t) (x->nb[1] / sizeof(float)), (int) x->ne[0], H, \
+        dt, a, g_out, beta_out); break
+    switch (x->ne[1]) {
+        GABG(2); GABG(3); GABG(4); GABG(5); GABG(6); GABG(7); GABG(8);
+        default: GGML_ABORT("%s: %d columns", __func__, (int) x->ne[1]);
+    }
+#undef GABG
+}
+#endif // defined(GGML_USE_HIP)
