@@ -11,7 +11,7 @@ bool ggml_cuda_moe_kf_iq(ggml_type gate, ggml_type down, int device);   // iq4_k
 bool ggml_cuda_moe_kf_tiles(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a);
 bool ggml_cuda_moe_kf_rows(ggml_backend_cuda_context & ctx, const void * weight);
 bool ggml_cuda_moe_kf_is_tiled(const void * weight);
-// the model file holds the tiles in the place of the rows (GGML_KF4_FILE_TILES=1, trial): no conversion, and the expert cache can serve these kernels
+// the model file holds the tiles in the place of the rows (avalon.kf4_tiles in the GGUF, or GGML_KF4_FILE_TILES=1): no conversion, and the expert cache can serve these kernels
 bool ggml_cuda_moe_kf_file_tiled();
 // the shared experts' records in one block, before the expert cache reads the free memory; note: a weight placed on the card, counted
 void ggml_cuda_moe_kf_note(const ggml_tensor * t);

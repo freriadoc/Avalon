@@ -5668,7 +5668,6 @@ static bool ggml_cuda_gdn_head_on() {
     return (ggml_cuda_dense_tiles_on() & 1) != 0;   // on mul_mat_vec_q's rows it loses: 67.2 us a layer against 54.1 (RTX 3090)
 }
 
-#define GHF do { static int k_ = 0; if (k_++ < 2) GGML_LOG_WARN("gdn_head: refused at line %d (%s, layout %d)\n", __LINE__, qkv->name, (int) layout_only); return false; } while (0)
 static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_head_match & h, bool layout_only) {
     ggml_tensor * qkv = cgraph->nodes[i];
     const ggml_tensor * act = qkv->src[1];
@@ -5694,13 +5693,13 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
             !((product(cgraph->nodes[k[1]], GGML_TYPE_BF16) && product(cgraph->nodes[k[2]], GGML_TYPE_BF16)) ||
               (product(cgraph->nodes[k[1]], GGML_TYPE_Q8_0) && product(cgraph->nodes[k[2]], GGML_TYPE_Q8_0) &&   // a merged ssm_beta_alpha
                cgraph->nodes[k[1]]->src[0]->ne[0] == qkv->src[0]->ne[0] && cgraph->nodes[k[2]]->src[0]->ne[0] == qkv->src[0]->ne[0]))) {
-        GHF;
+        return false;
     }
     h.z = cgraph->nodes[k[0]];
     h.z_idx = k[0];
     ggml_tensor * p1 = cgraph->nodes[k[1]], * p2 = cgraph->nodes[k[2]];
     if (!ggml_cuda_dense_tiles_noted(qkv->src[0]) || !ggml_are_same_shape(p1, p2) || act->ne[0] % 256 != 0) {
-        GHF;
+        return false;
     }
     h.nodes = { k[1], k[2] };
     const auto root = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
@@ -5711,7 +5710,7 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
     for (int j = real(k[2] + 1); j < cgraph->n_nodes && j < i + 100; j = real(j + 1)) {
         ggml_tensor * n = cgraph->nodes[j];
         if (n->flags & GGML_TENSOR_FLAG_OUTPUT) {
-            GHF;
+            return false;
         }
         if (n->op == GGML_OP_GET_ROWS) {
             continue;
@@ -5720,15 +5719,15 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
             const ggml_tensor * x = n->src[1];
             if (root(x) != qkv || x->view_offs != 0 || x->nb[1] != sizeof(float) || x->nb[0] != qkv->nb[1] || n->src[0]->ne[2] != 1 ||
                     x->ne[1] != qkv->ne[0]) {
-                GHF;
+                return false;
             }
             const bool gathered = ggml_cuda_view_root(n->src[0])->op == GGML_OP_GET_ROWS;
             if (!ggml_cuda_match_conv_cached(cgraph, j, h.conv, gathered, layout_only) || !h.conv.silu || h.conv.has_row_tail) {
-                GHF;
+                return false;
             }
             const int sc = ggml_cuda_match_conv_l2_norm(cgraph, h.conv.last, h.conv.out);
             if (sc <= 0) {
-                GHF;
+                return false;
             }
             h.concat = j;
             h.sc = cgraph->nodes[sc];
@@ -5746,7 +5745,7 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
                     }
                 }
                 if (h.gather < 0) {
-                    GHF;
+                    return false;
                 }
             }
             j = sc;
@@ -5756,7 +5755,7 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
             h.alpha = root(n->src[0]) == p1 ? p1 : root(n->src[0]) == p2 ? p2 : nullptr;
             h.dt = n->src[1];
             if (h.alpha == nullptr || !vec(n, n_g) || !vec(n->src[0], n_g) || !vec(h.dt, H) || h.dt->ne[0] != H || n->ne[0] != H) {
-                GHF;
+                return false;
             }
             add = n;
         } else if (n->op == GGML_OP_UNARY && ggml_get_unary_op(n) == GGML_UNARY_OP_SOFTPLUS && add != nullptr && n->src[0] == add) {
@@ -5764,13 +5763,13 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
         } else if (n->op == GGML_OP_MUL && sp != nullptr && h.g == nullptr && (n->src[0] == sp || n->src[1] == sp)) {
             h.a = n->src[0] == sp ? n->src[1] : n->src[0];
             if (!vec(h.a, H) || h.a->ne[0] != H || !vec(n, n_g)) {
-                GHF;
+                return false;
             }
             h.g = n;
         } else if (n->op == GGML_OP_UNARY && ggml_get_unary_op(n) == GGML_UNARY_OP_SIGMOID && h.sig == nullptr) {
             h.beta = root(n->src[0]) == p1 ? p1 : root(n->src[0]) == p2 ? p2 : nullptr;
             if (h.beta == nullptr || !vec(n, n_g)) {
-                GHF;
+                return false;
             }
             h.sig = n;
         } else if (n->op == GGML_OP_GATED_DELTA_NET) {
@@ -5778,17 +5777,17 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
             h.gdn_idx = j;
             break;
         } else {
-            GHF;
+            return false;
         }
         h.nodes.push_back(j);
     }
     if (h.gdn == nullptr || h.concat < 0 || h.g == nullptr || h.sig == nullptr || h.alpha == h.beta || h.conv.slots.n > ggml_cuda_step_rows(2)) {
-        GHF;
+        return false;
     }
     const ggml_tensor * out = h.conv.out;
     if (!ggml_cuda_gdn_head_usable(h.gdn) || h.gdn->src[0]->view_src != h.sc || h.gdn->src[1]->view_src != h.sc ||
             h.gdn->src[2]->view_src != out || root(h.gdn->src[3]) != h.g || root(h.gdn->src[4]) != h.sig) {
-        GHF;
+        return false;
     }
     // nothing else reads what is not computed any more (the products' raw gates, the window, the norm) nor the conv's
     // output, whose q and k channels are not normalised
@@ -5804,7 +5803,7 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
             }
             for (int q : h.nodes) {
                 if (t == cgraph->nodes[q] && n->src[s]->op != GGML_OP_CPY && cgraph->nodes[q]->op != GGML_OP_CPY) {
-                    GHF;
+                    return false;
                 }
             }
         }
@@ -5813,7 +5812,7 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
         return true;
     }
     if (h.gather >= 0 && !ggml_cuda_conv_absorbs_gather(cgraph, h.gather)) {
-        GHF;
+        return false;
     }
     // what the first two kernels write (before its turn in the graph) and the delta rule's output, against what is read
     // since: graph_optimize keeps the activation and the products alive until the delta rule
@@ -5824,7 +5823,7 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
     const ggml_tensor * w[3] = { out, h.g, h.sig };
     for (int q = 0; q < 3; q++) {
         if (overlap(w[q], act) || overlap(w[q], qkv) || overlap(w[q], h.z) || overlap(w[q], h.gdn) || (q > 0 && overlap(w[q], w[0]))) {
-            GHF;
+            return false;
         }
     }
     const ggml_tensor * ids = h.gather >= 0 ? cgraph->nodes[h.gather]->src[1] : nullptr;
@@ -5832,7 +5831,6 @@ static bool ggml_cuda_gdn_head_find(const ggml_cgraph * cgraph, int i, ggml_cuda
            (ids == nullptr || (!overlap(ids, h.gdn) && !overlap(ids, out) && !overlap(ids, h.g) && !overlap(ids, h.sig)));
 }
 
-#undef GHF
 
 static bool ggml_cuda_gdn_head_run(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int * last) {
     ggml_cuda_gdn_head_match h;

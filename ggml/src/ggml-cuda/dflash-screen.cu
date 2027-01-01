@@ -554,26 +554,6 @@ void ggml_cuda_screen_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     (ggml_cuda_head_planes_is(dst->src[0]->src[0]) ? scr::k_exact<8, true> : scr::k_exact<8, false>)<<<s.T * scr::SHARES, scr::XT, 0, st>>>(s.head, s.q, s.xs + scr::LDT, scr::LDT, s.list, s.count, s.val, s.id);
     scr::k_merge<<<s.T, scr::SHARES * scr::CANDS, 0, st>>>(s.val, s.id, (int) dst->ne[0], (int *) dst->data, z, s.n);
     CUDA_CHECK(cudaGetLastError());
-    // GGML_CUDA_DRAFT_SCREEN_CHECK=1 (diagnostic, graphs off): how many of the whole head's best 16 the screen found, and the gap of the logits in common
-    static const bool check = getenv("GGML_CUDA_DRAFT_SCREEN_CHECK") != nullptr;
-    if (check) {
-        static bool told = false; if (!told) { told = true; fprintf(stderr, "SCREEN made in %.0f ms\n", s.ms); }
-        const int k = (int) dst->ne[0]; ggml_cuda_pool_alloc<float> full(ctx.pool(), (size_t) s.T * s.n);
-        if (ggml_cuda_head_planes_is(dst->src[0]->src[0])) scr::planes_product(s.head, s.n / 16, s.T, scr::LDT, s.q, s.xs + scr::LDT, full.get(), s.n, true, st);
-        else scr::product(s.head, s.n / 16, scr::XG * 256, s.T, s.q, s.xs + scr::LDT, full.get(), s.n, st);
-        CUDA_CHECK(cudaStreamSynchronize(st));
-        std::vector<float> f((size_t) s.T * s.n), y(f.size()); std::vector<int> d((size_t) s.T * k), cnt(16);
-        CUDA_CHECK(cudaMemcpy(f.data(), full.get(), f.size() * 4, cudaMemcpyDeviceToHost)); CUDA_CHECK(cudaMemcpy(y.data(), z, y.size() * 4, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(d.data(), dst->data, d.size() * 4, cudaMemcpyDeviceToHost)); CUDA_CHECK(cudaMemcpy(cnt.data(), s.count, 64, cudaMemcpyDeviceToHost));
-        static long rows = 0, hit = 0, top1 = 0, picked = 0; static float worst = 0;
-        for (int r = 1; r < s.T; r++) {
-            const float * p = f.data() + (size_t) r * s.n; std::vector<int> o(s.n); for (int i = 0; i < s.n; i++) o[i] = i;
-            std::partial_sort(o.begin(), o.begin() + k, o.end(), [&](int a, int b) { return p[a] > p[b] || (p[a] == p[b] && a < b); });
-            rows++, top1 += o[0] == d[r * k], picked += cnt[r];
-            for (int j = 0; j < k; j++) { const int t = d[r * k + j]; worst = std::max(worst, fabsf(p[t] - y[(size_t) r * s.n + t])); for (int i = 0; i < k; i++) hit += o[i] == t; }
-        }
-        fprintf(stderr, "SCREEN rows %ld found %.4f of the best %d, same first %.4f, picked %.1f a place, largest gap %.3g\n", rows, (double) hit / rows / k, k, (double) top1 / rows, (double) picked / rows, worst);
-    }
 }
 void ggml_cuda_head_planes_split(const uint4 * tiles, uint4 * planes, const int n, cudaStream_t st) { scr::k_split<<<n, 256, 0, st>>>(tiles, planes, scr::XG); CUDA_CHECK(cudaGetLastError()); }
 void ggml_cuda_head_planes_join(const uint4 * planes, uint4 * tiles, const int n, cudaStream_t st) { scr::k_join<<<n, 256, 0, st>>>(planes, tiles, scr::XG); CUDA_CHECK(cudaGetLastError()); }
