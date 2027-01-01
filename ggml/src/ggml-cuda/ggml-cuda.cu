@@ -4826,7 +4826,11 @@ static bool ggml_cuda_graph_chunk_ok(const ggml_backend_cuda_context & ctx, cons
     }
     const bool store = ggml_get_op_params_i32(node, 0) == 1 && ggml_get_op_params_i32(node, 3) != 0;   // K and V alone
     const int64_t T = ggml_nelements(node->src[0])/((store ? 2 : 32)*128);
+#if defined(GGML_USE_HIP)
+    return T <= 64;   // win-attn-amd.cuh
+#else
     return T <= 32 || ggml_cuda_chunk_fixed(ctx.device, T);
+#endif
 }
 // for a graph already found compatible: its first attention tells (the first layer's)
 static bool ggml_cuda_graph_chunk_ok(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {

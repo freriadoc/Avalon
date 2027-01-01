@@ -20,11 +20,256 @@
 
 #if defined(GGML_USE_HIP)
 
-bool ggml_cuda_win_attn_supported(int, const ggml_tensor *) { return false; }
-void ggml_cuda_op_win_attn(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("GGML_OP_WIN_ATTN: NVIDIA only"); }
-void ggml_cuda_win_attn_positions(int, const int32_t *, int) {}
-void ggml_cuda_win_attn_import(int, const int32_t *, const void *) {}
-void ggml_cuda_win_attn_release(const ggml_backend_cuda_context *) {}
+#include "win-attn-amd.cuh"
+
+#include <cstring>
+#include <mutex>
+
+namespace {
+
+struct wa_state {
+    bool tried = false, ok = false;
+    wa_ring * ring = nullptr;      // by layer
+    wa_own  * own  = nullptr;      // by layer, two each
+    wa_rows * rows = nullptr;
+    wa_step * step = nullptr;
+    int32_t * dimp = nullptr;      // the import's {first, n, cells}
+    wa_step host = {};
+    std::vector<int> par;          // the last pass's parents
+    std::vector<int> branch;       // and the branch of each of its rows
+    bool imported = false;         // since the last pass
+    bool plan_ok  = false;
+    const half * kk[WA_LAYERS] = {}, * kv[WA_LAYERS] = {};
+    uint64_t pending = 0;
+    int imp_first = 0, imp_n = 0;
+    static constexpr int SLOTS = 8;   // as win-attn.cu's NVIDIA state: passes are queued with the host ahead
+    void * h_step[SLOTS] = {}; cudaEvent_t h_done[SLOTS] = {}; int slot = 0;
+    cudaStream_t stream = nullptr;
+    ggml_backend_buffer_t owner_kv = nullptr;
+    const ggml_backend_cuda_context * owner_ctx = nullptr;
+};
+wa_state g_wa[GGML_CUDA_MAX_DEVICES];
+std::mutex g_wa_lock;
+
+ggml_backend_buffer_t wa_kv_of(const ggml_tensor * op) {
+    const ggml_tensor * kk = op->src[5];
+    return kk == nullptr ? nullptr : kk->view_src ? kk->view_src->buffer : kk->buffer;
+}
+
+void wa_free(wa_state & s) {
+    for (void * p : { (void *) s.ring, (void *) s.own, (void *) s.rows, (void *) s.step, (void *) s.dimp }) {
+        if (p != nullptr) {
+            CUDA_CHECK(cudaFree(p));
+        }
+    }
+    for (int i = 0; i < wa_state::SLOTS; ++i) {
+        if (s.h_step[i] != nullptr) {
+            CUDA_CHECK(cudaFreeHost(s.h_step[i]));
+            CUDA_CHECK(cudaEventDestroy(s.h_done[i]));
+        }
+    }
+}
+
+wa_state & wa_init(int device) {
+    wa_state & s = g_wa[device];
+    if (s.tried) {
+        return s;
+    }
+    std::lock_guard<std::mutex> lock(g_wa_lock);
+    if (s.tried) {
+        return s;
+    }
+    s.tried = true;
+    if (!GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc)) {
+        return s;
+    }
+    ggml_cuda_set_device(device);
+    const size_t sz[5] = { sizeof(wa_ring)*WA_LAYERS, sizeof(wa_own)*2*WA_LAYERS, sizeof(wa_rows), sizeof(wa_step), (2 + WA_WIN)*sizeof(int32_t) };
+    void * p[5] = {};
+    bool ok = true;
+    for (int i = 0; i < 5 && ok; ++i) {
+        ok = cudaMalloc(&p[i], sz[i]) == cudaSuccess && cudaMemset(p[i], 0, sz[i]) == cudaSuccess;
+    }
+    s.ring = (wa_ring *) p[0]; s.own = (wa_own *) p[1]; s.rows = (wa_rows *) p[2]; s.step = (wa_step *) p[3]; s.dimp = (int32_t *) p[4];
+    if (!ok) {
+        (void) cudaGetLastError();
+        wa_free(s);
+        s = wa_state();
+        s.tried = true;
+        GGML_LOG_WARN("%s: no memory for the window attention's keys (%.0f MiB): the op is not offered\n", __func__, (sz[0] + sz[1])/1048576.0);
+        return s;
+    }
+    for (int i = 0; i < wa_state::SLOTS; ++i) {
+        CUDA_CHECK(cudaMallocHost(&s.h_step[i], sizeof(wa_step)));
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.h_done[i], cudaEventDisableTiming));
+    }
+    s.ok = true;
+    GGML_LOG_INFO("%s: window attention in two launches a layer, %.0f MiB of keys\n", __func__, (sz[0] + sz[1])/1048576.0);
+    return s;
+}
+
+void wa_import_layer(wa_state & s, int layer, cudaStream_t stream) {
+    if (s.imp_n > 0) {
+        k_wa_import<<<(2*s.imp_n + 7)/8, 256, 0, stream>>>(s.kk[layer], s.kv[layer], s.dimp + 2, s.ring + layer, s.imp_first, s.imp_n);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+}   // namespace
+
+bool ggml_cuda_win_attn_supported(int device, const ggml_tensor * op) {
+    static const bool on = !getenv("GGML_CUDA_WIN_ATTN") || atoi(getenv("GGML_CUDA_WIN_ATTN")) != 0;
+    if (!on || device < 0 || device >= GGML_CUDA_MAX_DEVICES || ggml_get_op_params_i32(op, 0) != 0) {
+        return false;
+    }
+    const int64_t T = ggml_nelements(op->src[7]);
+    const int layer = ggml_get_op_params_i32(op, 1);
+    if (T < 1 || T > WA_T || ggml_nelements(op->src[0]) != T*4096 || ggml_nelements(op->src[1]) != T*256 || layer < 0 || layer >= WA_LAYERS || !wa_init(device).ok) {
+        return false;
+    }
+    const ggml_backend_buffer_t kv = wa_kv_of(op);
+    std::lock_guard<std::mutex> lock(g_wa_lock);
+    wa_state & s = g_wa[device];
+    if (kv == nullptr || !s.ok) {
+        return false;
+    }
+    if (s.owner_kv == nullptr) {
+        s.owner_kv = kv;
+    }
+    return s.owner_kv == kv;
+}
+
+void ggml_cuda_win_attn_release(const ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lock(g_wa_lock);
+    for (int device = 0; device < GGML_CUDA_MAX_DEVICES; ++device) {
+        wa_state & s = g_wa[device];
+        if (!s.ok || (s.owner_ctx != ctx && s.owner_ctx != nullptr)) {
+            continue;
+        }
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        wa_free(s);
+        s = wa_state();   // (allocated again when a cache next asks)
+    }
+}
+
+void ggml_cuda_win_attn_import(int device, const int32_t * imp, const void *) {
+    wa_state & s = wa_init(device);
+    if (!s.ok || imp[1] <= 0) {
+        return;
+    }
+    GGML_ASSERT(imp[1] <= WA_WIN);
+    s.imp_first = imp[0]; s.imp_n = imp[1]; s.imported = true; s.pending = 0;
+    ggml_cuda_set_device(device);
+    CUDA_CHECK(cudaDeviceSynchronize());   // (the passes that wrote those rows; once a request)
+    CUDA_CHECK(cudaMemcpy(s.dimp, imp, (2 + imp[1])*sizeof(int32_t), cudaMemcpyHostToDevice));
+    for (int l = 0; l < WA_LAYERS; ++l) {
+        if (s.kk[l] == nullptr) {
+            s.pending |= 1ull << l;
+        } else {
+            wa_import_layer(s, l, s.stream);
+        }
+    }
+}
+
+void ggml_cuda_win_attn_positions(int device, const int32_t * d, int count) {
+    wa_state & s = wa_init(device);
+    const int n = (count - 3)/2;
+    if (!s.ok || n > WA_T) {
+        return;
+    }
+    const int32_t * pos = d, * par = d + n, * back = d + 2*n;
+    GGML_ASSERT(n >= 1 && count == 2*n + 3);
+    wa_step & h = s.host;
+    // the accepted rows of the pass before: the last of its branch `back` (0: the first chain) before this pass, and its ancestors; none behind an import, which
+    // took the whole window from llama.cpp's cache
+    h.n_take = 0;
+    if (!s.imported && s.plan_ok) {
+        int at = -1;
+        for (int i = 0; i < h.n; ++i) {
+            if (s.branch[i] == back[0] && h.pos[i] < pos[0] && (at < 0 || h.pos[i] > h.pos[at])) {
+                at = i;
+            }
+        }
+        for (; at >= 0; at = s.par[at]) {
+            h.take[h.n_take++] = make_int2(at, h.pos[at]);
+        }
+    }
+    s.imported = false;
+    s.par.assign(par, par + n);
+    s.branch.assign(n, 0);
+    for (int i = 0, b = 0; i < n; ++i) {
+        GGML_ASSERT(i == 0 ? par[0] == -1 : par[i] >= 0 && par[i] < i);
+        b += i > 0 && par[i] != i - 1;
+        s.branch[i] = b;
+        h.pos[i] = pos[i];
+        h.see[i] = (i > 0 ? h.see[par[i]] : 0) | 1ull << i;
+    }
+    h.pos0 = pos[0]; h.n = n; h.odd ^= 1;
+    ggml_cuda_set_device(device);
+    s.slot = (s.slot + 1) % wa_state::SLOTS;
+    CUDA_CHECK(cudaEventSynchronize(s.h_done[s.slot]));
+    memcpy(s.h_step[s.slot], &h, sizeof(h));
+    CUDA_CHECK(cudaMemcpyAsync(s.step, s.h_step[s.slot], sizeof(h), cudaMemcpyHostToDevice, s.stream));
+    CUDA_CHECK(cudaEventRecord(s.h_done[s.slot], s.stream));
+    if (!s.stream) {
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    }
+    s.plan_ok = true;
+}
+
+void * ggml_cuda_win_attn_raw(int, const ggml_tensor *) { return nullptr; }
+
+void ggml_cuda_op_win_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    wa_state & s = wa_init(ctx.device);
+    GGML_ASSERT(s.ok);
+    {
+        std::lock_guard<std::mutex> lock(g_wa_lock);
+        const ggml_backend_buffer_t kv = wa_kv_of(dst);
+        if (s.owner_kv == nullptr) {
+            s.owner_kv = kv;
+        }
+        GGML_ASSERT(s.owner_kv == kv && "GGML_OP_WIN_ATTN: the keys serve another KV cache");
+        s.owner_ctx = &ctx;
+    }
+    cudaStream_t stream = ctx.stream();
+    s.stream = stream;
+    const int layer = ggml_get_op_params_i32(dst, 1);
+    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * g = dst->src[3], * kk = dst->src[5], * kv = dst->src[6], * cells = dst->src[7];
+    const int T = (int) ggml_nelements(cells);
+    GGML_ASSERT(s.plan_ok && s.host.n == T && "GGML_OP_WIN_ATTN: no plan for this step");
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    const auto step = [](const ggml_tensor * t, int per) { return (int64_t) ((t->ne[0] == per ? t->nb[1] : t->nb[2])/sizeof(float)); };   // [per, T] or [128, heads, T]
+    s.kk[layer] = (const half *) kk->data; s.kv[layer] = (const half *) kv->data;
+    if (s.pending >> layer & 1) {   // (the first pass: run kernel by kernel, never inside a capture)
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
+        GGML_ASSERT(cap == cudaStreamCaptureStatusNone && "GGML_OP_WIN_ATTN: an import inside a captured graph");
+        wa_import_layer(s, layer, stream);
+        s.pending &= ~(1ull << layer);
+    }
+    wa_prep_args p;
+    p.q = (const float *) q->data; p.k = (const float *) k->data; p.v = (const float *) v->data;
+    p.sq = step(q, 4096); p.sk = step(k, 256); p.sv = step(v, 256);
+    p.step = s.step; p.ring = s.ring + layer; p.own = s.own + 2*layer; p.rows = s.rows;
+    p.k16 = (half *) kk->data; p.v16 = (half *) kv->data; p.cells = (const int64_t *) cells->data;
+    p.theta_scale = powf(ggml_get_op_params_f32(dst, 3), -2.0f/128); p.qscale = ggml_get_op_params_f32(dst, 2)/sqrtf(128.0f); p.T = T;
+    k_wa_prep<<<(2*WA_T + 36*T + 7)/8, 256, 0, stream>>>(p);
+
+    const bool rows_only = ctx.wz_rows_only;
+    ctx.wz_rows_only = false;
+    wa_args a = {};
+    a.step = s.step; a.ring = p.ring; a.own = p.own; a.rows = s.rows;
+    a.gate = (const float *) g->data; a.sg = step(g, 4096);
+    const bool img = rows_only && ggml_cuda_q4g_tiles_act(ctx, 4096, T, &a.q, &a.xs, &a.ldt);
+    a.out = img ? nullptr : (float *) dst->data;
+    k_wa<<<2*T, WA_TH, 0, stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+    if (img) {
+        ctx.q4g_act = dst;   // ggml_cuda_q4g_tiles_mul takes them for this tensor
+        ctx.q4g_glu_done = true;
+    }
+}
 
 #else
 
