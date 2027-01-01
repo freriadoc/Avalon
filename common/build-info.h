@@ -2,6 +2,9 @@
 
 #include <cstdio>
 
+// the version of this fork, beside llama.cpp's own
+#define AVALON_VERSION "2.0.0"
+
 int llama_build_number(void);
 
 const char * llama_commit(void);
