@@ -5910,9 +5910,15 @@ static int moe_cache_lookup_or_queue_locked(
     demand->count += demand->count < freq_cap;
     // the card's address tables (moe_cache_tab_set): a layer with one absent expert waits for the host, so an expert enters at
     // its first demand. MEASURED (3090, Qwen4 IQ4_K, imposed texts): half the absent experts a pass; 8.35 -> 8.10 ms a step
-    // behind 206k tokens, 10.46 -> 10.17 behind 588k; short prompts and the 7900 XT the same
+    // behind 206k tokens, 10.46 -> 10.17 behind 588k; short prompts the same. Not on HIP: 7900 XT, PCIe 3.0, no gain a step to
+    // 248k, and the wait for the fills 1.2 -> 4.7 ms, a short message's first token 91 -> 103 ms
+#ifdef GGML_USE_HIP
+    const bool first_demand = pool.covers_all_entries;
+#else
+    const bool first_demand = pool.covers_all_entries || !pool.tabs.empty();
+#endif
     const int initial_admit_after =
-        (pool.covers_all_entries || !pool.tabs.empty()) && !session.config.admit_after_explicit
+        first_demand && !session.config.admit_after_explicit
             ? 1 : session.config.admit_after;
     const bool contest = session.config.lfu && pool.free_slots.empty();
     const int admit_after = pool.free_slots.empty() && !contest
