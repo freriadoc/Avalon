@@ -172,11 +172,11 @@ Qwen3.8-Flash-Next runs there too, without those kernels yet; its speed on NVIDI
 | new code | 401 t/s | 0.04 s | **452 t/s** | 0.03 s |
 | English prose | 283 t/s | 0.04 s | **296 t/s** | 0.03 s |
 | French prose | 275 t/s | 0.04 s | **286 t/s** | 0.03 s |
-| existing code, after 8k | 330 t/s | 0.7 s | **351 t/s** | 0.6 s |
+| refactoring, after 8k | 330 t/s | 0.7 s | **351 t/s** | 0.6 s |
 | prose, after 11k | 323 t/s | 1.0 s | 323 t/s | 0.9 s |
-| existing code, after 32k | 323 t/s | 3.2 s | **329 t/s** | 2.8 s |
+| refactoring, after 32k | 323 t/s | 3.2 s | **329 t/s** | 2.8 s |
 | prose, after 35k | 289 t/s | 3.4 s | **321 t/s** | 3.0 s |
-| existing code, after 98k | 305 t/s | 10.0 s | **325 t/s** | 8.9 s |
+| refactoring, after 98k | 305 t/s | 10.0 s | **325 t/s** | 8.9 s |
 | prose, after 110k | 271 t/s | 11.2 s | **293 t/s** | 10.0 s |
 | prose, after 240k | 267 t/s | 25.6 s | **323 t/s** | 22.8 s |
 | prose, after 588k | 222 t/s | 69.5 s | **283 t/s** | 63.0 s |
@@ -186,17 +186,17 @@ Qwen3.8-Flash-Next runs there too, without those kernels yet; its speed on NVIDI
 | new code | 411 t/s | 0.05 s |
 | English prose | 136 t/s | 0.05 s |
 | French prose | 126 t/s | 0.05 s |
-| existing code, after 14k | 245 t/s | 3.6 s |
+| refactoring, after 14k | 245 t/s | 3.6 s |
 | prose, after 17k | 187 t/s | 4.2 s |
-| existing code, after 39k | 261 t/s | 10.4 s |
+| refactoring, after 39k | 261 t/s | 10.4 s |
 | prose, after 44k | 165 t/s | 11.8 s |
-| existing code, after 75k | 206 t/s | 21.5 s |
+| refactoring, after 75k | 206 t/s | 21.5 s |
 | prose, after 81k | 151 t/s | 23.6 s |
 | prose, after 225k | 138 t/s | 82.4 s |
 | prose, after 483k | 106 t/s | 251 s |
 | prose, after 927k | 94 t/s | 718 s |
 
-After a long prompt, "existing code" is a question on source code (sum it up, then rewrite its main function; most of Qwen4's answer is the summary), "prose" a letter or a
+After a long prompt, "refactoring" is a question on source code (sum it up, then rewrite its main function, not a fix that returns most of the file unchanged; most of Qwen4's answer is the summary), "prose" a letter or a
 discussion, in English. "After 32k" means after a prompt of 32,000 tokens. From ~225k on, only prose was asked.
 
 The code of these tables is the one version 2.0.0 was cleaned up from. Both were then run on a second RTX 3090, limited to 285 W: same speed (means
@@ -496,13 +496,13 @@ loads it (`AVALON_LANGFIX=0.5` for half its strength). Measured here: answers wi
 **Speed, Avalon 2.0.0** (Jan 1, 2027), our HQ IQ5_K GGUF, greedy, client's clock, mean of 2 servers; code to write, English and French
 prose, then questions after a long prompt:
 
-| RX 7900 XT 20 GB, MTP 4 drafts | new code | prose, English | prose, French | after ~32k, existing code / prose | after ~100k, existing code / prose | after ~240k, prose |
+| RX 7900 XT 20 GB, MTP 4 drafts | new code | prose, English | prose, French | after ~32k, refactoring / prose | after ~100k, refactoring / prose | after ~240k, prose |
 |---|---|---|---|---|---|---|
 | 2.0.0, HRX runtime | **291 t/s** | **224 t/s** | **230 t/s** | **262 / 245 t/s** | **263 / 236 t/s** | **234 t/s** |
 | 2.0.0, ROCm 10.2 | 268 t/s | 200 t/s | 205 t/s | 237 / 227 t/s | 237 / 205 t/s | 213 t/s |
 | before (Dec 30), ROCm 10.2 | 216 t/s | 160 t/s | 165 t/s | 194 / 185 t/s | 196 / 176 t/s | 180 t/s |
 
-After a long prompt, "existing code" is a question on source code (sum it up, then rewrite its main function; most of Qwen4's answer is the summary), "prose" a letter or a
+After a long prompt, "refactoring" is a question on source code (sum it up, then rewrite its main function, not a fix that returns most of the file unchanged; most of Qwen4's answer is the summary), "prose" a letter or a
 discussion, in English. "After 32k" means after a prompt of 32,000 tokens. From ~225k on, only prose was asked.
 
 First token of a ~240k prompt: 38.8 s, as before (~6,200 t/s). Peak VRAM 19.8 GiB.
@@ -540,7 +540,7 @@ A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
 
 A dense model: everything is on the card, with its DFlash2 draft. RX 7900 XT 20 GB, default options, temperature 0, server's clock:
 
-| RX 7900 XT | new code | prose, English | prose, French | after 14k, existing code / prose | after 32k, existing code / prose | after 80k, existing code / prose |
+| RX 7900 XT | new code | prose, English | prose, French | after 14k, refactoring / prose | after 32k, refactoring / prose | after 80k, refactoring / prose |
 |---|---|---|---|---|---|---|
 | ROCm 10.2, t/s | 208 | 107 | 90 | 293 / 92 | 265 / 87 | 233 / 71 |
 | HRX runtime, t/s | 246 | 115 | 95 | 338 / 91 | 275 / 93 | 272 / 72 |
