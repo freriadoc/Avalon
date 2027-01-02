@@ -17,6 +17,7 @@
 // each, alternated; KLD 0.00313 against a floor of 0.00322 between two runs), Qwen4's -0.6 / -0.7 % (two alternated pairs).
 
 #include "common.cuh"
+#include "dequantize.cuh"
 
 #include <cstdlib>
 
@@ -83,6 +84,62 @@ static __global__ void k_dense_f16_weight(const char * __restrict__ W, const siz
             }
             o[q] = u4{w[0], w[1], w[2], w[3]};
         }
+    }
+}
+
+// 256-value Q4_K / Q4_G weight blocks as FP16 [n_rows][K], a warp a block, one u4 (8 halves) a lane.
+// Nibbles to halves via HALF_MAGIC (high bytes of 1024.0 as FP16): (1024 + q) - 1024 = q exactly; q*scale - offset
+// (times wn, the norm's weights, and WN_GAIN) is FP32 and rounded once, as the reference dequantizes the block.
+constexpr int Q4_NW = 8;   // warps a block of k_dense_f16_weight_q4 (8 warps = 256 threads)
+template <int WT, bool WN>
+static __global__ void k_dense_f16_weight_q4(const char * __restrict__ W, const size_t nbw, const int64_t n_rows,
+        const int nblk, _Float16 * __restrict__ out, const float * __restrict__ wn) {
+    const half2 magic = __floats2half2_rn(-1024.0f, -1024.0f);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int64_t nb = n_rows*nblk;
+    for (int64_t b = (int64_t) blockIdx.x*Q4_NW + warp; b < nb; b += (int64_t) gridDim.x*Q4_NW) {
+        const int64_t row = b / nblk;
+        const int kb = (int) (b - row*nblk);
+        const char * blk = W + row*nbw + (size_t) kb*(WT == GGML_TYPE_Q4_G ? sizeof(block_q4_g) : sizeof(block_q4_K));
+        // qs holds 4 chunks of 64 values, 32 bytes a chunk: low nibbles of the 32 bytes are values 0..31,
+        // high nibbles are values 32..63. Each thread writes 8 consecutive FP16 values (one u4) from one
+        // 8-byte nibble plane (two uint32 words), shifted down for the high plane.
+        const int chunk = lane >> 3, sq = lane & 7;
+        float scale, offset;
+        const uint8_t * qs;
+        if constexpr (WT == GGML_TYPE_Q4_G) {
+            const block_q4_g * q = (const block_q4_g *) blk;
+            scale = q->d; offset = q->m; qs = q->qs;
+        } else {
+            const block_q4_K * q = (const block_q4_K *) blk;
+            const float2 dm = __half22float2(q->dm);
+            const int sb = 2*chunk + (sq >> 2);
+            uint8_t sc, mn;
+            get_scale_min_k4(sb, q->scales, sc, mn);
+            scale = dm.x*(float) sc; offset = dm.y*(float) mn; qs = q->qs;
+        }
+        const uint32_t * p = (const uint32_t *) (qs + chunk*32 + 8*(sq & 3));
+        uint32_t w0 = p[0], w1 = p[1];
+        if (sq >= 4) {
+            w0 >>= 4; w1 >>= 4;
+        }
+        const uint32_t a0 = w0 & 0x0F0F0F0Fu, a1 = w1 & 0x0F0F0F0Fu;
+        const float2 f0 = __half22float2(__hadd2(__builtin_bit_cast(half2, __builtin_amdgcn_perm(a0, 0x64646464u, 0x01050004u)), magic));
+        const float2 f1 = __half22float2(__hadd2(__builtin_bit_cast(half2, __builtin_amdgcn_perm(a0, 0x64646464u, 0x03070206u)), magic));
+        const float2 f2 = __half22float2(__hadd2(__builtin_bit_cast(half2, __builtin_amdgcn_perm(a1, 0x64646464u, 0x01050004u)), magic));
+        const float2 f3 = __half22float2(__hadd2(__builtin_bit_cast(half2, __builtin_amdgcn_perm(a1, 0x64646464u, 0x03070206u)), magic));
+        float v[8] = { fmaf(f0.x, scale, -offset), fmaf(f0.y, scale, -offset),
+                       fmaf(f1.x, scale, -offset), fmaf(f1.y, scale, -offset),
+                       fmaf(f2.x, scale, -offset), fmaf(f2.y, scale, -offset),
+                       fmaf(f3.x, scale, -offset), fmaf(f3.y, scale, -offset) };
+        if constexpr (WN) {
+            const float * wn_k = wn + kb*256 + 8*lane;
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                v[j] *= wn_k[j]*WN_GAIN;
+            }
+        }
+        *(u4 *) (out + b*256 + 8*lane) = u4{pack(v[0], v[1]), pack(v[2], v[3]), pack(v[4], v[5]), pack(v[6], v[7])};
     }
 }
 
@@ -264,11 +321,15 @@ bool ggml_cuda_dense_f16_applies(const int cc, const ggml_tensor * src0, const g
     static const bool bf16 = !getenv("GGML_CUDA_DENSE_F16_BF16") || atoi(getenv("GGML_CUDA_DENSE_F16_BF16")) != 0;
     // Q8_0 rows at a stride above their size too (a view of some of each row's blocks: the halves of the MTP draft's
     // eh_proj, LLAMA_MTP_PF & 2), which the weight's conversion reads row by row
+    const bool w_q4 = (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q4_G) &&
+        src0->ne[1] >= min_rows && src0->nb[0] == ggml_type_size(src0->type) &&
+        src0->nb[1] == ggml_row_size(src0->type, src0->ne[0]) && src0->ne[0] % 256 == 0 &&
+        (uintptr_t) src0->data % 4 == 0;
     const bool w_ok = src0->type == GGML_TYPE_Q8_0 ? src0->ne[1] >= min_rows && src0->nb[0] == ggml_type_size(GGML_TYPE_Q8_0) &&
                                                      src0->nb[1] >= ggml_row_size(GGML_TYPE_Q8_0, src0->ne[0]) &&
                                                      src0->nb[1] % 2 == 0 && (uintptr_t) src0->data % 2 == 0 :
                       src0->type == GGML_TYPE_BF16 ? bf16 && src0->ne[1] >= 64 && src0->nb[1] == (size_t) src0->ne[0]*sizeof(uint16_t) &&
-                                                     src0->nb[0] == sizeof(uint16_t) : false;
+                                                     src0->nb[0] == sizeof(uint16_t) : w_q4;
     static const int64_t min_tok  = getenv("GGML_CUDA_DENSE_F16_MIN_TOKENS") ? atoll(getenv("GGML_CUDA_DENSE_F16_MIN_TOKENS")) : 512;
     return on && GGML_CUDA_CC_IS_RDNA3(cc) && w_ok && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
@@ -348,6 +409,25 @@ void ggml_cuda_dense_f16(const ggml_tensor * src0, const ggml_tensor * src1, ggm
             } else {
                 k_dense_f16_weight_bf16<false><<<wgrid, 256, 0, stream>>>(wsrc, n*K, (_Float16 *) w16, nullptr, (int) K);
             }
+        } else if (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q4_G) {
+            const int nblk = (int) (K/256);
+            const int64_t nq4 = n*nblk;
+            const unsigned wgrid = (unsigned) std::min<int64_t>((nq4 + Q4_NW - 1)/Q4_NW, 8192/Q4_NW);
+            const char * wsrc = (const char *) src0->data + r0*src0->nb[1];
+            if (src0->type == GGML_TYPE_Q4_K) {
+                if (res) {
+                    k_dense_f16_weight_q4<GGML_TYPE_Q4_K, true><<<wgrid, Q4_NW*32, 0, stream>>>(wsrc, src0->nb[1], n, nblk, (_Float16 *) w16, res->wn);
+                } else {
+                    k_dense_f16_weight_q4<GGML_TYPE_Q4_K, false><<<wgrid, Q4_NW*32, 0, stream>>>(wsrc, src0->nb[1], n, nblk, (_Float16 *) w16, nullptr);
+                }
+            } else {
+                if (res) {
+                    k_dense_f16_weight_q4<GGML_TYPE_Q4_G, true><<<wgrid, Q4_NW*32, 0, stream>>>(wsrc, src0->nb[1], n, nblk, (_Float16 *) w16, res->wn);
+                } else {
+                    k_dense_f16_weight_q4<GGML_TYPE_Q4_G, false><<<wgrid, Q4_NW*32, 0, stream>>>(wsrc, src0->nb[1], n, nblk, (_Float16 *) w16, nullptr);
+                }
+            }
+
         } else {
             const int64_t nblk = n*(K/32);
             const unsigned wgrid = (unsigned) std::min<int64_t>((nblk + 255)/256, 8192);
