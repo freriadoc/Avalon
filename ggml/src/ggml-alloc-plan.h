@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -148,14 +149,37 @@ static int ggml_alloc_plan_push(struct ggml_alloc_plan_bucket * bk, int id) {
     return 1;
 }
 
-// a block added to a list kept sorted by address
-static int ggml_alloc_plan_push_sorted(struct ggml_alloc_plan_bucket * bk, int id, const size_t * start) {
+// Insert after the last block of the same address, so both modes preserve the order of ties.
+static int ggml_alloc_plan_push_sorted(struct ggml_alloc_plan_bucket * bk, int id, const size_t * start, int binary, int verify) {
     if (!ggml_alloc_plan_push(bk, id)) {
         return 0;
     }
-    int j = bk->n - 1;
-    for (; j > 0 && start[bk->ids[j - 1]] > start[id]; j--) {
-        bk->ids[j] = bk->ids[j - 1];
+    const int end = bk->n - 1;
+    int j = end;
+    if (binary || verify) {
+        int lo = 0, hi = end;
+        while (lo < hi) {
+            const int mid = lo + (hi - lo) / 2;
+            if (start[bk->ids[mid]] > start[id]) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if (verify) {
+            while (j > 0 && start[bk->ids[j - 1]] > start[id]) {
+                j--;
+            }
+            if (j != lo) {
+                abort();
+            }
+        }
+        j = lo;
+        memmove(bk->ids + j + 1, bk->ids + j, (size_t) (end - j) * sizeof(int));
+    } else {
+        for (; j > 0 && start[bk->ids[j - 1]] > start[id]; j--) {
+            bk->ids[j] = bk->ids[j - 1];
+        }
     }
     bk->ids[j] = id;
     return 1;
@@ -169,6 +193,11 @@ static int ggml_alloc_plan_push_sorted(struct ggml_alloc_plan_bucket * bk, int i
 // stop: gives up (-1) as soon as a block ends above this address (0: no bound)
 static int ggml_alloc_plan_place(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
         int64_t life_cap, int tie, int * order_io, int given, size_t stop) {
+    // Per placement: orders can run concurrently. Verification checks each binary insertion against a linear scan.
+    const char * mode = getenv("GGML_ALLOC_PLAN_BSEARCH");
+    const char * check = getenv("GGML_ALLOC_PLAN_BSEARCH_VERIFY");
+    const int binary = mode && atoi(mode) == 1;
+    const int verify = check && atoi(check) == 1;
     size_t cap = chunk_cap;
     int64_t tmax = 1;
     for (int i = 0; i < n; i++) {
@@ -297,15 +326,15 @@ static int ggml_alloc_plan_place(struct ggml_alloc_plan_block * blocks, int n, s
             chunk_sizes[b->chunk] = b->offset + b->size;
         }
         // list it where the next blocks will look, each list sorted by address
-        ok = ggml_alloc_plan_push_sorted(all, id, start);
+        ok = ggml_alloc_plan_push_sorted(all, id, start, binary, verify);
         if (!ok) {
             break;
         }
         if (hi_bk - lo_bk + 1 > GGML_ALLOC_PLAN_LONG) {
-            ok = ggml_alloc_plan_push_sorted(longs, id, start);
+            ok = ggml_alloc_plan_push_sorted(longs, id, start, binary, verify);
         } else {
             for (int bi = lo_bk; bi <= hi_bk && ok; bi++) {
-                ok = ggml_alloc_plan_push_sorted(&bks[bi], id, start);
+                ok = ggml_alloc_plan_push_sorted(&bks[bi], id, start, binary, verify);
             }
         }
     }
