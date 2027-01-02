@@ -2,16 +2,48 @@ name: Build relocatable cmake package
 on:
   workflow_dispatch:
   workflow_call:
+    secrets:
+      RUNNERS_READ_TOKEN:
+        required: false
 
 cache-mode: none
 permissions:
   contents: read
 
 jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    outputs:
+      available: ${{ steps.probe.outputs.available }}
+    steps:
+      - name: Check for matching self-hosted runner
+        id: probe
+        env:
+          GH_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
+          REPO: ${{ github.repository }}
+          ORG: ${{ github.repository_owner }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "No runner-read token; skipping self-hosted job."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          repo_runners=$(gh api --paginate "repos/$REPO/actions/runners?per_page=100" 2>/dev/null | jq -s '[.[].runners // []] | add // []' 2>/dev/null)
+          org_runners=$(gh api --paginate "orgs/$ORG/actions/runners?per_page=100" 2>/dev/null | jq -s '[.[].runners // []] | add // []' 2>/dev/null)
+          available=$(jq -n --argjson repo "${repo_runners:-[]}" --argjson org "${org_runners:-[]}" '
+            ($repo + $org)
+            | map(select(.status == "online"))
+            | map(.labels | map(.name | ascii_downcase))
+            | any(contains(["self-hosted", "linux", "fast"]))
+          ')
+          echo "available=$available" >> "$GITHUB_OUTPUT"
+
   linux:
+    needs: probe
+    if: needs.probe.outputs.available == 'true'
     runs-on: [self-hosted, Linux, fast]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
