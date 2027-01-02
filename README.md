@@ -77,7 +77,7 @@ English and a French essay, 2 servers each (January 1, 2027, version 2.0.0):
 | 256k context, 131k filled | 66.5 t/s | 113.3 t/s | 89.7 t/s | 3,495 / 3,361 t/s |
 | 256k context, 250k filled | 63.0 t/s | 109.5 t/s | 86.0 t/s | 3,337 / 2,940 t/s (the last 152k tokens) |
 
-The same with the HRX runtime (January 2, 2027, 2 servers each): 3 to 7 % faster without MTP; with MTP, 3 to 7 % up to 30k and about equal beyond 131k.
+The same with the HRX runtime (January 2, 2027, 2 servers each): 4 to 7 % faster without MTP; with MTP, 3 to 6 % up to 30k and about equal from 131k.
 
 | case, HRX | no MTP | MTP, new code | MTP, prose |
 |---|---|---|---|
@@ -312,8 +312,8 @@ copies on the SDMA copy engine, on a queue of their own, and HRX's graph pull re
 [#3864](https://github.com/ROCm/hrx-system/pull/3864) and [#3865](https://github.com/ROCm/hrx-system/pull/3865), not yet
 merged upstream; glibc 2.27 or later, SHA-256 checked) and the launcher preloads it
 in place of ROCm's `libamdhip64.so.7`; `AVALON_HRX=0 avalon-server` goes back to ROCm's for one start. Measured on an RX
-7900 XT with version 2.0.0 (January 2), at equal drafts accepted: generation about 10 % faster with Qwen4-35B-A3B, 3 to 5 % with Muse Glimmer, 3 to 6 %
-with Qwen3.8-Flash-Next (about equal with MTP beyond 131k tokens); prompts equal or about 1 % slower. Under HRX, sampling runs on the card by default
+7900 XT with version 2.0.0 (January 2), at equal drafts accepted: generation about 10 % faster with Qwen4-35B-A3B, 3 to 5 % with Muse Glimmer, 3 to 7 %
+with Qwen3.8-Flash-Next (about equal with MTP from 131k tokens); long prompts 1 to 4 % slower. Under HRX, sampling runs on the card by default
 (`-no-bs` turns it off). Measured on a gfx1100 only; the DFlash2 GPU drafter (`LLAMA_DFLASH_PACK`) is off under HRX (the
 ggml drafter runs instead). Our report and prototype motivated HRX's per-device queue policy
 ([ROCm/hrx-system#3778](https://github.com/ROCm/hrx-system/pull/3778): "The queue footprint reported in #3695 and

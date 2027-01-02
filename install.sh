@@ -459,8 +459,8 @@ fi
 # licenses/LICENSE-hrx; not an official ROCm component) in place of ROCm's libamdhip64.so.7, preloaded by the launcher. Our
 # build of the branch avalon-1222 of github.com/freriadoc/hrx-system (HRX upstream 681bc01380, the prompt ring's copies on
 # the SDMA engine, on a queue of their own, and the graph pull requests ROCm/hrx-system#3864 and #3865, not merged upstream),
-# made in manylinux_2_28 (glibc 2.27 or later). RX 7900 XT, 19 Dec.: Qwen3.8 MTP
-# generation step -9 %, Qwen4-35B-A3B (DFlash2 drafter) -17 to -19 %, prompt equal. Measured on a gfx1100 only. The DFlash2
+# made in manylinux_2_28 (glibc 2.27 or later). RX 7900 XT, 2.0.0: generation
+# +10 % with Qwen4-35B-A3B, +3 to +5 % with Glimmer, +3 to +7 % with Qwen3.8 (equal with MTP from 131k), prompts -1 to -4 %. Measured on a gfx1100 only. The DFlash2
 # GPU drafter (LLAMA_DFLASH_PACK) is off under it
 HRX_TAG=hrx-avalon-1222
 HRX_SHA256=05012bf99c5ee1eaaef54c622e2cc62289d7356d24778efb3ec27a0a8ccef903
