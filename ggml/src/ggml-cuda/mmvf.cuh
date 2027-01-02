@@ -17,3 +17,7 @@ bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, int warp_size, const
 // block per row selecting its matrix (ggml_cuda_mm_fusion_args_device::multi_*)
 void ggml_cuda_mul_mat_vec_f_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0, ggml_tensor * const * dst,
         int n, const ggml_tensor * src1);
+
+// HIP only, GGML_CUDA_GDN_HEAD: see mmvf.cu
+void ggml_cuda_gdn_ab_gates(ggml_backend_cuda_context & ctx, const ggml_tensor * alpha, const ggml_tensor * beta, const float * dt,
+        const float * a, float * g_out, float * beta_out);

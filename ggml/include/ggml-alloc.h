@@ -84,6 +84,8 @@ GGML_API void ggml_gallocr_set_regrow_margin(ggml_gallocr_t galloc, bool on);
 // while set with shrink, a borrowed buffer is cut to what the graph needs whenever that returns 256 MiB or more, not
 // only at half (the first graph after a reservation: the worst case of the ubatch, a shorter prompt needs less)
 GGML_API void ggml_gallocr_set_shrink_fit(ggml_gallocr_t galloc, bool fit);
+// called before a buffer of the allocator is freed or replaced by ggml_gallocr_reserve_n (NULL: the caller waited for the work that uses them)
+GGML_API void ggml_gallocr_set_before_free(ggml_gallocr_t galloc, void (*fn)(void *), void * user_data);
 // true if every device buffer allocated is borrowed from a MoE cache (and there is one)
 GGML_API bool ggml_gallocr_borrowed(ggml_gallocr_t galloc);
 // give the buffers borrowed from a cache back to it; the next graph reserves again

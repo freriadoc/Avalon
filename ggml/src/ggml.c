@@ -2,6 +2,7 @@
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
 #include "ggml-version.h"
+#include "ggml-kf4.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
 #include "ggml-threading.h"
@@ -512,6 +513,21 @@ bool ggml_guid_matches(ggml_guid_t guid_a, ggml_guid_t guid_b) {
     return memcmp(guid_a, guid_b, sizeof(ggml_guid)) == 0;
 }
 
+static bool g_kf4_tiles = false;
+
+bool ggml_kf4_tiles(void) {
+    static int env = -1;
+    if (env < 0) {
+        const char * e = getenv("GGML_KF4_FILE_TILES");
+        env = e && atoi(e) != 0;
+    }
+    return g_kf4_tiles || env > 0;
+}
+
+void ggml_set_kf4_tiles(bool tiles) {
+    g_kf4_tiles = tiles;
+}
+
 const char * ggml_version(void) {
     return GGML_VERSION;
 }
@@ -793,6 +809,22 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .is_quantized             = true,
         .to_float                 = (ggml_to_float_t) dequantize_row_q4_g,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q4_g_ref,
+    },
+    [GGML_TYPE_KV4] = {
+        .type_name                = "kv4",
+        .blck_size                = 128,
+        .type_size                = sizeof(block_kv4),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_kv4,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_kv4_ref,
+    },
+    [GGML_TYPE_KF4] = {
+        .type_name                = "kf4",
+        .blck_size                = QK_KF4,
+        .type_size                = sizeof(block_kf4),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_kf4,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_kf4_ref,
     },
     [GGML_TYPE_Q5_K] = {
         .type_name                = "q5_K",
@@ -1131,6 +1163,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_POST",
     "QSA_SELECT",
     "QSA_DECODE",
+    "WIN_ATTN",
 
     "UNARY",
 
@@ -1150,9 +1183,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SSM_CONV_DIL",
     "PLE_MIX",
     "DFLASH_CONV",
+    "DRAW",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1252,6 +1286,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_post(x, residual, post, comb)",
     "qsa_select(sel, top_score, kq_mask)",
     "qsa_decode(q, idx_q, idx_k, ...)",
+    "win_attn(q, k, v, gate, pos, kv_k, kv_v, cells)",
 
     "unary(x)",
 
@@ -1271,9 +1306,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "ssm_conv_dil(x)",
     "ple_mix(x)",
     "dflash_conv(x)",
+    "draw(x)",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5728,7 +5764,6 @@ struct ggml_tensor * ggml_flash_attn_ext(
     return result;
 }
 
-
 void ggml_flash_attn_ext_set_prec(
         struct ggml_tensor * a,
         enum ggml_prec       prec) {
@@ -6736,6 +6771,163 @@ void ggml_gated_delta_net_set_replay(
 
 // ggml_lightning_indexer
 
+struct ggml_tensor * ggml_glob_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * step,
+        struct ggml_tensor  * kv_k,
+        struct ggml_tensor  * kv_v,
+        int32_t               layer,
+        float                 q_scale) {
+    const bool store = q == NULL;   // K and V stored, no attention
+    GGML_ASSERT(store == (gate == NULL));
+    GGML_ASSERT(k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 && (store || (q->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32)));
+    const struct ggml_tensor * r = store ? k : q;
+    const int64_t n_t = ggml_nelements(r) / (r->ne[0] == 128 ? 128 * r->ne[1] : r->ne[0]);   // [128, heads, n_t] or [heads * 128, n_t]
+    GGML_ASSERT(step->type == GGML_TYPE_I32 && ggml_nelements(step) == GGML_GLOB_ATTN_STEP_WORDS(n_t) && (!store || n_t > 32));
+    GGML_ASSERT(ggml_nelements(r) % n_t == 0 && (store || ggml_nelements(q) == ggml_nelements(gate)) && ggml_nelements(k) == ggml_nelements(v));
+    GGML_ASSERT(kv_k->type == GGML_TYPE_KV4 && kv_v->type == GGML_TYPE_KV4);
+
+    struct ggml_tensor * result = store ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ggml_nelements(q) / n_t, n_t);
+
+    ggml_set_op_params_i32(result, 0, 1);   // mode: the full-attention layers
+    ggml_set_op_params_i32(result, 1, layer);
+    ggml_set_op_params_f32(result, 2, q_scale);
+    ggml_set_op_params_i32(result, 3, store);
+
+    result->op     = GGML_OP_WIN_ATTN;
+    result->src[0] = store ? k : q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = gate;
+    result->src[4] = step;
+    result->src[5] = kv_k;
+    result->src[6] = kv_v;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_draft_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * qn,
+        struct ggml_tensor  * step,
+        struct ggml_tensor  * kv_k,
+        struct ggml_tensor  * kv_v,
+        struct ggml_tensor  * kn,
+        int32_t               layer,
+        float                 q_scale,
+        float                 freq_base) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 && qn->type == GGML_TYPE_F32 && kn->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_matrix(q) && ggml_is_matrix(k) && ggml_is_matrix(v) && q->ne[1] == k->ne[1] && k->ne[0] == v->ne[0] && k->ne[1] == v->ne[1]);
+    GGML_ASSERT(step->type == GGML_TYPE_I32 && kv_k->type == GGML_TYPE_F16 && kv_v->type == GGML_TYPE_F16);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, q->ne[0], q->ne[1]);
+
+    ggml_set_op_params_i32(result, 0, 2);   // mode: a drafter's block
+    ggml_set_op_params_i32(result, 1, layer);
+    ggml_set_op_params_f32(result, 2, q_scale);
+    ggml_set_op_params_f32(result, 3, freq_base);
+
+    result->op     = GGML_OP_WIN_ATTN;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = qn;
+    result->src[4] = step;
+    result->src[5] = kv_k;
+    result->src[6] = kv_v;
+    result->src[7] = kn;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_win_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * pos,
+        struct ggml_tensor  * kv_k,
+        struct ggml_tensor  * kv_v,
+        struct ggml_tensor  * cells,
+        int32_t               layer,
+        float                 q_scale,
+        float                 freq_base) {
+    const int64_t n_t = ggml_nelements(cells);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_nelements(q) % n_t == 0 && ggml_nelements(q) == ggml_nelements(gate) && ggml_nelements(k) == ggml_nelements(v));
+    GGML_ASSERT(pos->type == GGML_TYPE_I32 && cells->type == GGML_TYPE_I64 && ggml_nelements(pos) == 2*n_t + 3);
+    GGML_ASSERT(kv_k->type == GGML_TYPE_F16 && kv_v->type == GGML_TYPE_F16);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ggml_nelements(q) / n_t, n_t);
+
+    ggml_set_op_params_i32(result, 0, 0);   // mode: the attention
+    ggml_set_op_params_i32(result, 1, layer);
+    ggml_set_op_params_f32(result, 2, q_scale);
+    ggml_set_op_params_f32(result, 3, freq_base);
+
+    result->op     = GGML_OP_WIN_ATTN;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = gate;
+    result->src[4] = pos;
+    result->src[5] = kv_k;
+    result->src[6] = kv_v;
+    result->src[7] = cells;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_draw(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * logits,
+        struct ggml_tensor  * u,
+        int32_t               k,
+        float                 top_p,
+        float                 min_p,
+        float                 temp) {
+    const int64_t n = ggml_nrows(logits);
+    GGML_ASSERT(logits->type == GGML_TYPE_F32 && u->type == GGML_TYPE_F32 && ggml_nelements(u) >= n);
+    GGML_ASSERT(k >= 1 && k <= logits->ne[0] && temp > 0.0f);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n*(1 + 3*(int64_t) k));
+
+    ggml_set_op_params_i32(result, 0, k);
+    ggml_set_op_params_f32(result, 1, top_p);
+    ggml_set_op_params_f32(result, 2, min_p);
+    ggml_set_op_params_f32(result, 3, temp);
+
+    result->op     = GGML_OP_DRAW;
+    result->src[0] = logits;
+    result->src[1] = u;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_draw_part(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * draw,
+        int32_t               part,
+        int64_t               row) {
+    GGML_ASSERT(draw->op == GGML_OP_DRAW && part >= 0 && part <= 3);
+    const int64_t n = ggml_nrows(draw->src[0]), k = ggml_get_op_params_i32(draw, 0);
+    const int64_t at = part == 0 ? row : n + ((part - 1)*n + row)*k;
+
+    struct ggml_tensor * result = ggml_view_1d(ctx, draw, part == 0 ? 1 : k, at*sizeof(int32_t));
+    if (part >= 2) {
+        result->type = GGML_TYPE_F32;   // (words of the same size)
+    }
+    return result;
+}
+
 struct ggml_tensor * ggml_qsa_decode(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
@@ -6753,7 +6945,8 @@ struct ggml_tensor * ggml_qsa_decode(
         int32_t               n_top) {
     const int64_t n_t = q->ne[2];
     GGML_ASSERT(q->type == GGML_TYPE_F32 && q->ne[3] == 1);
-    GGML_ASSERT(idx_q->type == GGML_TYPE_F32 && idx_q->ne[2] == n_t && idx_q->ne[3] == 1 && idx_q->ne[0] == idx_k->ne[0]);
+    // idx_q NULL: every live block is selected (at most n_top of them), nothing is scored
+    GGML_ASSERT(!idx_q || (idx_q->type == GGML_TYPE_F32 && idx_q->ne[2] == n_t && idx_q->ne[3] == 1 && idx_q->ne[0] == idx_k->ne[0]));
     GGML_ASSERT(members->type == GGML_TYPE_I32 && ggml_is_contiguous(members) && members->ne[2] == 1);
     GGML_ASSERT(tail->type == GGML_TYPE_I32 && tail->ne[1] == n_t);
     GGML_ASSERT(cell_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(cell_pos) && ggml_nelements(cell_pos) >= k->ne[2]);
@@ -8625,6 +8818,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_Q2_K:    result = quantize_q2_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q3_K:    result = quantize_q3_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_K:    result = quantize_q4_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_KF4:     quantize_row_kf4_ref(src + start, (block_kf4 *) ((char *) dst + start_row * row_size), nrows * n_per_row); result = nrows * row_size; break;
         case GGML_TYPE_Q4_G:    result = quantize_q4_g   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q5_K:    result = quantize_q5_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q6_K:    result = quantize_q6_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

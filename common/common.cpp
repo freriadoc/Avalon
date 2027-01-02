@@ -5,6 +5,10 @@
 #include "build-info.h"
 #include "common.h"
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 #include "../src/llama-ext.h"
 
 #include "fit.h"
@@ -1443,10 +1447,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 params.sampling.logit_bias_eog.begin(), params.sampling.logit_bias_eog.end());
     }
 
-    // NVIDIA: the token is picked on the GPU by default (the verification's argmax on the CPU cost 1.8 ms per MTP step
-    // on an EPYC host, +6% per step with it on the GPU); neutral under ROCm, left off there. HRX too: the logits' copy
-    // to the host after the verification (5 rows of 248,320, ~500 us over PCIe 3.0 with the GPU idle) is gone, the step
-    // -0.6 to -1.6% (Qwen4, DFlash2 at width 5)
+    // NVIDIA, AMD: the token is picked on the GPU by default. RTX: the verification's argmax on the CPU cost 1.8 ms per MTP
+    // step on an EPYC host. RX 7900 XT (31 Dec., Qwen4 + MTP, imposed texts): the step -0.8 ms greedy, -1.2 ms at top-k 20
+    // (10.9 -> 10.1, 11.5 -> 10.2), the rows of 248,320 logits no longer copied to the host and the head screened on 2 bits
+    // (head-prune.cuh)
     if (!params.sampling.backend_sampling_set) {
         ggml_backend_dev_t gpu = params.devices.empty() ? nullptr : params.devices[0];
         for (size_t i = 0; gpu == nullptr && i < ggml_backend_dev_count(); i++) {
@@ -1454,17 +1458,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 gpu = ggml_backend_dev_get(i);
             }
         }
-        if (gpu && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(gpu)), "CUDA") == 0) {
+        const char * reg = gpu ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(gpu)) : "";
+        if (strcmp(reg, "CUDA") == 0 || strcmp(reg, "ROCm") == 0) {
             params.sampling.backend_sampling = true;
-            LOG_INF("%s: backend sampling enabled (NVIDIA GPU; -no-bs to disable)\n", __func__);
-        } else if (gpu) {
-            using is_hrx_t = bool (*)();
-            auto is_hrx = (is_hrx_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(gpu),
-                                                                       "ggml_backend_cuda_runtime_is_hrx");
-            if (is_hrx && is_hrx()) {
-                params.sampling.backend_sampling = true;
-                LOG_INF("%s: backend sampling enabled (HRX runtime; -no-bs to disable)\n", __func__);
-            }
+            LOG_INF("%s: backend sampling enabled (%s GPU; -no-bs to disable)\n", __func__, reg);
         }
     }
 
@@ -1863,6 +1860,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.kv_unified        = params.kv_unified;
     cparams.defer_reserve     = params.defer_reserve;
 
+    cparams.kv_type_default = !params.cache_type_set;
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
     cparams.type_k_swa = params.cache_type_k_swa;
@@ -2411,6 +2409,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         if (t.decision_order != 0) {
             llama_batch_ext_set_decision_order(res, idx, (llama_decision_order) t.decision_order);
         }
+        if (t.parent >= off) {
+            llama_batch_ext_set_parent(res, idx, t.parent - off);
+        }
     }
 
     return res;
@@ -2531,15 +2532,20 @@ void common_checkpoint_spare::resize(std::vector<uint8_t> & data, size_t size) {
     }
     {
         std::unique_lock<std::mutex> lock(mu);
-        if (busy) {
+        ++taken;
+        if (busy && buf.capacity() < size) {
             // a request right behind the previous one: the rest of the spare's preparation is shorter than a fresh
-            // buffer's
-            lock.unlock();
-            worker.join();
-            lock.lock();
+            // buffer's (the first spare only: an agent's next call waited for both, 80 ms)
+            ready_cv.wait(lock, [&] { return !busy || buf.capacity() >= size; });
         }
         // the states of a context differ by ~2 MiB (113.7 to 116.0 MiB seen): the largest one seen fits them all
         largest = std::max(largest, size);
+        for (size_t i = more.size(); i-- > 0 && buf.capacity() < size; ) {
+            if (more[i].capacity() >= size) {
+                buf.swap(more[i]);
+                more.erase(more.begin() + i);
+            }
+        }
         const bool spare = buf.capacity() >= size;
         if (spare) {
             data.swap(buf);
@@ -2550,21 +2556,37 @@ void common_checkpoint_spare::resize(std::vector<uint8_t> & data, size_t size) {
     data.resize(size);
 }
 
-void common_checkpoint_spare::prepare() {
+void common_checkpoint_spare::prepare(bool answer_done) {
     std::lock_guard<std::mutex> lock(mu);
-    if (busy || largest == 0 || buf.capacity() > 0) {
+    const size_t ready = (buf.capacity() > 0) + more.size();
+    const size_t need  = answer_done ? want : 1;
+    if (busy || largest == 0 || ready >= need) {
         return;
     }
     if (worker.joinable()) {
         worker.join();   // done (busy is false): returns at once
     }
     busy = true;
-    const size_t n = largest + ((size_t) 1 << 20);
-    worker = std::thread([this, n] {
-        std::vector<uint8_t> fresh(n);
-        std::lock_guard<std::mutex> l(mu);
-        buf.swap(fresh);
-        busy = false;
+    const size_t n = largest + ((size_t) 4 << 20);   // 63.1 to 65.9 MiB within a chat (qwen4exp)
+    worker = std::thread([this, n, k = need - ready] {
+        for (size_t i = 0; i < k; ++i) {
+            std::vector<uint8_t> fresh;
+            fresh.reserve(n);
+#ifdef __linux__
+            // its pages asked for at once (MADV_POPULATE_WRITE, Linux 5.14; refused before: made one by one): 70 MiB in 28 ms, not 48
+            const uintptr_t p0 = GGML_PAD((uintptr_t) fresh.data(), 4096), p1 = ((uintptr_t) fresh.data() + n) & ~(uintptr_t) 4095;
+            (void) madvise((void *) p0, p1 - p0, 23);
+#endif
+            fresh.resize(n);
+            std::lock_guard<std::mutex> l(mu);
+            if (buf.capacity() == 0) {
+                buf.swap(fresh);
+            } else {
+                more.push_back(std::move(fresh));
+            }
+            busy = i + 1 < k;
+            ready_cv.notify_all();
+        }
     });
 }
 
@@ -2577,8 +2599,31 @@ void common_checkpoint_spare::recycle(std::vector<uint8_t> & data) {
         buf.swap(data);
         return;
     }
+    if (data.capacity() >= largest) {
+        more.push_back(std::move(data));
+        data = {};
+        return;
+    }
     // not kept: freed by a thread, not by the caller's (the server's, between two requests: 11 ms per 112.6 MiB state)
     std::thread([gone = std::move(data)]() mutable { std::vector<uint8_t>().swap(gone); }).detach();
+}
+
+void common_checkpoint_spare::trim() {
+    std::lock_guard<std::mutex> lock(mu);
+    static const size_t max_ready = getenv("CKPT_SPARES") ? atoi(getenv("CKPT_SPARES")) : 2;
+    if (taken > 0) {
+        want  = std::min(taken, max_ready);
+        taken = 0;
+    }
+    if (!busy && buf.capacity() == 0 && !more.empty()) {
+        buf.swap(more.back());
+        more.pop_back();
+    }
+    if (more.size() + 1 > want) {
+        std::vector<std::vector<uint8_t>> gone(std::make_move_iterator(more.begin() + (want - 1)), std::make_move_iterator(more.end()));
+        more.resize(want - 1);
+        std::thread([gone = std::move(gone)]() mutable { gone.clear(); }).detach();
+    }
 }
 
 void common_prompt_checkpoint::update_tgt(
@@ -2620,17 +2665,38 @@ bool common_prompt_checkpoint::update_tgt_captured(
     return true;
 }
 
+bool common_prompt_checkpoint::update_dft_captured(
+        llama_context * ctx,
+        size_t size,
+        common_checkpoint_spare * spare) {
+    if (spare) {
+        spare->resize(data_dft, size);
+    } else {
+        data_dft.resize(size);
+    }
+    if (llama_state_seq_capture_data(ctx, data_dft.data(), size) != size) {
+        data_dft.clear();
+        return false;
+    }
+    return true;
+}
+
 void common_prompt_checkpoint::update_dft(
         llama_context * ctx,
         llama_seq_id seq_id,
-        llama_state_seq_flags flags) {
+        llama_state_seq_flags flags,
+        common_checkpoint_spare * spare) {
     if (ctx == nullptr) {
         return;
     }
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
-    data_dft.resize(ckpt_size);
+    if (spare) {
+        spare->resize(data_dft, ckpt_size);
+    } else {
+        data_dft.resize(ckpt_size);
+    }
 
     const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {

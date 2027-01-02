@@ -39,10 +39,19 @@ enum ggml_cuda_mk_kind {
     GGML_CUDA_MK_FILL,      // fill_kernel<float>
     GGML_CUDA_MK_SR_Q8,     // k_set_rows_quant into Q8_0, rows padded with zeros (idx-key-body.cuh)
     GGML_CUDA_MK_GR_MEAN,   // k_get_rows_mean (idx-key-body.cuh), a thread per pair of values
+    GGML_CUDA_MK_ROPE_H,    // rms_norm_mul_rope_f32<256, false, half> into a cache's rows (k_mk_qkv only)
+    GGML_CUDA_MK_SR_F16,    // k_set_rows<float, int64_t, half>, rows of a multiple of 128 (k_mk_qkv only)
 };
 
 struct mk_fill_args {
     float * dst; int64_t n; float value;
+};
+
+// rows of values into the rows idx of a F16 cache: n_rows rows of 128 a token
+struct set_rows_f16_args {
+    const float * src; const int64_t * idx; half * dst;
+    int64_t s_src, s_dst;   // values between two tokens, two rows of the cache
+    int n_rows, n_tok;
 };
 
 #define GGML_CUDA_MK_MAX_STAGES 4
@@ -59,6 +68,7 @@ union ggml_cuda_mk_payload {
     mk_fill_args           fill;
     set_rows_q8_args       sr_q8;
     get_rows_mean_args     gr_mean;
+    set_rows_f16_args      sr_f16;
     ggml_cuda_mk_payload() {}
 };
 
@@ -100,11 +110,24 @@ struct ggml_cuda_mk {
     cudaEvent_t side_fork = nullptr, side_join = nullptr;
     int64_t side_forks = 0;
 
+    // the indexer's key (k_idx_pool) held past the attention's projection, for the launch of the attention's tasks
+    // (k_mk_qsa), one launch less (ggml_cuda_mk_held_check)
+    bool held = false;
+    int  held_products = 0;
+    std::vector<char>  held_args;
+    std::vector<range> held_reads, held_writes;
+
     ggml_cuda_mk() { tasks.n = 0; }
 };
 
 // a task recorded (true), or not (false: the caller launches it): the recorder is full
 bool ggml_cuda_mk_add_rope(ggml_cuda_mk * mk, const rms_norm_mul_rope_args & a, bool has_ff);
+// the rope of K into its F16 cache, and the rows of V into theirs: on RDNA3, with the rope of Q pending or alone, for heads of 128 whose rope pairs
+// neighbours (Muse Glimmer): one launch for the three, a wave a row of 128 (k_mk_qkv). GGML_CUDA_MK_QKV=0: three launches
+bool ggml_cuda_mk_add_rope_h(ggml_cuda_mk * mk, const rms_norm_mul_rope_args & a);
+bool ggml_cuda_mk_add_set_rows_f16(ggml_cuda_mk * mk, const ggml_tensor * set_rows);
+// whether the pending tasks would take these rows (set_rows, F32 into F16) in their launch
+bool ggml_cuda_mk_takes_set_rows_f16(const ggml_cuda_mk * mk, const ggml_tensor * set_rows);
 bool ggml_cuda_mk_add_fwht_set_rows(ggml_cuda_mk * mk, const fwht_set_rows_args & a);
 bool ggml_cuda_mk_add_qsa_select(ggml_cuda_mk * mk, const qsa_select_args & a);
 bool ggml_cuda_mk_add_ssm_conv(ggml_cuda_mk * mk, const ssm_conv_cached_args & a);
@@ -128,6 +151,10 @@ bool ggml_cuda_mk_unit_done(ggml_cuda_mk * mk, const ggml_cgraph * cgraph, int f
 bool ggml_cuda_mk_conflicts(const ggml_cuda_mk * mk, const ggml_tensor * node);
 bool ggml_cuda_mk_unit_conflicts(const ggml_cuda_mk * mk, const ggml_cgraph * cgraph, const int * idx, int n);
 void ggml_cuda_mk_flush(ggml_cuda_mk * mk, cudaStream_t stream);
+// the held kernel launched now, unless the unit (indices into the graph) can run before it: one plain product, then tasks
+// of the attention's launch, none reading or writing what it writes, none writing what it reads
+void ggml_cuda_mk_held_check(ggml_cuda_mk * mk, const ggml_cgraph * cgraph, const int * idx, int n, bool attn_task, cudaStream_t stream);
+void ggml_cuda_mk_held_launch(ggml_cuda_mk * mk, cudaStream_t stream);
 // GGML_CUDA_SIDE=1 (trial)
 bool ggml_cuda_side_enabled();
 // the end (exclusive) of a side group starting at node i, or -1: small products (bf16 / f16 / f32 weights, at most 512 rows)

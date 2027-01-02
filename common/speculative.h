@@ -32,6 +32,13 @@ std::string common_speculative_type_to_str(enum common_speculative_type type);
 // return the max number of draft tokens based on the speculative parameters
 int32_t common_speculative_n_max(const common_params_speculative * spec);
 
+// Muse Glimmer 1.5's DFlash2 draft on an NVIDIA GPU that runs Q4_G tiles, one sequence: 23 drafts as a tree by default. To call
+// before the contexts are created (their outputs are sized on draft.n_max)
+void common_speculative_tree_default(common_params & params);
+
+// the steps that time a step by the rows of its tree at load (common_speculative_draft_params::timed); 0: no tree here
+int32_t common_speculative_timed_steps(const common_speculative * spec);
+
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
@@ -89,6 +96,13 @@ struct common_speculative_draft_params {
     // the server's warm-up at load: n_max drafts exactly (no length rule, no threshold), and the length rules learn
     // nothing from the step (its graphs are built and captured for the first time)
     bool fixed = false;
+
+    // the server's timing of the steps at load, after the warm-up: a tree of the next size to time, no rule, no copy of the text
+    bool timed = false;
+
+    // set where the target can verify a tree (llama_batch_ext_set_parent): the drafter may then return one, the parent of
+    // each token of result (its index there, a parent before its children, -1: id_last). Left empty: result is a chain
+    std::vector<int32_t> * result_parent = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

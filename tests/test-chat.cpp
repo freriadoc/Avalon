@@ -6635,6 +6635,14 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_content("You invoke it like this:\n" + call_markup)
             .run();
 
+        // No tools offered, and the model writes to other recipients: the text of its messages is the content
+        tst.test(" to=self<|message|>Need to look.<|eom|><|start|>assistant to=commentary<|message|>Looking first.<|eom|>"
+                 "<|start|>assistant to=run<|message|>{\"command\": \"ls\"}<|eot|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("Need to look.")
+            .expect_content("Looking first.{\"command\": \"ls\"}")
+            .run();
+
         // Structured output, straight to the final answer
         tst.test(" to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)

@@ -153,6 +153,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab }, 0);
         dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab }, 0);
         dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
+        ml->get_arr(LLM_KV_DFLASH_HEAD_BASIS, dflash_head_basis_rows, false);
 
         LLAMA_LOG_INFO("%s: DFlash2 conv kernel = %u, group = %u, selector rank = %u, top-k = %u\n", __func__,
                 hparams.dflash_conv_kernel_size, hparams.dflash_conv_group_size,
@@ -513,7 +514,8 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
 
     // a position's score reads only the candidate sets at pos-1 and pos, so a run
     // of positions has no internal dependency and scores in one batched matmul
-    auto score_run = [&](int64_t beg_pos, int64_t n_pos, ggml_tensor * pred_ids) {
+    // pred: the predecessors' rows [rank, n_pred, n_pos, n_blocks]
+    auto score_run = [&](int64_t beg_pos, int64_t n_pos, ggml_tensor * predecessor) {
         ggml_tensor * cand_run = ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, n_pos, n_blocks,
                     cand_blk->nb[1], cand_blk->nb[2], beg_pos * cand_blk->nb[1]));
         ggml_tensor * unary_run = ggml_cont(ctx0, ggml_view_3d(ctx0, unary_blk, top_k, n_pos, n_blocks,
@@ -521,14 +523,11 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         ggml_tensor * gate_run = ggml_cont(ctx0, ggml_view_3d(ctx0, gate_blk, rank, n_pos, n_blocks,
                     gate_blk->nb[1], gate_blk->nb[2], beg_pos * gate_blk->nb[1]));
 
-        const int64_t n_pred = pred_ids->ne[0] / (n_pos * n_blocks);
+        const int64_t n_pred = predecessor->ne[1];
 
         ggml_tensor * successor = ggml_reshape_4d(ctx0,
                 ggml_get_rows(ctx0, model.dflash_selector_next, ggml_reshape_1d(ctx0, cand_run, top_k * n_pos * n_blocks)),
                 rank, top_k, n_pos, n_blocks);
-        ggml_tensor * predecessor = ggml_reshape_4d(ctx0,
-                ggml_get_rows(ctx0, model.dflash_selector_prev, pred_ids),
-                rank, n_pred, n_pos, n_blocks);
 
         ggml_tensor * gate_bcast = ggml_reshape_4d(ctx0, gate_run, rank, 1, n_pos, n_blocks);
         ggml_tensor * cond  = ggml_mul(ctx0, predecessor, ggml_repeat(ctx0, gate_bcast, predecessor));
@@ -539,28 +538,33 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         ggml_tensor * unary_bcast = ggml_reshape_4d(ctx0, unary_run, top_k, 1, n_pos, n_blocks);
         score = ggml_add(ctx0, score, ggml_repeat(ctx0, unary_bcast, score));
 
-        ggml_tensor * row = ggml_concat(ctx0,
+        return ggml_concat(ctx0,
                 ggml_cast(ctx0, cand_run, GGML_TYPE_F32),
                 ggml_reshape_3d(ctx0, score, top_k * top_k, n_pos, n_blocks), 0);
-        return ggml_pad(ctx0, row, n_embd - row_used, 0, 0, 0);
+    };
+    auto pred_rows = [&](ggml_tensor * ids, int64_t n_pred, int64_t n_pos) {
+        return ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, model.dflash_selector_prev, ids), rank, n_pred, n_pos, n_blocks);
     };
 
-    ggml_tensor * packed = ggml_fill(ctx0,
-            ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, 1, n_blocks), 0.0f);
-
+    ggml_tensor * packed = nullptr;
     if (block_size > 1) {
-        // Position 1 alone: its predecessor is the anchor token, one id per
-        // sequence rather than a candidate set.
+        // position 1: its predecessor is the anchor token, one id per sequence rather than a candidate set
         ggml_tensor * anchor_ids = ggml_cont_1d(ctx0,
                 ggml_view_2d(ctx0, tokens, 1, n_blocks, tokens_per_block * tokens->nb[0], 0), n_blocks);
-        packed = ggml_concat(ctx0, packed, score_run(1, 1, anchor_ids), 1);
-    }
-    if (block_size > 2) {
-        ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
-                ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
-                        cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
-                top_k * (block_size - 2) * n_blocks);
-        packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
+        ggml_tensor * pred = pred_rows(anchor_ids, 1, 1);
+        if (block_size > 2) {
+            // the anchor's row once per candidate, so that every position scores in one run
+            ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
+                    ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
+                            cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
+                    top_k * (block_size - 2) * n_blocks);
+            pred = ggml_concat(ctx0, ggml_repeat_4d(ctx0, pred, rank, top_k, 1, n_blocks),
+                    pred_rows(prev_ids, top_k, block_size - 2), 2);
+        }
+        // position 0 has no row of its own: zeros
+        packed = ggml_pad_ext(ctx0, score_run(1, block_size - 1, pred), 0, n_embd - row_used, 1, 0, 0, 0, 0, 0);
+    } else {
+        packed = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, 1, n_blocks), 0.0f);
     }
 
     packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
@@ -638,6 +642,15 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
                 inp->dflash_feats.push_back(f);
                 inp_target = inp_target ? ggml_concat(ctx0, inp_target, f, 0) : f;
             }
+        } else if (fsrc && fsrc->reserve && model.fc && model.fc->buffer && !ggml_backend_buffer_is_host(model.fc->buffer) &&
+                ggml_backend_buffer_get_size(model.fc->buffer) >= (size_t) n_tokens*n_embd*sizeof(float)) {
+            // the graph above, reserved (never computed): its rows stand in the weights' buffer. Reserved with one input instead, the
+            // concatenations were missing: 193 MiB for 234 (Glimmer, 1024 tokens), out of memory at a full card's first prompt
+            for (int64_t k = 0; k < n_embd_inp/n_embd; ++k) {
+                ggml_tensor * f = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+                ggml_backend_tensor_alloc(model.fc->buffer, f, ggml_backend_buffer_get_base(model.fc->buffer));
+                inp_target = inp_target ? ggml_concat(ctx0, inp_target, f, 0) : f;
+            }
         } else {
             inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
             ggml_set_input(inp->embd);
@@ -658,6 +671,9 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             ggml_tensor * Kcur = build_lora_mm(layer.wk, inp_g, layer.wk_s);
             const bool shared_kv = layer.wv == nullptr;
             ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, inp_g, layer.wv_s);
+            // the products one after the other in the graph: a backend may do them in one launch (ggml-cuda)
+            ggml_build_forward_expand(gf, Kcur);
+            ggml_build_forward_expand(gf, Vcur);
 
             Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
             Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
@@ -724,13 +740,36 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
     ggml_tensor * inp_tokens = inp->tokens;
 
-    ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+    // the rows sent in the table's type, dequantized on the device (llm_graph_context::build_inp_embd)
+    ggml_tensor * inpL = nullptr;
+    if (llama_embd_raw_rows(tok_embd, n_tokens)) {
+        ggml_tensor * rows = ggml_get_rows_raw(ctx0, tok_embd, inp->tokens);
+        ggml_build_forward_order(gf, rows);
+        inpL = ggml_cast(ctx0, rows, GGML_TYPE_F32);
+    } else {
+        inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+    }
     if (hparams.f_embedding_scale != 0.0f) {
         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
     }
     cb(inpL, "inp_noise_embd", -1);
 
     res->add_input(std::move(inp));
+
+    // ggml_draft_attn: the block's attention in one launch a layer (the norms of Q and K, RoPE, the scores over the window of context rows
+    // and the block, P x V), where one backend runs the drafter and its cache is a sliding window of F16 rows. LLAMA_DFLASH_ATTN=0: as before
+    ggml_backend_t da_backend = ggml_backend_sched_get_n_backends(sched) == 2 ? ggml_backend_sched_get_backend(sched, 0) : nullptr;
+    static const bool da_on = !getenv("LLAMA_DFLASH_ATTN") || atoi(getenv("LLAMA_DFLASH_ATTN")) != 0;
+    bool da_try = da_on && da_backend != nullptr && use_iswa && n_tokens <= 16 && cparams.n_seq_max == 1 && n_embd_head == 128 && n_head == 32 &&
+            n_head_kv == 8 && n_layer <= 5 && rope_type == LLAMA_ROPE_TYPE_NEOX && n_rot == n_embd_head && freq_scale == 1.0f &&
+            model.layers[0].rope_freqs == nullptr && hparams.f_norm_rms_eps <= 1e-4f;
+    llm_graph_input_da * inp_da = nullptr;
+    if (da_try && !inp_attn_iswa->mctx->get_swa()->da_ok(ubatch)) {
+        auto off = std::make_unique<llm_graph_input_da>(inp_attn_iswa->mctx);
+        off->off = true;
+        res->add_input(std::move(off));
+        da_try = false;
+    }
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
@@ -749,6 +788,39 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         ggml_tensor * Kcur = build_lora_mm(layer.wk, noise_norm, layer.wk_s);
         const bool shared_kv = layer.wv == nullptr;
         ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, noise_norm, layer.wv_s);
+        ggml_build_forward_expand(gf, Qcur);   // as above
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_build_forward_expand(gf, Vcur);
+
+        ggml_tensor * fused = nullptr;
+        if (da_try && !shared_kv && layer.attn_sinks == nullptr && hparams.is_swa(il) && layer.attn_q_norm && layer.attn_k_norm &&
+                ggml_nelements(layer.attn_q_norm) == n_embd_head && ggml_nelements(layer.attn_k_norm) == n_embd_head &&
+                ggml_backend_get_device(da_backend) == model.dev_layer(il)) {
+            if (!inp_da) {
+                auto in = std::make_unique<llm_graph_input_da>(inp_attn_iswa->mctx);
+                in->step = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4 + 2112);
+                ggml_set_input(in->step);    // (flagged an output too, and kept on the card, llama-context.cpp: the backend plans the pass when it is set)
+                ggml_set_output(in->step);
+                cb(in->step, "da_step", -1);
+                inp_da = (llm_graph_input_da *) res->add_input(std::move(in));
+            }
+            const auto * kvc = inp_attn_iswa->mctx->get_swa();
+            fused = ggml_draft_attn(ctx0, Qcur, Kcur, Vcur, layer.attn_q_norm, inp_da->step, kvc->get_k_all(ctx0, il), kvc->get_v_all(ctx0, il),
+                    layer.attn_k_norm, il, kq_scale*sqrtf(float(n_embd_head)), freq_base);
+            if (!ggml_backend_supports_op(da_backend, fused)) {
+                fused  = nullptr;
+                da_try = false;
+            }
+            if (fused) {
+                inp_da->used = true;
+                cb(fused, "da_out", il);
+            }
+            static bool said = false;
+            if (!said) {
+                said = true;
+                LLAMA_LOG_INFO("%s: the block's attention in one launch a layer: %s\n", __func__, fused ? "on" : "not taken by the backend");
+            }
+        }
 
         Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
@@ -767,7 +839,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         cb(Vcur, "Vcur", il);
 
         // cache-aware, non-causal attention
-        ggml_tensor * cur = use_iswa
+        ggml_tensor * cur = fused ? build_lora_mm(layer.wo, fused, layer.wo_s) : use_iswa
             ? build_attn(inp_attn_iswa, layer.wo, NULL, layer.wo_s, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
             : build_attn(inp_attn,      layer.wo, NULL, layer.wo_s, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
 
@@ -843,6 +915,9 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     }
 
     cur = build_lora_mm(output, cur, output_s);
+    if (model.dflash_head_basis && model.dflash_selector_hidden && cur->op == GGML_OP_MUL_MAT) {
+        cur->src[2] = model.dflash_head_basis;   // for a backend that screens the head (ggml-cuda/dflash-screen.cuh); the product does not read it. DFlash2: the selector reads the best logits alone
+    }
 
     // DFlash2 feeds these logits to the selector, so they need the target's output
     // transforms; DFlash1 and DSpark read them through the sampler instead

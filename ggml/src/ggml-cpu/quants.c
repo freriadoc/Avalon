@@ -699,6 +699,42 @@ void ggml_vec_dot_q3_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, c
     *s = sumf;
 }
 
+void quantize_row_kf4(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    quantize_row_kf4_ref(x, (block_kf4 *) vy, k);
+}
+
+// kf4: d * sum over the 4 groups of 32 of d8 * sum(level[code] * q8); the levels are multiples of 2^-12: whole numbers here, exact sums. Scalar, every architecture
+void ggml_vec_dot_kf4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_KF4 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    static const float levels[16] = GGML_KF4_LEVELS;
+    int32_t li[16];
+    for (int l = 0; l < 16; ++l) {
+        li[l] = (int32_t) (levels[l]*4096.0f);
+    }
+    const block_kf4  * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    float sumf = 0.0f;
+    for (int i = 0; i < n/QK_KF4; ++i) {
+        float sb = 0.0f;
+        for (int b = 0; b < QK_KF4/QK8_0; ++b) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i*(QK_KF4/QK8_0) + b];
+            const uint8_t * GGML_RESTRICT q = x[i].qs + b*(QK8_0/2);
+            int32_t sumi = 0;
+            for (int j = 0; j < QK8_0/2; ++j) {
+                sumi += li[q[j] & 15]*yb->qs[j] + li[q[j] >> 4]*yb->qs[j + 16];
+            }
+            sb += GGML_CPU_FP16_TO_FP32(yb->d)*(float) sumi;
+        }
+        sumf += GGML_CPU_FP16_TO_FP32(x[i].d)*sb;
+    }
+    *s = sumf*(1.0f/4096.0f);
+}
+
 // q4_g (one scale and min per 256): x = d*q - m, sum = d8 * (d * sum(q*q8) - m * sum(q8)); scalar, every architecture
 void ggml_vec_dot_q4_g_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(n % QK_K == 0);

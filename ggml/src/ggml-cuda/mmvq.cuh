@@ -1,8 +1,12 @@
+#pragma once
+
 #include "common.cuh"
 
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
 
-bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
+// ne01: the weight's rows when the caller knows them (Ampere's threshold for q4_K is measured on large matrices only)
+// w: the weight, when the caller has it (GGML_CUDA_Q4G_TILES)
+bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11, int64_t ne01 = 0, const ggml_tensor * w = nullptr);
 
 // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
 // based on the quantization type and GPU architecture (compute capability).
@@ -30,6 +34,15 @@ void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
 void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0, ggml_tensor * const * dst,
         int n, const ggml_tensor * src1);
 
+// HIP only. GGML_CUDA_GDN_HEAD: the products qkv and z of an activation (Q8_0, 2 to 8 columns), a row of qkv convolved (d_conv 4,
+// state: 3 floats a channel, row ids[0] or 0) by the warp that computed it, and SiLU, into conv_out; the products
+// themselves are written too
+bool ggml_cuda_mul_mat_vec_q_conv_supported(const ggml_tensor * qkv, const ggml_tensor * z);
+void ggml_cuda_mul_mat_vec_q_conv(ggml_backend_cuda_context & ctx, const ggml_tensor * qkv, const ggml_tensor * z,
+        const float * state, const int32_t * ids, int64_t state_row, const float * w, float * conv_out);
+
+int ggml_cuda_head_prune_choose(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+
 void ggml_cuda_op_mul_mat_vec_q(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
@@ -46,7 +59,8 @@ struct ggml_cuda_moe4_args {
     const void * gate; const void * up; ggml_type gu_type; uint64_t gate_nb2, up_nb2;
     const void * down; ggml_type down_type; uint64_t down_nb2;
     const void * sgate; const void * sup; const void * sdown;
-    float * out; int T;
+    float * out; int T; int n_used;
+    char * scratch[4]; size_t scratch_size[4];   // a prompt (T > 8, moe-kf-prompt.cu): the outputs of gate, up, down and the activation, apart from each other (nullptr: not), which nothing writes or reads
     // with the expert cache (moe-cache.cu, ggml_cuda_moe4_cache_args): the card plans from the entries the host publishes
     // (table[expert]: the entry's address, 0 when not resident; role offsets up, gate, down), hands the host the ids and
     // its CPU rows (mail words: seq, slot, n_tokens, dev, mask lo, mask hi) and adds the rows the host computed (res)
@@ -58,10 +72,15 @@ struct ggml_cuda_moe4_args {
     const uint8_t * fp; unsigned int * fp_bad;
     const uint32_t * defer_wait;
     const uint64_t * hplan; const uint32_t * hflag;   // the host's plan (cache, default)
+    const uint64_t * tab;   // the address of every expert's up, gate and down (256 each), on the card, brought up to date between passes: no plan is waited for
+    int32_t * m_ids;        // the layer's ids for the host, when it is asked for a plan all the same
+    int32_t * tab_ids, * tab_ids_h; int tab_last;   // with it: the layers' ids (64 each) on the card, and on the host, where the pass's last layer (tab_last: how many they are) puts them all
+    bool direct;   // with the card's address table: the host's plan gives every row an address (the cache's entry, or the expert's registered RAM), no CPU row
+    bool staged;   // a prompt (T > 8) with the cache: the experts' addresses from ggml_cuda_moe_kf_stage
     const uint64_t * hplan2; const uint32_t * split_flag;   // SPLIT with the host's plan (2 tokens or more)
     unsigned long long * tl;   // DIAGNOSTIC: GGML_CUDA_MOE_TIMELINE's stamps (host plan only)   // the pass's first layer (cache): the previous pass's admissions landed when 0
 };
-bool ggml_cuda_moe4_supported(ggml_type gu_type, ggml_type down_type);
+bool ggml_cuda_moe4_supported(int64_t n_embd, int64_t n_ff, int64_t n_expert, int64_t n_used, ggml_type gu_type, ggml_type down_type);
 void ggml_cuda_moe4(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a);
 // the cache's part of the arguments for these expert tensors (host weights); false when the cache cannot serve them
 bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,

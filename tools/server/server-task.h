@@ -173,6 +173,8 @@ struct server_task {
 
     // the server's warm-up at load (post_spec_warmup): every draft length once, all accepted; no one reads its result
     bool spec_warm = false;
+    // after it: the steps that time a step by the rows of its tree (common_speculative_timed_steps)
+    bool spec_timed = false;
     std::string             cli_prompt;
     std::vector<raw_buffer> cli_files;
 

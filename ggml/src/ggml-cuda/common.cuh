@@ -1224,6 +1224,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ4_NL> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_KF4> {
+    static constexpr int qk = QK_KF4;
+    static constexpr int qr = 2;
+    static constexpr int qi = QK_KF4/8;
+    static constexpr int bs = sizeof(block_kf4);
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ4_XS> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR4_XS;
@@ -1394,8 +1402,10 @@ struct ggml_cuda_graph {
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
+    bool changed_last    = false;   // captured again at once at its last call
     bool split_wait = false;   // captured with a k_moe_split_wait (ggml_backend_cuda_context::split_wait_queued)
     uint64_t ao_sig = 0;       // g_ggml_cuda_ao_sig of the capture the instance was built from
+    uint64_t q4g_epoch = 0;    // ggml_cuda_q4g_tiles_epoch() at the capture: a weight placed in tiles since asks for a new one
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     bool no_memory = false;    // the card had no memory left for its executable: run kernel by kernel (graph-oom, #187)
@@ -1650,6 +1660,10 @@ struct ggml_backend_cuda_context {
     // the MUL_MAT(_ID) scratch (GGML_SCHED_SCRATCH_SRC) last filled by mmq, and what it holds: a node
     // with the same scratch and key reads the quantized activation (and expert ids) as they are
     const ggml_tensor * mmq_scratch_last = nullptr;
+    // this scratch holds the activation dnp_x [dnp_m][dnp_k] as dense-prompt.cu reads it (no other product wrote there: mmq_scratch_last differs)
+    const ggml_tensor * dnp_scratch = nullptr;
+    const void *        dnp_x = nullptr;
+    int                 dnp_m = 0, dnp_k = 0;
     const ggml_tensor * kx_planes = nullptr;   // GGML_CUDA_DENSE_KX: this scratch holds the activation as planes, not q8_1 blocks
     void * kx_slice = nullptr;                 // and the weight's planes, a slice of rows at a time (dense-kx.cu; freed with the context)
     bool   kx_failed = false;                  // no memory for it: the former kernel
@@ -1750,11 +1764,33 @@ struct ggml_backend_cuda_context {
     size_t rescue_pool_next = 0;
     // nodes another kernel computes (the shared expert's gate, in the hosted MoE block's merge): skipped
     std::unordered_set<const ggml_tensor *> absorbed;
+    // dflash-screen.cuh: the product of the drafts' head taken by the screen, and the screen; freed with the context
+    const ggml_tensor * screen_mm = nullptr;
+    void *              screen = nullptr;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
     std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    std::shared_ptr<void> graph_parts;   // ggml_cuda_graph_parts
+    // the INT8 rows of q4g_act, written with it by ggml_cuda_q4g_tiles_residual (q4g-tiles.cu); freed with the context
+    const ggml_tensor * q4g_act = nullptr;
+    void * q4g_chunk_buf = nullptr;   // a prompt's products on tiles: counters and partial sums (q4g-tiles.cu)
+    // GGML_OP_WIN_ATTN, set for the node that comes next (ggml_cuda_try_fuse): products on tiles alone read its rows, the op writes these as INT8 and not as fp32
+    bool wz_rows_only = false;
+    void *              q4g_act_buf = nullptr;
+    void *              mm_few_buf  = nullptr;   // mm-few.cu
+    const ggml_tensor * q4g_glu = nullptr;   // a GLU left as bf16 rows, their largest values in the buffer
+    bool q4g_glu_done = false;   // the buffer's largest values are no longer 0: a GLU has raised them since the last row kernel
+    // a prompt's product whose rows were written in bf16, in the first half of each row (ggml_cuda_q4g_half_plan): the residual that comes next reads them so
+    const ggml_tensor * q4g_half_next = nullptr, * q4g_half = nullptr;
+    // likewise the attention (GGML_OP_WIN_ATTN) that alone reads a prompt's Q, K, V and gate, written so in one launch
+    const ggml_tensor * q4g_half4_next = nullptr, * q4g_half4 = nullptr;
+    // a prompt's attention whose output is bf16 rows, packed, in its tensor's place (gl::KEYS_ROWS16), and their largest values: for the product that alone reads it
+    bool q4g_att_next = false;
+    const ggml_tensor * q4g_att = nullptr;
+    const float * q4g_att_amax = nullptr;
+    uint64_t head_tiles_epoch = 0;   // GGML_CUDA_HEAD_TILES: ggml_cuda_head_tiles_epoch() the captured graphs were made under
 
     int64_t last_graph_eviction_sweep = 0;
     int64_t graph_use_clock = 0;
@@ -1766,7 +1802,7 @@ struct ggml_backend_cuda_context {
     // 110 - 160 ms at the start of the answer (22 Nov. 2026: 10 launches of 10 - 20 ms after a 131k prompt)
     ggml_cuda_graph * cuda_graph(const void * first_node_ptr) {
         static const bool by_time = getenv("GGML_CUDA_GRAPH_EVICT_TIME") && atoi(getenv("GGML_CUDA_GRAPH_EVICT_TIME")) != 0;
-        static const size_t n_max = getenv("GGML_CUDA_GRAPHS_MAX") ? (size_t) std::max(1, atoi(getenv("GGML_CUDA_GRAPHS_MAX"))) : 64;
+        static const size_t n_max = getenv("GGML_CUDA_GRAPHS_MAX") ? (size_t) std::max(1, atoi(getenv("GGML_CUDA_GRAPHS_MAX"))) : 128;
         if (by_time) {
             const int64_t time_now = ggml_time_us();
 
@@ -1958,6 +1994,7 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    bool       q4g_rows  = false;   // the readers of the GLU are products by Q4_G weights in tiles: bf16 rows and their largest values are enough
     // the q8_1 of the result written by the kernel too (ggml_cuda_q8_1_produce_padded): see the device args
     void *     q8_dst    = nullptr;
     uint32_t   q8_stride = 0;

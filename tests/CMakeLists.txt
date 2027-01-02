@@ -167,7 +167,9 @@ if (LLAMA_LLGUIDANCE)
 endif ()
 
 llama_build(test-recurrent-state-rollback.cpp)
+llama_build(test-batch-tree.cpp)
 llama_build(test-q4g-repack.cpp LINK ggml)
+llama_build(test-head-tiles.cpp LINK ggml)
 llama_build(test-save-load-state.cpp)
 llama_build(test-state-dir.cpp)
 

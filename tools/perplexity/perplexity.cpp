@@ -1999,6 +1999,10 @@ int llama_perplexity(int argc, char ** argv) {
         return 1;
     }
 
+    // every token's logits are read here: a sampler in the graph takes one output a sequence (the default on NVIDIA and AMD GPUs)
+    params.sampling.backend_sampling     = false;
+    params.sampling.backend_sampling_set = true;
+
     const int32_t n_ctx = params.n_ctx;
     if (n_ctx <= 0) {
         LOG_ERR("%s: perplexity tool requires '--ctx-size' > 0\n", __func__);

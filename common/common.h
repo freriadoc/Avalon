@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -299,7 +300,7 @@ struct common_params_sampling {
     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
 
     bool backend_sampling     = false;
-    bool backend_sampling_set = false; // -bs / -no-bs given; otherwise common_init_result enables it on NVIDIA GPUs
+    bool backend_sampling_set = false; // -bs / -no-bs given; otherwise common_init_result enables it on NVIDIA and AMD GPUs
 
     // print the parameters into a string
     std::string print() const;
@@ -332,6 +333,10 @@ struct common_params_speculative_draft {
     int32_t n_max = 4; // maximum number of tokens to draft during speculative decoding (MTP: the length is chosen token
                        // by token up to it, common/speculative.cpp; 4 against 2 fixed: +5.2 % on 10 kinds of text, 21 Nov.)
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+    int32_t n_tree = 0; // DFlash2: drafts verified as a tree instead of a chain, up to n_max (0: a chain; common_speculative_tree_default)
+    int32_t n_copy = 0; // drafts taken from an earlier part of the text that ends as this one does: behind the block's places of a DFlash2 tree, or in place of a chain (0: never)
+    bool copy_timed = false;   // copies longer than the chain only where a step timed at load shows them worth it
+    bool    n_max_set = false; // --spec-draft-n-max given
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
@@ -348,7 +353,7 @@ struct common_params_speculative_draft {
     llama_context * ctx_dft = nullptr;
 
     int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
-    int32_t n_ubatch     = 0;  // physical batch size of the draft context (0 - the target's)
+    int32_t n_ubatch     = 0;  // physical batch size of the draft context (0 - the target's, 1024 at most)
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
@@ -411,7 +416,7 @@ struct common_params_speculative {
                 case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
                 case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
                 case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
-                    n = std::max(n, (uint32_t) std::max(0, draft.n_max));
+                    n = std::max(n, (uint32_t) std::max({ 0, draft.n_max, draft.n_copy }));
                     break;
                 case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
                     n = std::max(n, (uint32_t) std::max(0, ngram_mod.n_max));
@@ -630,6 +635,7 @@ struct common_params {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    bool cache_type_set = false;            // -ctk or -ctv was given: the types above are a choice, else a model may take a cache format of its own
     ggml_type cache_type_k_swa = GGML_TYPE_COUNT; // KV cache data type for the K of the SWA layers, COUNT = same as cache_type_k
     ggml_type cache_type_v_swa = GGML_TYPE_COUNT; // KV cache data type for the V of the SWA layers, COUNT = same as cache_type_v
 
@@ -1123,6 +1129,7 @@ struct common_batch {
         llama_embd   embd; // non-owning view of the data passed to add_embd()/set_embd(), data == NULL if none
         std::vector<llama_seq_id> seq_ids_extra; // see add_seq()
         int32_t      decision_order = 0; // see llama_batch_ext_set_decision_order()
+        int32_t      parent = -1;        // see llama_batch_ext_set_parent()
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
@@ -1327,20 +1334,29 @@ struct common_checkpoint_spare {
     void resize(std::vector<uint8_t> & data, size_t size);
 
     // the next spare prepared by a thread, if none is there or on its way: called when an answer is done, so that the
-    // ~50 ms of page faults do not run beside its steps. A request that comes before it is done waits for it
-    void prepare();
+    // ~50 ms of page faults do not run beside its steps. A request that comes before it is done waits for it.
+    // answer_done: as many as that request took (2 at most: a turn's checkpoints before its last message and at its end)
+    void prepare(bool answer_done = false);
 
-    // the buffer of a checkpoint that goes (its pages already there) kept as the spare, if none is there; else freed by a
-    // thread of its own (data left empty)
+    // the buffer of a checkpoint that goes (its pages already there) kept as the spare, or behind it for the request's next
+    // checkpoints (data left empty): freeing two states of 118 MiB before a request's first batch held it 17 ms, by a thread
+    // too (the process's memory map is locked meanwhile)
     void recycle(std::vector<uint8_t> & data);
 
+    // the buffers behind the spare freed, by a thread: called when an answer is done
+    void trim();
+
 private:
-    static constexpr size_t floor_bytes = (size_t) 16 << 20;   // small states: nothing to gain
+    static constexpr size_t floor_bytes = (size_t) 1 << 20;   // small states: nothing to gain
+    std::condition_variable ready_cv;   // a spare is there
     std::mutex mu;
     std::vector<uint8_t> buf;
+    std::vector<std::vector<uint8_t>> more;   // behind buf, each of at least largest bytes when it came
     std::thread worker;
     bool busy = false;
     size_t largest = 0;
+    size_t taken = 0;    // buffers asked for since the last answer
+    size_t want  = 1;    // to keep ready between two requests
 };
 
 struct common_prompt_checkpoint {
@@ -1381,10 +1397,17 @@ struct common_prompt_checkpoint {
             size_t size,
             common_checkpoint_spare * spare = nullptr);
 
+    // the same for data_dft, ctx being the draft's
+    bool update_dft_captured(
+            llama_context * ctx,
+            size_t size,
+            common_checkpoint_spare * spare = nullptr);
+
     void update_dft(
             llama_context * ctx,
             llama_seq_id seq_id,
-            llama_state_seq_flags flags);
+            llama_state_seq_flags flags,
+            common_checkpoint_spare * spare = nullptr);
 
     // return false if the state could not be restored
     bool load_tgt(

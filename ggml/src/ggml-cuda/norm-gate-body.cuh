@@ -15,6 +15,9 @@ struct rms_norm_gate_args {
     int nrows, nchannels, nsamples;   // the grid
     bool dst_unused;   // with the image: dst unwritten (its product reads only the image)
     bool x16 = false;  // w4 only: x in FP16, compact (row r at r * 128 halves; GGML_CUDA_GDN_O16)
+#ifndef GGML_USE_HIP
+    bool o16 = false;  // without the image: dst in FP16, every 64 values in the first half of their place (GGML_CUDA_DENSE_X16)
+#endif
 };
 
 // has_img: also the image of dst for the cuBLAS products after it (a prompt batch only; out of the arguments and of the
@@ -42,6 +45,24 @@ static __device__ __forceinline__ void rms_norm_mul_sigmoid_gate_body(const rms_
     extern __shared__ float s_sum[];
     tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
     const float scale = rsqrtf(tmp / ncols + eps);
+
+#ifndef GGML_USE_HIP
+    if constexpr (!has_img) {
+        if (a.o16) {        // dst may be x or gate: all of the row read before any of it is written (a value in FP16 is not in its float's place)
+            half v[32];
+            int n = 0;
+            for (int col = tid; col < ncols; col += block_size) {
+                v[n++] = __float2half(scale * x[col] * w[col] * (1.0f / (1.0f + expf(-gate[col]))));
+            }
+            __syncthreads();
+            n = 0;
+            for (int col = tid; col < ncols; col += block_size) {
+                ((half *) dst)[col/64*128 + col%64] = v[n++];
+            }
+            return;
+        }
+    }
+#endif
 
     for (int col = tid; col < ncols; col += block_size) {
         const float g = 1.0f / (1.0f + expf(-gate[col]));

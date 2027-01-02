@@ -886,9 +886,13 @@ static void rms_norm_mul_rope_cuda(
     a.row_indices = row_indices; a.set_rows_stride = set_rows_stride;
     a.is_neox = is_neox; a.sections = sections; a.mrope = mrope; a.fwht_scale = fwht_scale; a.dst_q8 = dst_q8;
     a.n_rows = nrows; a.n_channels = nchannels; a.n_samples = nsamples;
+    a.mul_rows = (int) (mul_nrows*mul_nchannels*mul_nsamples);
 
     // the multi-task kernel takes it instead when it records (mk.cuh: blocks of 256, float rows)
     if (ncols < 1024 && std::is_same_v<D, float> && mk && ggml_cuda_mk_add_rope(mk, a, freq_factors != nullptr)) {
+        return;
+    }
+    if (ncols < 1024 && std::is_same_v<D, half> && mk && ggml_cuda_mk_add_rope_h(mk, a)) {
         return;
     }
     ggml_cuda_mk_direct(mk, stream);

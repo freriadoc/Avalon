@@ -2,6 +2,7 @@
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
 #include "ggml-backend-impl.h"
+#include "ggml-kf4.h"
 #include "ggml-backend.h"
 #include "traits.h"
 #include "ggml-cpu-impl.h"
@@ -15,6 +16,9 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+
+// GGML_TYPE_KV4 (ggml-quants.c): the reference alone, a cache row format that only ggml_glob_attn reads
+void quantize_row_kv4_ref(const float * GGML_RESTRICT x, block_kv4 * GGML_RESTRICT y, int64_t k);
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -364,6 +368,16 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_IQ3_K] = {
         .vec_dot                  = ggml_vec_dot_iq3_k_q8_K,
         .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_KV4] = {
+        .from_float               = (ggml_from_float_t) quantize_row_kv4_ref,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_KF4] = {
+        .from_float               = quantize_row_kf4,
+        .vec_dot                  = ggml_vec_dot_kf4_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
         .nrows                    = 1,
     },
     [GGML_TYPE_Q4_G] = {
@@ -1918,6 +1932,9 @@ static void ggml_compute_forward_mul_mat_id_impl(
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
+    if (dst->src[0]->type == GGML_TYPE_KF4 && ggml_kf4_tiles()) {
+        GGML_ABORT("the experts of this KF4 file are in tiles, which the CPU does not read: they need the expert cache or the card");
+    }
     if (ggml_mul_mat_id_is_sum(dst)) {
         // ggml_mul_mat_id_sum: the products into the end of the work buffer (ggml_graph_plan), then each token's rows
         // weighted and summed in the order of its slots, as the graph's mul and adds would
@@ -2356,6 +2373,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_qsa_decode(params, tensor);
             } break;
+        case GGML_OP_WIN_ATTN:
+            {
+                GGML_ABORT("GGML_OP_WIN_ATTN has no CPU implementation");
+            } break;
+        case GGML_OP_DRAW:
+            {
+                GGML_ABORT("GGML_OP_DRAW has no CPU implementation");
+            } break;
         case GGML_OP_DSV4_HC_COMB:
             {
                 ggml_compute_forward_dsv4_hc_comb(params, tensor);
@@ -2714,6 +2739,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             } break;
         case GGML_OP_QSA_SELECT:
         case GGML_OP_QSA_DECODE:
+        case GGML_OP_WIN_ATTN:
+        case GGML_OP_DRAW:
             {
                 n_tasks = 1;
             } break;

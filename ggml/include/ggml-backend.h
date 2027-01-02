@@ -355,6 +355,10 @@ extern "C" {
 
     // Allocate and compute graph on the backend scheduler
     GGML_API bool                 ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph); // returns success
+    // copies size bytes to dst + offs before the next graph on backend, in the single launch of that graph's small inputs.
+    // src: host memory of the backend, unchanged until the graph is done. False: not taken, the caller copies
+    GGML_API bool                 ggml_backend_sched_queue_copy(ggml_backend_sched_t sched, ggml_backend_t backend, const struct ggml_tensor * dst, ggml_backend_buffer_t src_buf, void * src, size_t offs, size_t size);
+
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);

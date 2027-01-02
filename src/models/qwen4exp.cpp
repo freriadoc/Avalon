@@ -306,7 +306,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
 #endif
             side_here = true;
         }
-        LLAMA_LOG_INFO("%s: Qwen4-35B-A3B: side group on under HRX (GGML_CUDA_SIDE=0 turns it off)\n", __func__);
+        LLAMA_LOG_INFO("%s: Qwen4-35B-A3B: side group on, used only if the HRX runtime is loaded (GGML_CUDA_SIDE=0 turns it off)\n", __func__);
     }
 }
 
@@ -518,7 +518,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     // rather than quantized: far more precise and, read by every row, half the f32 size; larger batches keep
     // the backend's batched product (see the gate below)
     const auto allow_f16 = [nt](ggml_tensor * mm) {
-        if (mm->op == GGML_OP_MUL_MAT && nt <= 8) {
+        if (mm->op == GGML_OP_MUL_MAT && nt <= 16) {
             ggml_prec_set_src(mm, GGML_PREC_F16, 1);
         }
     };
@@ -533,7 +533,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     allow_f16(lo);
     lo = ggml_silu(ctx0, ggml_scale(ctx0, lo, 1.0f / (float) hc));
     ggml_tensor * gate = build_lora_mm(w_up, lo);
-    if (gate->op == GGML_OP_MUL_MAT && nt <= 8) {
+    if (gate->op == GGML_OP_MUL_MAT && nt <= 16) {
         // lo (n_lo = 320 per token) not quantized for this product while decoding: more precise, and as fast
         // (the weights' bandwidth is the cost). Not for larger batches: a backend whose batched product
         // only quantizes would fall back to a slower one (prefill -1.2 % with hipBLAS in F32)
@@ -542,12 +542,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     cb(gate, "hc_gate", il);
 
     ggml_tensor * mixed = nullptr;
-    if (cparams.fused_dsv4_hc_pre && il >= 0) {
+    if (cparams.fused_dsv4_hc_pre) {
         // sigmoid gate and mean over the streams in one op
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
                 ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
-        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+        if (il >= 0) {
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+        }
     } else {
         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
         gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, nt);
@@ -763,17 +765,12 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         }
 
         if (hparams.is_ple(il)) {
+            // the layer before ends first, at every batch size. The walk of the PLE's gate reaches the key before the residual: the key
+            // (40 KiB a token) was computed while the residual of before the last combine was still alive next to the new one, and its
+            // product stood inside the experts' nodes of the layer before, which kept them from being fused (65 to 256 tokens until 29 Dec.)
+            ggml_build_forward_expand(gf, res_hc);
             if (host_embd) {
-                ggml_build_forward_expand(gf, res_hc);    // the layers before it first
                 ggml_build_forward_expand(gf, ple_emb);
-            } else {
-                // a prompt's batch: the layer's residual first too. The walk of the PLE's gate reaches the key before it,
-                // and the key (40 KiB a token) was computed while the residual of before the last combine was still alive
-                // next to the new one. LLAMA_PLE_AFTER_RESIDUAL=0: the walk's order
-                static const bool after_res = !getenv("LLAMA_PLE_AFTER_RESIDUAL") || atoi(getenv("LLAMA_PLE_AFTER_RESIDUAL")) != 0;
-                if (after_res && n_tokens > 256) {
-                    ggml_build_forward_expand(gf, res_hc);
-                }
             }
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
@@ -1125,6 +1122,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
 }
 
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
+static bool qsa_decode_on() {
+    static const bool on = !getenv("LLAMA_QSA_DECODE") || atoi(getenv("LLAMA_QSA_DECODE")) != 0;
+    return on;
+}
+
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
     llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
@@ -1156,6 +1158,7 @@ public:
         }
 
         res &= fixed == (params.cparams.flash_attn && mctx->kpool_fixed(params.ubatch));
+        res &= all == (fixed && qsa_decode_on() && mctx->kpool_all_selected());
         if (fixed) {
             // every size is the cache's, the live counts are read on the device (layout_meta)
             res &= k_idxs->ne[0]    == params.ubatch.n_tokens;
@@ -1205,6 +1208,7 @@ public:
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
+    bool all = false;   // a fixed graph whose live blocks are all selected (kpool_all_selected): it changes once, at the top-k
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
@@ -1297,6 +1301,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     }
 
     inp->n_kv       = fixed ? (uint32_t) inp->cell_pos->ne[0] : mctx_idx->get_n_kv();
+    inp->all        = fixed && qsa_decode_on() && mctx_hyb->kpool_all_selected();
     add_new_pool_inputs(inp.get(), mctx_hyb, kpool);
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
@@ -1371,7 +1376,8 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
     // the query's projection next to the key's when the selection needs it (below): a backend can run the two products of
     // the same input in one launch
     ggml_tensor * q_proj = nullptr;
-    if (!store_only && !(std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool) == n_pool && !inp_kpool->fixed)) {
+    const bool all = !store_only && inp_kpool->all && inp_kpool->cache_safe && inp_kpool->pos_mode;   // no scores, no top-k
+    if (!store_only && !all && !(std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool) == n_pool && !inp_kpool->fixed)) {
         q_proj = build_lora_mm(model.layers[il].index_q_proj, cur);
         ggml_build_forward_expand(gf, k_raw);
         ggml_build_forward_expand(gf, q_proj);
@@ -1444,13 +1450,16 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
         return res_all;
     }
 
-    ggml_tensor * q = q_proj ? q_proj : build_lora_mm(model.layers[il].index_q_proj, cur);
-    q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
-    q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
-    q = ggml_rope_multi(ctx0, q, inp_pos, nullptr,
-            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow);
-    cb(q, "indexer_q", il);
+    ggml_tensor * q = nullptr;
+    if (!all) {
+        q = q_proj ? q_proj : build_lora_mm(model.layers[il].index_q_proj, cur);
+        q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
+        q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
+        q = ggml_rope_multi(ctx0, q, inp_pos, nullptr,
+                n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+                ext_factor, attn_factor, beta_fast, beta_slow);
+        cb(q, "indexer_q", il);
+    }
 
     const int64_t n_kv     = inp_kpool->n_kv;
     const int64_t n_sel    = inp_kpool->n_sel;
@@ -1551,8 +1560,7 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
     // a fixed graph's selection and attention in one op (ggml_qsa_decode; LLAMA_QSA_DECODE=0: the nodes below), every
     // size the cache's and the live counts read on the device: the indexer, top-k, gathers, mask and flash attention
     // nodes of the selection below in one, each step working on the live pools and cells only
-    static const bool qsa_decode = !getenv("LLAMA_QSA_DECODE") || atoi(getenv("LLAMA_QSA_DECODE")) != 0;
-    if (qsa_decode && cparams.flash_attn && inp_kpool->fixed && inp_kpool->cache_safe && pos_mode) {
+    if (qsa_decode_on() && cparams.flash_attn && inp_kpool->fixed && inp_kpool->cache_safe && pos_mode) {
         qsa_sel res_d;
         res_d.decode    = true;
         res_d.all_cells = true;
@@ -1647,7 +1655,13 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_moe_cache.qsa_list(mctx_hyb->get_attn()->type_k(), mctx_hyb->get_attn()->type_v(), (int) hparams.n_embd_head_k(),
             (int) n_head, (int) n_head_kv);
     const bool    qsa_tiles = qsa_tiles_be || qsa_list;
-    int32_t qsa_cols = qsa_list ? 1 : qsa_tile_cols(n_kv);
+    // a q8_0 K and V on NVIDIA: the queries by pairs over their own lists (ggml-cuda, k_qsa_pairs), ahead of the tiles from 16384 cells (RTX
+    // 3090, batches of 4000: 90 ms against 134 for the 20 layers at 40k cells)
+    const bool qsa_pairs = qsa_tiles_be && ggml_moe_cache.qsa_list &&
+        ggml_moe_cache.qsa_list(mctx_hyb->get_attn()->type_k(), mctx_hyb->get_attn()->type_v(), (int) hparams.n_embd_head_k(),
+            (int) n_head, (int) n_head_kv);
+    static const bool min_kv_env = getenv("LLAMA_QSA_QUERY_MIN_KV") != nullptr;
+    int32_t qsa_cols = qsa_list || (qsa_pairs && qsa_tile_cols_forced() == 0 && !min_kv_env && n_kv > 16384) ? 1 : qsa_tile_cols(n_kv);
     // tiles of 16 queries (a mask of n_kv x n_tokens F16 while n_kv is under qsa_query_min_kv: the first batches of a prompt)
     // only within the room ubatch_fit left above its line, measured at a full context, where the attention takes lists:
     // else lists here too (a ubatch of 4096 at 12k - 16k cells took 545 MiB against the 424 of all the others, which the
@@ -1669,7 +1683,9 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
     // with the tile mask of its own queries (their selections by the indexer's slices inside it); build_layer_attn then
     // runs the query projection, the attention, its gate and the output projection slice by slice
     static const int64_t att_slice = [] { const char * e = getenv("LLAMA_QSA_ATT_SLICE"); return e ? (int64_t) atoll(e) & ~(int64_t) 15 : (int64_t) 4096; }();
-    if (qsa_tiles && att_slice > 0 && att_slice < n_tokens && pos_mode && cparams.flash_attn) {
+    res_d.kv_pairs = qsa_pairs && qsa_cols == 1;
+    // (a batch a little over a slice is not cut: -ub 4096 takes up to 4224 tokens, two halves cost more than they save)
+    if (qsa_tiles && att_slice > 0 && att_slice + att_slice/4 < n_tokens && pos_mode && cparams.flash_attn) {
         res_d.tiles_slice = [=, this](int64_t t0, int64_t n) {
             ggml_tensor * sel_s   = nullptr;
             ggml_tensor * score_s = nullptr;
@@ -2042,7 +2058,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_qsa_sliced(
 
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
-    const bool kv_direct = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0;
+    const bool kv_direct = k->type == GGML_TYPE_Q8_0 && (v->type == GGML_TYPE_Q4_0 || (v->type == GGML_TYPE_Q8_0 && sel.kv_pairs));
     if (ggml_is_quantized(k->type) && !kv_direct) {
         k = ggml_cast(ctx0, k, GGML_TYPE_F16);
     }
@@ -2642,6 +2658,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t hc_dim  = hc * n_embd;
 
     ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);
+    if (n_tokens <= 8) {   // before the gate's nodes: ggml-cuda then computes all that follows in two kernels (ggml_cuda_ple_match)
+        ggml_build_forward_expand(gf, value);
+    }
 
     // both norms group over one hc stream, with a [n_embd, hc] weight
     auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w, int64_t nt = -1) {
