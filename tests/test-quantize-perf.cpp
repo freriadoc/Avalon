@@ -125,7 +125,8 @@ static void usage(char * argv[]) {
         const auto * qfns     = ggml_get_type_traits(type);
         const auto * qfns_cpu = ggml_get_type_traits_cpu(type);
         if (ggml_type_name(type) != NULL) {
-            if (qfns_cpu->from_float && qfns->to_float) {
+            // a type without a dot product only stores the KV cache (KV4)
+        if (qfns_cpu->from_float && qfns->to_float && qfns_cpu->vec_dot) {
                 printf(" %s", ggml_type_name(type));
             }
         }
@@ -270,7 +271,8 @@ int main(int argc, char * argv[]) {
             continue;
         }
 
-        if (qfns_cpu->from_float && qfns->to_float) {
+        // a type without a dot product only stores the KV cache (KV4)
+        if (qfns_cpu->from_float && qfns->to_float && qfns_cpu->vec_dot) {
             printf("%s\n", ggml_type_name(type));
 
             ggml_quantize_init(type);

@@ -4953,7 +4953,7 @@ private:
                     const int32_t short_max  = spec ? std::min(8, common_speculative_n_max(spec.get()) + 1) : 0;
                     const int32_t short_read = short_max >= 4 && slot.can_speculate() ? (short_env >= 0 ? short_env : dense_tgt ? 0 : 64) : 0;
                     const bool short_win = short_read > 0 && slot.stats.n_prompt_cached > 0 && params_base.n_parallel == 1 && !has_mtmd &&
-                        slot.task->n_tokens() - slot.stats.n_prompt_cached <= short_read;
+                        slot.task->n_tokens() - (int32_t) slot.stats.n_prompt_cached <= short_read;
                     if (short_win) {
                         const int32_t pos = slot.prompt.n_tokens();
                         int32_t r = slot.task->n_tokens() - pos;
