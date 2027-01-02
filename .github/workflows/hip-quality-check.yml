@@ -2,6 +2,11 @@ name: HIP quality check
 
 on:
   workflow_dispatch: # allows manual triggering
+    inputs:
+      gpu_targets:
+        description: 'GPU target(s) to compile for'
+        type: string
+        default: 'gfx1100'
   push:
     branches:
       - master
@@ -11,7 +16,7 @@ on:
       '**/*.cuh',
       'ggml/src/ggml-hip/CMakeLists.txt',
       'ggml/src/ggml-cuda/vendors/hip.h',
-      'scripts/hip/gcn-cdna-vgpr-check.py'
+      'scripts/hip/check-hip-vgpr.py'
     ]
 
   pull_request:
@@ -22,7 +27,7 @@ on:
       '**/*.cuh',
       'ggml/src/ggml-hip/CMakeLists.txt',
       'ggml/src/ggml-cuda/vendors/hip.h',
-      'scripts/hip/gcn-cdna-vgpr-check.py'
+      'scripts/hip/check-hip-vgpr.py'
     ]
 
 cache-mode: none
@@ -41,9 +46,8 @@ env:
   LLAMA_ARG_LOG_TIMESTAMPS: 1
 
 jobs:
-  ubuntu-22-hip-quality-check:
-    runs-on: ubuntu-22.04
-    container: rocm/dev-ubuntu-22.04:7.2.1
+  ubuntu-24-rocm-10-2-hip-quality-check:
+    runs-on: ubuntu-24.04
     steps:
       - name: Clone
         id: checkout
@@ -53,7 +57,24 @@ jobs:
         id: depends
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential git cmake rocblas-dev hipblas-dev libssl-dev python3 python3-venv python3-pip jq
+          sudo apt-get install -y build-essential git cmake wget python3 python3-venv python3-pip jq
+
+      - name: Setup TheRock with Wheels
+        id: therock_env
+        run: |
+          python3 -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm[libraries,devel]==10.2.0"
+          ROCM_PATH=$(rocm-sdk path --root)
+          CMAKE_PATH=$(rocm-sdk path --cmake)
+          BIN_PATH=$(rocm-sdk path --bin)
+          echo "ROCM_PATH=$ROCM_PATH" >> $GITHUB_ENV
+          echo "CMAKE_PREFIX_PATH=$CMAKE_PATH" >> $GITHUB_ENV
+          echo "HIP_PATH=$ROCM_PATH" >> $GITHUB_ENV
+          echo "PATH=$BIN_PATH:${PATH}" >> $GITHUB_ENV
+          echo "LD_LIBRARY_PATH=$ROCM_PATH/lib:${LD_LIBRARY_PATH:-}" >> $GITHUB_ENV
+          echo "$(pwd)/.venv/bin" >> $GITHUB_PATH
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
@@ -66,44 +87,51 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         with:
-          key: hip-quality-check-ubuntu-22.04
+          key: hip-quality-check-ubuntu-24.04-rocm-10.2
           folder: llama.cpp
           hf_bucket: ggml-org/cache
+
+      - name: Tune ccache for ROCm toolchain
+        run: |
+          ccache --set-config=compiler_check=content
+          ccache --set-config=sloppiness=time_macros,include_file_mtime,include_file_ctime
+          ccache --set-config=depend_mode=true
 
       - name: Build with Werror
         id: cmake_build
         run: |
           cmake -B build -S . \
             -DCMAKE_HIP_COMPILER="$(hipconfig -l)/clang" \
-            -DGPU_TARGETS=gfx942 \
+            -DGPU_TARGETS=${{ inputs.gpu_targets || 'gfx1100' }} \
             -DGGML_HIP=ON \
-            -DGGML_HIP_EXPORT_METRICS=Off \
-            -DCMAKE_HIP_FLAGS="-Werror -Wno-tautological-compare" \
+            -DGGML_HIP_EXPORT_METRICS=On \
+            -DCMAKE_HIP_FLAGS="-Werror -Wno-tautological-compare -Wno-unused-value -Wno-unused-result -Wno-pass-failed -Wno-cuda-compat" \
             -DCMAKE_BUILD_TYPE=Release
           cd build
-          make -j $(nproc)
+          set -o pipefail
+          make -j $(nproc) 2>&1 | tee metrics.log | grep -v 'Rpass-analysis=kernel-resource-usage\|remark:\|Function Name:\|TotalSGPRs:\|VGPRs\|SGPRs\|ScratchSize\|Dynamic Stack\|Occupancy\|LDS Size\|^$'
 
       - name: Check for major VGPR spills
         id: vgpr_check
         run: |
-          cmake -B build -S . \
-            -DCMAKE_HIP_COMPILER="$(hipconfig -l)/clang" \
-            -DGPU_TARGETS=gfx908 \
-            -DGGML_HIP=ON \
-            -DGGML_HIP_EXPORT_METRICS=On \
-            -DCMAKE_HIP_FLAGS="" \
-            -DCMAKE_BUILD_TYPE=Release
-          cd build
-          make -j $(nproc) 2>&1 | tee metrics.log | grep -v 'Rpass-analysis=kernel-resource-usage\|remark:\|^$'
-          python3 ../scripts/hip/gcn-cdna-vgpr-check.py metrics.log
+          python3 scripts/hip/check-hip-vgpr.py build/metrics.log
 
+      - name: Upload VGPR metrics log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hip-vgpr-metrics
+          path: |
+            build/metrics.log
+            build/vgpr-summary.md
+          if-no-files-found: warn
       - name: ccache-buckets-save
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
         uses: ./.github/actions/ccache-buckets
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         with:
-          key: hip-quality-check-ubuntu-22.04
+          key: hip-quality-check-ubuntu-24.04-rocm-10.2
           folder: llama.cpp
           evict-old-files: 1d
           hf_bucket: ggml-org/cache

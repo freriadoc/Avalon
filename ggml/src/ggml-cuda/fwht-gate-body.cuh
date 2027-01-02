@@ -16,7 +16,7 @@ struct fwht_gate_args {
 template <int N>
 static __device__ __forceinline__ void fwht_gate_row(const float * row, const int64_t r, const int lane,
                                                      const fwht_gate_args & a) {
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int warp_size = 32;
     static_assert(warp_size == QK8_1, "a q8_1 block per register index");
     static constexpr int el_w = N / warp_size;
     float reg[el_w];

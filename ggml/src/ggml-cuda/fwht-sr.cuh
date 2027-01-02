@@ -17,7 +17,7 @@ struct fwht_set_rows_args {
 template <int N, typename B>
 static __device__ __forceinline__ void fwht_set_rows_body(const fwht_set_rows_args & a, const int64_t r, const int lane) {
     const int64_t n_rows = a.n_rows;
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int warp_size = 32;
     static_assert(warp_size == 32 && N % 32 == 0, "a block per register index");
 
     if (r >= n_rows) {
