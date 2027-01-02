@@ -5297,7 +5297,14 @@ static bool ggml_cuda_gdn_absorbs_gather(const ggml_cgraph * cgraph, int idx, bo
                 return false;
             }
         }
-        // nothing may write the cache or the indices before the GDN has read them
+        // nothing may write the cache or the indices before the GDN has read them. The copy of the other sequences' states
+        // (llm_graph_context::build_rs, several slots of which only some are in the batch) writes it, which the graph alone
+        // tells: left unallocated, each layer's state took device memory of its own at every such batch (6 - 9 MiB a layer,
+        // Qwen3.8 with 4 slots: out of memory)
+        if (plan && gdn_idx < 0 && n->view_src != nullptr && n->view_src == (src->view_src ? src->view_src : src) &&
+                !ggml_cuda_is_view_or_noop(n) && ggml_nbytes(n) > 0) {
+            return false;
+        }
         if (!plan && gdn_idx < 0 && !ggml_cuda_is_view_or_noop(n) && ggml_cuda_node_writes_into(n, src_lo, src_hi, ids_lo, ids_hi)) {
             return false;
         }
