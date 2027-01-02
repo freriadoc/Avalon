@@ -153,7 +153,7 @@ private:
 
 namespace strata::kernels::s26ts {
 
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)   // (permlanex16 / DPP row_xmask: gfx10+ only)
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(__gfx906__)   // (permlanex16 / DPP row_xmask: gfx10+ only; gfx906 usa el fallback __shfl_xor_sync)
 __device__ __forceinline__ float xmov16(float v) {
     return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u,
                                                        false, false));
@@ -165,7 +165,7 @@ __device__ __forceinline__ float xmov(float v) {
 }
 #else
 template <int O>
-__device__ __forceinline__ float xmov(float v) { return __shfl_xor_sync(0xffffffffu, v, O); }
+__device__ __forceinline__ float xmov(float v) { return __shfl_xor_sync(0xffffffffu, v, O, 32); }
 #endif
 
 __host__ __device__ constexpr int pow2_ceil(int t) { return t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : t <= 8 ? 8 : t <= 16 ? 16 : 32; }

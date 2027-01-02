@@ -278,6 +278,10 @@ static const ggml_tensor * fwht_gate_root(const ggml_tensor * t) {
 
 // nodes i (fwht), cont, sigmoid, mul; views and reshapes may sit in between
 static bool fwht_gate_match(const ggml_cgraph * cgraph, int i, int idx[4]) {
+    // wave32-only: el kernel fusionado (fwht_gate_row) asume 32 lanes; en wave64 cae a las ops genericas
+    if (ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
+        return false;
+    }
     const ggml_tensor * mm = cgraph->nodes[i];
     if (!ggml_cuda_op_mul_mat_use_fwht(mm) || mm->ne[0] != 64 || mm->src[1]->type != GGML_TYPE_F32) {
         return false;
@@ -428,8 +432,12 @@ static bool fwht_set_rows_match(const ggml_cgraph * cgraph, int i, int * sr_idx)
 // writes the rotation
 static bool fwht_set_rows_fusable(const ggml_cgraph * cgraph, int i, int * sr_idx) {
     static const bool disabled = getenv("GGML_CUDA_DISABLE_FWHT_SET_ROWS") != nullptr;
+    // wave32-only: fwht_set_rows_body asume 32 lanes; en wave64 cae a fwht + set_rows genericos
+    if (disabled || ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
+        return false;
+    }
     int k;
-    if (disabled || !fwht_set_rows_match(cgraph, i, &k)) {
+    if (!fwht_set_rows_match(cgraph, i, &k)) {
         return false;
     }
     int nodes[8];
