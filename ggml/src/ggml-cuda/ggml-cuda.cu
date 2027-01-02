@@ -14721,12 +14721,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_host_rows_task") == 0) {
         return (void *)ggml_cuda_host_rows_task;
     }
-    // the DFlash2 drafter on the GPU (dflash2.cu, Strata's round); none under the HRX runtime: its drafts there have nothing
-    // to do with the target's (13 Dec., 7900 XT, Qwen4-35B-A3B: acceptance 0, the first draft never the ggml drafter's, 0.1
-    // of the top-16 in common, with or without its graph, the taps through the host or coherent mapped memory; cause not
-    // found). Without these entry points LLAMA_DFLASH_PACK is ignored and the ggml drafter runs on the card.
-    // GGML_CUDA_DFLASH2_HRX=1 (test, 15 Dec.): offered under HRX too (its kernel arguments at 8 mod 16 were read wrong,
-    // ROCm/hrx-system#3846, fixed upstream by #3875)
+    // the DFlash2 drafter on the GPU (dflash2.cu, Strata's round); not under the HRX runtime by default: no faster than the ggml
+    // drafter there (2 Jan. 2027, RX 7900 XT, 2 servers each, t/s native / ggml: Qwen3.8 114 / 119 short, 106 / 115 after 30k;
+    // Qwen4 262 / 279 and 229 / 229). Without these entry points LLAMA_DFLASH_PACK is ignored and the ggml drafter runs on the
+    // card. GGML_CUDA_DFLASH2_HRX=1: offered (its acceptance is the ggml drafter's since ROCm/hrx-system#3875; 0 before, its
+    // kernel arguments at 8 mod 16 read wrong, #3846)
     static const bool df2_hrx = getenv("GGML_CUDA_DFLASH2_HRX") && atoi(getenv("GGML_CUDA_DFLASH2_HRX")) != 0;
     if (!ggml_cuda_runtime_is_hrx() || df2_hrx) {
         static const struct { const char * n; void * f; } df2[] = {
