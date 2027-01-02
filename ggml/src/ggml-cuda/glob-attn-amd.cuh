@@ -152,8 +152,8 @@ static __global__ void __launch_bounds__(GA_NW*32) k_ga(const ga_args A) {
 #pragma unroll
             for (int p = 0; p < 4; ++p) { const uint32_t w = ga_get(K[p], G); lo[p] = w & 0x0f0f0f0fu; hi[p] = (w >> 4) & 0x0f0f0f0fu; }
             wa_v8i c = {};
-            c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, *reinterpret_cast<const wa_v4i *>(lo), true, *reinterpret_cast<const wa_v4i *>(&Q[2*G]), c, false);
-            c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, *reinterpret_cast<const wa_v4i *>(hi), true, *reinterpret_cast<const wa_v4i *>(&Q[2*G + 1]), c, false);
+            c = WA_WMMA_I8(false, *reinterpret_cast<const wa_v4i *>(lo), true, *reinterpret_cast<const wa_v4i *>(&Q[2*G]), c, false);
+            c = WA_WMMA_I8(false, *reinterpret_cast<const wa_v4i *>(hi), true, *reinterpret_cast<const wa_v4i *>(&Q[2*G + 1]), c, false);
 #pragma unroll
             for (int r = 0; r < 8; ++r) { const uint32_t w = ga_get(rk[r], G); si[r] = __mul24((int) (w & 0x1fff), c[r]) + si[r]; si[r] = (int) (int16_t) (w >> 16)*(int) (int16_t) qg[G] + si[r]; }
         }
@@ -208,7 +208,7 @@ static __global__ void __launch_bounds__(GA_NW*32) k_ga(const ga_args A) {
                 const uint32_t w0 = ga_get(V[dt >> 1], (dt & 1)*2), w1 = ga_get(V[dt >> 1], (dt & 1)*2 + 1);
                 const uint32_t cv[4] = { w0 & 0x0f0f0f0fu, w1 & 0x0f0f0f0fu, (w0 >> 4) & 0x0f0f0f0fu, (w1 >> 4) & 0x0f0f0f0fu };
                 wa_v8i c = {};
-                c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, *reinterpret_cast<const wa_v4i *>(cv), false, *reinterpret_cast<const wa_v4i *>(P), c, false);
+                c = WA_WMMA_I8(false, *reinterpret_cast<const wa_v4i *>(cv), false, *reinterpret_cast<const wa_v4i *>(P), c, false);
 #pragma unroll
                 for (int r = 0; r < 8; ++r) o[dt][r] += (float) c[r]*sc;
             }
