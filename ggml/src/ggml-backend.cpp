@@ -9,6 +9,7 @@
 #endif
 
 #include "ggml-backend.h"
+#include "ggml-kf4.h"
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
@@ -1141,7 +1142,7 @@ struct ggml_backend_sched_plan {
 
 // as many as the small graphs a context keeps (LLAMA_GRAPH_SMALL_MAX_SHAPES): at 8, the prompt's tail lost its plan to
 // the 8 verification sizes of a DFlash2 draft of 7 at every request (12 - 13 ms, 18 Dec.)
-#define GGML_SCHED_MAX_PLANS 32
+#define GGML_SCHED_MAX_PLANS 64
 
 static void ggml_backend_sched_plan_free(struct ggml_backend_sched_plan * p);
 
@@ -1251,6 +1252,9 @@ struct ggml_backend_sched {
     // GGML_CUDA_MOE_RING_PREFILL: the hosted blocks of more routed rows than this are the ring's (a prompt's blocks the
     // hosted path does not take); the others are computed by the hosted path, no ring. INT64_MAX: none
     int64_t moe_hosted_ring_rows;
+    // ggml_backend_sched_queue_copy: the copy that waits for the backend's next split (-1: none)
+    int queued_backend_id;
+    struct ggml_tensor queued_dst, queued_src;
     // a prompt's graph: a MoE block of 128 tokens or more (the prefill ring's), ggml_moe_cache.cpu_team_spin
     bool moe_prompt_graph;
 
@@ -1600,7 +1604,8 @@ static ggml_tensor * ggml_backend_sched_split_head(const struct ggml_backend_sch
 }
 
 static int ggml_backend_sched_ring_backend(ggml_backend_sched_t sched, int split_id) {
-    if (sched->moe_cache_guest || !sched->prefetch_experts) {
+    // INT64_MAX: no block of this graph beyond the hosted limits, its nodes are not walked (once a split and a pass)
+    if (sched->moe_cache_guest || !sched->prefetch_experts || sched->moe_hosted_ring_rows == INT64_MAX) {
         return -1;
     }
     const ggml_backend_sched_split * split = &sched->splits[split_id];
@@ -1685,9 +1690,10 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
         // copied the whole layer into pool memory: out of memory, #49)
         const bool ring_block = ring_prefill && ids->ne[1] >= 128 && ggml_sched_ring_layer(gate->src[0]);
         // a block the cache does not hold (a tensor under its floor: the IQ3_S GGUF's Q2_0 down, 450 KiB an expert
-        // under 512): ggml-cuda cannot host it, it runs on the CPU (before: an abort in ggml-cuda at the first graph)
-        if (ggml_moe_cache.hosts &&
-                !ggml_moe_cache.hosts(sched->moe_cache_session, gate->src[0]->data, up->src[0]->data, down->src[0]->data)) {
+        // under 512), or whose gate and up differ in type (llama-quantize's Q4_K_M of Qwen4: 6 layers Q4_K + Q5_K):
+        // ggml-cuda cannot host it, it runs on the CPU (before: an abort in ggml-cuda at the first graph)
+        if (gate->src[0]->type != up->src[0]->type || (ggml_moe_cache.hosts &&
+                !ggml_moe_cache.hosts(sched->moe_cache_session, gate->src[0]->data, up->src[0]->data, down->src[0]->data))) {
             i += 3;
             continue;
         }
@@ -1725,8 +1731,11 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
     // prefetch: RX 7900 XT, PCIe 3.0, -ub 9536, MTP, prompts of ~295 / 440 / 647 tokens read in 3.1 - 3.6 s through the
     // ring against 1.3 - 1.5 / 1.7 - 1.9 / 2.3 - 2.7 s hosted; they meet at ~800 tokens, the hosted path's 8191 rows
     // (12 Nov.; seen on an RX 6800 XT too, #46)
+    // KF4 experts in tiles: the card reads those the cache does not hold in RAM, and only the hosted path's kernels read tiles.
+    // The prefetch took the blocks of 64 to 127 tokens (512 routed rows, the ring starts at 128): an abort in ggml-cuda
+    const bool kf4_tiles = ggml_kf4_tiles();
     for (const auto & c : candidates) {
-        if (c.rows <= limit || c.ring || c.rows < c.floor) {
+        if (c.rows <= limit || c.ring || c.rows < c.floor || (kf4_tiles && c.gate->src[0]->type == GGML_TYPE_KF4)) {
             sched->moe_hosted->insert(c.gate);
             sched->moe_hosted->insert(c.up);
             sched->moe_hosted->insert(c.down);
@@ -2477,18 +2486,40 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
         // the re-allocation may cause the split inputs to be moved to a different address
         // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
-        for (int i = 0; i < sched->n_backends; i++) {
-            ggml_backend_synchronize(sched->backends[i]);
+        // One device and nothing of it computed or read by the host while it works (no expert cache): the graph still running keeps its
+        // addresses, this one's work is queued behind it, and the copies of its inputs are over (user_inputs_done, waited for at the end
+        // of its launch). The wait is then only for a buffer that is freed, and the host prepares a prompt's next batch while the device
+        // computes (16 to 40 ms a batch, RTX 3090). GGML_SCHED_ALLOC_AHEAD=0: waits
+        static const bool ahead_env = !getenv("GGML_SCHED_ALLOC_AHEAD") || atoi(getenv("GGML_SCHED_ALLOC_AHEAD")) != 0;
+        const bool ahead = ahead_env && sched->n_backends == 2 && sched->n_copies == 1 && !sched->moe_cache_session && !backend_ids_changed && !fit &&
+            sched->n_splits <= 4 && sched->user_inputs_done[0] != NULL && !sched->callback_eval;
+        const auto wait_all = [](void * data) {
+            ggml_backend_sched_t s = (ggml_backend_sched_t) data;
+            for (int i = 0; i < s->n_backends; i++) {
+                ggml_backend_synchronize(s->backends[i]);
+            }
+        };
+        if (!ahead) {
+            wait_all(sched);
         }
+        ggml_gallocr_set_before_free(sched->galloc, ahead ? +wait_all : NULL, sched);
         // compute buffers may be borrowed from the cache: no entry may still be pinned
         ggml_backend_sched_prefill_unpin(sched);
 
         // this graph runs next: a buffer borrowed from the cache may shrink to what it needs
         ggml_gallocr_set_shrink(sched->galloc, true);
         ggml_gallocr_set_shrink_fit(sched->galloc, fit);
-        const bool reserved = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+        bool reserved = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
         ggml_gallocr_set_shrink_fit(sched->galloc, false);
         ggml_gallocr_set_shrink(sched->galloc, false);
+        // a small ubatch over a long context may need more than the card has left (a chat turn of 23 tokens after 248k: 215 MiB with 146
+        // free, and the request failed): the worst case's buffers, idle then, hold it
+        if (!reserved && sched->galloc != sched->galloc_main) {
+            GGML_LOG_WARN("%s: no room for a small graph's own buffers, the prompt's are used\n", __func__);
+            wait_all(sched);
+            sched->galloc = sched->galloc_main;
+            reserved = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+        }
         if (!reserved) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
@@ -2592,7 +2623,8 @@ static bool ggml_backend_sched_graph_prefetches(ggml_backend_sched_t sched) {
     if (!sched->prefetch_experts || sched->callback_eval) {
         return false;
     }
-    if (ggml_backend_sched_ring_prefill()) {
+    // no block of this graph beyond the hosted limits (every generation graph): its nodes are not walked again at each pass
+    if (ggml_backend_sched_ring_prefill() && sched->moe_hosted_ring_rows != INT64_MAX) {
         for (int i = 0; i < sched->n_splits; i++) {
             if (ggml_backend_sched_ring_backend(sched, i) >= 0) {
                 return true;
@@ -3460,6 +3492,21 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             ggml_backend_synchronize(split_backend);
                         }
                     }
+                    // small results of a CPU split (a generated token's embeddings): with the user inputs, in their single launch,
+                    // under the same guarantee as the asynchronous copy below (nothing writes there again before this backend is done)
+                    if (batch_inputs && !shared_copy && !split_is_cpu && sched->set_tensors_async[split_backend_id] && split_backend->iface.set_tensor_async &&
+                            input_backend != split_backend && ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                            input->buffer && ggml_backend_buffer_is_host(input->buffer) && ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) &&
+                            input_cpy->buffer && ggml_backend_buffer_get_type(input_cpy->buffer) == ggml_backend_get_default_buffer_type(split_backend) &&
+                            ggml_backend_buffer_get_usage(input->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS && ggml_nbytes(input) <= batch_max_bytes) {
+                        if (ggml_nbytes(input) > 0) {
+                            if (batch_n == batch_max) {
+                                batch_flush();
+                            }
+                            batch_dst[batch_n]   = input_cpy;
+                            batch_src[batch_n++] = input;
+                        }
+                    } else
                     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
                     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
                     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
@@ -3477,7 +3524,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (sched->queued_backend_id == split_backend_id) {
+            if (batch_n == batch_max) {
+                batch_flush();
+            }
+            batch_dst[batch_n]   = &sched->queued_dst;
+            batch_src[batch_n++] = &sched->queued_src;
+        }
         batch_flush();
+        if (sched->queued_backend_id == split_backend_id) {
+            sched->queued_backend_id = -1;
+        }
         if (copies_backend) {
             ggml_backend_synchronize(copies_backend);
         }
@@ -3668,6 +3725,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(backends[n_backends - 1])) == GGML_BACKEND_DEVICE_TYPE_CPU);
 
     struct ggml_backend_sched * sched = (ggml_backend_sched *) calloc(1, sizeof(struct ggml_backend_sched));
+    sched->queued_backend_id = -1;
 
     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
     sched->debug = GGML_SCHED_DEBUG ? atoi(GGML_SCHED_DEBUG) : 0;
@@ -4623,6 +4681,27 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     sched->is_alloc = true;
 
+    return true;
+}
+
+bool ggml_backend_sched_queue_copy(ggml_backend_sched_t sched, ggml_backend_t backend, const struct ggml_tensor * dst, ggml_backend_buffer_t src_buf, void * src, size_t offs, size_t size) {
+    const int id = ggml_backend_sched_backend_id(sched, backend);
+    if (id < 0 || sched->queued_backend_id >= 0 || !sched->set_tensors_async[id] || !src_buf || size == 0 || size > 4096 ||
+            ggml_backend_buffer_get_type(src_buf) != ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend))) {
+        return false;
+    }
+    ggml_tensor t = *dst;
+    t.type  = GGML_TYPE_I8;
+    t.ne[0] = (int64_t) size;
+    t.ne[1] = t.ne[2] = t.ne[3] = 1;
+    t.nb[0] = 1;
+    t.nb[1] = t.nb[2] = t.nb[3] = size;
+    sched->queued_dst        = t;
+    sched->queued_dst.data   = (char *) dst->data + offs;
+    sched->queued_src        = t;
+    sched->queued_src.data   = src;
+    sched->queued_src.buffer = src_buf;
+    sched->queued_backend_id = id;
     return true;
 }
 

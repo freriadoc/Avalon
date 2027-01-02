@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "ggml-kf4.h"
 #include "llama-q4g-repack.h"
 
 #include "ggml-alloc.h"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
@@ -17,6 +19,7 @@
 #include <mutex>
 #include <regex>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_set>
 
@@ -922,6 +925,17 @@ llama_model_loader::llama_model_loader(
             }
         }
 
+        // routed experts in the tiles of the CUDA kernels: nothing else reads them
+        bool kf4_tiles = false;
+        if (get_key("avalon.kf4_tiles", kf4_tiles, false) && kf4_tiles) {
+            ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+            auto has_tiles = reg ? (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_has_kf4_tiles") : nullptr;
+            if (!has_tiles || !has_tiles()) {
+                throw std::runtime_error("the experts of this KF4 file are laid out for NVIDIA cards from the RTX 30 series on: use an IQ4_K file on this machine");
+            }
+            ggml_set_kf4_tiles(true);
+        }
+
         LLAMA_LOG_INFO("%s: Dumping metadata keys/values. Note: KV overrides do not apply in this output.\n", __func__);
 
         for (int i = 0; i < n_kv; i++) {
@@ -1047,6 +1061,20 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
     }
 
     return cur;
+}
+
+// whether q4_K tensors are loaded as q4_g where every block allows it: LLAMA_Q4K_AS_Q4G=1 / 0, by default where the GPU has the
+// kernels of q4_g tiles (NVIDIA from Ampere on, RDNA3)
+static bool q4g_enabled(const char * name) {
+    if (const char * env = getenv(name)) {
+        return atoi(env) != 0;
+    }
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    if (!reg) {
+        reg = ggml_backend_reg_by_name("ROCm");
+    }
+    auto has_tiles = reg ? (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_has_q4g_tiles") : nullptr;
+    return has_tiles && has_tiles();
 }
 
 // LLAMA_Q4K_AS_Q4G: whether the device of buft runs a q4_g MUL_MAT (CPU and CUDA / HIP do; Vulkan, Metal, SYCL and
@@ -1608,11 +1636,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
     }
 
-    // LLAMA_Q4K_AS_Q4G=1: a q4_K tensor in a device buffer whose every block has its 8 sub-block scales 1 and its 8 mins
+    // q4g_enabled: a q4_K tensor in a device buffer whose every block has its 8 sub-block scales 1 and its 8 mins
     // equal (Meta's INT4 Muse Glimmer): loaded as q4_g, the same dequantized values in 136 bytes a block instead of 144.
     // 2D only: the 3D tensors of the experts stay q4_K (MUL_MAT_ID and the MoE cache do not run q4_g). The decision must
     // not depend on the load mode or on the memory-fit pass (no_alloc), or --fit would count other sizes than the load's
-    static const bool q4g_on = getenv("LLAMA_Q4K_AS_Q4G") && atoi(getenv("LLAMA_Q4K_AS_Q4G")) != 0;
+    static const bool q4g_on = q4g_enabled("LLAMA_Q4K_AS_Q4G");
     if (q4g_on && cur->type == GGML_TYPE_Q4_K && !(flags & TENSOR_ALLOW_RESHAPE) && !(flags & TENSOR_DUPLICATED) && !is_lazy &&
             cur->ne[2] == 1 && cur->ne[3] == 1 && !ggml_backend_buft_is_host(buft) && ggml_is_contiguous(cur) && !packed_view &&
             q4g_buft_supported(buft)) {
@@ -1626,6 +1654,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
             q4g_from_q4k.insert(tn.str());
         }
+    }
+
+    // the layers of Qwen4's DFlash2 draft in 4 bits, as QEngine does at load (MIT, github.com/bpx03/qengine): a draft's precision
+    // moves the acceptance only, every token is the target's. Not fc, the head nor the selector (not blk.*)
+    static const bool q4g_draft_on = q4g_enabled("LLAMA_DRAFT_AS_Q4G");
+    if (q4g_draft_on && arch_name == "dflash" && hparams.n_embd == 2048 && hparams.dflash_selector_top_k > 0 && (cur->type == GGML_TYPE_Q8_0 || cur->type == GGML_TYPE_BF16) &&
+            tn.str().compare(0, 4, "blk.") == 0 && !(flags & TENSOR_ALLOW_RESHAPE) && !(flags & TENSOR_DUPLICATED) && !is_lazy &&
+            cur->ne[0] % 512 == 0 && cur->ne[1] >= 256 && cur->ne[1] % 16 == 0 && cur->ne[2] == 1 && cur->ne[3] == 1 &&
+            !ggml_backend_buft_is_host(buft) && ggml_is_contiguous(cur) && q4g_buft_supported(buft)) {
+        t_meta.type  = GGML_TYPE_Q4_G;
+        t_meta.nb[0] = ggml_type_size(GGML_TYPE_Q4_G);
+        t_meta.nb[1] = ggml_row_size(GGML_TYPE_Q4_G, t_meta.ne[0]);
+        t_meta.nb[2] = t_meta.nb[3] = t_meta.nb[1]*t_meta.ne[1];
+        q4g_draft.insert(tn.str());
     }
 
     ggml_context * ctx = ctx_for_buft(buft);
@@ -1663,6 +1705,9 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
     if (!q4g_from_q4k.empty()) {
         LLAMA_LOG_INFO("%s: %zu Q4_K tensors loaded as Q4_G (one scale and min a block; the same values)\n", __func__, q4g_from_q4k.size());
+    }
+    if (!q4g_draft.empty()) {
+        LLAMA_LOG_INFO("%s: the draft's %zu layer weights quantized to 4 bits (LLAMA_DRAFT_AS_Q4G=0: as they are)\n", __func__, q4g_draft.size());
     }
     if (n_created > n_tensors) {
         throw std::runtime_error(format("%s: too many tensors created; expected %d, got %d", __func__, n_tensors, n_created));
@@ -2038,6 +2083,45 @@ bool llama_model_loader::load_all_data(
             std::vector<no_init<uint8_t>> packed(ggml_nbytes(cur));
             llama_q4g::repack(src, packed.data(), nblocks);
             ggml_backend_tensor_set(cur, packed.data(), 0, ggml_nbytes(cur));
+            size_done += n_src;
+            continue;
+        }
+
+        // a draft's layer weight, stored as q8_0 or bf16, quantized to q4_g (LLAMA_DRAFT_AS_Q4G)
+        if (q4g_draft.count(ggml_get_name(cur))) {
+            const int64_t n_col = cur->ne[0], n_row = cur->ne[1];
+            const size_t  n_src = ggml_nbytes(weight->tensor), row_src = weight->tensor->nb[1], row_dst = cur->nb[1];
+            const ggml_type type = weight->tensor->type;
+            std::vector<no_init<uint8_t>> raw;
+            const uint8_t * src;
+            if (use_mmap || lazy.has(cur)) {
+                src = (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs;
+            } else {
+                raw.resize(n_src);
+                files.at(weight->idx)->seek(weight->offs, SEEK_SET);
+                files.at(weight->idx)->read_raw(raw.data(), n_src);
+                src = (const uint8_t *) raw.data();
+            }
+            std::vector<uint8_t> packed(ggml_nbytes(cur));
+            std::atomic<int64_t> next{0};
+            const auto work = [&]() {
+                std::vector<float> x(n_col);
+                for (int64_t r; (r = next.fetch_add(1)) < n_row;) {
+                    ggml_get_type_traits(type)->to_float(src + r * row_src, x.data(), n_col);
+                    for (int64_t b = 0; b < n_col / llama_q4g::QK; ++b) {
+                        llama_q4g::quantize_block(x.data() + b * llama_q4g::QK, packed.data() + r * row_dst + b * sizeof(llama_q4g::block_q4_g_raw));
+                    }
+                }
+            };
+            std::vector<std::thread> workers;
+            for (unsigned i = 1; i < std::min(16u, std::thread::hardware_concurrency()); ++i) {
+                workers.emplace_back(work);
+            }
+            work();
+            for (auto & w : workers) {
+                w.join();
+            }
+            ggml_backend_tensor_set(cur, packed.data(), 0, packed.size());
             size_done += n_src;
             continue;
         }

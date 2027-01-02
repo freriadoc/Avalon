@@ -405,6 +405,8 @@ extern "C" {
 
         enum ggml_type type_k_swa; // data type for K cache of the SWA layers, GGML_TYPE_COUNT = same as type_k [EXPERIMENTAL]
         enum ggml_type type_v_swa; // data type for V cache of the SWA layers, GGML_TYPE_COUNT = same as type_v [EXPERIMENTAL]
+        bool kv_type_default;      // type_k and type_v were not chosen (f16 as they stand): a model with a cache format of its own may take it
+                                   // (Muse Glimmer: the trained 4-bit rows of its full-attention layers, GGML_TYPE_KV4). false: as given
 
         enum llama_moe_cache_mode moe_cache_mode; // runtime MoE expert cache mode
         size_t moe_cache_budget_mib;               // 0 uses the provider's available-memory budget

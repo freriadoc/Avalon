@@ -240,6 +240,9 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    // no media chunk: get_raw_tokens() is the text
+    bool text_only() const { return map_idx_to_media.empty(); }
+
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 
@@ -260,6 +263,10 @@ public:
     std::string detokenize(const llama_context * ctx, bool special) const;
 
     size_t get_common_prefix(const server_tokens & b) const;
+
+    // where the text of these tokens is the text of the cached ones split otherwise, take the cached tokens (a model does not always write the
+    // tokenizer's own split: quotes, dashes, emojis). The spans follow. Returns the number of places replaced
+    size_t keep_split(const server_tokens & cached, const llama_vocab * vocab, common_chat_msg_spans & spans);
 
     // split the tokens into message spans, skipping over media chunks
     common_chat_msg_spans find_message_spans(const common_chat_msg_delimiters & delims) const;

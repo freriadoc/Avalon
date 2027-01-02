@@ -256,6 +256,8 @@ public:
     // positions for every cell, the live counts read on the device (layout_meta); needs the layout on the device
     bool kpool_fixed(const llama_ubatch & ubatch) const;
     uint32_t get_n_kpool_fixed() const;
+    // no more complete blocks than the indexer's top-k: every one is selected (a fixed graph without the scores and the top-k)
+    bool kpool_all_selected() const;
 
     // see llama_memory_hybrid_idx::get_cell_pos_dev
     ggml_tensor * get_cell_pos_dev() const;

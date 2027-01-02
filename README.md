@@ -2,28 +2,47 @@
 
 # Avalon
 
-**98 tokens/s on an AMD RX 7900 XT (PCIe 3.0, Ryzen 7 3800XT, 64 GB DDR4) for Qwen3.8-Flash-Next (125B MoE).**
+**Three large models at 100 to 450 tokens per second on one 20 or 24 GB consumer card, AMD or NVIDIA. Qwen4 also runs on 8 and 12 GB cards.**
 
-**16 GB of RAM is enough:** the 89 GiB model runs at ~49 tokens/s with 16 GB and ~88 with 32 GB, thanks to Avalon's own
-RAM cache of experts ([below](#the-ram-cache-of-experts)).
+Avalon is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) tuned for three models:
 
-**Qwen4-35B-A3B: up to 151 tokens/s and 6,258 t/s prefill on the same RX 7900 XT, 120 t/s and 4,031 t/s on a 12 GB
-RTX 4070, up to 250k of context, with a hybrid 5-bit quant closer to BF16 than UD-Q4_K_XL** ([below](#qwen4-35b-a3b)).
+| model | what it is | where it runs | card |
+|---|---|---|---|
+| **[Qwen3.8-Flash-Next](#speed)** | 125B mixture of experts, 89 GiB | dense part and the hottest experts on the card, the others in RAM: **16 GB of RAM is enough** ([~49 t/s; ~88 with 32 GB, in November](#the-ram-cache-of-experts)) | AMD; runs on NVIDIA, not tuned for it yet |
+| **[Qwen4-35B-A3B](#qwen4-35b-a3b)** | 35B mixture of experts, 4 – 6 bits, [closer to BF16 than UD-Q4_K_XL](#qwen4-35b-a3b) | same way; a 24 GB card can hold every expert | AMD and NVIDIA |
+| **[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)** | 30B dense model, 4 bits | all on the card | AMD and NVIDIA |
 
-Avalon is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) built first for
-[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (512 experts, 10 active, 48 layers), now also for
-Qwen4-35B-A3B, on one
-consumer GPU with the experts in system RAM. It is not tuned on a flagship machine: every number below comes from a
-desktop most people would call old.
+Generation speed, in tokens per second, with speculative decoding:
+
+| | RX 7900 XT 20 GB, new code | RX 7900 XT 20 GB, prose | RTX 3090 24 GB, new code | RTX 3090 24 GB, prose |
+|---|---|---|---|---|
+| Qwen3.8-Flash-Next, IQ3_KS | **139** (HRX 147) | 100 (HRX 103) | not measured | not measured |
+| Qwen4-35B-A3B, HQ IQ5_K | **268** (HRX 291) | 200 (HRX 224) | **401** | 283 |
+| Qwen4-35B-A3B, KF4 (faster) | NVIDIA only | NVIDIA only | **452** | 296 |
+| Muse Glimmer 1.5 30B, Q4_K | **208** (HRX 246) | 107 (HRX 115) | **411** | 136 |
+
+The RX 7900 XT runs ROCm 10.2; in brackets, the same with the [HRX runtime](#install-one-command), the installer's default. Means over whole answers of several hundred tokens, never a peak; short prompts, greedy; prose in English (Qwen3.8: mean of English and French). Code goes faster because more of the drafts are accepted. Long prompts,
+French, reading speed and how each was measured: [RX 7900 XT, Qwen3.8](#speed), [Qwen4](#qwen4-35b-a3b), [Glimmer](#muse-glimmer-15-30b), [RTX 3090](#nvidia-cuda).
+
+**[All the figures in charts](https://freriadoc.github.io/Avalon/)**: speed by context depth and by kind of text, for each model and card (English and French).
+
+[Install with one command](#install-one-command). New in version 2 (January 2027): Muse Glimmer, kernels written for NVIDIA cards (RTX 30 and later), copies of the
+text beside the drafts, a faster second turn ([release notes](https://github.com/freriadoc/Avalon/releases/tag/v2.0.0)).
+
+## The test machines
+
+**RTX 3090 24 GB:** rented servers, 390 W power limit for the speeds above ([details](#nvidia-cuda)).
+
+**RX 7900 XT 20 GB:** the desktop where Avalon is developed, which most people would call old:
 
 | part | what we have | why it matters |
 |---|---|---|
 | CPU | **AMD Ryzen 7 3800XT** (Zen 2, Ryzen 3000 family, 2019), 8 cores | computes the experts that are not on the GPU |
 | RAM | **DDR4-3200, dual channel** (33 – 35 GB/s measured), 64 GB (16 GB works) | every expert missing from the GPU is read from here |
-| GPU | **AMD Radeon RX 7900 XT 20 GB** (RDNA3, 2022), **ROCm**, no NVIDIA, no CUDA | holds the dense weights, the KV cache and a cache of the hottest experts |
+| GPU | **AMD Radeon RX 7900 XT 20 GB** (RDNA3, 2022), **ROCm** | holds the dense weights, the KV cache and a cache of the hottest experts |
 | bus | **PCIe 3.0 x16** (~14 GB/s), on a B450 board | every expert copied to the GPU goes through it |
 
-The model is ~89 GiB; the GPU holds ~4.6 GiB of dense weights plus a cache of 9 – 14 GiB of experts, the rest stays in
+Qwen3.8-Flash-Next is ~89 GiB; the GPU holds ~4.6 GiB of dense weights plus a cache of 9 – 14 GiB of experts, the rest stays in
 RAM, and with less RAM than the experts take (~49 GiB) Avalon reads the missing ones from the disk itself. The disk
 here is an NVMe SSD, a Kingston FURY Renegade (PCIe 4.0) running at PCIe 3.0, ~3.7 GB/s; a SATA SSD was not measured,
 and with less RAM the speed depends on it. Numbers with less RAM: [The RAM cache of experts](#the-ram-cache-of-experts).
@@ -46,21 +65,31 @@ driver; the AI is the engine, and the rest of the car.
 
 ## Speed
 
+### Qwen3.8-Flash-Next, RX 7900 XT
+
 [IQ3_KS hybrid](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF) (2 – 4-bit experts, perplexity close
-to Unsloth's UD-IQ4_XS), greedy decoding, 512 tokens, MTP speculative decoding with 2 draft tokens; best case: mean of 3
-answers, the other rows: median of 2 runs (Nov 1, ROCm 7.2.4):
+to Unsloth's UD-IQ4_XS), RX 7900 XT, ROCm 10.2, greedy decoding, answers of 512 tokens, MTP at its default settings. Every expert
+is computed (no tail skip). New code is the mean of a Python and a C++ program written from scratch, prose the mean of an
+English and a French essay, 2 servers each (January 1, 2027, version 2.0.0):
 
-| case | generation, no MTP | generation, MTP | prefill, no MTP / MTP |
+| case | no MTP | MTP, new code | MTP, prose | prefill, no MTP / MTP |
+|---|---|---|---|---|
+| 32k context, short prompt | 70.7 t/s | **138.7 t/s** | 100.2 t/s | — |
+| 32k context, 30k filled | 68.1 t/s | 136.1 t/s | 96.2 t/s | 3,499 / 3,447 t/s |
+| 256k context, 131k filled | 66.5 t/s | 113.3 t/s | 89.7 t/s | 3,495 / 3,361 t/s |
+| 256k context, 250k filled | 63.0 t/s | 109.5 t/s | 86.0 t/s | 3,337 / 2,940 t/s (the last 152k tokens) |
+
+The same with the HRX runtime (January 2, 2027, 2 servers each): 4 to 7 % faster without MTP; with MTP, 3 to 6 % up to 30k and about equal from 131k.
+
+| case, HRX | no MTP | MTP, new code | MTP, prose |
 |---|---|---|---|
-| 32k context, short prompt, warm cache | 66.1 t/s | **98.4 t/s** | — |
-| 32k context, 32k filled | 62.3 t/s | 88.0 t/s | 1,854 / 1,680 t/s |
-| 256k context, 131k filled | 60.5 t/s | 88.0 t/s | 1,693 / 1,521 t/s |
-| 256k context, 250k filled | 57.3 t/s | 81.1 t/s | 1,491 / 1,342 t/s |
+| 32k context, short prompt | 75.8 t/s | **146.7 t/s** | 103.4 t/s |
+| 32k context, 30k filled | 72.2 t/s | 140.8 t/s | 102.4 t/s |
+| 256k context, 131k filled | 69.2 t/s | 116.3 t/s | 90.7 t/s |
+| 256k context, 250k filled | 65.5 t/s | 108.2 t/s | 84.9 t/s |
 
-Missed experts that every token of a verification routes only at rank 7 or lower are skipped, as Strata does on CUDA
-and RDNA4 (its route tail skip is off by default on RDNA3). On by default for Qwen3.8, off for Qwen4-35B-A3B;
-`GGML_CUDA_MOE_TAIL_SKIP=0` turns it off, `=7` on. Without it: 62.8 / 90.7 t/s on a short prompt, 51.2 / 71.0 t/s at
-250k filled, prefill within 3%. GSM8K is the same with and without (see [Quality](#quality)).
+`GGML_CUDA_MOE_TAIL_SKIP=7` skips the missed experts that every token of a verification routes only at rank 7 or lower: faster
+(generation +12 to +19 % with MTP, +8 to +11 % without, same servers), at a small cost in fidelity. It was on by default for Qwen3.8 before version 2.0.0; it is now off for every model.
 
 The full 256k context fits with the MTP draft model, the KV cache in q8_0 / q4_0 and the expert cache, under 19.7 GiB
 of VRAM.
@@ -110,37 +139,73 @@ limit lowered to the one of a 16 or 32 GB machine (MTP, 32k context, short promp
 | 32 GB | 85.5 – 88.6 t/s (9 servers) | 40.6 – 49.5 t/s | 1,062 – 1,092 t/s | crash at the 19k prompt |
 | 16 GB | 48.8 – 50.3 t/s (9 servers) | 30.1 – 38.1 t/s | 475 – 501 t/s | 13 – 17 t/s, crash at the 19k prompt |
 
+These are November's figures, with the tail skip then on by default ([Speed](#speed)); they were not measured again for version 2.
+
 The numbers this README gave before for 16 and 32 GB (90 and 89 t/s) were measured with the memory cgroup only: the
 driver's limit was still the one of the 64 GB machine, so every expert could be registered, which a real 16 or 32 GB
 machine refuses.
 
-### Same machine, Strata
+### Same machine, Strata-rdna3
 
-With MTP, Avalon generates **44% faster than Strata** on a short prompt and 30% faster at 250k filled:
+[Strata-rdna3](https://github.com/nicejunjie/Strata-rdna3) (MIT) is the fork of [Strata](https://github.com/Niko1221/Strata) tuned for RDNA3. Its v2.1.0 (Dec 29, 2026), built
+with the same ROCm 10.2, against Avalon 2.0.0 on our RX 7900 XT (Jan 1, 2027); each with its MTP draft, no expert skipped on either side, the same four
+questions (new code in Python and C++, prose in English and French), up to 512 tokens, greedy, engine's clock, mean of 2 servers:
 
-| engine | short prompt, no MTP / MTP | 256k context, 250k filled, no MTP / MTP | max prefill |
-|---|---|---|---|
-| **Avalon** | **66.1 / 98.4 t/s** | **57.3 / 81.1 t/s** | **1,854 t/s** |
-| [Strata](https://github.com/Niko1221/Strata) v0.2.9 (HIP) | 51.1 / 68.4 t/s | 48.3 / 62.6 t/s | 1,453 t/s |
+| | new code, Avalon | new code, Strata-rdna3 | prose, Avalon | prose, Strata-rdna3 | prefill, Avalon | prefill, Strata-rdna3 |
+|---|---|---|---|---|---|---|
+| short prompt | **139 t/s** | 91 t/s | **100 t/s** | 70 t/s |  |  |
+| after 30k | **136 t/s** | 83 t/s | **96 t/s** | 70 t/s | **3,447** | 2,935 |
+| after 131k | **113 t/s** | 73 t/s | **90 t/s** | 69 t/s | **3,336** | 2,810 |
+| after 250k | **110 t/s** | 77 t/s | **86 t/s** | 63 t/s | **3,011** | 2,290 |
 
-Same day, same protocol, both with the tail skip on; Strata serves ISTA's IQ3_S model, the one our experts come from,
-with its own drafters on.
+Strata-rdna3 serves ISTA's IQ3_S model, the one our experts come from, with its own single-card settings (7 CPU workers, as its engine advises
+here, and 768 MiB of VRAM kept free). It is tuned on an RX 7900 XTX 24 GB with a Ryzen 9 9950X3D2 and DDR5, where its authors measure 110 t/s in prose and 143 in
+code at 32k: both engines depend on the CPU and the RAM for the experts the card does not hold.
 
-### NVIDIA (CUDA), one rented RTX 4090
+### NVIDIA (CUDA)
 
-The same code builds and runs with CUDA. Measured on one rented machine, both engines one after the other: an **RTX
-4090 24 GB** in PCIe 4.0 x16, an **AMD EPYC 7443** (24 cores), MTP with 2 draft tokens (Strata: its own MTP and suffix
-drafters), greedy, 512 tokens (Nov 1):
+The same code builds and runs with CUDA. [Qwen4](#qwen4-35b-a3b) and [Muse Glimmer](#muse-glimmer-15-30b) have their own NVIDIA kernels, measured below.
+Qwen3.8-Flash-Next runs there too, without those kernels yet; its speed on NVIDIA was not measured again for version 2.
 
-| case | Avalon | Strata v0.2.9 |
+**RTX 3090 24 GB** (rented, 390 W power limit, January 1, 2027), DFlash2 drafts (Glimmer: our conversion of Meta's drafter), greedy, new code and prose, client's clock, one pass:
+
+| Qwen4-35B-A3B | HQ IQ5_K | HQ IQ5_K, first token | KF4 | KF4, first token |
+|---|---|---|---|---|
+| new code | 401 t/s | 0.04 s | **452 t/s** | 0.03 s |
+| English prose | 283 t/s | 0.04 s | **296 t/s** | 0.03 s |
+| French prose | 275 t/s | 0.04 s | **286 t/s** | 0.03 s |
+| refactoring, after 8k | 330 t/s | 0.7 s | **351 t/s** | 0.6 s |
+| prose, after 11k | 323 t/s | 1.0 s | 323 t/s | 0.9 s |
+| refactoring, after 32k | 323 t/s | 3.2 s | **329 t/s** | 2.8 s |
+| prose, after 35k | 289 t/s | 3.4 s | **321 t/s** | 3.0 s |
+| refactoring, after 98k | 305 t/s | 10.0 s | **325 t/s** | 8.9 s |
+| prose, after 110k | 271 t/s | 11.2 s | **293 t/s** | 10.0 s |
+| prose, after 240k | 267 t/s | 25.6 s | **323 t/s** | 22.8 s |
+| prose, after 588k | 222 t/s | 69.5 s | **283 t/s** | 63.0 s |
+
+| Muse Glimmer 1.5 30B | Q4_K | first token |
 |---|---|---|
-| 32k context, short prompt, MTP | **141.9 t/s** | 141.4 t/s |
-| 32k context, short prompt, no MTP | 98.0 t/s | 101.5 t/s (suffix drafter only) |
-| 32k context, after a 19k prompt, MTP / prefill | **137.7 t/s** / 3,113 t/s | 130.8 t/s / 3,422 t/s |
-| 256k context, 128k filled, MTP / prefill | **132.6 t/s** / 3,130 t/s | 123.6 t/s / 4,312 t/s |
-| 256k context, 250k filled, MTP / prefill | 123.8 t/s / 2,986 t/s | 128.5 t/s / 4,319 t/s |
+| new code | 411 t/s | 0.05 s |
+| English prose | 136 t/s | 0.05 s |
+| French prose | 126 t/s | 0.05 s |
+| refactoring, after 14k | 245 t/s | 3.6 s |
+| prose, after 17k | 187 t/s | 4.2 s |
+| refactoring, after 39k | 261 t/s | 10.4 s |
+| prose, after 44k | 165 t/s | 11.8 s |
+| refactoring, after 75k | 206 t/s | 21.5 s |
+| prose, after 81k | 151 t/s | 23.6 s |
+| prose, after 225k | 138 t/s | 82.4 s |
+| prose, after 483k | 106 t/s | 251 s |
+| prose, after 927k | 94 t/s | 718 s |
 
-VRAM peak ~23.5 GiB of 24 for both. The kernels are still tuned for RDNA3; Strata's prefill is faster on this card.
+With a short prompt, over 32 answers of seven kinds (code, JSON then YAML, agent tool calls, maths, conversation, English and French prose), the average (all
+the tokens divided by all the time) is 342 t/s with Qwen4 HQ IQ5_K, 363 with KF4 and 237 with Glimmer.
+
+After a long prompt, "refactoring" is a question on source code (sum it up, then rewrite its main function, not a fix that returns most of the file unchanged; most of Qwen4's answer is the summary), "prose" a letter or a
+discussion, in English. "After 32k" means after a prompt of 32,000 tokens. From ~225k on, only prose was asked.
+
+The code of these tables is the one version 2.0.0 was cleaned up from. Both were then run on a second RTX 3090, limited to 285 W: same speed (means
+within 0.5% at equal drafts accepted, Qwen4 HQ IQ5_K and Glimmer). Qwen4 is about 8 – 10% slower under that lower limit than at 390 W.
 
 ### Reported by users (not verified here)
 
@@ -204,16 +269,23 @@ GSM8K (the first 200 problems of the test set, greedy, 4,096 tokens at most): **
 curl -fsSL https://raw.githubusercontent.com/freriadoc/Avalon/main/install.sh | bash
 ```
 
-The installer checks the machine (Linux, AVX2, ROCm 10.x or 7.x, an RDNA3 GPU, or RDNA4: reported working on a Radeon AI PRO
-R9700, or RDNA2: reported working on an RX 6800 XT, both not measured here; 16 GB of RAM or more, ~98 GiB of disk), builds
-`llama-server` for the detected GPU, asks which model to install, downloads it with its MTP head (resumable), verifies
+The installer checks the machine (Linux, AVX2; for AMD, ROCm 10.x or 7.x and an RDNA3 GPU, or RDNA4: reported working on a Radeon AI PRO
+R9700, or RDNA2: reported working on an RX 6800 XT, both not measured here; for NVIDIA, the CUDA toolkit, 12.8 or
+later; 16 GB of RAM or more, 20 to 98 GiB of disk), builds
+`llama-server` for the detected GPU, asks which model to install, downloads it with its draft (resumable), verifies
 every file against its SHA-256 on Hugging Face and installs an `avalon-server` launcher in `~/.local/bin` with the
-command of [Run](#run). Two models: **Qwen3.8-Flash-Next** (~89 GiB, the reference) and
-**[Qwen4-35B-A3B](#qwen4-35b-a3b)** (~39 GiB, with ggml-org's MTP head, measured with 64 GB of RAM). Each gets its own
-launcher, `avalon-server-qwen3.8` and `avalon-server-qwen4`; `avalon-server` starts the one installed last. Settings
-(environment): `AVALON_MODEL=qwen3.8` or `qwen4` (no question asked), `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`,
-`AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below), `AVALON_DRAFT_VOCAB`, `AVALON_HC_BF16=1` ([Qwen4](#qwen4-35b-a3b)), `AVALON_HRX=1` (below); see the top
-of `install.sh`.
+command of [Run](#run). `avalon-server` starts the model installed last; each also gets its own launcher:
+
+| `AVALON_MODEL` | model | files | card |
+|---|---|---|---|
+| `qwen3.8` (default) | **Qwen3.8-Flash-Next**, the reference | ~89 GiB | AMD or NVIDIA, 20 GB |
+| `qwen4` | **[Qwen4-35B-A3B](#qwen4-35b-a3b)** HQ IQ5_K (5.1 bits per expert weight on average), with ggml-org's MTP head; measured with 64 GB of RAM | ~39 GiB | AMD or NVIDIA, 20 GB |
+| `qwen4-kf4` | the same in KF4: faster | ~35 GiB | NVIDIA only, RTX 30 or later, 24 GB |
+| `glimmer` | **[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)**, with Meta's DFlash2 drafter, text only | ~17 GiB | AMD or NVIDIA, 20 GB |
+
+Other settings (environment): `AVALON_BACKEND=rocm` or `cuda` (found by default), `CUDA_HOME`, `CUDA_ARCHS`, `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`,
+`AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below), `AVALON_DRAFT_VOCAB`, `AVALON_HC_BF16=1` ([Qwen4](#qwen4-35b-a3b)),
+`AVALON_HRX=0` or `1` (below); see the top of `install.sh`.
 
 MTP draft vocabulary: the draft proposes only the tokens of a list, its LM head cut to them at load
 (`--spec-draft-vocab`, FR-Spec), so a smaller list makes each draft step faster. The installer asks which languages the
@@ -238,17 +310,17 @@ installer prints how to lift it): with the fourth setting the kernel's compactio
 avalon-server          # OpenAI-compatible API on http://127.0.0.1:8080; extra arguments go to llama-server
 ```
 
-**HRX runtime (option, Linux).** [HRX](https://github.com/ROCm/hrx-system) is AMD's experimental HIP runtime (not an
-official ROCm component). `AVALON_HRX=1` downloads our build of it (the branch
+**HRX runtime (the default on RDNA3 and RDNA4, Linux).** [HRX](https://github.com/ROCm/hrx-system) is AMD's HIP runtime in development: faster,
+but still experimental (not an official ROCm component). The installer asks for it or ROCm's, and takes HRX without an answer (`AVALON_HRX=0`: ROCm's).
+It downloads our build of it (the branch
 [`avalon-1222`](https://github.com/freriadoc/hrx-system/tree/avalon-1222): HRX upstream of 15 Dec., the prompt ring's
 copies on the SDMA copy engine, on a queue of their own, and HRX's graph pull requests
 [#3864](https://github.com/ROCm/hrx-system/pull/3864) and [#3865](https://github.com/ROCm/hrx-system/pull/3865), not yet
 merged upstream; glibc 2.27 or later, SHA-256 checked) and the launcher preloads it
 in place of ROCm's `libamdhip64.so.7`; `AVALON_HRX=0 avalon-server` goes back to ROCm's for one start. Measured on an RX
-7900 XT (19 Dec.): generation step −9 % with Qwen3.8-Flash-Next (20.8 against 22.7 – 22.9 ms, MTP), −17 to −19 % with
-Qwen4-35B-A3B (DFlash2 drafter, 256-token prompts: 8.8 against 10.6 ms in prose, 10.2 against 12.6 in code), prompt
-processing equal at 4k tokens (5 139 / 5 187 against 5 148 / 5 045 t/s). Under HRX, sampling runs on the card by default
-(`-no-bs` turns it off). Measured on a gfx1100 only; the DFlash2 GPU drafter (`LLAMA_DFLASH_PACK`) is off under HRX (the
+7900 XT with version 2.0.0 (January 2), at equal drafts accepted: generation about 10 % faster with Qwen4-35B-A3B, 3 to 5 % with Muse Glimmer, 3 to 7 %
+with Qwen3.8-Flash-Next (about equal with MTP from 131k tokens); long prompts 1 to 4 % slower. Under HRX, sampling runs on the card by default
+(`-no-bs` turns it off). Measured on a gfx1100 only, and not available on RDNA2; the DFlash2 GPU drafter (`LLAMA_DFLASH_PACK`) is off under HRX (the
 ggml drafter runs instead). Our report and prototype motivated HRX's per-device queue policy
 ([ROCm/hrx-system#3778](https://github.com/ROCm/hrx-system/pull/3778): "The queue footprint reported in #3695 and
 @freriadoc's prototype in #3731 motivated the per-device resource policy").
@@ -258,7 +330,7 @@ ggml drafter runs instead). Our report and prototype motivated HRX's per-device 
 By hand, without the installer. Tested on gfx1100 (RX 7900 XT / XTX) with **ROCm 10.2.0** (recommended) and 7.2.4.
 On the RX 7900 XT (Nov 24, 256k context, MTP): prefill at 32k / 131k 3,225 / 3,330 t/s against 2,888 / 3,112 with
 7.2.4 (the first servers, alternated, the card cool; over an hour of servers in a row the card heats and 131k drops to
-2,740 – 3,290 t/s); the same generation (replay at a fixed text: step 19.61 against 19.60 ms, 8 runs each); no crash
+2,740 – 3,290 t/s); the same generation speed (replay at a fixed text, 8 runs each); no crash
 or hang in 14 servers and 24 replays.
 
 ROCm 10.2 needs no root: AMD's archive unpacked anywhere (gfx110X is RDNA3; RDNA4 takes `gfx120X-all`, RDNA2 `gfx103X-all`), the Linux
@@ -282,7 +354,7 @@ ROCm's libraries by its own path, nothing to set when running it.
 
 ### Build (Linux, CUDA)
 
-Tested with CUDA 12.4 on an RTX 4090 (`89`; set your GPU's architecture). The installer is ROCm only for now.
+Tested with CUDA 12.4 on an RTX 4090 (`89`; set your GPU's architecture). The installer does it too ([above](#install-one-command)).
 
 ```bash
 git clone https://github.com/freriadoc/Avalon && cd Avalon
@@ -316,7 +388,7 @@ before (2 was the advice).
 Images: a vision projector (Unsloth's for Qwen3.8, ggml-org's Q8_0 for Qwen4), downloaded by the installer and loaded by
 `avalon-server`, see [docs/vision.md](docs/vision.md).
 On NVIDIA, backend sampling is on by default: the target's argmax runs on the GPU instead of over 248k logits on the
-CPU, 6% faster per step on the RTX 4090 (neutral on the RX 7900 XT, where it stays off; `-bs` / `-no-bs` force it).
+CPU, 6% faster on the RTX 4090 (neutral on the RX 7900 XT, where it stays off; `-bs` / `-no-bs` force it).
 
 ### With Lemonade (untested)
 
@@ -349,9 +421,14 @@ Measured on 2 x RTX A4000 with MTP, against a plain layer split of the same mode
 | prefill, 19k prompt | 1,190 t/s | 1,669 – 1,680 t/s |
 | prefill, 60k prompt | 1,079 t/s | 1,761 t/s |
 | prefill, 120k prompt | 1,027 t/s | 1,598 t/s |
-| generation, one verification step | 35.6 – 35.9 ms | 35.05 ms |
+| generation | reference | about 2% faster |
 
-It was also tuned on 2 x RTX 5060 Ti. **It has not run on two AMD GPUs yet**: if you have two, please try it and open
+It was also tuned on 2 x RTX 5060 Ti.
+
+**Two AMD GPUs: reported by users, not verified here.** The stages run on 2 x RX 7900 XTX at about 90 t/s
+([#55](https://github.com/freriadoc/Avalon/issues/55)), but the server can abort with `ROCm error: invalid argument` in `ggml_cuda_cpy`, about once in 200
+requests on 2 x RX 7900 XT ([#204](https://github.com/freriadoc/Avalon/issues/204), open). `LLAMA_GRAPH_REUSE_DISABLE=1` avoided it there (none in 683
+requests), for about 30 % lower generation speed. If you have two AMD cards, please open
 an issue with the server log (`-lv 4`), your GPUs, how they are connected (x16 / x16, x16 / x8, x8 / x8...) and your
 prompt and generation speed.
 
@@ -381,7 +458,7 @@ IQ5_K, IQ5_K / IQ6_K on the edge layers) is closer to BF16 than Strata's Balance
 [freriadoc/Qwen4-35B-A3B-Avalon-GGUF](https://huggingface.co/freriadoc/Qwen4-35B-A3B-Avalon-GGUF), installed by
 `AVALON_MODEL=qwen4` (or the installer's question). Thank you, ParadiceNZ, bilboquet and Mariomarquezt.
 
-**Quality.** Our GGUF is a hybrid 5-bit mix (5.09 bits per expert weight): gate / up IQ4_K + down IQ5_K in layers
+**Quality of the December GGUF.** It was a hybrid 5-bit mix (5.09 bits per expert weight): gate / up IQ4_K + down IQ5_K in layers
 4 – 33, gate / up IQ5_K + down IQ6_K in the first 4 and last 6 layers; attention, SSM and the shared expert in Q8_0
 (some tensors BF16), the per-layer embedding table in Q5_1. Against the BF16 model on Strata's `quant_quality` set
 (5 × 1,000 tokens: code, docs, English, multilingual, agent):
@@ -393,13 +470,26 @@ IQ5_K, IQ5_K / IQ6_K on the edge layers) is closer to BF16 than Strata's Balance
 | Unsloth UD-Q4_K_XL | 5.32 | 91.27 % | 0.0723 | 1.31 |
 | ggml-org Q4_K | 4.50 | 90.67 % | 0.0917 | 1.57 |
 
+**HQ IQ5_K, by GPTQ (Dec 31), the GGUF the installer now downloads** (called IQ4_K until January 2, the same weights): 5.10 bits per
+expert weight on average, 53 % of them in IQ5_K, 43 % in IQ4_K, 3 % in IQ6_K. The routed experts, rounded by GPTQ from the BF16 weights: gate / up
+IQ5_K + down IQ6_K in layers 0 – 3, all three IQ5_K in layers 4 – 13, gate / up IQ4_K + down IQ5_K in layers 14 – 39. Against BF16 on
+40 texts × 1,000 tokens, RX 7900 XT:
+
+| quant | top-1 agreement | mean KL |
+|---|---|---|
+| **Avalon HQ IQ5_K** | **91.39 %** | **0.0985** |
+| Unsloth UD-Q4_K_XL | 90.58 % | 0.1182 |
+| Strata Balanced | 89.85 % | 0.1261 |
+
+These 40 texts are harder than the 5 above: compare values inside one table only. No task test and no long-context measure yet.
+
 **Hyper-connection FFN weights in Q8_0 (Dec 14).** The published GGUF had its 120 `hc_ffn_*` tensors in BF16 (the
 attention side's are Q8_0); they are now Q8_0 too, read at every token by every layer:
 [bilboquet](https://github.com/bilboquet) and [valantur](https://github.com/valantur) measured it in
 [#148](https://github.com/freriadoc/Avalon/issues/148): decode step −2.4 to −4.8 % on an RX 6800 XT, generation +3.0 to +5.7 % on an RX 7800 XT; −1.5 % of step on our RX 7900 XT.
 The cost, against BF16 with the experts on the CPU (deterministic): mean KL +0.0027 (0.0591 → 0.0618 on 23 × 1,000
 tokens, 0.0660 → 0.0687 on Strata's set), top-1 −0.2 point, KL p99 unchanged. `AVALON_HC_BF16=1` at install takes the
-BF16 ones (`hc-bf16/` in the repository). Thank you, bilboquet and valantur.
+BF16 ones (`hc-bf16/` in the repository), whose experts are still the December ones, without GPTQ. Thank you, bilboquet and valantur.
 
 **Language fix (option).** Qwen4 sometimes drifts into Chinese characters when it answers in another language.
 [LPFchan's LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (Apache 2.0, 18 MB, on the LM
@@ -408,7 +498,23 @@ loads it (`AVALON_LANGFIX=0.5` for half its strength). Measured here: answers wi
 7 of 18 → 1 of 18 (7 languages, 3 seeds); on the quality set above, perplexity +0.9 % (+3.4 % on its docs part,
 −0.3 % on its multilingual part), so it stays off by default; generation 1.5 % slower over three answers (its text differs). Thank you, LPFchan.
 
-**Speed**, ggml-org's MTP head (Q8_0) with `--spec-draft-n-max 2` (the installer uses 4 since Dec 14, #162), greedy, 512
+**Speed, Avalon 2.0.0** (Jan 1, 2027), our HQ IQ5_K GGUF, greedy, client's clock, mean of 2 servers; code to write, English and French
+prose, then questions after a long prompt:
+
+| RX 7900 XT 20 GB, MTP 4 drafts | new code | prose, English | prose, French | after ~32k, refactoring / prose | after ~100k, refactoring / prose | after ~240k, prose |
+|---|---|---|---|---|---|---|
+| 2.0.0, HRX runtime | **291 t/s** | **224 t/s** | **230 t/s** | **262 / 245 t/s** | **263 / 236 t/s** | **234 t/s** |
+| 2.0.0, ROCm 10.2 | 268 t/s | 200 t/s | 205 t/s | 237 / 227 t/s | 237 / 205 t/s | 213 t/s |
+| before (Dec 30), ROCm 10.2 | 216 t/s | 160 t/s | 165 t/s | 194 / 185 t/s | 196 / 176 t/s | 180 t/s |
+
+After a long prompt, "refactoring" is a question on source code (sum it up, then rewrite its main function, not a fix that returns most of the file unchanged; most of Qwen4's answer is the summary), "prose" a letter or a
+discussion, in English. "After 32k" means after a prompt of 32,000 tokens. From ~225k on, only prose was asked.
+
+First token of a ~240k prompt: 38.8 s, as before (~6,200 t/s). Peak VRAM 19.8 GiB.
+
+On an RTX 3090, 222 to 401 t/s: see [NVIDIA](#nvidia-cuda).
+
+**Speed in December** (other GGUF, other prompts), ggml-org's MTP head (Q8_0) with `--spec-draft-n-max 2` (the installer uses 4 since Dec 14, #162), greedy, 512
 tokens after the prompt, no prompt cache, medians of 3 runs, one server per run:
 
 | machine | | short chat | 19k | 32k | 65k | 131k | 250k |
@@ -435,15 +541,33 @@ tokens):
 
 A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
 
+## Muse Glimmer 1.5 30B
+
+A dense model: everything is on the card, with its DFlash2 draft. RX 7900 XT 20 GB, default options, temperature 0, server's clock:
+
+| RX 7900 XT | new code | prose, English | prose, French | after 14k, refactoring / prose | after 32k, refactoring / prose | after 80k, refactoring / prose |
+|---|---|---|---|---|---|---|
+| ROCm 10.2, t/s | 208 | 107 | 90 | 293 / 92 | 265 / 87 | 233 / 71 |
+| HRX runtime, t/s | 246 | 115 | 95 | 338 / 91 | 275 / 93 | 272 / 72 |
+
+HRX itself makes each step 3 to 5 % shorter; the rest of the difference in code comes from a different text, with more drafts accepted.
+
+The speed follows the text: the more of its drafts are accepted (2.5 to 9 tokens at a time here), the faster, so code is well ahead of prose.
+
+On an RTX 3090, 106 to 411 t/s, and 94 t/s after a 927k-token prompt: see [NVIDIA](#nvidia-cuda).
+
+Each step checks a tree of drafts: up to 15 on the RX 7900 XT, 23 on the RTX 3090. The full-attention layers keep their KV cache in the
+4-bit format the model was trained with: 4.2 KB a token instead of 13.3.
+
 ## Limits
 
-- **One model.** Avalon is tuned for Qwen3.8-Flash-Next; the GGUF files above use types and a layout stock llama.cpp
-  does not have. Qwen4-35B-A3B runs too ([above](#qwen4-35b-a3b)). Other models run as in llama.cpp, without the
-  expert cache work.
+- **Three models.** Avalon is tuned for Qwen3.8-Flash-Next, Qwen4-35B-A3B and Muse Glimmer 1.5; the GGUF files above use types and a
+  layout stock llama.cpp does not have. Other models run as in llama.cpp, without the expert cache work.
 - **GPUs measured.** One AMD GPU (RDNA3; RDNA4 and RDNA2 by users) and pairs of NVIDIA GPUs with the pipeline stages (see
-  above). Two AMD GPUs and more than two GPUs: untested.
-- **Tuned on RDNA3 with ROCm 7.2 and 10.2.** CUDA builds and was measured on rented RTX 4090s (see
-  [NVIDIA](#nvidia-cuda-one-rented-rtx-4090)); its kernels are not tuned for NVIDIA yet, and the installer is ROCm only.
+  above). Two AMD GPUs can crash
+  ([#204](https://github.com/freriadoc/Avalon/issues/204), with a workaround); more than two GPUs: untested.
+- **Tuned on RDNA3 with ROCm 7.2 and 10.2, and on Ampere (RTX 3090) for Qwen4 and Glimmer.** Qwen3.8-Flash-Next on NVIDIA
+  does not use the new NVIDIA kernels yet.
   RDNA4 runs ([reported](#reported-by-users-not-verified-here) on an R9700) and so does RDNA2 (reported on an RX 6800 XT),
   not measured here; the chunked prompt GDN kernel is RDNA3-only.
 - **Windows:** ported by [ppkrol](https://github.com/ppkrol/Avalon_windows) (HIP SDK 7.2, measured on a 7900 XTX, see
@@ -471,10 +595,15 @@ A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
   [drluoto / Vitronia](https://huggingface.co/drluoto): the quantizations and the FR-Spec token list our GGUF files are
   built from.
 - [Qwen](https://huggingface.co/Qwen): the model.
-- [QEngine](https://github.com/bpx03/QEngine) (bpx03, Krzysztof Jagus, MIT, `licenses/LICENSE-qengine`): the kernels of
-  Qwen4's hyper-connections on NVIDIA with their weights in tiles.
+- [QEngine](https://github.com/bpx03/QEngine) (bpx03, Krzysztof Jagus, MIT, `licenses/LICENSE-qengine`): the form of many of the
+  NVIDIA kernels of Qwen4 and Muse Glimmer (hyper-connections and products in tiles, attention, the drafts' selection).
+- [Citron](https://github.com/kazuho/citron) (Kazuho Oku, MIT, `licenses/LICENSE-citron`): the MoE block in 4 kernels.
+- [Basalt](https://github.com/jesdga95/basalt) and its Ampere port (MIT, `licenses/LICENSE-basalt`): prompt kernels on NVIDIA.
+- [Radiance](https://codeberg.org/1beb/radiance) (StillDeadcode and the Radiance contributors, Apache 2.0, `licenses/LICENSE-radiance`): linear attention in chunks of 64 tokens on RDNA3.
+- The contributors since December 5: ParadiceNZ, bilboquet, ninjaltd, ppkrol, mkumas, chaples55, friendsfan, zspitzer, howdya, dsilvagh,
+  jheide44 and myklup.
 - [HRX](https://github.com/ROCm/hrx-system) (AMD, Apache 2.0 with LLVM exceptions, `licenses/LICENSE-hrx`): the optional HIP
-  runtime the installer downloads with `AVALON_HRX=1`, built from our branch of it.
+  runtime the installer proposes, built from our branch of it.
 
 ## License
 

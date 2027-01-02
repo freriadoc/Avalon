@@ -113,7 +113,7 @@ int llama_server(int argc, char ** argv) {
         return 1;
     }
 
-    SRV_INF("%s", "initializing ...\n");
+    SRV_INF("Avalon %s (%s), initializing ...\n", AVALON_VERSION, llama_build_info());
 
     llama_backend_init();
     llama_numa_init(params.numa);

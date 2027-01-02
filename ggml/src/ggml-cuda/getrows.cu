@@ -1,4 +1,5 @@
 #include "getrows.cuh"
+#include "head-tiles.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
 #include "mk.cuh"
@@ -530,6 +531,10 @@ static void ggml_cuda_get_rows_switch_src0_type(
             get_rows_cuda_kq<32, dst_t, dequantize_iq4_xs<dst_t>>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
+        case GGML_TYPE_KF4:
+            get_rows_cuda_kq<32, dst_t, dequantize_kf4<dst_t>>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
         case GGML_TYPE_MXFP4:
             get_rows_cuda_kq<32, dst_t, dequantize_mxfp4<dst_t>>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
@@ -568,7 +573,8 @@ void get_rows_cuda(
 }
 
 void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * src0 = dst->src[0];
+    const ggml_cuda_head_tiles_plain head_rows(ctx, dst->src[0]);   // GGML_CUDA_HEAD_TILES: the rows of a weight held in tiles
+    const ggml_tensor * src0 = head_rows.w;
     const ggml_tensor * src1 = dst->src[1];
 
     cudaStream_t stream = ctx.stream();

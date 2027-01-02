@@ -1,3 +1,4 @@
+#include "moe-kf.cuh"
 #include "common.cuh"
 #include "mmq.cuh"
 
@@ -50,6 +51,8 @@ static __global__ void k_mmq_tile_prefix_groups(const int32_t * __restrict__ bou
 #include <string>
 #include <cstring>
 #include "dense-kx.cuh"
+#include "head-tiles.cuh"
+#include "q4g-tiles.cuh"
 #include "hc-tiles.cuh"
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
@@ -133,6 +136,9 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             break;
         case GGML_TYPE_IQ4_XS:
             mul_mat_q_case<GGML_TYPE_IQ4_XS, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_KF4:
+            mul_mat_q_case<GGML_TYPE_KF4, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_IQ4_NL:
             mul_mat_q_case<GGML_TYPE_IQ4_NL, GGML_PREC_Q8>(ctx, args, stream);
@@ -461,9 +467,11 @@ static int           g_mmq_sum_n_used = 0;
 
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    GGML_ASSERT(src0->type != GGML_TYPE_KF4 || !ggml_cuda_moe_kf_is_tiled(src0->data));
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+    ggml_cuda_head_tiles_guard(src0, "mul_mat_q");   // GGML_CUDA_HEAD_TILES: a product that did not go through the tiles
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 
@@ -520,6 +528,13 @@ void ggml_cuda_mul_mat_q(
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
     const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ            : QK8_1_MMQ;
 
+    // a dense matrix in tiles with a scale per 128: its rows back (~5 us). Before the scratch is noted as holding this activation
+    if (!ids && ggml_cuda_hc_tiles_kind(src0) == 4) {
+        const ggml_cuda_hc_tiles_plain w0(ctx, src0);
+        ggml_cuda_mul_mat_q(ctx, w0.w, src1, ids, dst);
+        return;
+    }
+
     // the scratch the scheduler placed in the compute buffer (GGML_SCHED_SCRATCH_SRC), else pool memory;
     // a node sharing the previous node's scratch and key finds its quantized activation (and ids) there
     int64_t key[GGML_CUDA_MMQ_SCRATCH_KEY] = {0};
@@ -573,6 +588,27 @@ void ggml_cuda_mul_mat_q(
         }
     }
     GGML_ASSERT(J_best > 0);
+
+    // GGML_CUDA_Q4G_TILES (q4g-tiles.cuh): a Q4_G weight in tiles, the activations at a scale a block of 32 columns. Up to 16 tokens: the kernel on
+    // tiles (those tokens come through mmvq's entries, where the fusions are); more: MMQ's kernel with a loader of tiles
+    bool q4g_tiles = false;
+    const ggml_cuda_q4g_tiles_plain q4g_rows(ctx, !ids && !ggml_cuda_q4g_tiles_get(ctx, src0) ? src0 : nullptr);   // a view of tiles: its rows
+    if (q4g_rows.w && q4g_rows.w != src0) {
+        ggml_cuda_mul_mat_q(ctx, q4g_rows.w, src1, ids, dst);
+        return;
+    }
+    if (!ids && ggml_cuda_q4g_tiles_get(ctx, src0)) {
+        const int64_t ld = dst->nb[1] / ts_dst;
+        float * d = (float *) dst->data;
+        if ((ne11 <= ggml_cuda_q4g_tiles_tmax() || (GGML_CUDA_CC_IS_AMD(cc) && ggml_cuda_q4g_tiles_chunk(src0, ne11))) && ne12 == 1 && ne13 == 1 && ggml_cuda_q4g_tiles_mul(ctx, &src0, &d, &ld, 1, src1, false, nullptr, 0)) {
+            ggml_cuda_f16_image_lost(dst, src1);
+            ctx.mmq_scratch_last = nullptr;
+            ctx.kx_planes = nullptr;
+            return;
+        }
+        GGML_ASSERT(ne02 == 1 && ne03 == 1);
+        q4g_tiles = true;
+    }
 
     // RDNA3, a prompt batch against a 2D Q8_0 weight: the FP16 product (dense-f16.cu), its FP16 weight in the scratch in
     // place of the quantized activation, which a next product of the group would then quantize again. Not when the
@@ -713,6 +749,10 @@ void ggml_cuda_mul_mat_q(
             return;
         }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (q4g_tiles) {
+            ggml_cuda_mul_mat_q_q4g_tiles(ctx, args, stream);
+            return;
+        }
         if (hct) {
             ggml_cuda_mul_mat_q_hct(ctx, args, stream, hct);
             return;
@@ -867,7 +907,7 @@ bool ggml_cuda_mul_mat_q_summed_ok(const ggml_tensor * src0, const ggml_tensor *
     bool type_ok = false;
     switch (src0->type) {
         case GGML_TYPE_Q4_0: case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
-        case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ4_K: case GGML_TYPE_IQ5_K: case GGML_TYPE_IQ6_K:
+        case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: case GGML_TYPE_KF4: case GGML_TYPE_IQ4_K: case GGML_TYPE_IQ5_K: case GGML_TYPE_IQ6_K:
             type_ok = ggml_cuda_mmq_summed_type(src0->type);
             break;
         default:
@@ -921,6 +961,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_IQ5_K:
         case GGML_TYPE_IQ6_K:
         case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_KF4:
         case GGML_TYPE_IQ4_NL:
 // -------------------------------------------------
         case GGML_TYPE_MXFP4:

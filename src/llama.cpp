@@ -371,6 +371,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         }
 
         model->prepare_head_screen();
+        model->load_dflash_head_basis();
 
         return {0, model_ptr.release()};
     } catch (const std::exception & err) {

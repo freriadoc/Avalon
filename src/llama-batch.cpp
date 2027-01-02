@@ -217,6 +217,10 @@ bool llama_batch_allocr::init(
             decision_order.resize(n_tok, 0);
             decision_order[i] = batch_inp.tokens[i].decision_order;
         }
+        if (batch_inp.tokens[i].parent >= 0) {
+            parent.resize(n_tok, -1);
+            parent[i] = batch_inp.tokens[i].parent;
+        }
     }
 
     //
@@ -309,6 +313,7 @@ bool llama_batch_allocr::init(
             /*.output       =*/ batch.logits,
             /*.type         =*/ is_embd_vec.empty() ? nullptr : is_embd_vec.data(),
             /*.decision_order =*/ decision_order.empty() ? nullptr : decision_order.data(),
+            /*.parent       =*/ parent.empty() ? nullptr : parent.data(),
             /*.data         =*/ {},
         };
 
@@ -475,12 +480,28 @@ bool llama_batch_allocr::init(
                     return false;
                 }
 
-                if (pos < cur_seq_pos[seq_id]) {
+                if (parent.empty() && pos < cur_seq_pos[seq_id]) {
                     LLAMA_LOG_ERROR("%s: sequence %d positions are decreasing (not allowed)\n", __func__, seq_id);
                     return false;
                 }
 
                 cur_seq_pos[seq_id] = pos;
+            }
+        }
+    }
+
+    // a tree: one sequence, every row one position after its parent, which comes before it
+    if (!parent.empty()) {
+        if (mem && !mem->can_tree()) {
+            LLAMA_LOG_ERROR("%s: this memory cannot hold the branches of a tree\n", __func__);
+            return false;
+        }
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            const int32_t p = parent[i];
+            const llama_pos want = p >= 0 && p < i ? batch.pos[p] + 1 : batch.pos[0];
+            if (p >= i || batch.pos[i] != want || batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != batch.seq_id[0][0]) {
+                LLAMA_LOG_ERROR("%s: row %d (parent %d, position %d) does not fit the tree\n", __func__, i, p, batch.pos[i]);
+                return false;
             }
         }
     }
@@ -532,6 +553,7 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.output       =*/ udata->output.data(),
         /*.type         =*/ nullptr,
         /*.decision_order =*/ nullptr,
+        /*.parent       =*/ nullptr,
         /*.data         =*/ std::move(udata),
     };
 
@@ -891,6 +913,7 @@ void llama_batch_allocr::clear() {
     seq_id_unq  .clear();
     output      .clear();
     decision_order.clear();
+    parent.clear();
 
     for (auto & cur : seq_pos) {
         cur.clear();
@@ -911,6 +934,12 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const uint32_t n_tokens = idxs.size();
 
     assert(n_tokens%n_seqs == 0);
+
+    // the rows of a tree name their parents by batch index: one ubatch, in the batch's order
+    if (!parent.empty() && (n_tokens != (uint32_t) batch.n_tokens || !std::is_sorted(idxs.begin(), idxs.end()))) {
+        LLAMA_LOG_ERROR("%s: a tree of %d tokens must fit in one ubatch\n", __func__, batch.n_tokens);
+        return {};
+    }
 
     auto udata = std::make_shared<llama_ubatch::data_t>();
 
@@ -940,6 +969,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->output    .resize(n_tokens);
     udata->type      .resize(mixed ? n_tokens : 0);
     udata->decision_order.resize(decision_order.empty() ? 0 : n_tokens);
+    udata->parent    .resize(parent.empty() ? 0 : n_tokens);
 
     udata->batch_idxs = idxs;
     udata->seq_id_data.reserve(n_tokens);
@@ -968,6 +998,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
         if (!decision_order.empty()) {
             udata->decision_order[i] = decision_order[idxs[i]];
+        }
+        if (!parent.empty()) {
+            udata->parent[i] = parent[idxs[i]];
         }
 
         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
@@ -1013,6 +1046,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.output       =*/ udata->output.data(),
         /*.type         =*/ mixed ? udata->type.data() : nullptr,
         /*.decision_order =*/ udata->decision_order.empty() ? nullptr : udata->decision_order.data(),
+        /*.parent       =*/ udata->parent.empty() ? nullptr : udata->parent.data(),
         /*.data         =*/ std::move(udata),
     };
 
@@ -1342,6 +1376,14 @@ bool llama_batch_ext::set_decision_order(int32_t idx, int32_t order) {
     return true;
 }
 
+bool llama_batch_ext::set_parent(int32_t idx, int32_t parent) {
+    if (idx < 0 || idx >= (int32_t) tokens.size() || parent < -1 || parent >= idx) {
+        return false;
+    }
+    tokens[idx].parent = parent;
+    return true;
+}
+
 // llama_batch_ext C API
 
 llama_batch_ext * llama_batch_ext_init(llama_context * ctx) {
@@ -1417,6 +1459,10 @@ bool llama_batch_ext_set_output_logits(llama_batch_ext * batch, int32_t idx, boo
 
 bool llama_batch_ext_set_decision_order(llama_batch_ext * batch, int32_t idx, llama_decision_order order) {
     return batch->set_decision_order(idx, order);
+}
+
+bool llama_batch_ext_set_parent(llama_batch_ext * batch, int32_t idx, int32_t parent) {
+    return batch->set_parent(idx, parent);
 }
 
 // llama_batch_compat

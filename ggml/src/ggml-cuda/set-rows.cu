@@ -118,6 +118,45 @@ static void set_rows_cuda_quant(
     }
 }
 
+// GGML_TENSOR_FLAG_KV4_TILES (convert.cuh): rows of 2 x 128 floats to the keys of their cells in a layer's T4 tiles, a thread a head's row;
+// the codes and records of quantize_f32_kv4_block
+template <typename idx_t>
+static __global__ void k_set_rows_kv4t(const float * __restrict__ src0, const idx_t * __restrict__ src1, char * __restrict__ t4, const int plane, const int64_t cell0,
+        const int64_t n_rows, const int64_t s01, const int64_t s10) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n_rows*GGML_CUDA_KV4T_HEADS) {
+        return;
+    }
+    const int64_t row = i/GGML_CUDA_KV4T_HEADS, cell = cell0 + (int64_t) src1[row*s10];
+    const int head = (int) (i % GGML_CUDA_KV4T_HEADS);
+    block_kv4 b;
+    quantize_f32_kv4_block(src0 + row*s01 + head*128, &b);
+    uint8_t  * qs = (uint8_t *) t4 + ggml_cuda_kv4t_at(plane, cell, head, false);
+    uint32_t * r  = (uint32_t *) (t4 + ggml_cuda_kv4t_at(plane, cell, head, true));
+#if defined(GGML_USE_HIP)
+    if (plane == 1) {   // four bits among those of eight cells: other threads write theirs
+        for (int d = 0; d < 128; d += 4) {
+            int sh;
+            uint32_t * w0 = nullptr;
+            for (int j = 0; j < 4; j++) {
+                const size_t at = ggml_cuda_kv4t_vcode(cell, head, d + j, sh);
+                w0 = (uint32_t *) (t4 + (at & ~(size_t) 3));
+                const int s = (int) (at & 3)*8 + sh, i = (d + j) & 31;
+                const uint32_t c = b.qs[((i >> 2) & 3)*16 + ((d + j) >> 5)*4 + (i & 3)] >> (i & 16 ? 4 : 0) & 15;
+                atomicAnd(w0, ~(15u << s));
+                atomicOr(w0, c << s);
+            }
+        }
+    } else
+#endif
+    for (int j = 0; j < 64; j++) {
+        qs[j] = b.qs[j];
+    }
+    for (int j = 0; j < 4; j++) {
+        r[j] = ((const uint32_t *) b.hd)[j];
+    }
+}
+
 template <typename src_t, typename idx_t, typename dst_t>
 static __global__ void k_set_rows(const src_t * src0_ptr,
                                   const idx_t * src1_ptr,
@@ -305,6 +344,31 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             nb1, nb2, nb3,
             stream
         );
+    } else if (dst->type == GGML_TYPE_KV4 && ggml_cuda_kv4t_root(dst) != nullptr) {
+        // a cache in T4 tiles: dst is a view of whole cells of its K or of its V plane, the indices are cells from the view's first
+        if constexpr (std::is_same_v<src_t, float>) {
+            const ggml_tensor * root = ggml_cuda_kv4t_root(dst);
+            int plane; int64_t cell0;
+            ggml_cuda_kv4t_view(dst, 0, plane, cell0);
+            GGML_ASSERT(ne00 == GGML_CUDA_KV4T_HEADS*128 && ne02 == 1 && ne03 == 1 && ne11 == 1 && ne12 == 1 && ne10 == ne01 && nb1 == GGML_CUDA_KV4T_ROW &&
+                        (size_t) (cell0 + dst->ne[1])*GGML_CUDA_KV4T_ROW <= ggml_nbytes(root)/2);
+            if (ne01 > 0) {
+                k_set_rows_kv4t<idx_t><<<(unsigned) ((ne01*GGML_CUDA_KV4T_HEADS + 127)/128), 128, 0, stream>>>(
+                    (const float *) src0_d, src1_d, (char *) root->data, plane, cell0, ne01, (int64_t) (nb01/sizeof(float)), (int64_t) (nb10/sizeof(idx_t)));
+            }
+        } else {
+            GGML_ABORT("set_rows: GGML_TYPE_KV4 takes f32 rows");
+        }
+    } else if (dst->type == GGML_TYPE_KV4) {
+        set_rows_cuda_quant<idx_t, block_kv4, 128, quantize_f32_kv4_block>(
+            src0_d, src1_d, (block_kv4*)dst->data,
+            ne00, ne01, ne02, ne03,
+            ne10, ne11, ne12, ne13,
+            nb01, nb02, nb03,
+            nb10, nb11, nb12,
+            nb1, nb2, nb3,
+            stream
+        );
     } else if (dst->type == GGML_TYPE_Q8_0) {
         set_rows_cuda_quant<idx_t, block_q8_0, QK8_0, quantize_f32_q8_0_block>(
             src0_d, src1_d, (block_q8_0*)dst->data,
@@ -387,6 +451,10 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32 || (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16));
     GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
+
+    if (ctx.mk && ggml_cuda_mk_add_set_rows_f16(ctx.mk, dst)) {
+        return;
+    }
 
     if (src0->type == GGML_TYPE_F32) {
         if (src1->type == GGML_TYPE_I64) {

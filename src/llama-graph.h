@@ -3,7 +3,8 @@
 // ubatches of at most this many tokens (decoding, a speculative decoder's verification windows and draft passes) keep
 // one graph per shape (llama_context::gf_res_small), and their graphs do not depend on the context length where the
 // model allows it (qwen4exp QSA: llama_memory_hybrid_idx_context::kpool_fixed). Strata verifies up to 8 tokens
-#define LLAMA_GRAPH_SMALL_MAX_TOKENS 8
+#define LLAMA_GRAPH_SMALL_MAX_TOKENS 64   // a tree of 15 to 31 drafts and up to 63 copied tokens (Muse Glimmer): its graph was built again at each step
+#define LLAMA_QSA_FIXED_MAX_TOKENS 16
 
 // a ubatch of several sequences builds qwen4exp's dense KQ mask ([n_kv, n_tokens], on the host): larger ubatches hold
 // one sequence (llama_memory_hybrid_idx::init_batch), so the mask stays small
@@ -207,6 +208,64 @@ public:
 
     const uint32_t n_pos_per_embd = 1;
     const llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
+};
+
+// GGML_OP_WIN_ATTN (muse-glimmer.cpp): the tokens' positions, from which the backend plans the launch, and the rows
+// of the KV cache it must take first (llama_kv_cache::wz_import)
+class llm_graph_input_wz : public llm_graph_input_i {
+public:
+    llm_graph_input_wz(const llama_kv_cache_iswa_context * mctx) : mctx(mctx) {}
+    virtual ~llm_graph_input_wz() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    // off: a graph that would have taken the op but for its ubatch (llama_kv_cache::wz_ok said no): kept while ubatches are such
+    bool off = false;
+
+    ggml_tensor * pos = nullptr; // I32 [2*n_batch + 3]: llama_kv_cache::wz_step
+    ggml_tensor * imp = nullptr; // I32 [2 + n_swa]
+
+    const llama_kv_cache_iswa_context * mctx;
+};
+
+// ggml_draft_attn (dflash.cpp): the step's message (llama_kv_cache::da_ok), from which the backend plans the launch
+class llm_graph_input_da : public llm_graph_input_i {
+public:
+    llm_graph_input_da(const llama_kv_cache_iswa_context * mctx) : mctx(mctx) {}
+    virtual ~llm_graph_input_da() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    // off: a graph that would have taken the op but for its ubatch: kept while ubatches are such
+    bool off = false;
+    // a layer took the op. Not off and not used: the backend refused it, the graph is the plain one, whatever the ubatch
+    bool used = false;
+
+    ggml_tensor * step = nullptr; // I32 [4 + 2112]
+
+    const llama_kv_cache_iswa_context * mctx;
+};
+
+// ggml_glob_attn (muse-glimmer.cpp): the step's words (llama_kv_cache::ga_ok), from which the backend plans the launch
+class llm_graph_input_ga : public llm_graph_input_i {
+public:
+    llm_graph_input_ga(const llama_kv_cache_iswa_context * mctx) : mctx(mctx) {}
+    virtual ~llm_graph_input_ga() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    // off: a graph that would have taken the op but for its ubatch: kept while ubatches are such
+    bool off = false;
+
+    ggml_tensor * step = nullptr; // I32 [3 + 5*n_batch]
+
+    const llama_kv_cache_iswa_context * mctx;
 };
 
 // temperature tuning, used by llama4
@@ -1006,7 +1065,10 @@ public:
     ggml_context_ptr ctx_compute;
 
     // memory buffers used to evaluate the model
-    std::vector<uint8_t> buf_compute_meta;
+    // not cleared: it is sized for the largest graph (a node for two tokens of the ubatch), of which a generated token's
+    // graph touches a few MiB; clearing it took 26 ms and ~100 MiB of RAM for each shape kept (Qwen4, -ub 32768)
+    std::unique_ptr<uint8_t[]> buf_compute_meta;
+    size_t                     buf_compute_meta_size = 0;
 
     ggml_cgraph * gf;
 
@@ -1039,7 +1101,7 @@ struct llm_graph_qkv {
 
 // rows of a quantized embedding table in host memory gathered without dequantizing (ggml_get_rows_raw), then
 // dequantized where they are read
-bool llama_embd_raw_rows(const ggml_tensor * table);
+bool llama_embd_raw_rows(const ggml_tensor * table, int64_t n_rows = 0);
 
 struct llm_graph_context {
     const llm_arch arch;

@@ -623,6 +623,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_KV4:   // (converted to f16: the pass that ggml_glob_attn does not take)
             return true;
         default:
             return false;

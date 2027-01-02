@@ -280,7 +280,7 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
 }
 
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
-    if (ubatch->pos && pos) {
+    if (ubatch->pos && pos && pos->buffer) {   // (no reader when GGML_OP_WIN_ATTN takes every layer with RoPE)
         const int64_t n_tokens = ubatch->n_tokens;
 
         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
@@ -319,6 +319,51 @@ bool llm_graph_input_pos::can_reuse(const llm_graph_params & params) {
     res &= pos->ne[0] == params.ubatch.n_tokens*n_pos_per_embd;
 
     return res;
+}
+
+void llm_graph_input_wz::set_input(const llama_ubatch * ubatch) {
+    if (!pos || !pos->buffer || !imp || !imp->buffer) {
+        return;   // (no layer took the op)
+    }
+    mctx->get_swa()->set_input_wz(imp, pos, ubatch);
+}
+
+bool llm_graph_input_wz::can_reuse(const llm_graph_params & params) {
+    mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
+
+    const bool ok = mctx->get_swa()->wz_ok(params.ubatch);
+    return off ? !ok : ok && pos->ne[0] == 2*(int64_t) params.ubatch.n_tokens + 3;
+}
+
+void llm_graph_input_da::set_input(const llama_ubatch * ubatch) {
+    if (!step || !step->buffer) {
+        return;   // (no layer took the op)
+    }
+    mctx->get_swa()->set_input_da(step, ubatch);
+}
+
+bool llm_graph_input_da::can_reuse(const llm_graph_params & params) {
+    mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
+
+    if (!off && !used) {
+        return true;
+    }
+    const bool ok = mctx->get_swa()->da_ok(params.ubatch);
+    return off ? !ok : ok;
+}
+
+void llm_graph_input_ga::set_input(const llama_ubatch * ubatch) {
+    if (!step || !step->buffer) {
+        return;   // (no layer took the op)
+    }
+    mctx->get_base()->set_input_ga(step, ubatch);
+}
+
+bool llm_graph_input_ga::can_reuse(const llm_graph_params & params) {
+    mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
+
+    const bool ok = mctx->get_base()->ga_ok(params.ubatch);
+    return off ? !ok : ok && step->ne[0] == GGML_GLOB_ATTN_STEP_WORDS((int64_t) params.ubatch.n_tokens);
 }
 
 void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
@@ -826,7 +871,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
-        if (self_v_idxs_swa) {
+        if (self_v_idxs_swa && self_v_idxs_swa->buffer) {   // (GGML_OP_WIN_ATTN takes the K indices only)
             mctx->get_swa()->set_input_v_idxs(self_v_idxs_swa, ubatch);
         }
     }
@@ -1505,6 +1550,17 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
 
         auto & sampler = samplers[seq_id];
 
+        if (ubatch->parent) {   // a tree: one sequence (llama_batch_allocr)
+            std::vector<int32_t> depth(ubatch->n_tokens), out;
+            for (uint32_t i = 0; i < ubatch->n_tokens; i++) {
+                depth[i] = ubatch->parent[i] < 0 ? 0 : depth[ubatch->parent[i]] + 1;
+                if (ubatch->output[i]) {
+                    out.push_back(depth[i]);
+                }
+            }
+            llama_sampler_backend_depths(sampler, out);
+        }
+
         if (sampler->iface->backend_set_input) {
             sampler->iface->backend_set_input(sampler);
         }
@@ -1569,11 +1625,16 @@ void llm_graph_result::reset() {
     inputs.clear();
     fused_nodes.clear();
 
-    buf_compute_meta.resize(ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false));
+    const size_t meta_size = ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+    if (buf_compute_meta_size != meta_size) {
+        ctx_compute.reset();
+        buf_compute_meta.reset(new uint8_t[meta_size]);
+        buf_compute_meta_size = meta_size;
+    }
 
     ggml_init_params params = {
-        /*.mem_size   =*/ buf_compute_meta.size(),
-        /*.mem_buffer =*/ buf_compute_meta.data(),
+        /*.mem_size   =*/ buf_compute_meta_size,
+        /*.mem_buffer =*/ buf_compute_meta.get(),
         /*.no_alloc   =*/ true,
     };
 
@@ -1585,20 +1646,21 @@ void llm_graph_result::reset() {
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
     // DIAGNOSTIC (LLAMA_UBATCH_TIMING=1): the host time of each input of a ubatch of more than 1024 tokens
     static const bool timing = getenv("LLAMA_UBATCH_TIMING") && atoi(getenv("LLAMA_UBATCH_TIMING")) != 0;
-    const bool t_on = timing && ubatch->n_tokens > 1024;
+    static const uint32_t t_min = getenv("LLAMA_UBATCH_TIMING_MIN") ? atoi(getenv("LLAMA_UBATCH_TIMING_MIN")) : 1024;
+    const bool t_on = timing && ubatch->n_tokens > t_min;
     std::string t_line;
     for (auto & input : inputs) {
         const int64_t t0 = t_on ? ggml_time_us() : 0;
         input->set_input(ubatch);
         if (t_on) {
             const int64_t dt = ggml_time_us() - t0;
-            if (dt >= 500) {
-                t_line += format(" %s %.1f", typeid(*input).name(), dt / 1e3);
+            if (dt >= (t_min < 1024 ? 20 : 500)) {
+                t_line += format(" %s %.2f", typeid(*input).name(), dt / 1e3);
             }
         }
     }
     if (t_on) {
-        LLAMA_LOG_INFO("%s: inputs over 0.5 ms (%u tokens):%s\n", __func__, ubatch->n_tokens, t_line.c_str());
+        LLAMA_LOG_INFO("%s: slowest inputs, ms (%u tokens):%s\n", __func__, ubatch->n_tokens, t_line.c_str());
     }
 }
 
@@ -2682,7 +2744,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     return moe_out;
 }
 
-bool llama_embd_raw_rows(const ggml_tensor * table) {
+bool llama_embd_raw_rows(const ggml_tensor * table, int64_t n_rows) {
     // a table in host memory whose type a GPU backend dequantizes by a copy (ggml_cast): its rows are sent quantized
     // (Q8_0: 2720 bytes per row of 2560 instead of 10240). LLAMA_EMBD_RAW_ROWS=0: the rows dequantized on the host
     static const bool enabled = !getenv("LLAMA_EMBD_RAW_ROWS") || atoi(getenv("LLAMA_EMBD_RAW_ROWS")) != 0;
@@ -2697,6 +2759,13 @@ bool llama_embd_raw_rows(const ggml_tensor * table) {
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_IQ4_NL:   // UD-Q3_K_XL's token_embd (3090, 22 Dec. 2026: 156 MB of F32 rows copied before a 19k prompt)
             return true;
+        case GGML_TYPE_Q4_K:     // Muse Glimmer's: 54 MB of F32 rows for 2048 tokens, the GPU idle for 2.7 ms before each batch of a
+        case GGML_TYPE_Q4_G:     // prompt (RTX 3090); a step's 16 to 24 rows, sent for the draft and for the verification: 24 us each
+        {
+            // LLAMA_EMBD_RAW_SMALL=0: for a prompt only
+            static const bool small = !getenv("LLAMA_EMBD_RAW_SMALL") || atoi(getenv("LLAMA_EMBD_RAW_SMALL")) != 0;
+            return small || n_rows > LLAMA_GRAPH_SMALL_MAX_TOKENS;
+        }
         default:
             return false;
     }
@@ -2756,7 +2825,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
     // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
     if (inp->path_tok) {
-        if (llama_embd_raw_rows(tok_embd)) {
+        if (llama_embd_raw_rows(tok_embd, ubatch.n_tokens)) {
             // the rows gathered in their type on the host, dequantized by the GPU that reads them: a quarter of the bytes
             // copied and kept for Q8_0 (llama_embd_raw_rows)
             ggml_tensor * rows = ggml_get_rows_raw(ctx0, tok_embd, inp->tokens);
@@ -4303,7 +4372,8 @@ void llm_graph_context::build_sampling() const {
     // (greedy, top-k), the head's product is told so (op_params[4] = the largest k): a backend may then compute exactly
     // only the rows that can be among them and write -inf to the others (ggml-cuda, head-prune.cuh). The logits are not
     // copied to the host then (needs_raw_logits), and the graph is rebuilt for other chains or rows (can_reuse)
-    if (res->t_logits->op == GGML_OP_MUL_MAT && res->t_logits->ne[1] > 0) {
+    // (behind a softcap, the last scale is told: with 1, the fused choice of every row leaves the capped logits unwritten)
+    if ((res->t_logits->op == GGML_OP_MUL_MAT || res->t_logits->op == GGML_OP_SCALE) && res->t_logits->ne[1] > 0) {
         int32_t k_max = 0;
         bool    all   = true;
         for (uint32_t i = 0; i < ubatch.n_tokens && all; ++i) {
@@ -4321,6 +4391,21 @@ void llm_graph_context::build_sampling() const {
             }
         }
         ((int32_t *) res->t_logits->op_params)[4] = all ? k_max : 0;   // ggml_set_op_params_i32 is ggml-internal
+    }
+
+    // one sequence, a usual chain: every row's draw in one node
+    if (samplers.size() == 1 && n_rows > 0 && sampling_rows.size() == 1 && sampling_rows.begin()->first == samplers.begin()->first &&
+            ggml_nrows(res->t_logits) == n_rows) {
+        if (ggml_tensor * draw = llama_sampler_backend_draw(samplers.begin()->second, ctx0, res->t_logits)) {
+            ggml_set_output(draw);
+            for (uint32_t row = 0; row < n_rows; ++row) {
+                ggml_build_forward_expand(gf, res->t_sampled[row]        = ggml_draw_part(ctx0, draw, 0, row));
+                ggml_build_forward_expand(gf, res->t_candidates[row]     = ggml_draw_part(ctx0, draw, 1, row));
+                ggml_build_forward_expand(gf, res->t_sampled_logits[row] = ggml_draw_part(ctx0, draw, 2, row));
+                ggml_build_forward_expand(gf, res->t_sampled_probs[row]  = ggml_draw_part(ctx0, draw, 3, row));
+            }
+            return;
+        }
     }
 
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all

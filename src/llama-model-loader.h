@@ -152,6 +152,8 @@ struct llama_model_loader {
     std::set<std::string> bf16_from_f32;
     // LLAMA_Q4K_AS_Q4G=1: q4_K tensors loaded as q4_g (llama-q4g-repack.h; every block one scale and one min)
     std::set<std::string> q4g_from_q4k;
+    // LLAMA_DRAFT_AS_Q4G: the layers of Qwen4's DFlash2 draft, q8_0 or bf16, quantized to q4_g
+    std::set<std::string> q4g_draft;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
     // the file ranges copied out of the mapping (file, offset, size): their pages are dropped once the load is done
     std::vector<std::array<size_t, 3>> mmaps_copied;

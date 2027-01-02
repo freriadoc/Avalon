@@ -51,7 +51,14 @@ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 uint64_t llama_sampler_backend_shape_key(const llama_sampler * sampler);
 // GGML_CUDA_HEAD_PRUNE: the head rows the backend chain reads (its k best), 0 if any
 int32_t  llama_sampler_backend_head_k(const llama_sampler * sampler);
+// the draw of all rows of logits in one node (ggml_draw), when the chain is top-k, then top-p, min-p and a temperature or none of them, then dist,
+// all on a device that has the op; else null, and the chain is applied row by row
+ggml_tensor * llama_sampler_backend_draw(const llama_sampler * sampler, ggml_context * ctx, ggml_tensor * logits);
 void llama_sampler_backend_begin(llama_sampler * sampler);
+// the next batch is a tree: depths[i] is the depth of its output i, and the output takes that draw of the generator, not
+// draw i. The samples along any path then use the generator as a chain does; with a draw an output, a branch would take one
+// that a later token takes again (accept() only counts the tokens kept)
+void llama_sampler_backend_depths(llama_sampler * sampler, const std::vector<int32_t> & depths);
 
 struct llama_sampler * llama_sampler_init_dry_testing(
         float   dry_multiplier,

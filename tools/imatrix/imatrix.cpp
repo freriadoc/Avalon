@@ -1833,6 +1833,10 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    // every token's logits are read here: a sampler in the graph takes one output a sequence (the default on NVIDIA and AMD GPUs)
+    params.sampling.backend_sampling     = false;
+    params.sampling.backend_sampling_set = true;
+
     const bool use_draft = !params.speculative.draft.mparams.path.empty();
     if (use_draft) {
         params.load_mtp = true;

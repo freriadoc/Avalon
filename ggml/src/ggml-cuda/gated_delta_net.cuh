@@ -21,6 +21,9 @@ void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, g
 // left that gather to the kernel, nullptr otherwise
 const ggml_tensor * ggml_cuda_gdn_state_gather_of(const ggml_backend_cuda_context & ctx, const ggml_tensor * state);
 
+// GGML_CUDA_GDN_HEAD: whether the small batch kernel of this node can take q, k and v from its in-projection's kernel
+bool ggml_cuda_gdn_head_usable(const ggml_tensor * dst);
+
 // whether the multi-task kernel takes this gated delta net (mk.cuh)
 bool ggml_cuda_gdn_mk_recordable(const ggml_tensor * dst);
 

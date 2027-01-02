@@ -144,6 +144,8 @@ public:
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
+    bool can_tree() const override { return other == nullptr; }
+    bool seq_keep_rows(llama_seq_id seq_id, const int32_t * rows, int32_t n_rows) override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
@@ -241,6 +243,30 @@ public:
     ggml_tensor * layer_rot(ggml_tensor * rot, int32_t il) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
+
+    // GGML_OP_WIN_ATTN (the window attention in one launch, muse-glimmer.cpp): the backend keeps the window's keys in
+    // tiles of its own, written by the op; the branches of a tree (ubatch->parent) beside its first chain go to private
+    // copies, of which seq_keep_rows() names the one to take back.
+    // imp = {first position, n, cell of each}: the rows the backend must take from this cache before the ubatch (n = 0:
+    // its tiles hold them), i.e. whenever something else than the op wrote or moved rows.
+    // step = {position of each row, parent of each row (-1: none), copy to take back (0: none), its first tile, tiles}
+    void wz_applied() const { wz_applies++; }   // a ubatch applied for good (llama_kv_cache_context::apply)
+    void wz_step(const llama_ubatch * ubatch, std::vector<int32_t> & imp, std::vector<int32_t> & step) const;
+    // whether the op can take this ubatch, already applied: rows of one sequence, each one after an earlier row (a chain, or a
+    // tree by ubatch->parent), and the sequence's positions without a hole from the window's first one on. Else: the plain path
+    bool wz_ok(const llama_ubatch & ubatch) const;
+
+    // ggml_glob_attn (the full attention in one launch on GGML_TYPE_KV4 rows, muse-glimmer.cpp), for an applied ubatch: can the op
+    // take it (rows of one sequence, each behind its parent; every cell in use holds a key of that sequence, but for the pass's
+    // own and for empty ones, which lie in two tiles of 64 cells at most), and the words of its step (ggml.h)
+    bool ga_ok(const llama_ubatch & ubatch, const slot_info & sinfo, std::vector<int32_t> * step = nullptr) const;
+    bool ga_ok_chain(const llama_ubatch & ubatch, const slot_info & sinfo, std::vector<int32_t> * step) const;   // more than 16 rows
+    // ggml_draft_attn (dflash.cpp): can the backend's op take this block of a drafter (consecutive rows of one sequence behind a window of
+    // context rows without a hole)? step: its message {n, first position, first row to take from the cache, how many, their cells}
+    // (wz_end: the backend's tiles hold every context row below it)
+    bool da_ok(const llama_ubatch & ubatch, std::vector<int32_t> * step = nullptr) const;
+    // a tree (ubatch->parent): hides from every row the cells of the rows that are not its ancestors
+    void set_input_kq_mask_tree(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
 
     void set_input_k_shift(ggml_tensor * dst) const;
@@ -335,6 +361,10 @@ private:
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
 
+    // the last ubatch was a tree: the cell of each of its rows, see seq_keep_rows()
+    std::vector<uint32_t> tree_cells;
+    llama_seq_id          tree_seq = -1;
+
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
 
@@ -352,6 +382,20 @@ private:
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
+
+    // GGML_OP_WIN_ATTN: the backend's tiles hold every position < wz_end (-1: nothing); ubatches applied, and their
+    // count when the op last ran
+    mutable llama_pos wz_end     = -1;
+    mutable llama_pos wz_top     = 0;    // the end of the last positions written there: a tile of the ring (64 of 64 positions) holds the latest
+    bool wz_holds(llama_pos pos0) const; // the window before pos0 is in the tiles
+    mutable uint64_t  wz_applies = 0;
+    mutable uint64_t  wz_seen    = 0;
+    // the op's last ubatch: its first position, each row's branch (0: the first chain, in the tiles; b: private copy b)
+    // and depth; the copy that the next pass takes back {copy, first tile, tiles}
+    mutable llama_pos            wz_pos0 = -1;
+    mutable std::vector<int32_t> wz_branch;
+    mutable std::vector<int32_t> wz_depth;
+    mutable int32_t              wz_back[3] = {0, 0, 0};
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
@@ -470,6 +514,12 @@ public:
     ggml_tensor * layer_rot(ggml_tensor * rot, int32_t il) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_wz    (ggml_tensor * imp, ggml_tensor * step, const llama_ubatch * ubatch) const;   // llama_kv_cache::wz_step
+    bool wz_ok(const llama_ubatch & ubatch) const { return kv->wz_ok(ubatch); }
+    bool ga_ok(const llama_ubatch & ubatch) const { return i_cur < sinfos.size() && kv->ga_ok(ubatch, sinfos[i_cur]); }
+    void set_input_ga(ggml_tensor * step, const llama_ubatch * ubatch) const;   // llama_kv_cache::ga_ok
+    bool da_ok(const llama_ubatch & ubatch) const { return kv->da_ok(ubatch); }
+    void set_input_da(ggml_tensor * step, const llama_ubatch * ubatch) const;   // llama_kv_cache::da_ok
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_shift   (ggml_tensor * dst) const;
