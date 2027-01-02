@@ -2,7 +2,7 @@
 
 # Avalon
 
-**Three large models at 100 to 450 tokens per second on one 20 or 24 GB consumer card, AMD or NVIDIA.**
+**Three large models at 100 to 450 tokens per second on one 20 or 24 GB consumer card, AMD or NVIDIA. Qwen4 also runs on 8 and 12 GB cards.**
 
 Avalon is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) tuned for three models:
 
