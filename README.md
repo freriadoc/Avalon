@@ -18,7 +18,7 @@ Generation speed, in tokens per second, with speculative decoding:
 |---|---|---|---|---|
 | Qwen3.8-Flash-Next, IQ3_KS | **139** (HRX 147) | 100 (HRX 103) | not measured | not measured |
 | Qwen4-35B-A3B, HQ IQ5_K | **268** (HRX 291) | 200 (HRX 224) | **401** | 283 |
-| Qwen4-35B-A3B, KF4 (faster, less faithful) | NVIDIA only | NVIDIA only | **452** | 296 |
+| Qwen4-35B-A3B, KF4 (faster) | NVIDIA only | NVIDIA only | **452** | 296 |
 | Muse Glimmer 1.5 30B, Q4_K | **208** (HRX 246) | 107 (HRX 115) | **411** | 136 |
 
 The RX 7900 XT runs ROCm 10.2; in brackets, the same with the [HRX runtime](#install-one-command), the installer's default. Means over whole answers of several hundred tokens, never a peak; short prompts, greedy; prose in English (Qwen3.8: mean of English and French). Code goes faster because more of the drafts are accepted. Long prompts,
@@ -280,7 +280,7 @@ command of [Run](#run). `avalon-server` starts the model installed last; each al
 |---|---|---|---|
 | `qwen3.8` (default) | **Qwen3.8-Flash-Next**, the reference | ~89 GiB | AMD or NVIDIA, 20 GB |
 | `qwen4` | **[Qwen4-35B-A3B](#qwen4-35b-a3b)** HQ IQ5_K (5.1 bits per expert weight on average), with ggml-org's MTP head; measured with 64 GB of RAM | ~39 GiB | AMD or NVIDIA, 20 GB |
-| `qwen4-kf4` | the same in KF4: faster, less faithful | ~35 GiB | NVIDIA only, RTX 30 or later, 24 GB |
+| `qwen4-kf4` | the same in KF4: faster | ~35 GiB | NVIDIA only, RTX 30 or later, 24 GB |
 | `glimmer` | **[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)**, with Meta's DFlash2 drafter, text only | ~17 GiB | AMD or NVIDIA, 20 GB |
 
 Other settings (environment): `AVALON_BACKEND=rocm` or `cuda` (found by default), `CUDA_HOME`, `CUDA_ARCHS`, `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`,
