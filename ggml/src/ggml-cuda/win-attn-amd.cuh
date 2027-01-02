@@ -13,6 +13,14 @@ typedef int   wa_v4i __attribute__((vector_size(16)));
 typedef float wa_v8f __attribute__((ext_vector_type(8)));
 typedef int   wa_v8i __attribute__((vector_size(32)));
 
+#if defined(RDNA3)
+#define WA_WMMA_I8  __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32
+#define WA_WMMA_F16 __builtin_amdgcn_wmma_f32_16x16x16_f16_w32
+#else   // never launched (wa_init, da_init, ga_init)
+#define WA_WMMA_I8(sa, a, sb, b, c, clamp) (c)
+#define WA_WMMA_F16(a, b, c) (c)
+#endif
+
 #define WA_RING   4096
 #define WA_WIN    2048
 #define WA_LAYERS 39
@@ -250,7 +258,7 @@ static __device__ __forceinline__ void wa_core(const uint4 (&Q)[8], const float 
             if (i + 1 < TILES) load(i + 1, b ^ 1);   // ahead of the products
             wa_v8i c = {};
 #pragma unroll
-            for (int j = 0; j < 8; ++j) c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *reinterpret_cast<const wa_v4i *>(&K[b][j]), true, *reinterpret_cast<const wa_v4i *>(&Q[j]), c, false);   // c[r]: key 2 r + half, query i16
+            for (int j = 0; j < 8; ++j) c = WA_WMMA_I8(true, *reinterpret_cast<const wa_v4i *>(&K[b][j]), true, *reinterpret_cast<const wa_v4i *>(&Q[j]), c, false);   // c[r]: key 2 r + half, query i16
             const uint32_t m = seen(wave + i*WA_NW) >> half_;
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
@@ -293,7 +301,7 @@ static __device__ __forceinline__ void wa_core(const uint4 (&Q)[8], const float 
             }
             const uint4 P[2] = { make_uint4(pk[0], pk[1], pk[2], pk[3]), make_uint4(pk[4], pk[5], pk[6], pk[7]) };
 #pragma unroll
-            for (int d = 0; d < 8; ++d) o[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(*reinterpret_cast<const wa_v16 *>(&V[b][2*d]), *reinterpret_cast<const wa_v16 *>(P), o[d]);   // o[d][r]: dim 16 d + 2 r + half, query i16
+            for (int d = 0; d < 8; ++d) o[d] = WA_WMMA_F16(*reinterpret_cast<const wa_v16 *>(&V[b][2*d]), *reinterpret_cast<const wa_v16 *>(P), o[d]);   // o[d][r]: dim 16 d + 2 r + half, query i16
         }
     }
     __syncthreads();
