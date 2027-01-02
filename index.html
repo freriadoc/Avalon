@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Avalon 2 performance</title>
+<meta name="description" content="Avalon 2 speed in tokens per second for Qwen3.8-Flash-Next, Qwen4-35B-A3B and Muse Glimmer 1.5 on an RX 7900 XT and an RTX 3090, by kind of text and by context depth.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;800&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0e1116);--ink:light-dark(#14161a,#f1f3f5);--mut:light-dark(#59616b,#a5adb7);--rule:light-dark(#dfe3e7,#2a3038);--band:light-dark(#14161a,#1c222b);--code:light-dark(#0a5cff,#5b93ff);--ex:light-dark(#00857a,#2bb8a9);--prose:light-dark(#e6261f,#ff6a5e);--av:light-dark(#14161a,#f1f3f5);--old:light-dark(#8b949e,#6d7681);--hrx:light-dark(#e09b00,#ffb400);--kf:light-dark(#00857a,#2bb8a9)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Figtree,system-ui,sans-serif;overflow-x:clip}
+:root:not([data-l=fr]) [lang=fr],:root[data-l=fr] [lang=en]{display:none}
+.w{max-width:1240px;margin:auto;padding-inline:max(16px,4vw)}
+h1{font-size:clamp(32px,5vw,52px);font-weight:800;line-height:1.05;margin:0 0 14px;max-width:19ch;text-wrap:balance}
+h2{font-size:clamp(28px,4vw,42px);font-weight:800;line-height:1.05;margin:0}
+h3{font-size:20px;font-weight:800;line-height:1.25;margin:0 0 4px}
+p{margin:0 0 12px;max-width:68ch}.s{color:var(--mut);font-size:14px}
+nav{display:flex;gap:4px 20px;align-items:center;flex-wrap:wrap;padding-block:10px;border-bottom:1px solid var(--rule)}
+a{color:inherit;text-underline-offset:3px}nav a{display:inline-flex;align-items:center;min-height:44px;font-weight:600}
+button{margin-inline-start:auto;min-height:44px;padding:0 16px;font:600 16px Figtree,system-ui,sans-serif;color:var(--ink);background:none;border:2px solid var(--ink);border-radius:22px;cursor:pointer}
+:focus-visible{outline:3px solid var(--code);outline-offset:2px}
+header{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:32px 56px;padding-block:clamp(28px,4vw,56px)}
+.band{background:var(--band);color:#fff;padding-block:26px;margin-top:clamp(28px,4vw,56px)}.band p{margin:8px 0 0;color:#d5dae0}
+.g{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:40px 56px;padding-block:36px 8px}.full{grid-column:1/-1}
+.key{display:flex;flex-wrap:wrap;gap:4px 18px;font-size:14px;font-weight:600;margin:6px 0 14px}.key i{display:inline-block;width:22px;height:8px;border-radius:4px;margin-inline-end:7px;vertical-align:1px}
+.grp{display:grid;grid-template-columns:minmax(0,9.5em) minmax(0,1fr);gap:0 14px;align-items:center;padding-block:7px;font-size:15px}
+.grp b{font-weight:600;line-height:1.2}.sub{font-weight:800;margin:16px 0 2px}
+.bar{display:flex;align-items:center;gap:8px;height:20px}.bar i{height:12px;border-radius:0 4px 4px 0;flex:none}.bar span{font-size:14px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.bar:hover i{filter:brightness(1.18)}
+.sm{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 22px;margin-top:14px}.sm svg{height:210px}.sm h4{font-size:15px;font-weight:800;margin:0 0 6px}.sm .s{font-size:13px;margin:4px 0 0}@media(max-width:480px){.sm{grid-template-columns:minmax(0,1fr)}}
+.hero .bar{height:28px}.hero .bar i{height:20px}.hero .bar span{font-size:17px;font-weight:800}
+svg{display:block;width:100%;height:500px;overflow:visible}@media(max-width:860px){svg{height:320px}}svg text{font:600 13px Figtree,system-ui,sans-serif;fill:var(--ink)}svg .m{fill:var(--mut);font-weight:400}
+.scroll{overflow-x:auto;margin-top:6px}table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:8px 10px;border-bottom:1px solid var(--rule);white-space:nowrap}th{font-weight:600;color:var(--mut)}.name{text-align:left;background:var(--bg);color:var(--ink);font-weight:600}
+td strong{font-weight:800}footer{padding-block:28px 56px}
+.tip{position:fixed;z-index:9;pointer-events:none;background:var(--ink);color:var(--bg);font-size:14px;font-weight:600;padding:6px 10px;border-radius:6px;max-width:260px}
+@media(max-width:860px){header,.g{grid-template-columns:minmax(0,1fr)}h1{max-width:none}}
+@media(max-width:600px){table{font-size:13px}th,td{padding:7px 8px}.scroll .name{position:sticky;inset-inline-start:0;width:34vw;white-space:normal}.grp{grid-template-columns:minmax(0,7em) minmax(0,1fr);font-size:14px}}
+</style><script>document.documentElement.dataset.l=(navigator.language||'').startsWith('fr')?'fr':'en'</script></head><body>
+<div class="w"><nav><a href="#qwen38">Qwen3.8</a><a href="#qwen4">Qwen4</a><a href="#glimmer">Glimmer</a><a href="#method"><span lang="en">Method</span><span lang="fr">Méthode</span></a><button id="lang" type="button"><span lang="en">Français</span><span lang="fr">English</span></button></nav>
+<header><div>
+<h1><span lang="en">Avalon 2 writes new code at 147 to 452 tokens per second from a short prompt</span><span lang="fr">Avalon 2 écrit du code nouveau à une vitesse de 147 à 452 tokens par seconde, prompt court</span></h1>
+<p><span lang="en">Avalon is a llama.cpp fork that runs large models on one 20 or 24 GB graphics card. Version 2 supports three: two mixtures of experts, kept partly in RAM, and a dense model, all on the card.</span><span lang="fr">Avalon est un fork de llama.cpp qui fait tourner de grands modèles sur une seule carte graphique de 20 ou 24 Go. La version 2 en prend trois en charge : deux mélanges d’experts, gardés en partie en RAM, et un modèle dense, entièrement sur la carte.</span></p>
+<p class="s"><span lang="en">Context almost empty: prompts under 200 tokens. The charts by depth below show what remains on long contexts. Speculative decoding, averages over whole answers, never a peak. Prose is in English (Qwen3.8: mean of English and French). New code is a program written from scratch, not an edit of existing code. It is faster than prose because it is easier to predict: more drafted tokens are accepted.</span><span lang="fr">Contexte presque vide : prompts de moins de 200 tokens. Les graphiques par profondeur, plus bas, montrent ce qu’il en reste sur un long contexte. Décodage spéculatif, moyennes sur des réponses entières, jamais un pic. La prose est en anglais (Qwen3.8 : moyenne de l’anglais et du français). Le code nouveau est un programme écrit de zéro, pas une correction de code existant. Il va plus vite que la prose parce qu’il est plus prévisible : davantage de tokens proposés sont acceptés.</span></p>
+<p><a href="https://github.com/freriadoc/Avalon">github.com/freriadoc/Avalon</a></p>
+</div><div class="hero" id="hero"></div></header></div>
+
+<section id="qwen38"><div class="band"><div class="w"><h2>Qwen3.8-Flash-Next</h2><p><span lang="en">125B mixture of experts, IQ3_KS, 89 GiB of files. RX 7900 XT 20 GB, 64 GB of RAM. Not measured on NVIDIA for version 2.</span><span lang="fr">Mélange d’experts de 125 milliards de paramètres, IQ3_KS, 89 Gio de fichiers. RX 7900 XT 20 Go, 64 Go de RAM. Pas mesuré sur NVIDIA pour la version 2.</span></p></div></div>
+<div class="w g"><div><h3><span lang="en">New code still runs at 108 t/s with 250,000 tokens in context</span><span lang="fr">Le code nouveau tourne encore à 108 t/s avec 250 000 tokens en contexte</span></h3><p class="s"><span lang="en">Tokens per second by tokens already in context, HRX runtime</span><span lang="fr">Tokens par seconde selon les tokens déjà en contexte, runtime HRX</span></p><svg id="line" role="img" aria-label="Qwen3.8 speed by context depth; values in the table below"></svg></div>
+<div><h3><span lang="en">42 to 64 % faster in new code than Strata-rdna3</span><span lang="fr">42 à 64 % plus rapide en code nouveau que Strata-rdna3</span></h3><p class="s"><span lang="en">Tokens per second by tokens in context (axis compressed towards long contexts), same machine, same questions, ROCm 10.2, each with its MTP draft</span><span lang="fr">Tokens par seconde selon les tokens en contexte (axe resserré vers les longs contextes), même machine, mêmes questions, ROCm 10.2, chacun avec son brouillon MTP</span></p><div id="strata"></div></div>
+<div class="full"><h3><span lang="en">All the figures, in tokens per second</span><span lang="fr">Tous les chiffres, en tokens par seconde</span></h3><div class="scroll" id="t38"></div>
+<p class="s" style="margin-top:10px"><span lang="en">MTP is the speculative draft. Reading is the speed at which the prompt is processed, under ROCm; at 250k, over the last 152k tokens. Strata-rdna3 v2.1.0 serves ISTA’s IQ3_S model, with its own single-card settings; its authors tune it on a faster machine (RX 7900 XTX, DDR5).</span><span lang="fr">MTP est le brouillon spéculatif. « Lecture » est la vitesse de traitement du prompt, sous ROCm ; à 250k, sur les 152k derniers tokens. Strata-rdna3 v2.1.0 sert le modèle IQ3_S d’ISTA, avec ses propres réglages pour une carte ; ses auteurs le règlent sur une machine plus rapide (RX 7900 XTX, DDR5).</span></p></div></div></section>
+
+<section id="qwen4"><div class="band"><div class="w"><h2>Qwen4-35B-A3B</h2><p><span lang="en">35B mixture of experts. HQ IQ5_K: 5.1 bits per expert weight on average, 39 GB of files. KF4: 4 bits, NVIDIA only, faster but less faithful.</span><span lang="fr">Mélange d’experts de 35 milliards de paramètres. HQ IQ5_K : 5,1 bits par poids d’expert en moyenne, 39 Go de fichiers. KF4 : 4 bits, NVIDIA seulement, plus rapide mais moins fidèle.</span></p></div></div>
+<div class="w g"><div><h3><span lang="en">RX 7900 XT: about a third faster than in December with HRX, up to 240k tokens</span><span lang="fr">RX 7900 XT : environ un tiers plus rapide qu’en décembre avec HRX, jusqu’à 240k tokens</span></h3><p class="s"><span lang="en">Tokens per second by tokens in context, HQ IQ5_K, MTP draft</span><span lang="fr">Tokens par seconde selon les tokens en contexte, HQ IQ5_K, brouillon MTP</span></p><div id="q4a"></div></div>
+<div><h3><span lang="en">RTX 3090: 401 t/s in new code from a short prompt, 452 with KF4</span><span lang="fr">RTX 3090 : 401 t/s en code nouveau sur un prompt court, 452 avec KF4</span></h3><p class="s"><span lang="en">Tokens per second by tokens in context (axis compressed towards long contexts), DFlash2 draft, one pass</span><span lang="fr">Tokens par seconde selon les tokens en contexte (axe resserré vers les longs contextes), brouillon DFlash2, un seul passage</span></p><div id="q4n"></div></div>
+<div><h3>RX 7900 XT, t/s</h3><div class="scroll" id="tq4a"></div><p class="s" style="margin-top:10px"><span lang="en">The prompt is read at about 6,200 t/s: first token after 39 s at 240k. Peak VRAM 19.8 GiB.</span><span lang="fr">Le prompt est lu à environ 6 200 t/s : premier token après 39 s à 240k. Pic de VRAM : 19,8 Gio.</span></p></div>
+<div><h3>RTX 3090</h3><div class="scroll" id="tq4n"></div></div>
+<div class="full"><h3><span lang="en">By kind of answer: 342 t/s on average, 363 with KF4</span><span lang="fr">Par type de réponse : 342 t/s en moyenne, 363 avec KF4</span></h3><p class="s"><span lang="en">RTX 3090, prompts under 250 tokens, 32 answers of seven kinds. Average: all the tokens divided by all the time. Structured data is a JSON file, then the same in YAML; agent is a plan with its tool calls.</span><span lang="fr">RTX 3090, prompts de moins de 250 tokens, 32 réponses de sept types. Moyenne : tous les tokens divisés par tout le temps. « Données structurées » : un fichier JSON, puis le même en YAML ; « agent » : un plan avec ses appels d’outils.</span></p><div id="kq"></div></div>
+<div class="full"><h3><span lang="en">Quality: closer to the original than the other quantizations measured</span><span lang="fr">Qualité : plus proche de l’original que les autres quantifications mesurées</span></h3><p class="s"><span lang="en">Against BF16 on 40 texts of 1,000 tokens. Lower KL divergence and higher agreement are better. Compare within one card only. No task test and no long-context quality measure yet.</span><span lang="fr">Face au BF16 sur 40 textes de 1 000 tokens. Une divergence KL plus basse et un accord plus haut sont meilleurs. Ne comparer qu’au sein d’une même carte. Pas encore de test sur des tâches ni de mesure de qualité en contexte long.</span></p><div class="scroll" id="tq"></div></div></div></section>
+
+<section id="glimmer"><div class="band"><div class="w"><h2>Muse Glimmer 1.5 30B</h2><p><span lang="en">Dense model, Q4_K, 17 GiB of files, all on the card, with its DFlash2 draft.</span><span lang="fr">Modèle dense, Q4_K, 17 Gio de fichiers, entièrement sur la carte, avec son brouillon DFlash2.</span></p></div></div>
+<div class="w g"><div><h3><span lang="en">RX 7900 XT: new code from a short prompt 2.6 times faster than before version 2</span><span lang="fr">RX 7900 XT : code nouveau sur un prompt court 2,6 fois plus rapide qu’avant la version 2</span></h3><p class="s"><span lang="en">Tokens per second by tokens in context; the title compares both under ROCm 10.2</span><span lang="fr">Tokens par seconde selon les tokens en contexte ; le titre compare les deux sous ROCm 10.2</span></p><div id="gla"></div></div>
+<div><h3><span lang="en">RTX 3090: 411 t/s from a short prompt, 94 after 927,000 tokens</span><span lang="fr">RTX 3090 : 411 t/s sur un prompt court, 94 après 927 000 tokens</span></h3><p class="s"><span lang="en">Tokens per second by tokens in context (prose axis compressed towards long contexts), one pass</span><span lang="fr">Tokens par seconde selon les tokens en contexte (axe de la prose resserré vers les longs contextes), un seul passage</span></p><div id="gln"></div></div>
+<div><h3>RX 7900 XT, t/s</h3><div class="scroll" id="tga"></div><p class="s" style="margin-top:10px"><span lang="en">HRX itself shortens each step by 3 to 5 %. The rest of its lead in code comes from a different text, with more drafts accepted.</span><span lang="fr">HRX raccourcit lui-même chaque étape de 3 à 5 %. Le reste de son avance en code vient d’un texte différent, où davantage de brouillons sont acceptés.</span></p></div>
+<div><h3>RTX 3090</h3><div class="scroll" id="tgn"></div></div>
+<div class="full"><h3><span lang="en">By kind of answer: 237 t/s on average with a short prompt</span><span lang="fr">Par type de réponse : 237 t/s en moyenne sur un prompt court</span></h3><p class="s"><span lang="en">RTX 3090, prompts under 250 tokens, 32 answers of seven kinds. Average: all the tokens divided by all the time. Structured data is a JSON file, then the same in YAML; agent is a plan with its tool calls.</span><span lang="fr">RTX 3090, prompts de moins de 250 tokens, 32 réponses de sept types. Moyenne : tous les tokens divisés par tout le temps. « Données structurées » : un fichier JSON, puis le même en YAML ; « agent » : un plan avec ses appels d’outils.</span></p><div id="kg"></div></div>
+</div></section>
+
+<section id="method"><div class="band"><div class="w"><h2><span lang="en">How it was measured</span><span lang="fr">Comment c’est mesuré</span></h2></div></div>
+<footer class="w g"><div>
+<p><span lang="en"><strong>RX 7900 XT 20 GB:</strong> a desktop with a Ryzen 7 3800XT, 64 GB of DDR4-3200 and PCIe 3.0. Mean of 2 servers; Glimmer: 1 server under ROCm, 3 under HRX.</span><span lang="fr"><strong>RX 7900 XT 20 Go :</strong> un PC de bureau avec un Ryzen 7 3800XT, 64 Go de DDR4-3200 et du PCIe 3.0. Moyenne de 2 serveurs ; Glimmer : 1 serveur sous ROCm, 3 sous HRX.</span></p>
+<p><span lang="en"><strong>RTX 3090 24 GB:</strong> rented servers, 390 W power limit, one pass, with the code version 2.0.0 was cleaned up from. At 285 W, Qwen4 is 8 to 10 % slower.</span><span lang="fr"><strong>RTX 3090 24 Go :</strong> serveurs loués, limite de 390 W, un seul passage, avec le code dont la version 2.0.0 est la mise au propre. À 285 W, Qwen4 est 8 à 10 % plus lent.</span></p>
+<p><span lang="en"><strong>HRX or ROCm:</strong> HRX is AMD’s newer runtime, faster but still experimental. The installer offers it and takes it by default on RDNA3 and RDNA4.</span><span lang="fr"><strong>HRX ou ROCm :</strong> HRX est le nouveau runtime d’AMD, plus rapide mais encore expérimental. L’installateur le propose et le prend par défaut sur RDNA3 et RDNA4.</span></p>
+</div><div>
+<p><span lang="en"><strong>New code</strong> is a program written from scratch; for Qwen3.8, also after a long prompt. <strong>Refactoring</strong>, after a long prompt: sum up the source code, then rewrite its main function. It is not a fix that returns most of the file unchanged; most of Qwen4’s answer is the summary. <strong>Prose</strong> is an essay, a letter or a discussion. From about 225k tokens on, Qwen4 and Glimmer were only asked for prose.</span><span lang="fr"><strong>Le code nouveau</strong> est un programme écrit de zéro ; pour Qwen3.8, aussi après un long prompt. <strong>Le refactoring</strong>, après un long prompt : résumer le code source, puis réécrire sa fonction principale. Ce n’est pas une correction qui rend l’essentiel du fichier inchangé ; la réponse de Qwen4 est surtout le résumé. <strong>La prose</strong> est un essai, une lettre ou une discussion. À partir d’environ 225k tokens, seule la prose a été demandée à Qwen4 et Glimmer.</span></p>
+<p><span lang="en"><strong>A ceiling, not a typical speed.</strong> When the answer mostly copies text already in the prompt, such as a file returned with few or no changes, Avalon reuses that text as its draft and goes much faster: on an RTX 3090, with prompts of about 1,400 tokens, about 1,290 t/s with Qwen4 KF4, 1,030 with Qwen4 HQ IQ5_K and 780 with Glimmer; on the RX 7900 XT (ROCm), with prompts of 800 to 1,000 tokens, 510 with Qwen4 HQ IQ5_K. Not measured on long contexts. Measured December 27 to 31, on the code version 2 was cleaned up from. No chart here includes it.</span><span lang="fr"><strong>Un plafond, pas une vitesse courante.</strong> Quand la réponse recopie surtout un texte déjà présent dans le prompt, par exemple un fichier rendu avec peu ou pas de changements, Avalon se sert de ce texte comme brouillon et va beaucoup plus vite : sur une RTX 3090, avec des prompts d’environ 1 400 tokens, environ 1 290 t/s avec Qwen4 KF4, 1 030 avec Qwen4 HQ IQ5_K et 780 avec Glimmer ; sur la RX 7900 XT (ROCm), avec des prompts de 800 à 1 000 tokens, 510 avec Qwen4 HQ IQ5_K. Pas mesuré sur de longs contextes. Mesuré du 27 au 31 décembre, sur le code dont la version 2 est la mise au propre. Aucun graphique de cette page ne l’inclut.</span></p>
+<p><span lang="en">“After 32k” means after a prompt of 32,000 tokens. Greedy decoding, charts and tables measured December 30, 2026 to January 2, 2027. Clock: the client’s for Qwen4 and for the RTX 3090, the server’s for Qwen3.8 and for Glimmer on the RX 7900 XT. Every expert is computed, none is skipped.</span><span lang="fr">« Après 32k » veut dire après un prompt de 32 000 tokens. Décodage glouton ; graphiques et tableaux mesurés du 30 décembre 2026 au 2 janvier 2027. Horloge : celle du client pour Qwen4 et pour la RTX 3090, celle du serveur pour Qwen3.8 et pour Glimmer sur la RX 7900 XT. Tous les experts sont calculés, aucun n’est sauté.</span></p>
+</div></footer></section>
+<script>
+{
+const $=i=>document.getElementById(i), L=(en,fr)=>`<span lang="en">${en}</span><span lang="fr">${fr}</span>`;
+const code=L('New code','Code nouveau'),en=L('Prose, English','Prose, anglais'),fr=L('Prose, French','Prose, français'),C=k=>L('Refactoring, after '+k,'Refactoring, après '+k),P=k=>L('Prose, after '+k,'Prose, après '+k);
+const S={code:['code',L('New code','Code nouveau')],ex:['ex','Refactoring'],prose:['prose','Prose'],old:['old',L('Before version 2','Avant la version 2')],rocm:['av','2.0, ROCm 10.2'],hrx:['hrx','2.0, HRX'],iq:['av','HQ IQ5_K'],gl:['av','Q4_K'],kf:['kf','KF4'],av:['av','Avalon 2.0'],st:['old','Strata-rdna3']};
+const key=s=>`<div class="key">${s.map(k=>`<span><i style="background:var(--${S[k][0]})"></i>${S[k][1]}</span>`).join('')}</div>`;
+// rows: [label, v1, v2...] or a string (a sub-heading); null: not measured
+const bars=(id,s,rows,max)=>{$(id).innerHTML=(s.length>1?key(s):'')+rows.map(r=>typeof r=='string'?`<div class="sub">${r}</div>`:`<div class="grp"><b>${r[0]}</b><div>${s.map((k,i)=>r[i+1]==null?'':`<div class="bar" data-t="${k}"><i style="width:${(r[i+1]/max*82).toFixed(1)}%;background:var(--${S[k][0]})"></i><span>${r[i+1]}</span></div>`).join('')}</div></div>`).join('')};
+const table=(id,h,rows)=>{$(id).innerHTML=`<table><thead><tr>${h.map((x,i)=>`<th scope="col"${i?'':' class="name"'}>${x}</th>`).join('')}</tr></thead><tbody>${rows.map(r=>`<tr>${r.map((x,i)=>i?`<td>${x??'–'}</td>`:`<th scope="row" class="name">${x}</th>`).join('')}</tr>`).join('')}</tbody></table>`};
+const b=x=>`<strong>${x}</strong>`;
+bars('hero',['code','prose'],[L('RTX 3090 24 GB, prompt under 200 tokens','RTX 3090 24 Go, prompt de moins de 200 tokens'),['Qwen4, KF4',452,296],['Glimmer, Q4_K',411,136],['Qwen4, HQ IQ5_K',401,283],L('RX 7900 XT 20 GB, HRX, prompt under 200 tokens','RX 7900 XT 20 Go, HRX, prompt de moins de 200 tokens'),['Qwen4, HQ IQ5_K',291,224],['Glimmer, Q4_K',246,115],['Qwen3.8, IQ3_KS',147,103]],452);
+$('strata').innerHTML=key(['av','st'])+'<div class="sm" id="ss"></div>';
+const d=[L('short','court'),'30k','131k','250k'];
+table('t38',[L('Context','Contexte'),L('New code, HRX','Code nouveau, HRX'),L('New code, ROCm','Code nouveau, ROCm'),'Prose, HRX','Prose, ROCm',L('No MTP, HRX','Sans MTP, HRX'),L('No MTP, ROCm','Sans MTP, ROCm'),L('Reading, no MTP','Lecture, sans MTP'),L('Reading, MTP','Lecture, MTP')],
+ [[d[0],b(146.7),138.7,b(103.4),100.2,75.8,70.7,null,null],[d[1],b(140.8),136.1,b(102.4),96.2,72.2,68.1,'3 499','3 447'],[d[2],b(116.3),113.3,b(90.7),89.7,69.2,66.5,'3 495','3 361'],[d[3],108.2,b(109.5),84.9,b('86.0'),65.5,'63.0','3 337','2 940']]);
+const q4=[[code,216,268,291],[en,160,200,224],[fr,165,205,230],[C('32k'),194,237,262],[P('35k'),185,227,245],[C('98k'),196,237,263],[P('110k'),176,205,236],[P('240k'),180,213,234]];
+$('q4a').innerHTML=key(['old','rocm','hrx'])+'<div class="sm" id="sa"></div>';
+table('tq4a',[L('Text','Texte'),L('Before','Avant'),'2.0, ROCm','2.0, HRX'],q4.map(r=>[r[0],r[1],r[2],b(r[3])]));
+const qn=[[code,401,452,'0.04','0.03'],[en,283,296,'0.04','0.03'],[fr,275,286,'0.04','0.03'],[C('8k'),330,351,'0.7','0.6'],[P('11k'),323,323,'1.0','0.9'],[C('32k'),323,329,'3.2','2.8'],[P('35k'),289,321,'3.4','3.0'],[C('98k'),305,325,'10.0','8.9'],[P('110k'),271,293,'11.2','10.0'],[P('240k'),267,323,'25.6','22.8'],[P('588k'),222,283,'69.5','63.0']];
+$('q4n').innerHTML=key(['iq','kf'])+'<div class="sm" id="sn"></div>';
+table('tq4n',[L('Text','Texte'),'HQ IQ5_K, t/s','KF4, t/s',L('1st token','1er token'),L('1st, KF4','1er, KF4')],qn.map(r=>[r[0],r[1],r[2]>r[1]?b(r[2]):r[2],r[3]+' s',r[4]+' s']));
+table('tq',[L('Quantization','Quantification'),L('Card','Carte'),L('Mean KL','KL moyenne'),L('Top-1 agreement','Accord top-1')],[[b('Avalon HQ IQ5_K'),'RX 7900 XT',b('0.0985'),b('91.39 %')],['Unsloth UD-Q4_K_XL','RX 7900 XT','0.1182','90.58 %'],['Strata Balanced','RX 7900 XT','0.1261','89.85 %'],[b('Avalon HQ IQ5_K'),'RTX 3090',b('0.1085'),b('90.98 %')],['Avalon KF4','RTX 3090','0.1496','89.17 %']]);
+const ga=[[code,81,208,246],[en,59,107,115],[fr,54,90,95],[C('14k'),95,293,338],[P('14k'),null,92,91],[C('32k'),null,265,275],[P('32k'),null,87,93],[C('80k'),89,233,272],[P('80k'),51,71,72]];
+$('gla').innerHTML=key(['old','rocm','hrx'])+'<div class="sm" id="sg"></div>';
+table('tga',[L('Text','Texte'),L('Before','Avant'),'2.0, ROCm','2.0, HRX'],ga);
+const gn=[[code,411,'0.05']],gc=[[C('14k'),245,'3.6'],[C('39k'),261,'10.4'],[C('75k'),206,'21.5']],gp=[[en,136,'0.05'],[fr,126,'0.05'],[P('17k'),187,'4.2'],[P('44k'),165,'11.8'],[P('81k'),151,'23.6'],[P('225k'),138,'82.4'],[P('483k'),106,'251'],[P('927k'),94,'718']];
+$('gln').innerHTML='<div class="sm" id="sh"></div>';
+table('tgn',[L('Text','Texte'),'t/s',L('First token','Premier token')],[...gn,...gc,...gp].map(r=>[r[0],r[1],r[2]+' s']));
+// by kind of answer, short prompts
+const KN=[L('Average','Moyenne'),code,L('Structured data','Données structurées'),L('Agent','Agent'),L('Maths','Maths'),L('Conversation','Conversation'),en,fr];
+const kinds=(id,ser,...v)=>bars(id,ser,KN.map((k,i)=>[k,...v.map(x=>x[i])]),481);
+kinds('kq',['iq','kf'],[342,401,481,336,340,305,283,275],[363,452,472,346,382,322,296,286]);
+kinds('kg',['gl'],[237,411,338,394,301,150,136,126]);
+// Qwen3.8 : speed by depth
+const X=[0,30,131,250],Y={code:[146.7,140.8,116.3,108.2],prose:[103.4,102.4,90.7,84.9],av:[75.8,72.2,69.2,65.5]};
+const draw=()=>{const F=document.documentElement.dataset.l=='fr',v=$('line'),w=v.clientWidth,h=v.clientHeight,l=34,r=w<480?92:110,t=18,o=30,x=k=>l+k/250*(w-l-r),y=q=>t+(1-q/160)*(h-t-o);
+ const N={code:F?'Code nouveau':'New code',prose:'Prose',av:F?'Sans brouillon':'No draft'};
+ v.innerHTML=[0,40,80,120,160].map(q=>`<line x1="${l}" x2="${w-r}" y1="${y(q)}" y2="${y(q)}" stroke="var(--rule)"/><text class="m" x="${l-8}" y="${y(q)+4}" text-anchor="end">${q}</text>`).join('')+X.map((k,i)=>`<text class="m" x="${x(k)}" y="${h-8}" text-anchor="middle">${k?k+'k':0}</text>`).join('')+
+ Object.keys(Y).map(s=>`<polyline fill="none" stroke="var(--${s})" stroke-width="5" stroke-linejoin="round" stroke-linecap="round" points="${X.map((k,i)=>x(k)+','+y(Y[s][i]))}"/>`+X.map((k,i)=>`<circle data-v="${N[s]}, ${k?k+'k':(F?'prompt court':'short prompt')} : ${Y[s][i]} t/s" cx="${x(k)}" cy="${y(Y[s][i])}" r="7" fill="var(--bg)" stroke="var(--${s})" stroke-width="4"/>`).join('')+`<text x="${x(0)+2}" y="${y(Y[s][0])-14}">${Y[s][0]}</text><text x="${x(250)+14}" y="${y(Y[s][3])-3}">${Y[s][3]}</text><text class="m" x="${x(250)+14}" y="${y(Y[s][3])+13}">${N[s]}</text>`).join('')};
+const ro=new ResizeObserver(draw);ro.observe($('line'));
+$('lang').onclick=()=>{const e=document.documentElement;e.dataset.l=e.dataset.l=='fr'?'en':'fr';e.lang=e.dataset.l;draw();paint()};document.documentElement.lang=document.documentElement.dataset.l;
+// small charts: speed by tokens in context. rows: [k tokens, one value per series]; dot: new code from a short prompt
+const sm=[],RC='Code',PR=L('Prose, English','Prose, anglais'),DN=L('Filled dot: new code, short prompt. Line: refactoring','Point plein : code nouveau, prompt court. Ligne : refactoring');
+const small=(id,title,ser,max,rows,o={})=>{const d=document.createElement('div');d.innerHTML=`<h4>${title}</h4><svg role="img" aria-label="Speed by tokens in context; values in the table below"></svg>${o.dot?`<p class="s">${DN}</p>`:''}`;$(id).append(d);sm.push([d.lastElementChild.matches('svg')?d.lastElementChild:d.children[1],ser,max,rows,o])};
+const paint=()=>{const F=document.documentElement.dataset.l=='fr';for(const [v,ser,max,rows,o] of sm){const w=v.clientWidth,h=210,l=30,r=16,t=20,b=26,X=Math.max(...rows.map(a=>a[0])),f=k=>o.sq?Math.sqrt(k/X):k/X,x=k=>l+20+f(k)*(w-l-r-20),y=q=>t+(1-q/max)*(h-t-b),u=F?' tokens : ':' tokens: ';
+ let g=[0,max/2,max].map(q=>`<line x1="${l}" x2="${w-r+8}" y1="${y(q)}" y2="${y(q)}" stroke="var(--rule)"/><text class="m" x="${l-6}" y="${y(q)+4}" text-anchor="end">${q>=1000?q/1000+'k':q}</text>`).join('');
+ // labels: the last one always, the others only where there is room
+ const fit=(ks,gap)=>{const out=[];let e=x(ks[ks.length-1]),p=-99;ks.forEach((k,i)=>{const z=i==ks.length-1;if(z||(x(k)-p>=gap&&e-x(k)>=gap)){out.push(k);p=x(k)}});return out};
+ const all=[...new Set([0,...rows.map(a=>a[0])])];g+=fit(all,32).map(k=>`<text class="m" x="${x(k)}" y="${h-6}" text-anchor="middle">${k?k+'k':0}</text>`).join('');
+ const P=(s,k,q,full)=>`<circle data-v="${S[s][1].replace(/"/g,'&quot;')}, ${k?k+'k':'&lt; 200'}${u}${q} t/s" cx="${x(k)}" cy="${y(q)}" r="5" fill="var(--${full?S[s][0]:'bg'})" stroke="var(--${S[s][0]})" stroke-width="3"/>`;
+ const T=(k,q,up)=>`<text x="${x(k)}" y="${y(q)+(up?-11:20)}" text-anchor="middle">${q>=1000?q.toLocaleString(F?'fr':'en'):q}</text>`;
+ ser.forEach((s,i)=>{const a=rows.filter(c=>c[i+1]!=null);g+=`<polyline fill="none" stroke="var(--${S[s][0]})" stroke-width="3.5" stroke-linejoin="round" points="${a.map(c=>x(c[0])+','+y(c[i+1]))}"/>`+a.map(c=>P(s,c[0],c[i+1])).join('');
+  const top=i==ser.length-1,low=!i&&ser.length>1;if(top||low)g+=fit(a.map(c=>c[0]),28).map(k=>T(k,a.find(c=>c[0]==k)[i+1],top)).join('');
+  if(o.dot){g+=P((o.ds||ser)[i],0,o.dot[i],1);if(top||low)g+=T(0,o.dot[i],top)}});
+ v.innerHTML=g}};
+small('ss',L('New code','Code nouveau'),['st','av'],160,[[0,91,139],[30,83,136],[131,73,113],[250,77,110]],{sq:1});
+small('ss','Prose',['st','av'],160,[[0,70,100],[30,70,96],[131,69,90],[250,63,86]],{sq:1});
+small('ss',L('Reading the prompt','Lecture du prompt'),['st','av'],4000,[[30,2935,3447],[131,2810,3336],[250,2290,3011]],{sq:1});
+small('sa',RC,['old','rocm','hrx'],320,[[32,194,237,262],[98,196,237,263]],{dot:[216,268,291]});
+small('sa',PR,['old','rocm','hrx'],320,[[0,160,200,224],[35,185,227,245],[110,176,205,236],[240,180,213,234]]);
+small('sn',RC,['iq','kf'],480,[[8,330,351],[32,323,329],[98,305,325]],{dot:[401,452],sq:1});
+small('sn',PR,['iq','kf'],480,[[0,283,296],[11,323,323],[35,289,321],[110,271,293],[240,267,323],[588,222,283]],{sq:1});
+small('sg',RC,['old','rocm','hrx'],360,[[14,95,293,338],[32,null,265,275],[80,89,233,272]],{dot:[81,208,246]});
+small('sg',PR,['old','rocm','hrx'],360,[[0,59,107,115],[14,null,92,91],[32,null,87,93],[80,51,71,72]]);
+small('sh',RC,['ex'],440,[[14,245],[39,261],[75,206]],{dot:[411],ds:['code']});
+small('sh',PR,['prose'],440,[[0,136],[17,187],[44,165],[81,151],[225,138],[483,106],[927,94]],{sq:1});
+new ResizeObserver(paint).observe($('ss'));
+// hover
+const tip=document.createElement('div');tip.className='tip';tip.hidden=true;document.body.append(tip);
+addEventListener('pointermove',e=>{const c=e.target.closest?.('[data-v],.bar');tip.hidden=!c;if(!c)return;
+ tip.innerHTML=c.dataset.v||c.closest('.grp').querySelector('b').innerHTML+' · '+S[c.dataset.t][1]+' : '+c.querySelector('span').textContent+' t/s';
+ tip.style.left=Math.min(e.clientX+14,innerWidth-tip.offsetWidth-8)+'px';tip.style.top=(e.clientY+18)+'px'});
+}
+</script></body></html>
