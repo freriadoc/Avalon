@@ -16,12 +16,12 @@ Generation speed, in tokens per second, with speculative decoding:
 
 | | RX 7900 XT 20 GB, new code | RX 7900 XT 20 GB, prose | RTX 3090 24 GB, new code | RTX 3090 24 GB, prose |
 |---|---|---|---|---|
-| Qwen3.8-Flash-Next | **139** | 100 | not measured | not measured |
-| Qwen4-35B-A3B, IQ4_K | **268** | 200 | **401** | 283 |
+| Qwen3.8-Flash-Next | **139** (HRX 147) | 100 (HRX 103) | not measured | not measured |
+| Qwen4-35B-A3B, IQ4_K | **268** (HRX 291) | 200 (HRX 224) | **401** | 283 |
 | Qwen4-35B-A3B, KF4 (faster, less faithful) | NVIDIA only | NVIDIA only | **452** | 296 |
-| Muse Glimmer 1.5 30B | **208** | 107 | **411** | 136 |
+| Muse Glimmer 1.5 30B | **208** (HRX 246) | 107 (HRX 115) | **411** | 136 |
 
-Short prompts, greedy; prose in English (Qwen3.8: mean of English and French). Code goes faster because more of the drafts are accepted. Long prompts,
+The RX 7900 XT runs ROCm 10.2; in brackets, the same with the optional [HRX runtime](#install-one-command). Short prompts, greedy; prose in English (Qwen3.8: mean of English and French). Code goes faster because more of the drafts are accepted. Long prompts,
 French, reading speed and how each was measured: [RX 7900 XT, Qwen3.8](#speed), [Qwen4](#qwen4-35b-a3b), [Glimmer](#muse-glimmer-15-30b), [RTX 3090](#nvidia-cuda).
 
 [Install with one command](#install-one-command). New in version 2 (January 2027): Muse Glimmer, kernels written for NVIDIA cards (RTX 30 and later), copies of the
@@ -76,6 +76,15 @@ English and a French essay, 2 servers each (January 1, 2027, version 2.0.0):
 | 32k context, 30k filled | 68.1 t/s | 136.1 t/s | 96.2 t/s | 3,499 / 3,447 t/s |
 | 256k context, 131k filled | 66.5 t/s | 113.3 t/s | 89.7 t/s | 3,495 / 3,361 t/s |
 | 256k context, 250k filled | 63.0 t/s | 109.5 t/s | 86.0 t/s | 3,337 / 2,940 t/s (the last 152k tokens) |
+
+The same with the HRX runtime (January 2, 2027, 2 servers each): 3 to 7 % faster without MTP; with MTP, 3 to 7 % up to 30k and about equal beyond 131k.
+
+| case, HRX | no MTP | MTP, new code | MTP, prose |
+|---|---|---|---|
+| 32k context, short prompt | 75.8 t/s | **146.7 t/s** | 103.4 t/s |
+| 32k context, 30k filled | 72.2 t/s | 140.8 t/s | 102.4 t/s |
+| 256k context, 131k filled | 69.2 t/s | 116.3 t/s | 90.7 t/s |
+| 256k context, 250k filled | 65.5 t/s | 108.2 t/s | 84.9 t/s |
 
 `GGML_CUDA_MOE_TAIL_SKIP=7` skips the missed experts that every token of a verification routes only at rank 7 or lower: faster
 (generation +12 to +19 % with MTP, +8 to +11 % without, same servers), at a small cost in fidelity. It was on by default for Qwen3.8 before version 2.0.0; it is now off for every model.
@@ -303,9 +312,8 @@ copies on the SDMA copy engine, on a queue of their own, and HRX's graph pull re
 [#3864](https://github.com/ROCm/hrx-system/pull/3864) and [#3865](https://github.com/ROCm/hrx-system/pull/3865), not yet
 merged upstream; glibc 2.27 or later, SHA-256 checked) and the launcher preloads it
 in place of ROCm's `libamdhip64.so.7`; `AVALON_HRX=0 avalon-server` goes back to ROCm's for one start. Measured on an RX
-7900 XT (19 Dec.): generation about 9 % faster with Qwen3.8-Flash-Next (MTP), 20 to 24 % faster with
-Qwen4-35B-A3B (DFlash2 drafter, 256-token prompts, at equal drafts accepted), prompt
-processing equal at 4k tokens (5 139 / 5 187 against 5 148 / 5 045 t/s). Under HRX, sampling runs on the card by default
+7900 XT with version 2.0.0 (January 2), at equal drafts accepted: generation about 10 % faster with Qwen4-35B-A3B, 3 to 5 % with Muse Glimmer, 3 to 6 %
+with Qwen3.8-Flash-Next (about equal with MTP beyond 131k tokens); prompts equal or about 1 % slower. Under HRX, sampling runs on the card by default
 (`-no-bs` turns it off). Measured on a gfx1100 only; the DFlash2 GPU drafter (`LLAMA_DFLASH_PACK`) is off under HRX (the
 ggml drafter runs instead). Our report and prototype motivated HRX's per-device queue policy
 ([ROCm/hrx-system#3778](https://github.com/ROCm/hrx-system/pull/3778): "The queue footprint reported in #3695 and
@@ -488,8 +496,9 @@ prose, then questions after a long prompt:
 
 | RX 7900 XT 20 GB, MTP 4 drafts | new code | prose, English | prose, French | after ~32k, code / prose | after ~100k, code / prose | after ~240k, prose |
 |---|---|---|---|---|---|---|
-| 2.0.0 | **268 t/s** | **200 t/s** | **205 t/s** | **237 / 227 t/s** | **237 / 205 t/s** | **213 t/s** |
-| before (Dec 30) | 216 t/s | 160 t/s | 165 t/s | 194 / 185 t/s | 196 / 176 t/s | 180 t/s |
+| 2.0.0, HRX runtime | **291 t/s** | **224 t/s** | **230 t/s** | **262 / 245 t/s** | **263 / 236 t/s** | **234 t/s** |
+| 2.0.0, ROCm 10.2 | 268 t/s | 200 t/s | 205 t/s | 237 / 227 t/s | 237 / 205 t/s | 213 t/s |
+| before (Dec 30), ROCm 10.2 | 216 t/s | 160 t/s | 165 t/s | 194 / 185 t/s | 196 / 176 t/s | 180 t/s |
 
 After a long prompt, "code" is a question on source code (sum it up, then rewrite its main function; most of Qwen4's answer is the summary), "prose" a letter or a
 discussion, in English. "After 32k" means after a prompt of 32,000 tokens. From ~225k on, only prose was asked.
@@ -531,7 +540,10 @@ A dense model: everything is on the card, with its DFlash2 draft. RX 7900 XT 20 
 
 | RX 7900 XT | new code | prose, English | prose, French | after 14k, code / prose | after 32k, code / prose | after 80k, code / prose |
 |---|---|---|---|---|---|---|
-| t/s | 208 | 107 | 90 | 293 / 92 | 265 / 87 | 233 / 71 |
+| ROCm 10.2, t/s | 208 | 107 | 90 | 293 / 92 | 265 / 87 | 233 / 71 |
+| HRX runtime, t/s | 246 | 115 | 95 | 338 / 91 | 275 / 93 | 272 / 72 |
+
+HRX itself makes each step 3 to 5 % shorter; the rest of the difference in code comes from a different text, with more drafts accepted.
 
 The speed follows the text: the more of its drafts are accepted (2.5 to 9 tokens at a time here), the faster, so code is well ahead of prose.
 
