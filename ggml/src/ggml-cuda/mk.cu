@@ -1,4 +1,6 @@
+#include <algorithm>
 #include "mk.cuh"
+#include "ggml-backend-impl.h"
 #include "grid-barrier.cuh"
 
 // the multi-task kernel: a block finds its task, then runs the original kernel's body for its virtual block
@@ -1256,12 +1258,40 @@ void ggml_cuda_mk_held_launch(ggml_cuda_mk * mk, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+// the products from node i on may be one launch (Q, K, V and the gate), and each may write its scratch (the quantized
+// activation): whether any of them writes over these ranges. ggml-alloc takes the held kernel's inputs for dead
+// (Qwen3.8's MTP draft, 2 sequences: its row indices read under the projection's output, an illegal address, a hang)
+static bool mk_products_write_over(const ggml_cgraph * cgraph, int i, const std::vector<ggml_cuda_mk::range> & reads,
+        const std::vector<ggml_cuda_mk::range> & writes) {
+    const auto over = [&](const ggml_tensor * t) {
+        if (t == nullptr || t->data == nullptr) {
+            return false;
+        }
+        const ggml_cuda_mk::range w = mk_range_of(t);
+        const auto hit = [&](const ggml_cuda_mk::range & r) { return w.lo < r.hi && r.lo < w.hi; };
+        return std::any_of(reads.begin(), reads.end(), hit) || std::any_of(writes.begin(), writes.end(), hit);
+    };
+    for (; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (mk_is_noop(n)) {
+            continue;
+        }
+        if (n->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        if (over(n) || over(n->src[GGML_SCHED_SCRATCH_SRC])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void ggml_cuda_mk_held_check(ggml_cuda_mk * mk, const ggml_cgraph * cgraph, const int * idx, int n, bool attn_task, cudaStream_t stream) {
     if (!mk->held) {
         return;
     }
     const bool product = !attn_task && cgraph->nodes[idx[0]]->op == GGML_OP_MUL_MAT && mk->held_products++ == 0;
-    if ((!attn_task && !product) || mk_unit_conflicts_with(mk, cgraph, idx, n, mk->held_reads, mk->held_writes)) {
+    if ((!attn_task && !product) || (product && mk_products_write_over(cgraph, idx[0], mk->held_reads, mk->held_writes)) || mk_unit_conflicts_with(mk, cgraph, idx, n, mk->held_reads, mk->held_writes)) {
         ggml_cuda_mk_held_launch(mk, stream);
     }
 }
