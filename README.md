@@ -21,7 +21,7 @@ Generation speed, in tokens per second, with speculative decoding:
 | Qwen4-35B-A3B, KF4 (faster, less faithful) | NVIDIA only | NVIDIA only | **452** | 296 |
 | Muse Glimmer 1.5 30B | **208** (HRX 246) | 107 (HRX 115) | **411** | 136 |
 
-The RX 7900 XT runs ROCm 10.2; in brackets, the same with the optional [HRX runtime](#install-one-command). Short prompts, greedy; prose in English (Qwen3.8: mean of English and French). Code goes faster because more of the drafts are accepted. Long prompts,
+The RX 7900 XT runs ROCm 10.2; in brackets, the same with the [HRX runtime](#install-one-command), the installer's default. Short prompts, greedy; prose in English (Qwen3.8: mean of English and French). Code goes faster because more of the drafts are accepted. Long prompts,
 French, reading speed and how each was measured: [RX 7900 XT, Qwen3.8](#speed), [Qwen4](#qwen4-35b-a3b), [Glimmer](#muse-glimmer-15-30b), [RTX 3090](#nvidia-cuda).
 
 [Install with one command](#install-one-command). New in version 2 (January 2027): Muse Glimmer, kernels written for NVIDIA cards (RTX 30 and later), copies of the
@@ -280,7 +280,7 @@ command of [Run](#run). `avalon-server` starts the model installed last; each al
 
 Other settings (environment): `AVALON_BACKEND=rocm` or `cuda` (found by default), `CUDA_HOME`, `CUDA_ARCHS`, `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`,
 `AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below), `AVALON_DRAFT_VOCAB`, `AVALON_HC_BF16=1` ([Qwen4](#qwen4-35b-a3b)),
-`AVALON_HRX=1` (below); see the top of `install.sh`.
+`AVALON_HRX=0` or `1` (below); see the top of `install.sh`.
 
 MTP draft vocabulary: the draft proposes only the tokens of a list, its LM head cut to them at load
 (`--spec-draft-vocab`, FR-Spec), so a smaller list makes each draft step faster. The installer asks which languages the
@@ -305,8 +305,9 @@ installer prints how to lift it): with the fourth setting the kernel's compactio
 avalon-server          # OpenAI-compatible API on http://127.0.0.1:8080; extra arguments go to llama-server
 ```
 
-**HRX runtime (option, Linux).** [HRX](https://github.com/ROCm/hrx-system) is AMD's experimental HIP runtime (not an
-official ROCm component). `AVALON_HRX=1` downloads our build of it (the branch
+**HRX runtime (the default on RDNA3 and RDNA4, Linux).** [HRX](https://github.com/ROCm/hrx-system) is AMD's HIP runtime in development: faster,
+but still experimental (not an official ROCm component). The installer asks for it or ROCm's, and takes HRX without an answer (`AVALON_HRX=0`: ROCm's).
+It downloads our build of it (the branch
 [`avalon-1222`](https://github.com/freriadoc/hrx-system/tree/avalon-1222): HRX upstream of 15 Dec., the prompt ring's
 copies on the SDMA copy engine, on a queue of their own, and HRX's graph pull requests
 [#3864](https://github.com/ROCm/hrx-system/pull/3864) and [#3865](https://github.com/ROCm/hrx-system/pull/3865), not yet
@@ -314,7 +315,7 @@ merged upstream; glibc 2.27 or later, SHA-256 checked) and the launcher preloads
 in place of ROCm's `libamdhip64.so.7`; `AVALON_HRX=0 avalon-server` goes back to ROCm's for one start. Measured on an RX
 7900 XT with version 2.0.0 (January 2), at equal drafts accepted: generation about 10 % faster with Qwen4-35B-A3B, 3 to 5 % with Muse Glimmer, 3 to 7 %
 with Qwen3.8-Flash-Next (about equal with MTP from 131k tokens); long prompts 1 to 4 % slower. Under HRX, sampling runs on the card by default
-(`-no-bs` turns it off). Measured on a gfx1100 only; the DFlash2 GPU drafter (`LLAMA_DFLASH_PACK`) is off under HRX (the
+(`-no-bs` turns it off). Measured on a gfx1100 only, and not available on RDNA2; the DFlash2 GPU drafter (`LLAMA_DFLASH_PACK`) is off under HRX (the
 ggml drafter runs instead). Our report and prototype motivated HRX's per-device queue policy
 ([ROCm/hrx-system#3778](https://github.com/ROCm/hrx-system/pull/3778): "The queue footprint reported in #3695 and
 @freriadoc's prototype in #3731 motivated the per-device resource policy").
@@ -596,7 +597,7 @@ Each step checks a tree of drafts: up to 15 on the RX 7900 XT, 23 on the RTX 309
 - The contributors since December 5: ParadiceNZ, bilboquet, ninjaltd, ppkrol, mkumas, chaples55, friendsfan, zspitzer, howdya, dsilvagh,
   jheide44 and myklup.
 - [HRX](https://github.com/ROCm/hrx-system) (AMD, Apache 2.0 with LLVM exceptions, `licenses/LICENSE-hrx`): the optional HIP
-  runtime the installer downloads with `AVALON_HRX=1`, built from our branch of it.
+  runtime the installer proposes, built from our branch of it.
 
 ## License
 

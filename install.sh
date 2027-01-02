@@ -17,8 +17,8 @@
 # (the MTP draft's vocabulary, data/draft-vocab: auto, en-fr, cjk, latin, fr, cyrillic, arabic, en or full; asked in a terminal,
 # auto otherwise; also read by the launcher at each start), SKIP_LANGFIX=1 (Qwen4: not the language-fix LoRA, an option of
 # the launcher, AVALON_LANGFIX), AVALON_HC_BF16=1 (Qwen4: the hyper-connection FFN weights in BF16, the published
-# model's before Dec 14, in place of Q8_0), AVALON_HRX=1 (AMD's experimental HRX runtime in place of ROCm's, preloaded by the launcher;
-# AVALON_HRX=0 at start goes back to ROCm's).
+# model's before Dec 14, in place of Q8_0), AVALON_HRX (1: AMD's HRX runtime in place of ROCm's, faster but still experimental,
+# preloaded by the launcher; 0: ROCm's; asked in a terminal, 1 otherwise on RDNA3 and RDNA4; also read by the launcher at each start).
 set -euo pipefail
 
 REPO_URL=https://github.com/freriadoc/Avalon
@@ -287,6 +287,20 @@ case "$AMDGPU_TARGETS" in
     *)               warn "GPU $AMDGPU_TARGETS: should work, not measured (Avalon is tuned on a gfx1100)" ;;
 esac
 
+# The HIP runtime: HRX (see below) is the default on the GPUs it supports, RDNA3 and RDNA4; not RDNA2 (#190)
+case "$BACKEND:$AMDGPU_TARGETS" in rocm:gfx11*|rocm:gfx12*) HRX_GPU=1 ;; *) HRX_GPU=0 ;; esac
+if [ $HRX_GPU = 1 ] && [ -z "${AVALON_HRX:-}" ] && { exec 3</dev/tty; } 2>/dev/null; then
+    printf '\033[1mWhich GPU runtime?\033[0m\n'
+    printf '  1) HRX   faster, still experimental (AMD): answers +10 %% with Qwen4, +3 to +7 %% with Qwen3.8 and Glimmer (RX 7900 XT)\n'
+    printf '  2) ROCm  the one installed on this computer\n'
+    printf 'Choice [1] (AVALON_HRX=0 avalon-server goes back to ROCm at any start): '
+    read -r choice <&3 || choice=
+    exec 3<&-
+    case "$choice" in 2|rocm|ROCm) AVALON_HRX=0 ;; *) AVALON_HRX=1 ;; esac
+fi
+HRX_ASKED=${AVALON_HRX:-}
+AVALON_HRX=${AVALON_HRX:-$HRX_GPU}
+
 for f in /sys/class/drm/card*/device/mem_info_vram_total; do
     [ -r "$f" ] || continue
     v=$(( $(cat "$f") / 1048576 )); [ $v -gt $vram_mib ] && vram_mib=$v
@@ -455,7 +469,7 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------
-# HRX (optional, AVALON_HRX=1): AMD's experimental HIP runtime (github.com/ROCm/hrx-system, Apache 2.0 with LLVM exceptions,
+# HRX (the default on RDNA3 / RDNA4, AVALON_HRX=0: not): AMD's experimental HIP runtime (github.com/ROCm/hrx-system, Apache 2.0 with LLVM exceptions,
 # licenses/LICENSE-hrx; not an official ROCm component) in place of ROCm's libamdhip64.so.7, preloaded by the launcher. Our
 # build of the branch avalon-1222 of github.com/freriadoc/hrx-system (HRX upstream 681bc01380, the prompt ring's copies on
 # the SDMA engine, on a queue of their own, and the graph pull requests ROCm/hrx-system#3864 and #3865, not merged upstream),
@@ -476,7 +490,8 @@ if [ "${AVALON_HRX:-0}" = 1 ]; then
         HRX_DEFAULT=1
     else
         rm -f "$HRX_LIB.part"
-        fail "HRX: the download or its SHA-256 check failed; the launcher keeps ROCm's runtime"
+        msg="HRX: the download or its SHA-256 check failed; the launcher keeps ROCm's runtime"
+        if [ "${HRX_ASKED:-}" = 1 ]; then fail "$msg"; else warn "$msg"; fi
     fi
     [ "$AMDGPU_TARGETS" = gfx1100 ] || warn "HRX is measured on a gfx1100 only (GPU $AMDGPU_TARGETS)"
 fi
