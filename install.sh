@@ -48,7 +48,7 @@ case "$BACKEND" in rocm|cuda) ;; *) fail "AVALON_BACKEND=$BACKEND: rocm or cuda"
 if [ -z "${AVALON_MODEL:-}" ] && [ "${SKIP_MODEL:-0}" != 1 ] && { exec 3</dev/tty; } 2>/dev/null; then
     printf '\033[1mWhich model?\033[0m\n'
     printf '  1) Qwen3.8-Flash-Next  512 experts, ~89 GiB of files, 20 GB GPU + 16 GB of RAM or more (the reference)\n'
-    printf '  2) Qwen4-35B-A3B       256 experts, ~39 GiB of files, 20 GB GPU + 64 GB of RAM (measured there only)\n'
+    printf '  2) Qwen4-35B-A3B       HQ IQ5_K, 256 experts, ~39 GiB of files, 20 GB GPU + 64 GB of RAM (measured there only)\n'
     printf '  3) Muse Glimmer 1.5    dense 30B, ~17 GiB of files, all on a GPU of 20 GB or more\n'
     [ "$BACKEND" = cuda ] &&
     printf '  4) Qwen4-35B-A3B KF4   NVIDIA only: faster than 2), less faithful, ~35 GiB of files, 24 GB GPU (RTX 30 or later)\n'
@@ -90,18 +90,18 @@ case "$AVALON_MODEL" in
         MODEL_NAME=Qwen4-35B-A3B
         HF_REPO=freriadoc/Qwen4-35B-A3B-Avalon-GGUF
         MODEL_GIB=39; DISK_GIB=44
-        MAIN_GGUF=Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf
+        MAIN_GGUF=Qwen4-35B-A3B-Avalon-HQ-IQ5K-00001-of-00003.gguf
         # the hyper-connection FFN weights (hc_ffn_*, 120 tensors, all in shards 1 and 2) in Q8_0 by default, as on the
         # attention side (#148, bilboquet and valantur: decode step -2.4 to -4.8 % on an RX 6800 XT, generation +3 to
         # +5.7 % on an RX 7800 XT, step -1.5 % on an RX 7900 XT; KL to BF16 +0.0027 on 23k positions); AVALON_HC_BF16=1
         # takes the BF16 ones, hc-bf16/ in the repository (shards 1 and 2; shard 3, shared, through a link)
-        HC_BF16_FILES="hc-bf16/Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf hc-bf16/Qwen4-35B-A3B-Avalon-IQ4K-00002-of-00003.gguf"
+        HC_BF16_FILES="hc-bf16/Qwen4-35B-A3B-Avalon-HQ-IQ5K-00001-of-00003.gguf hc-bf16/Qwen4-35B-A3B-Avalon-HQ-IQ5K-00002-of-00003.gguf"
         # ggml-org's Q8_0 MTP head (its BF16 one aborts at load) without its embeddings and LM head (the target's, the LM
         # head cut to the draft vocabulary at load), in the model's repository; Avalon's default draft (a variable length
         # up to 4): faster than a fixed 2 tokens on code and reasoning since the draft vocabulary and HRX (#162)
         MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen4-35B-A3B-shared-Q8_0.gguf
         if [ "${AVALON_HC_BF16:-0}" = 1 ]; then
-            SKIP_FILES="Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf Qwen4-35B-A3B-Avalon-IQ4K-00002-of-00003.gguf"
+            SKIP_FILES="Qwen4-35B-A3B-Avalon-HQ-IQ5K-00001-of-00003.gguf Qwen4-35B-A3B-Avalon-HQ-IQ5K-00002-of-00003.gguf"
             MAIN_GGUF=hc-bf16/$MAIN_GGUF
         else
             SKIP_FILES=$HC_BF16_FILES
@@ -381,6 +381,14 @@ if [ "${SKIP_MODEL:-0}" != 1 ]; then
     "$VENV/bin/pip" install -q --upgrade "huggingface_hub>=0.34"
     EXCLUDES=(--exclude '*.jpg' --exclude '*.md')
     for f in $SKIP_FILES; do EXCLUDES+=(--exclude "$f"); done
+    # Qwen4's files were named ...-IQ4K-... until January 2, 2027: the same bytes, renamed here rather than downloaded again
+    if [ "$AVALON_MODEL" = qwen4 ]; then
+        for f in "$MODEL_DIR"/*-Avalon-IQ4K-0000?-of-00003.gguf "$MODEL_DIR"/hc-bf16/*-Avalon-IQ4K-0000?-of-00003.gguf; do
+            n=${f/-Avalon-IQ4K-/-Avalon-HQ-IQ5K-}
+            if [ -L "$f" ] && [ ! -e "$f" ]; then rm "$f"; elif [ -e "$f" ] && [ ! -e "$n" ]; then mv "$f" "$n"; fi
+        done
+        [ ! -f "$MODEL_DIR/.avalon-verified" ] || sed -i 's/-Avalon-IQ4K-/-Avalon-HQ-IQ5K-/' "$MODEL_DIR/.avalon-verified"
+    fi
     "$VENV/bin/hf" download "$HF_REPO" --local-dir "$MODEL_DIR" "${EXCLUDES[@]}"
 
     say "Verifying the SHA-256 of every file"
@@ -443,11 +451,11 @@ EOF
 
     # the BF16 hyper-connection shards (AVALON_HC_BF16=1) load with the shared shard 3 from their own directory
     if [ "$AVALON_MODEL" = qwen4 ] && [ "${AVALON_HC_BF16:-0}" = 1 ]; then
-        ln -sf ../Qwen4-35B-A3B-Avalon-IQ4K-00003-of-00003.gguf "$MODEL_DIR/hc-bf16/"
+        ln -sf ../Qwen4-35B-A3B-Avalon-HQ-IQ5K-00003-of-00003.gguf "$MODEL_DIR/hc-bf16/"
         echo "hyper-connection FFN weights: BF16 (hc-bf16/)"
     fi
     for f in $SKIP_FILES; do
-        case "$f" in *IQ4K-0000[12]-of-00003.gguf)
+        case "$f" in *HQ-IQ5K-0000[12]-of-00003.gguf)
             [ -f "$MODEL_DIR/$f" ] && warn "$MODEL_DIR/$f is no longer used (the other hyper-connection variant): delete it to free ~11 GB" ;;
         esac
     done

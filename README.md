@@ -17,7 +17,7 @@ Generation speed, in tokens per second, with speculative decoding:
 | | RX 7900 XT 20 GB, new code | RX 7900 XT 20 GB, prose | RTX 3090 24 GB, new code | RTX 3090 24 GB, prose |
 |---|---|---|---|---|
 | Qwen3.8-Flash-Next | **139** (HRX 147) | 100 (HRX 103) | not measured | not measured |
-| Qwen4-35B-A3B, IQ4_K | **268** (HRX 291) | 200 (HRX 224) | **401** | 283 |
+| Qwen4-35B-A3B, HQ IQ5_K | **268** (HRX 291) | 200 (HRX 224) | **401** | 283 |
 | Qwen4-35B-A3B, KF4 (faster, less faithful) | NVIDIA only | NVIDIA only | **452** | 296 |
 | Muse Glimmer 1.5 30B | **208** (HRX 246) | 107 (HRX 115) | **411** | 136 |
 
@@ -167,7 +167,7 @@ Qwen3.8-Flash-Next runs there too, without those kernels yet; its speed on NVIDI
 
 **RTX 3090 24 GB** (rented, 390 W power limit, January 1, 2027), DFlash2 drafts (Glimmer: our conversion of Meta's drafter), greedy, new code and prose, client's clock, one pass:
 
-| Qwen4-35B-A3B | IQ4_K | IQ4_K, first token | KF4 | KF4, first token |
+| Qwen4-35B-A3B | HQ IQ5_K | HQ IQ5_K, first token | KF4 | KF4, first token |
 |---|---|---|---|---|
 | new code | 401 t/s | 0.04 s | **452 t/s** | 0.03 s |
 | English prose | 283 t/s | 0.04 s | **296 t/s** | 0.03 s |
@@ -200,7 +200,7 @@ After a long prompt, "code" is a question on source code (sum it up, then rewrit
 discussion, in English. "After 32k" means after a prompt of 32,000 tokens. From ~225k on, only prose was asked.
 
 The code of these tables is the one version 2.0.0 was cleaned up from. Both were then run on a second RTX 3090, limited to 285 W: same speed (means
-within 0.5% at equal drafts accepted, Qwen4 IQ4_K and Glimmer). Qwen4 is about 8 – 10% slower under that lower limit than at 390 W.
+within 0.5% at equal drafts accepted, Qwen4 HQ IQ5_K and Glimmer). Qwen4 is about 8 – 10% slower under that lower limit than at 390 W.
 
 ### Reported by users (not verified here)
 
@@ -274,7 +274,7 @@ command of [Run](#run). `avalon-server` starts the model installed last; each al
 | `AVALON_MODEL` | model | files | card |
 |---|---|---|---|
 | `qwen3.8` (default) | **Qwen3.8-Flash-Next**, the reference | ~89 GiB | AMD or NVIDIA, 20 GB |
-| `qwen4` | **[Qwen4-35B-A3B](#qwen4-35b-a3b)** IQ4_K, with ggml-org's MTP head; measured with 64 GB of RAM | ~39 GiB | AMD or NVIDIA, 20 GB |
+| `qwen4` | **[Qwen4-35B-A3B](#qwen4-35b-a3b)** HQ IQ5_K (5.1 bits per expert weight on average), with ggml-org's MTP head; measured with 64 GB of RAM | ~39 GiB | AMD or NVIDIA, 20 GB |
 | `qwen4-kf4` | the same in KF4: faster, less faithful | ~35 GiB | NVIDIA only, RTX 30 or later, 24 GB |
 | `glimmer` | **[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)**, with Meta's DFlash2 drafter, text only | ~17 GiB | AMD or NVIDIA, 20 GB |
 
@@ -465,13 +465,14 @@ IQ5_K, IQ5_K / IQ6_K on the edge layers) is closer to BF16 than Strata's Balance
 | Unsloth UD-Q4_K_XL | 5.32 | 91.27 % | 0.0723 | 1.31 |
 | ggml-org Q4_K | 4.50 | 90.67 % | 0.0917 | 1.57 |
 
-**IQ4_K by GPTQ (Dec 31), the GGUF the installer now downloads.** The routed experts, rounded by GPTQ from the BF16 weights: gate / up
+**HQ IQ5_K, by GPTQ (Dec 31), the GGUF the installer now downloads** (called IQ4_K until January 2, the same weights): 5.10 bits per
+expert weight on average, 53 % of them in IQ5_K, 43 % in IQ4_K, 3 % in IQ6_K. The routed experts, rounded by GPTQ from the BF16 weights: gate / up
 IQ5_K + down IQ6_K in layers 0 – 3, all three IQ5_K in layers 4 – 13, gate / up IQ4_K + down IQ5_K in layers 14 – 39. Against BF16 on
 40 texts × 1,000 tokens, RX 7900 XT:
 
 | quant | top-1 agreement | mean KL |
 |---|---|---|
-| **Avalon IQ4_K GPTQ** | **91.39 %** | **0.0985** |
+| **Avalon HQ IQ5_K** | **91.39 %** | **0.0985** |
 | Unsloth UD-Q4_K_XL | 90.58 % | 0.1182 |
 | Strata Balanced | 89.85 % | 0.1261 |
 
@@ -492,7 +493,7 @@ loads it (`AVALON_LANGFIX=0.5` for half its strength). Measured here: answers wi
 7 of 18 → 1 of 18 (7 languages, 3 seeds); on the quality set above, perplexity +0.9 % (+3.4 % on its docs part,
 −0.3 % on its multilingual part), so it stays off by default; generation 1.5 % slower over three answers (its text differs). Thank you, LPFchan.
 
-**Speed, Avalon 2.0.0** (Jan 1, 2027), our IQ4_K GPTQ GGUF, greedy, client's clock, mean of 2 servers; code to write, English and French
+**Speed, Avalon 2.0.0** (Jan 1, 2027), our HQ IQ5_K GGUF, greedy, client's clock, mean of 2 servers; code to write, English and French
 prose, then questions after a long prompt:
 
 | RX 7900 XT 20 GB, MTP 4 drafts | new code | prose, English | prose, French | after ~32k, code / prose | after ~100k, code / prose | after ~240k, prose |
