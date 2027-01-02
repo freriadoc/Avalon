@@ -453,6 +453,10 @@ static bool lightning_indexer_f16_nv_on(const int cc) {
 // tokens scored per block by the tile kernel
 #define LIGHTNING_INDEXER_TILE_TOKENS 8
 
+#if defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4) || defined(CDNA))
+#define LIGHTNING_INDEXER_TILE_FDOT2
+#endif
+
 // heads whose queries the tile kernel stages per pass, MUSA arch 21 caps static shared memory
 // at 28 KB and the queries of four heads do not fit there next to the key tile
 #if defined(GGML_USE_MUSA) && defined(__MUSA_ARCH__) && __MUSA_ARCH__ < 220
@@ -655,7 +659,11 @@ static __global__ void lightning_indexer_kernel_tile(
 
     // the row padding keeps the keys of consecutive threads in distinct banks
     __shared__ half2 k_shared[K_VECS_PER_BLOCK][N_EMBD_H2 + 1];
+#ifdef LIGHTNING_INDEXER_TILE_FDOT2
+    __shared__ half2 q_shared[HEADS_PER_PASS][TOKENS_PER_BLOCK][N_EMBD_H2];
+#else
     __shared__ float2 q_shared[HEADS_PER_PASS][TOKENS_PER_BLOCK][N_EMBD_H2];
+#endif
     __shared__ float w_shared[N_HEAD][TOKENS_PER_BLOCK];
 
     // phase 1 - stage the key tile four elements at a time, rows past n_kv are zero
@@ -723,14 +731,41 @@ static __global__ void lightning_indexer_kernel_tile(
                 v = *(const float4 *) ((const char *) Q + (h0 + h)*nbq1 + (start_batch + r)*nbq2 + i_stream*nbq3 + c4*sizeof(float4));
             }
 
+#ifdef LIGHTNING_INDEXER_TILE_FDOT2
+            q_shared[h][r][2*c4 + 0] = make_half2(v.x, v.y);
+            q_shared[h][r][2*c4 + 1] = make_half2(v.z, v.w);
+#else
             q_shared[h][r][2*c4 + 0] = make_float2(v.x, v.y);
             q_shared[h][r][2*c4 + 1] = make_float2(v.z, v.w);
+#endif
         }
 
         __syncthreads();
 
-        // phase 4 - float products of the widened keys for the heads of this pass
+        // phase 4 - dot products for the heads of this pass
 
+#ifdef LIGHTNING_INDEXER_TILE_FDOT2
+        typedef _Float16 h2_vec __attribute__((ext_vector_type(2)));
+#pragma unroll 8
+        for (int c = 0; c < N_EMBD_H2; ++c) {
+            h2_vec k_val[KEYS_PER_THREAD];
+#pragma unroll
+            for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                const half2 kv = k_shared[kl + j*KEY_LANES][c];
+                memcpy(&k_val[j], &kv, sizeof(h2_vec));
+            }
+#pragma unroll
+            for (int h = 0; h < HEADS_PER_PASS; ++h) {
+                const half2 qv = q_shared[h][tl][c];
+                h2_vec q_val;
+                memcpy(&q_val, &qv, sizeof(h2_vec));
+#pragma unroll
+                for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                    qk[h0 + h][j] = __builtin_amdgcn_fdot2(k_val[j], q_val, qk[h0 + h][j], false);
+                }
+            }
+        }
+#else
 #pragma unroll 8
         for (int c = 0; c < N_EMBD_H2; ++c) {
             float2 k_val[KEYS_PER_THREAD];
@@ -748,6 +783,7 @@ static __global__ void lightning_indexer_kernel_tile(
                 }
             }
         }
+#endif
     }
 
     // phase 5 - ReLU, weight, add the mask and write, consecutive threads write consecutive keys
