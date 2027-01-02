@@ -2871,6 +2871,10 @@ bool llama_context::stage_buffers(uint32_t n_rows) {
     // nothing of either stage may still read or write them
     synchronize();
     stage_first->synchronize();
+    // the kept graphs hold views of the buffers freed here: a tensor made below may get a freed one's address, and the
+    // check of process_ubatch would then reuse a graph that writes to freed memory (#204)
+    stage_graph_bufs.clear();
+    stage_first->stage_graph_bufs.clear();
     cparams.stage_in = nullptr;
     for (int i = 0; i < 2; ++i) {
         stage_buf_out[i].reset();
