@@ -306,7 +306,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
 #endif
             side_here = true;
         }
-        LLAMA_LOG_INFO("%s: Qwen4-35B-A3B: side group on under HRX (GGML_CUDA_SIDE=0 turns it off)\n", __func__);
+        LLAMA_LOG_INFO("%s: Qwen4-35B-A3B: side group on, used only if the HRX runtime is loaded (GGML_CUDA_SIDE=0 turns it off)\n", __func__);
     }
 }
 
