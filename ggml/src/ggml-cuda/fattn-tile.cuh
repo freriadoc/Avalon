@@ -572,7 +572,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         const int stride_mask,
         float * const KQ_max,
         float * const KQ_sum,
-        T_acc * const VKQ,
+        T_acc * const VKQ_sum,
         const int k_VKQ_0,
         const int k_VKQ_max,
         const int col_Q_0) {
@@ -687,8 +687,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 
 #pragma unroll
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
-                VKQ[jc*((DVp/2)/warp_size) + i0/warp_size].x *= KQ_max_scale;
-                VKQ[jc*((DVp/2)/warp_size) + i0/warp_size].y *= KQ_max_scale;
+                VKQ_sum[jc*((DVp/2)/warp_size) + i0/warp_size].x *= KQ_max_scale;
+                VKQ_sum[jc*((DVp/2)/warp_size) + i0/warp_size].y *= KQ_max_scale;
             }
         }
 
@@ -709,7 +709,9 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     static_assert(nbatch_fa % nbatch_V == 0, "bad nbatch_V");
     static_assert(nbatch_V % np == 0, "bad nbatch_V");
 #ifdef FAST_FP16_AVAILABLE
-    __align__(16) half2 VKQ_tile[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
+    __align__(16) half2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}}; // FP16 sum of this iteration, added to VKQ_sum below
+#else
+    float2 * VKQ = VKQ_sum;
 #endif // FAST_FP16_AVAILABLE
 #pragma unroll
     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
@@ -745,7 +747,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
 #pragma unroll
                 for (int jc_VKQ_0 = 0; jc_VKQ_0 < cpw; ++jc_VKQ_0) {
-                    VKQ_tile[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size] += V_k[i0/warp_size]*KQ_k[jc_VKQ_0];
+                    VKQ[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size] += V_k[i0/warp_size]*KQ_k[jc_VKQ_0];
                 }
             }
         }
@@ -784,9 +786,9 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 #ifdef FAST_FP16_AVAILABLE
 #pragma unroll
     for (int idx = 0; idx < cpw * ((DVp/2)/warp_size); ++idx) {
-        const float2 t = __half22float2(VKQ_tile[idx]);
-        VKQ[idx].x += t.x;
-        VKQ[idx].y += t.y;
+        const float2 t = __half22float2(VKQ[idx]);
+        VKQ_sum[idx].x += t.x;
+        VKQ_sum[idx].y += t.y;
     }
 #endif // FAST_FP16_AVAILABLE
 }
