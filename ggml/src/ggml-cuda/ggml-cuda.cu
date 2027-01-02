@@ -5257,6 +5257,12 @@ static bool ggml_cuda_gdn_absorbs_gather(const ggml_cgraph * cgraph, int idx, bo
             (gr->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return false;
     }
+    // one sequence only (as ggml_cuda_conv_absorbs_gather): of several, one may read a row that the blocks of another have
+    // already written (the cleared row, which every new sequence reads and one of them owns; the rows of cells that
+    // find_slot moved), and only the indices tell, not the graph
+    if (gr->ne[1] != 1) {
+        return false;
+    }
     // the cache and the row indices must still hold their values when the GDN runs: ggml-alloc
     // takes the GET_ROWS for the last reader of the indices and may give their memory to a node in
     // between (seen in a prefill graph: the kernel then read past the cache and hung the queue)
