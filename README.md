@@ -196,6 +196,9 @@ Qwen3.8-Flash-Next runs there too, without those kernels yet; its speed on NVIDI
 | prose, after 483k | 106 t/s | 251 s |
 | prose, after 927k | 94 t/s | 718 s |
 
+With a short prompt, over 32 answers of seven kinds (code, JSON then YAML, agent tool calls, maths, conversation, English and French prose), the average (all
+the tokens divided by all the time) is 342 t/s with Qwen4 HQ IQ5_K, 363 with KF4 and 237 with Glimmer.
+
 After a long prompt, "refactoring" is a question on source code (sum it up, then rewrite its main function, not a fix that returns most of the file unchanged; most of Qwen4's answer is the summary), "prose" a letter or a
 discussion, in English. "After 32k" means after a prompt of 32,000 tokens. From ~225k on, only prose was asked.
 
