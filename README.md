@@ -24,6 +24,8 @@ Generation speed, in tokens per second, with speculative decoding:
 The RX 7900 XT runs ROCm 10.2; in brackets, the same with the [HRX runtime](#install-one-command), the installer's default. Means over whole answers of several hundred tokens, never a peak; short prompts, greedy; prose in English (Qwen3.8: mean of English and French). Code goes faster because more of the drafts are accepted. Long prompts,
 French, reading speed and how each was measured: [RX 7900 XT, Qwen3.8](#speed), [Qwen4](#qwen4-35b-a3b), [Glimmer](#muse-glimmer-15-30b), [RTX 3090](#nvidia-cuda).
 
+**[All the figures in charts](https://freriadoc.github.io/Avalon/)**: speed by context depth and by kind of text, for each model and card (English and French).
+
 [Install with one command](#install-one-command). New in version 2 (January 2027): Muse Glimmer, kernels written for NVIDIA cards (RTX 30 and later), copies of the
 text beside the drafts, a faster second turn ([release notes](https://github.com/freriadoc/Avalon/releases/tag/v2.0.0)).
 
