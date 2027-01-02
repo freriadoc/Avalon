@@ -323,100 +323,6 @@ static int ggml_alloc_plan_order(struct ggml_alloc_plan_block * blocks, int n, s
     return ggml_alloc_plan_place(blocks, n, chunk_cap, chunk_sizes, max_chunks, life_cap, tie, NULL, 0, 0);
 }
 
-// A local search on the order of a placement in one chunk (blocks: placed by `order`, total bytes). The chain of blocks
-// that holds the top one up is walked down (a block, the largest one that ends where it starts and is alive with it, and
-// so on; the blocks under a 256th of the total are walked through: over a thousand small long-lived ones may sit on top), and for each link the upper block alone is moved
-// in the order to just before the lower one, which then goes under it. The best move is kept while the total goes
-// down, within `budget` placements. The orders by rank cannot do this: where a block born late in the life of a larger
-// one outlives it, the larger one placed first leaves a hole of its size minus what follows, and only this pair must
-// be reversed, not the classes (qwen4exp's first layer: the 525 MiB of the gated delta net over the 870 MiB of the
-// product before it; the real prompt graphs go from +156 and +105 MiB over the live maximum to +7 and +6, in 6 to 9
-// placements). Returns the new total; blocks and order hold its placement.
-static size_t ggml_alloc_plan_search(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
-        int * order, size_t total, size_t live_max, int budget) {
-    struct ggml_alloc_plan_block * tb = (struct ggml_alloc_plan_block *) malloc((size_t) (n > 0 ? n : 1) * sizeof(struct ggml_alloc_plan_block));
-    struct ggml_alloc_plan_block * bb = (struct ggml_alloc_plan_block *) malloc((size_t) (n > 0 ? n : 1) * sizeof(struct ggml_alloc_plan_block));
-    int * to = (int *) malloc((size_t) (n > 0 ? n : 1) * sizeof(int));
-    int * bo = (int *) malloc((size_t) (n > 0 ? n : 1) * sizeof(int));
-    size_t * ts = (size_t *) malloc((size_t) (max_chunks > 0 ? max_chunks : 1) * sizeof(size_t));
-    while (tb && bb && to && bo && ts && budget > 0 && total > live_max) {
-        // the chain under the largest block that ends at the top
-        enum { GGML_ALLOC_PLAN_CHAIN = 16 };
-        int chain[GGML_ALLOC_PLAN_CHAIN], nc = 0, x = -1;
-        const size_t big = total / 256;
-        for (int i = 0; i < n; i++) {
-            if (blocks[i].size > 0 && blocks[i].offset + blocks[i].size == total && (x < 0 || blocks[i].size > blocks[x].size)) {
-                x = i;
-            }
-        }
-        if (x < 0) {
-            break;
-        }
-        if (blocks[x].size >= big) {
-            chain[nc++] = x;
-        }
-        for (int steps = 0; blocks[x].offset > 0 && nc < GGML_ALLOC_PLAN_CHAIN && steps < n; steps++) {
-            int y = -1;
-            for (int i = 0; i < n; i++) {
-                if (i != x && blocks[i].size > 0 && blocks[i].offset + blocks[i].size == blocks[x].offset &&
-                        blocks[i].t0 < blocks[x].t1 && blocks[x].t0 < blocks[i].t1 && (y < 0 || blocks[i].size > blocks[y].size)) {
-                    y = i;
-                }
-            }
-            if (y < 0) {
-#ifdef GGML_ALLOC_PLAN_DEBUG
-                fprintf(stderr, "search: nothing under block %d size %zu at %zu [%lld,%lld) after %d steps\n", x, blocks[x].size, blocks[x].offset, (long long) blocks[x].t0, (long long) blocks[x].t1, steps);
-#endif
-                break;
-            }
-            if (blocks[y].size >= big) {
-                chain[nc++] = y;
-            }
-            x = y;
-        }
-#ifdef GGML_ALLOC_PLAN_DEBUG
-        fprintf(stderr, "search: total %.0f, chain of %d:", total / 1048576.0, nc);
-        for (int l = 0; l < nc; l++) fprintf(stderr, " %.0f/%lld@%lld", blocks[chain[l]].size / 1048576.0, (long long) (blocks[chain[l]].t1 - blocks[chain[l]].t0), (long long) blocks[chain[l]].t0);
-        fprintf(stderr, "\n");
-#endif
-        size_t best_total = total;
-        for (int l = 0; l + 1 < nc && budget > 0; l++, budget--) {
-            const int up = chain[l], down = chain[l + 1];
-            int w = 0;
-            for (int q = 0; q < n; q++) {
-                if (order[q] == down) {
-                    to[w++] = up;
-                }
-                if (order[q] != up) {
-                    to[w++] = order[q];
-                }
-            }
-            for (int i = 0; i < n; i++) {
-                tb[i] = blocks[i];
-            }
-            const int nch = ggml_alloc_plan_place(tb, n, chunk_cap, ts, max_chunks, 0, 0, to, 1, best_total - 1);
-            if (nch == 1 && ts[0] < best_total) {
-                best_total = ts[0];
-                for (int i = 0; i < n; i++) {
-                    bb[i] = tb[i];
-                    bo[i] = to[i];
-                }
-            }
-        }
-        if (best_total >= total) {
-            break;
-        }
-        total = best_total;
-        for (int i = 0; i < n; i++) {
-            blocks[i] = bb[i];
-            order[i]  = bo[i];
-        }
-        chunk_sizes[0] = total;
-    }
-    free(tb); free(bb); free(to); free(bo); free(ts);
-    return total;
-}
-
 // The placement of the smallest total among a few orders: the largest block first (life_cap 0), and the size weighted by
 // the life up to a few events, which ranks a short-lived temporary after the smaller blocks that outlive it. No order
 // wins on every graph and the total moves by hundreds of MiB from one to the next (qwen4exp's prefill graph at 32768
@@ -453,6 +359,7 @@ static const int     ggml_alloc_plan_ties[]      = { 0, 2 | 4, 1,  2,  2,  0, 0,
 #if !defined(_WIN32)
 #include <pthread.h>
 #define GGML_ALLOC_PLAN_PAR 1
+#endif
 struct ggml_alloc_plan_job {
     const struct ggml_alloc_plan_block * src;
     int n, max_chunks, o;
@@ -472,6 +379,12 @@ static void * ggml_alloc_plan_job_run(void * arg) {
     for (int i = 0; i < j->n; i++) {
         j->blocks[i] = j->src[i];
     }
+    // A negative order is a local-search move with its order and upper bound already supplied.
+    if (j->o < 0) {
+        j->n_chunks = ggml_alloc_plan_place(j->blocks, j->n, j->chunk_cap, j->chunk_sizes, j->max_chunks,
+            0, 0, j->order, 1, j->total - 1);
+        return NULL;
+    }
     j->n_chunks = ggml_alloc_plan_place(j->blocks, j->n, j->chunk_cap, j->chunk_sizes, j->max_chunks,
         ggml_alloc_plan_life_caps[j->o], ggml_alloc_plan_ties[j->o], j->order, 0, 0);
     j->total = 0;
@@ -484,6 +397,7 @@ static void * ggml_alloc_plan_job_run(void * arg) {
     }
     return NULL;
 }
+#if defined(GGML_ALLOC_PLAN_PAR)
 // the jobs [lo, hi) at once, lo's on the calling thread
 static void ggml_alloc_plan_jobs_run(struct ggml_alloc_plan_job * jobs, int lo, int hi) {
     pthread_t th[16];
@@ -557,6 +471,134 @@ static int ggml_alloc_plan_ex_par(struct ggml_alloc_plan_block * blocks, int n, 
     return ret;
 }
 #endif
+
+// A local search on the order of a placement in one chunk (blocks: placed by `order`, total bytes). The chain of blocks
+// that holds the top one up is walked down (a block, the largest one that ends where it starts and is alive with it, and
+// so on; the blocks under a 256th of the total are walked through: over a thousand small long-lived ones may sit on top), and for each link the upper block alone is moved
+// in the order to just before the lower one, which then goes under it. The best move is kept while the total goes
+// down, within `budget` placements. The orders by rank cannot do this: where a block born late in the life of a larger
+// one outlives it, the larger one placed first leaves a hole of its size minus what follows, and only this pair must
+// be reversed, not the classes (qwen4exp's first layer: the 525 MiB of the gated delta net over the 870 MiB of the
+// product before it; the real prompt graphs go from +156 and +105 MiB over the live maximum to +7 and +6, in 6 to 9
+// placements). Returns the new total; blocks and order hold its placement.
+static size_t ggml_alloc_plan_search(struct ggml_alloc_plan_block * blocks, int n, size_t chunk_cap, size_t * chunk_sizes, int max_chunks,
+        int * order, size_t total, size_t live_max, int budget) {
+    // Keep the existing parallel order policy. An explicit thread count above one also batches search moves.
+    int width = 1;
+#if defined(GGML_ALLOC_PLAN_PAR)
+    const char * env = getenv("GGML_ALLOC_PLAN_THREADS");
+    const int requested = env && n >= 1024 ? atoi(env) : 0;
+    if (requested > 1) {
+        width = requested < GGML_ALLOC_PLAN_SEARCH ? requested : GGML_ALLOC_PLAN_SEARCH;
+    }
+#endif
+    struct ggml_alloc_plan_job jobs[GGML_ALLOC_PLAN_SEARCH];
+    int ready = 0;
+    for (; ready < width; ready++) {
+        struct ggml_alloc_plan_job * j = &jobs[ready];
+        j->src = blocks; j->n = n; j->max_chunks = max_chunks; j->o = -1; j->chunk_cap = chunk_cap;
+        j->blocks = (struct ggml_alloc_plan_block *) malloc((size_t) n * sizeof(*blocks));
+        j->chunk_sizes = (size_t *) malloc((size_t) max_chunks * sizeof(size_t));
+        j->order = (int *) malloc((size_t) n * sizeof(int));
+        if (!j->blocks || !j->chunk_sizes || !j->order) {
+            free(j->blocks); free(j->chunk_sizes); free(j->order);
+            break;
+        }
+    }
+    struct ggml_alloc_plan_block * bb = (struct ggml_alloc_plan_block *) malloc((size_t) n * sizeof(*blocks));
+    int * bo = (int *) malloc((size_t) n * sizeof(int));
+    while (ready && bb && bo && budget > 0 && total > live_max) {
+        // the chain under the largest block that ends at the top
+        enum { GGML_ALLOC_PLAN_CHAIN = 16 };
+        int chain[GGML_ALLOC_PLAN_CHAIN], nc = 0, x = -1;
+        const size_t big = total / 256;
+        for (int i = 0; i < n; i++) {
+            if (blocks[i].size > 0 && blocks[i].offset + blocks[i].size == total && (x < 0 || blocks[i].size > blocks[x].size)) {
+                x = i;
+            }
+        }
+        if (x < 0) {
+            break;
+        }
+        if (blocks[x].size >= big) {
+            chain[nc++] = x;
+        }
+        for (int steps = 0; blocks[x].offset > 0 && nc < GGML_ALLOC_PLAN_CHAIN && steps < n; steps++) {
+            int y = -1;
+            for (int i = 0; i < n; i++) {
+                if (i != x && blocks[i].size > 0 && blocks[i].offset + blocks[i].size == blocks[x].offset &&
+                        blocks[i].t0 < blocks[x].t1 && blocks[x].t0 < blocks[i].t1 && (y < 0 || blocks[i].size > blocks[y].size)) {
+                    y = i;
+                }
+            }
+            if (y < 0) {
+#ifdef GGML_ALLOC_PLAN_DEBUG
+                fprintf(stderr, "search: nothing under block %d size %zu at %zu [%lld,%lld) after %d steps\n", x, blocks[x].size, blocks[x].offset, (long long) blocks[x].t0, (long long) blocks[x].t1, steps);
+#endif
+                break;
+            }
+            if (blocks[y].size >= big) {
+                chain[nc++] = y;
+            }
+            x = y;
+        }
+#ifdef GGML_ALLOC_PLAN_DEBUG
+        fprintf(stderr, "search: total %.0f, chain of %d:", total / 1048576.0, nc);
+        for (int l = 0; l < nc; l++) fprintf(stderr, " %.0f/%lld@%lld", blocks[chain[l]].size / 1048576.0, (long long) (blocks[chain[l]].t1 - blocks[chain[l]].t0), (long long) blocks[chain[l]].t0);
+        fprintf(stderr, "\n");
+#endif
+        size_t best_total = total;
+        for (int l = 0; l + 1 < nc && budget > 0;) {
+            int count = 0;
+            while (count < ready && l + 1 < nc && budget > 0) {
+                struct ggml_alloc_plan_job * j = &jobs[count++];
+                const int up = chain[l], down = chain[l + 1];
+                int w = 0;
+                for (int q = 0; q < n; q++) {
+                    if (order[q] == down) {
+                        j->order[w++] = up;
+                    }
+                    if (order[q] != up) {
+                        j->order[w++] = order[q];
+                    }
+                }
+                j->total = best_total;
+                l++;
+                budget--;
+            }
+#if defined(GGML_ALLOC_PLAN_PAR)
+            ggml_alloc_plan_jobs_run(jobs, 0, count);
+#else
+            ggml_alloc_plan_job_run(&jobs[0]);
+#endif
+            // Consume in chain order with a strict comparison so the first equal placement still wins.
+            for (int k = 0; k < count; k++) {
+                const struct ggml_alloc_plan_job * j = &jobs[k];
+                if (j->n_chunks == 1 && j->chunk_sizes[0] < best_total) {
+                    best_total = j->chunk_sizes[0];
+                    for (int i = 0; i < n; i++) {
+                        bb[i] = j->blocks[i];
+                        bo[i] = j->order[i];
+                    }
+                }
+            }
+        }
+        if (best_total >= total) {
+            break;
+        }
+        total = best_total;
+        for (int i = 0; i < n; i++) {
+            blocks[i] = bb[i];
+            order[i]  = bo[i];
+        }
+        chunk_sizes[0] = total;
+    }
+    for (int k = 0; k < ready; k++) {
+        free(jobs[k].blocks); free(jobs[k].chunk_sizes); free(jobs[k].order);
+    }
+    free(bb); free(bo);
+    return total;
+}
 
 // order_out (n block indices, or NULL): the order of the placement kept, for ggml_alloc_plan_place to place a graph of
 // the same topology again in one pass (order_out[0] = -1 when it is not known)
