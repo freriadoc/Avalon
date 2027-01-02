@@ -16,12 +16,12 @@ Generation speed, in tokens per second, with speculative decoding:
 
 | | RX 7900 XT 20 GB, new code | RX 7900 XT 20 GB, prose | RTX 3090 24 GB, new code | RTX 3090 24 GB, prose |
 |---|---|---|---|---|
-| Qwen3.8-Flash-Next | **139** (HRX 147) | 100 (HRX 103) | not measured | not measured |
+| Qwen3.8-Flash-Next, IQ3_KS | **139** (HRX 147) | 100 (HRX 103) | not measured | not measured |
 | Qwen4-35B-A3B, HQ IQ5_K | **268** (HRX 291) | 200 (HRX 224) | **401** | 283 |
 | Qwen4-35B-A3B, KF4 (faster, less faithful) | NVIDIA only | NVIDIA only | **452** | 296 |
-| Muse Glimmer 1.5 30B | **208** (HRX 246) | 107 (HRX 115) | **411** | 136 |
+| Muse Glimmer 1.5 30B, Q4_K | **208** (HRX 246) | 107 (HRX 115) | **411** | 136 |
 
-The RX 7900 XT runs ROCm 10.2; in brackets, the same with the [HRX runtime](#install-one-command), the installer's default. Short prompts, greedy; prose in English (Qwen3.8: mean of English and French). Code goes faster because more of the drafts are accepted. Long prompts,
+The RX 7900 XT runs ROCm 10.2; in brackets, the same with the [HRX runtime](#install-one-command), the installer's default. Means over whole answers of several hundred tokens, never a peak; short prompts, greedy; prose in English (Qwen3.8: mean of English and French). Code goes faster because more of the drafts are accepted. Long prompts,
 French, reading speed and how each was measured: [RX 7900 XT, Qwen3.8](#speed), [Qwen4](#qwen4-35b-a3b), [Glimmer](#muse-glimmer-15-30b), [RTX 3090](#nvidia-cuda).
 
 [Install with one command](#install-one-command). New in version 2 (January 2027): Muse Glimmer, kernels written for NVIDIA cards (RTX 30 and later), copies of the
