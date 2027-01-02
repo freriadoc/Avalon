@@ -710,7 +710,6 @@ struct moe_cache_device {
     size_t budget_limit = 0;
     size_t budget_sysfs_free = 0; // HIP: the driver's free VRAM the budget was taken from (0: not read from sysfs)
     size_t preload_bytes = 0;   // what moe_cache_preload installed (EXPERT SPLIT, DEAL=2: where the next card's band starts)
-    int64_t preload_us = 0;     // the time its copies took, from the first to the end of the last (the link's measured rate)
     size_t coordinator_allocated_bytes = 0;
     size_t allocated_bytes = 0;
     moe_cache_scratch scratch_reserve;
@@ -7119,7 +7118,6 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
         return;
     }
     device.preload_bytes = bytes;
-    device.preload_us = ggml_time_us() - t0;
     MOE_CACHE_LOG("[moe-cache] CUDA%d preload: %zu experts (%.2f GiB) from %s in %.2f s, %zu of %u pairs outside the model\n",
             device.physical, loaded, bytes / 1073741824.0, path, (ggml_time_us() - t0) / 1e6, skipped, n_ranked);
 }
@@ -12253,8 +12251,9 @@ static double moe_cache_pcie_bytes_per_us(int physical, std::string & desc) {
 #endif
 }
 
-// short H2D pinned copy probe when PCIe capabilities and preload timing are unavailable (e.g. Windows without ranking)
-static double moe_cache_probe_pcie_rate(const moe_cache_device & device, std::string & desc) {
+// the link's rate by copies alone: 16 MiB from pinned memory, the best of 4 (a cache fill can share the link with one),
+// after a first one that brings its pages in. ~6 ms, once at start
+static double moe_cache_probe_pcie_rate(const moe_cache_device & device) {
     ggml_cuda_set_device(device.logical);
     constexpr size_t chunk = (size_t) 16 << 20;
     constexpr int iters = 4;
@@ -12293,18 +12292,12 @@ static double moe_cache_probe_pcie_rate(const moe_cache_device & device, std::st
     if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess) {
         if (cudaMemcpyAsync(d_buf, src, chunk, cudaMemcpyHostToDevice, st) == cudaSuccess &&
             cudaStreamSynchronize(st) == cudaSuccess) {
-            const int64_t t0 = ggml_time_us();
-            bool ok = true;
-            for (int k = 0; k < iters && ok; k++) {
-                ok = cudaMemcpyAsync(d_buf, src, chunk, cudaMemcpyHostToDevice, st) == cudaSuccess;
-            }
-            ok = ok && cudaStreamSynchronize(st) == cudaSuccess;
-            const int64_t us = ggml_time_us() - t0;
-            if (ok && us > 0) {
-                rate = (double) (chunk * iters) / (double) us;
-                char text[128];
-                snprintf(text, sizeof(text), "%.2f GB/s measured by a %zu MiB pinned H2D probe", rate / 1000.0, (chunk * iters) >> 20);
-                desc = text;
+            for (int k = 0; k < iters; k++) {
+                const int64_t t0 = ggml_time_us();
+                if (cudaMemcpyAsync(d_buf, src, chunk, cudaMemcpyHostToDevice, st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
+                    break;
+                }
+                rate = std::max(rate, (double) chunk / (double) std::max<int64_t>(1, ggml_time_us() - t0));
             }
         }
         (void) cudaGetLastError();
@@ -12319,27 +12312,22 @@ static double moe_cache_probe_pcie_rate(const moe_cache_device & device, std::st
     return rate;
 }
 
-// the copy rate of a card's link, bytes per microsecond: the preload's (GiB of experts copied from host memory at start,
-// measured once, already done: the link as it is, a slot or a host that halves it included), else the link's
-// capabilities (moe_cache_pcie_bytes_per_us) when they are known and the measure is not well below them. GGML_CUDA_MOE_PCIE_MEASURED=0: the
-// capabilities only. 0 when neither is known
+// the copy rate of a card's link, bytes per microsecond: its capabilities' (moe_cache_pcie_bytes_per_us), or the rate of a
+// few copies when they are unknown or when the copies are well below them (a link that does not give what it reads, 11 -
+// 12 GB/s on a 16 GT/s x16 path read as 27.2 on a rented host; the dispatcher's terms were fitted on the capabilities'
+// rate of a link that gives it). Never the time of the preload: it includes the disk's when expert tensors could not be
+// registered (1.07 GB/s read for a 13.5 GB/s link). GGML_CUDA_MOE_PCIE_MEASURED=0: the capabilities only. 0 when neither is known
 static double moe_cache_link_rate(const moe_cache_device & device, std::string & desc) {
     const double caps = moe_cache_pcie_bytes_per_us(device.physical, desc);
     static const bool use_measured = !getenv("GGML_CUDA_MOE_PCIE_MEASURED") || atoi(getenv("GGML_CUDA_MOE_PCIE_MEASURED")) != 0;
-    if (!use_measured || device.preload_bytes < ((size_t) 1 << 30) || device.preload_us <= 0) {
-        if (caps <= 0.0 && use_measured) {
-            return moe_cache_probe_pcie_rate(device, desc);
-        }
+    const double measured = use_measured ? moe_cache_probe_pcie_rate(device) : 0.0;
+    if (measured <= 0.0) {
         return caps;
     }
-    // the measured rate replaces the capabilities' only when well below them (a link that does not give what it reads,
-    // 11 - 12 GB/s on a 16 GT/s x16 path read as 27.2 on a rented host): the dispatcher's terms were fitted on the
-    // capabilities' rate of a link that gives it (13.6 GB/s, PCIe 3.0 x16 at 86 %), which a preload measures within ~10 %
-    const double measured = (double) device.preload_bytes / (double) device.preload_us;
     const bool take = caps <= 0.0 || measured < 0.75 * caps;
     char text[192];
-    snprintf(text, sizeof(text), "%s%s%.2f GB/s measured by the preload (%.2f GiB), %s", desc.c_str(), desc.empty() ? "" : "; ",
-             measured / 1000.0, device.preload_bytes / 1073741824.0, take ? "taken" : "the capabilities' kept");
+    snprintf(text, sizeof(text), "%s%s%.2f GB/s measured by copies, %s", desc.c_str(), desc.empty() ? "" : "; ", measured / 1000.0,
+             take ? "taken" : "the capabilities' kept");
     desc = text;
     return take ? measured : caps;
 }
