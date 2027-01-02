@@ -5257,6 +5257,12 @@ static bool ggml_cuda_gdn_absorbs_gather(const ggml_cgraph * cgraph, int idx, bo
             (gr->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return false;
     }
+    // one sequence only (as ggml_cuda_conv_absorbs_gather): of several, one may read a row that the blocks of another have
+    // already written (the cleared row, which every new sequence reads and one of them owns; the rows of cells that
+    // find_slot moved), and only the indices tell, not the graph
+    if (gr->ne[1] != 1) {
+        return false;
+    }
     // the cache and the row indices must still hold their values when the GDN runs: ggml-alloc
     // takes the GET_ROWS for the last reader of the indices and may give their memory to a node in
     // between (seen in a prefill graph: the kernel then read past the cache and hung the queue)
@@ -5297,7 +5303,14 @@ static bool ggml_cuda_gdn_absorbs_gather(const ggml_cgraph * cgraph, int idx, bo
                 return false;
             }
         }
-        // nothing may write the cache or the indices before the GDN has read them
+        // nothing may write the cache or the indices before the GDN has read them. The copy of the other sequences' states
+        // (llm_graph_context::build_rs, several slots of which only some are in the batch) writes it, which the graph alone
+        // tells: left unallocated, each layer's state took device memory of its own at every such batch (6 - 9 MiB a layer,
+        // Qwen3.8 with 4 slots: out of memory)
+        if (plan && gdn_idx < 0 && n->view_src != nullptr && n->view_src == (src->view_src ? src->view_src : src) &&
+                !ggml_cuda_is_view_or_noop(n) && ggml_nbytes(n) > 0) {
+            return false;
+        }
         if (!plan && gdn_idx < 0 && !ggml_cuda_is_view_or_noop(n) && ggml_cuda_node_writes_into(n, src_lo, src_hi, ids_lo, ids_hi)) {
             return false;
         }
@@ -14721,12 +14734,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_host_rows_task") == 0) {
         return (void *)ggml_cuda_host_rows_task;
     }
-    // the DFlash2 drafter on the GPU (dflash2.cu, Strata's round); none under the HRX runtime: its drafts there have nothing
-    // to do with the target's (13 Dec., 7900 XT, Qwen4-35B-A3B: acceptance 0, the first draft never the ggml drafter's, 0.1
-    // of the top-16 in common, with or without its graph, the taps through the host or coherent mapped memory; cause not
-    // found). Without these entry points LLAMA_DFLASH_PACK is ignored and the ggml drafter runs on the card.
-    // GGML_CUDA_DFLASH2_HRX=1 (test, 15 Dec.): offered under HRX too (its kernel arguments at 8 mod 16 were read wrong,
-    // ROCm/hrx-system#3846, fixed upstream by #3875)
+    // the DFlash2 drafter on the GPU (dflash2.cu, Strata's round); not under the HRX runtime by default: no faster than the ggml
+    // drafter there (2 Jan. 2027, RX 7900 XT, 2 servers each, t/s native / ggml: Qwen3.8 114 / 119 short, 106 / 115 after 30k;
+    // Qwen4 262 / 279 and 229 / 229). Without these entry points LLAMA_DFLASH_PACK is ignored and the ggml drafter runs on the
+    // card. GGML_CUDA_DFLASH2_HRX=1: offered (its acceptance is the ggml drafter's since ROCm/hrx-system#3875; 0 before, its
+    // kernel arguments at 8 mod 16 read wrong, #3846)
     static const bool df2_hrx = getenv("GGML_CUDA_DFLASH2_HRX") && atoi(getenv("GGML_CUDA_DFLASH2_HRX")) != 0;
     if (!ggml_cuda_runtime_is_hrx() || df2_hrx) {
         static const struct { const char * n; void * f; } df2[] = {

@@ -2,7 +2,7 @@
 
 # Avalon
 
-**Three large models at 100 to 450 tokens per second on one 20 or 24 GB consumer card, AMD or NVIDIA.**
+**Three large models at 100 to 450 tokens per second on one 20 or 24 GB consumer card, AMD or NVIDIA. Qwen4 also runs on 8 and 12 GB cards.**
 
 Avalon is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) tuned for three models:
 
@@ -16,13 +16,15 @@ Generation speed, in tokens per second, with speculative decoding:
 
 | | RX 7900 XT 20 GB, new code | RX 7900 XT 20 GB, prose | RTX 3090 24 GB, new code | RTX 3090 24 GB, prose |
 |---|---|---|---|---|
-| Qwen3.8-Flash-Next | **139** (HRX 147) | 100 (HRX 103) | not measured | not measured |
+| Qwen3.8-Flash-Next, IQ3_KS | **139** (HRX 147) | 100 (HRX 103) | not measured | not measured |
 | Qwen4-35B-A3B, HQ IQ5_K | **268** (HRX 291) | 200 (HRX 224) | **401** | 283 |
-| Qwen4-35B-A3B, KF4 (faster, less faithful) | NVIDIA only | NVIDIA only | **452** | 296 |
-| Muse Glimmer 1.5 30B | **208** (HRX 246) | 107 (HRX 115) | **411** | 136 |
+| Qwen4-35B-A3B, KF4 (faster) | NVIDIA only | NVIDIA only | **452** | 296 |
+| Muse Glimmer 1.5 30B, Q4_K | **208** (HRX 246) | 107 (HRX 115) | **411** | 136 |
 
-The RX 7900 XT runs ROCm 10.2; in brackets, the same with the [HRX runtime](#install-one-command), the installer's default. Short prompts, greedy; prose in English (Qwen3.8: mean of English and French). Code goes faster because more of the drafts are accepted. Long prompts,
+The RX 7900 XT runs ROCm 10.2; in brackets, the same with the [HRX runtime](#install-one-command), the installer's default. Means over whole answers of several hundred tokens, never a peak; short prompts, greedy; prose in English (Qwen3.8: mean of English and French). Code goes faster because more of the drafts are accepted. Long prompts,
 French, reading speed and how each was measured: [RX 7900 XT, Qwen3.8](#speed), [Qwen4](#qwen4-35b-a3b), [Glimmer](#muse-glimmer-15-30b), [RTX 3090](#nvidia-cuda).
+
+**[All the figures in charts](https://freriadoc.github.io/Avalon/)**: speed by context depth and by kind of text, for each model and card (English and French).
 
 [Install with one command](#install-one-command). New in version 2 (January 2027): Muse Glimmer, kernels written for NVIDIA cards (RTX 30 and later), copies of the
 text beside the drafts, a faster second turn ([release notes](https://github.com/freriadoc/Avalon/releases/tag/v2.0.0)).
@@ -149,7 +151,7 @@ machine refuses.
 with the same ROCm 10.2, against Avalon 2.0.0 on our RX 7900 XT (Jan 1, 2027); each with its MTP draft, no expert skipped on either side, the same four
 questions (new code in Python and C++, prose in English and French), up to 512 tokens, greedy, engine's clock, mean of 2 servers:
 
-| | code, Avalon | code, Strata-rdna3 | prose, Avalon | prose, Strata-rdna3 | prefill, Avalon | prefill, Strata-rdna3 |
+| | new code, Avalon | new code, Strata-rdna3 | prose, Avalon | prose, Strata-rdna3 | prefill, Avalon | prefill, Strata-rdna3 |
 |---|---|---|---|---|---|---|
 | short prompt | **139 t/s** | 91 t/s | **100 t/s** | 70 t/s |  |  |
 | after 30k | **136 t/s** | 83 t/s | **96 t/s** | 70 t/s | **3,447** | 2,935 |
@@ -172,11 +174,11 @@ Qwen3.8-Flash-Next runs there too, without those kernels yet; its speed on NVIDI
 | new code | 401 t/s | 0.04 s | **452 t/s** | 0.03 s |
 | English prose | 283 t/s | 0.04 s | **296 t/s** | 0.03 s |
 | French prose | 275 t/s | 0.04 s | **286 t/s** | 0.03 s |
-| code, after 8k | 330 t/s | 0.7 s | **351 t/s** | 0.6 s |
+| refactoring, after 8k | 330 t/s | 0.7 s | **351 t/s** | 0.6 s |
 | prose, after 11k | 323 t/s | 1.0 s | 323 t/s | 0.9 s |
-| code, after 32k | 323 t/s | 3.2 s | **329 t/s** | 2.8 s |
+| refactoring, after 32k | 323 t/s | 3.2 s | **329 t/s** | 2.8 s |
 | prose, after 35k | 289 t/s | 3.4 s | **321 t/s** | 3.0 s |
-| code, after 98k | 305 t/s | 10.0 s | **325 t/s** | 8.9 s |
+| refactoring, after 98k | 305 t/s | 10.0 s | **325 t/s** | 8.9 s |
 | prose, after 110k | 271 t/s | 11.2 s | **293 t/s** | 10.0 s |
 | prose, after 240k | 267 t/s | 25.6 s | **323 t/s** | 22.8 s |
 | prose, after 588k | 222 t/s | 69.5 s | **283 t/s** | 63.0 s |
@@ -186,17 +188,20 @@ Qwen3.8-Flash-Next runs there too, without those kernels yet; its speed on NVIDI
 | new code | 411 t/s | 0.05 s |
 | English prose | 136 t/s | 0.05 s |
 | French prose | 126 t/s | 0.05 s |
-| code, after 14k | 245 t/s | 3.6 s |
+| refactoring, after 14k | 245 t/s | 3.6 s |
 | prose, after 17k | 187 t/s | 4.2 s |
-| code, after 39k | 261 t/s | 10.4 s |
+| refactoring, after 39k | 261 t/s | 10.4 s |
 | prose, after 44k | 165 t/s | 11.8 s |
-| code, after 75k | 206 t/s | 21.5 s |
+| refactoring, after 75k | 206 t/s | 21.5 s |
 | prose, after 81k | 151 t/s | 23.6 s |
 | prose, after 225k | 138 t/s | 82.4 s |
 | prose, after 483k | 106 t/s | 251 s |
 | prose, after 927k | 94 t/s | 718 s |
 
-After a long prompt, "code" is a question on source code (sum it up, then rewrite its main function; most of Qwen4's answer is the summary), "prose" a letter or a
+With a short prompt, over 32 answers of seven kinds (code, JSON then YAML, agent tool calls, maths, conversation, English and French prose), the average (all
+the tokens divided by all the time) is 342 t/s with Qwen4 HQ IQ5_K, 363 with KF4 and 237 with Glimmer.
+
+After a long prompt, "refactoring" is a question on source code (sum it up, then rewrite its main function, not a fix that returns most of the file unchanged; most of Qwen4's answer is the summary), "prose" a letter or a
 discussion, in English. "After 32k" means after a prompt of 32,000 tokens. From ~225k on, only prose was asked.
 
 The code of these tables is the one version 2.0.0 was cleaned up from. Both were then run on a second RTX 3090, limited to 285 W: same speed (means
@@ -275,7 +280,7 @@ command of [Run](#run). `avalon-server` starts the model installed last; each al
 |---|---|---|---|
 | `qwen3.8` (default) | **Qwen3.8-Flash-Next**, the reference | ~89 GiB | AMD or NVIDIA, 20 GB |
 | `qwen4` | **[Qwen4-35B-A3B](#qwen4-35b-a3b)** HQ IQ5_K (5.1 bits per expert weight on average), with ggml-org's MTP head; measured with 64 GB of RAM | ~39 GiB | AMD or NVIDIA, 20 GB |
-| `qwen4-kf4` | the same in KF4: faster, less faithful | ~35 GiB | NVIDIA only, RTX 30 or later, 24 GB |
+| `qwen4-kf4` | the same in KF4: faster | ~35 GiB | NVIDIA only, RTX 30 or later, 24 GB |
 | `glimmer` | **[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)**, with Meta's DFlash2 drafter, text only | ~17 GiB | AMD or NVIDIA, 20 GB |
 
 Other settings (environment): `AVALON_BACKEND=rocm` or `cuda` (found by default), `CUDA_HOME`, `CUDA_ARCHS`, `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`,
@@ -496,13 +501,13 @@ loads it (`AVALON_LANGFIX=0.5` for half its strength). Measured here: answers wi
 **Speed, Avalon 2.0.0** (Jan 1, 2027), our HQ IQ5_K GGUF, greedy, client's clock, mean of 2 servers; code to write, English and French
 prose, then questions after a long prompt:
 
-| RX 7900 XT 20 GB, MTP 4 drafts | new code | prose, English | prose, French | after ~32k, code / prose | after ~100k, code / prose | after ~240k, prose |
+| RX 7900 XT 20 GB, MTP 4 drafts | new code | prose, English | prose, French | after ~32k, refactoring / prose | after ~100k, refactoring / prose | after ~240k, prose |
 |---|---|---|---|---|---|---|
 | 2.0.0, HRX runtime | **291 t/s** | **224 t/s** | **230 t/s** | **262 / 245 t/s** | **263 / 236 t/s** | **234 t/s** |
 | 2.0.0, ROCm 10.2 | 268 t/s | 200 t/s | 205 t/s | 237 / 227 t/s | 237 / 205 t/s | 213 t/s |
 | before (Dec 30), ROCm 10.2 | 216 t/s | 160 t/s | 165 t/s | 194 / 185 t/s | 196 / 176 t/s | 180 t/s |
 
-After a long prompt, "code" is a question on source code (sum it up, then rewrite its main function; most of Qwen4's answer is the summary), "prose" a letter or a
+After a long prompt, "refactoring" is a question on source code (sum it up, then rewrite its main function, not a fix that returns most of the file unchanged; most of Qwen4's answer is the summary), "prose" a letter or a
 discussion, in English. "After 32k" means after a prompt of 32,000 tokens. From ~225k on, only prose was asked.
 
 First token of a ~240k prompt: 38.8 s, as before (~6,200 t/s). Peak VRAM 19.8 GiB.
@@ -540,7 +545,7 @@ A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
 
 A dense model: everything is on the card, with its DFlash2 draft. RX 7900 XT 20 GB, default options, temperature 0, server's clock:
 
-| RX 7900 XT | new code | prose, English | prose, French | after 14k, code / prose | after 32k, code / prose | after 80k, code / prose |
+| RX 7900 XT | new code | prose, English | prose, French | after 14k, refactoring / prose | after 32k, refactoring / prose | after 80k, refactoring / prose |
 |---|---|---|---|---|---|---|
 | ROCm 10.2, t/s | 208 | 107 | 90 | 293 / 92 | 265 / 87 | 233 / 71 |
 | HRX runtime, t/s | 246 | 115 | 95 | 338 / 91 | 275 / 93 | 272 / 72 |
