@@ -134,6 +134,11 @@ struct llama_memory_i {
     virtual bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) = 0;
     virtual void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) = 0;
     virtual void seq_keep(llama_seq_id seq_id) = 0;
+
+    // see llama_batch_ext_set_parent() and llama_memory_seq_keep_rows()
+    virtual bool can_tree() const { return false; }
+    virtual bool seq_keep_rows(llama_seq_id seq_id, const int32_t * rows, int32_t n_rows) { (void) seq_id; (void) rows; (void) n_rows; return false; }
+
     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;
     virtual void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) = 0;
 

@@ -127,7 +127,9 @@ void llama_memory_hybrid_idx::sync_device(ggml_backend_sched_t sched) {
             break;
         }
     }
-    if (backend) {
+    if (backend && ggml_backend_sched_queue_copy(sched, backend, cell_pos_dev, cell_pos_stage_buf.get(), cell_pos_stage + lo, offs, size)) {
+        // with the graph's own small inputs
+    } else if (backend) {
         ggml_backend_tensor_set_async(backend, cell_pos_dev, cell_pos_stage + lo, offs, size);
     } else {
         ggml_backend_tensor_set(cell_pos_dev, cell_pos_stage + lo, offs, size);
@@ -1282,7 +1284,8 @@ bool llama_memory_hybrid_idx_context::kpool_fixed(const llama_ubatch & ubatch) c
     // reads max(live, k) columns, the dead ones score -inf and are masked), which is the same attention
     static const bool fixed_short = !getenv("LLAMA_QSA_FIXED_SHORT") || atoi(getenv("LLAMA_QSA_FIXED_SHORT")) != 0;
     const uint32_t kpool = mem->get_kpool();
-    if (!enabled || ubatch.n_tokens > LLAMA_GRAPH_SMALL_MAX_TOKENS || get_cell_pos_dev() == nullptr ||
+    static const uint32_t fixed_max = getenv("LLAMA_QSA_FIXED_MAX") ? atoi(getenv("LLAMA_QSA_FIXED_MAX")) : LLAMA_QSA_FIXED_MAX_TOKENS;
+    if (!enabled || ubatch.n_tokens > fixed_max || get_cell_pos_dev() == nullptr ||
         kpool == 0 || !kpool_layout_on_device(ubatch)) {
         return false;
     }
@@ -1305,6 +1308,11 @@ bool llama_memory_hybrid_idx_context::kpool_fixed(const llama_ubatch & ubatch) c
         }
     }
     return true;
+}
+
+bool llama_memory_hybrid_idx_context::kpool_all_selected() const {
+    static const bool enabled = !getenv("LLAMA_QSA_ALL") || atoi(getenv("LLAMA_QSA_ALL")) != 0;
+    return enabled && mem->get_kpool() > 0 && kpool_cur().n_pool_real <= mem->get_indexer_top_k() / mem->get_kpool();
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_fixed() const {

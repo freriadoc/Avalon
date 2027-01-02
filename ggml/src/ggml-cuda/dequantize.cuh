@@ -121,6 +121,19 @@ static __device__ __forceinline__ void dequantize_q8_0(const void * vx, const in
     v.y *= d;
 }
 
+// GGML_TYPE_KV4: values iqs and iqs + 64 of a block of 128, from its 64 B of codes and the records of its four groups (m | S | c)
+static __device__ __forceinline__ void dequantize_kv4_at(const uint8_t * qs, const uint32_t * r, const int iqs, float2 & v){
+    const int G = iqs >> 5, i = iqs & 31;
+    const int at = ((i >> 2) & 3)*16 + (i & 3), sh = i & 16 ? 4 : 0;
+    const float u = __uint_as_float(((r[0] >> 13 & 7) | (r[1] >> 13 & 7) << 3 | (r[2] >> 13 & 7) << 6 | (r[3] >> 13 & 7) << 9) << 19)*(1.0f/256.0f);
+    v.x = (float) ((int) ((qs[at + G*4]       >> sh) & 15)*(int) (r[G]     & 0x1fff) + ((int) r[G]     >> 16) - 128)*u;
+    v.y = (float) ((int) ((qs[at + (G + 2)*4] >> sh) & 15)*(int) (r[G + 2] & 0x1fff) + ((int) r[G + 2] >> 16) - 128)*u;
+}
+static __device__ __forceinline__ void dequantize_kv4(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_kv4 * x = (const block_kv4 *) vx;
+    dequantize_kv4_at(x[ib].qs, (const uint32_t *) x[ib].hd, iqs, v);
+}
+
 //================================== k-quants
 
 // Each call dequantizes one super-block of QK_K values into y using the
@@ -456,6 +469,22 @@ static __device__ __forceinline__ void dequantize_iq4_xs(const void * vx, const 
     for (int j = 0; j < 4; ++j) {
         y[j+ 0] = ggml_cuda_cast<dst_t>(d * kvalues_iq4nl[q4[j] & 0xf]);
         y[j+16] = ggml_cuda_cast<dst_t>(d * kvalues_iq4nl[q4[j] >>  4]);
+    }
+}
+
+// two blocks of 128 (tid 0..31, ibs in units of 256), the exact levels
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_kf4(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
+    static const __device__ float levels[16] = GGML_KF4_LEVELS;
+    const int64_t il = tid/8; // 0...3
+    const int64_t ib = tid%8; // 0...7
+    const block_kf4 * x = (const block_kf4 *) vx + 2*ibs + ib/4;
+    dst_t * y = yy + 32*ib + 4*il;
+    const uint8_t * q4 = x->qs + 16*(ib%4) + 4*il;
+    const float d = (float) x->d;
+    for (int j = 0; j < 4; ++j) {
+        y[j+ 0] = ggml_cuda_cast<dst_t>(d * levels[q4[j] & 0xf]);
+        y[j+16] = ggml_cuda_cast<dst_t>(d * levels[q4[j] >>  4]);
     }
 }
 

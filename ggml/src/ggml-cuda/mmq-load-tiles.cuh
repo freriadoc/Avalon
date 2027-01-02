@@ -807,6 +807,81 @@ static __device__ __forceinline__ int unpack_scales_q45_K(const int * scales, co
            ((scales[ksc/2]              >> (2 * (ksc % 2)))       & 0x30303030);  // upper 2 bits
 }
 
+// ggml_cuda_mmq_load_tiles_q4_K for a q4_g weight rewritten as tiles of 16 rows with fp16 heads (q4g-tiles.cu, vtiles.cuh; the
+// order of QEngine's k_verify_t, MIT, Copyright (c) 2026 Krzysztof Jagus): the same codes of the same rows at the same places
+// of the MMQ tile, the scale and the min from the {scale, offset} pair. A uint4 of a tile holds two ints of codes of the rows
+// g and g + 8: a thread reads one and writes eight ints. row0: the MMQ tile's first row (a multiple of I, itself one of 16);
+// kb: the block of 256 columns; nkb: the blocks of a row
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_kt(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int row0, const int kb, const int i_max, const int nkb) {
+#if defined(TURING_MMA_AVAILABLE)
+    static_assert(type == GGML_TYPE_Q4_G, "q4_g");
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int NT          = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    constexpr int NP          = I*8;                                   // uint4s of codes of the MMQ tile
+    static_assert(I % 16 == 0 && NP % NT == 0 && 2*I % NT == 0, "bad tile");
+    int   * x_qs = (int   *)  x_tile;
+    half2 * x_dm = (half2 *) (x_qs + 2*MMQ_TILE_NE_K);
+    const uint4 * w = (const uint4 *) x;
+    const int tid = threadIdx.y*warp_size + threadIdx.x;
+    const int r0  = row0 >> 4;
+
+    uint4 v[NP/NT];
+#pragma unroll
+    for (int it = 0; it < NP/NT; ++it) {
+        const int p  = tid + it*NT;
+        const int rr = p >> 7;
+        const int r  = r0 + (fallback ? min(rr, i_max >> 4) : rr);
+        // the heads of all the blocks of the tile first (4 uint4 a block), then the codes; (p & 127) = pr*32 + g*4 + t
+        v[it] = w[(size_t) r*nkb*132 + nkb*4 + kb*128 + (p & 127)];
+    }
+#pragma unroll
+    for (int it = 0; it < NP/NT; ++it) {
+        const int p  = tid + it*NT;
+        const int t  = p & 3;
+        const int g  = (p >> 2) & 7;
+        const int pr = (p >> 5) & 3;
+        const int rr = p >> 7;
+        int * lo = x_qs + (rr*16 + g)*sram_stride + 16*pr + t;
+        int * hi = lo + 8*sram_stride;
+        lo[0]  = (int) ( v[it].x       & 0x0F0F0F0Fu);
+        lo[8]  = (int) ((v[it].x >> 4) & 0x0F0F0F0Fu);
+        lo[4]  = (int) ( v[it].z       & 0x0F0F0F0Fu);
+        lo[12] = (int) ((v[it].z >> 4) & 0x0F0F0F0Fu);
+        hi[0]  = (int) ( v[it].y       & 0x0F0F0F0Fu);
+        hi[8]  = (int) ((v[it].y >> 4) & 0x0F0F0F0Fu);
+        hi[4]  = (int) ( v[it].w       & 0x0F0F0F0Fu);
+        hi[12] = (int) ((v[it].w >> 4) & 0x0F0F0F0Fu);
+    }
+
+    // the scales: a thread a row and a half of its 8 sub-blocks
+#pragma unroll
+    for (int it = 0; it < 2*I/NT; ++it) {
+        const int p   = tid + it*NT;
+        const int ksc = p & 1;
+        const int i   = p >> 1;
+        const int rr  = i >> 4;
+        const int g   = i & 7;
+        const int up  = (i >> 3) & 1;
+        const int r   = r0 + (fallback ? min(rr, i_max >> 4) : rr);
+        // {scale, offset} fp16 of rows g and g + 8: x = scale (q + offset)
+        const uint2 h2 = ((const uint2 *) (w + (size_t) r*nkb*132 + kb*4))[g];
+        const uint32_t hv = up ? h2.y : h2.x;
+        const float2 so = __half22float2(*(const half2 *) &hv);
+        const half2 dm = make_half2(so.x, so.x*so.y);
+#pragma unroll
+        for (int l = 0; l < int(sizeof(int)); ++l) {
+            x_dm[i*sram_stride + sizeof(int)*ksc + l] = dm;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, x_tile, row0, kb, i_max, nkb);
+    NO_DEVICE_CODE;
+#endif // defined(TURING_MMA_AVAILABLE)
+}
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q4_K(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
@@ -1566,39 +1641,6 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-// four int8 values from a table of N = 32 or 64 entries (4-byte aligned) at the indices 0..N-1 in the four bytes of idx.
-// HIP: byte permutations over the table's words (N/8 on the 3 low bits of the indices, then one level a further bit)
-template <int N> static __device__ __forceinline__ int ggml_cuda_lookup_n(const int idx, const int8_t * table) {
-    static_assert(N == 32 || N == 64, "bad table size");
-#if defined(GGML_USE_HIP)
-    const uint32_t * t = (const uint32_t *) table;
-    const uint32_t i3 = idx & 0x07070707;
-    uint32_t v[N/8];
-#pragma unroll
-    for (int k = 0; k < N/8; ++k) {
-        v[k] = __builtin_amdgcn_perm(t[2*k + 1], t[2*k], i3);
-    }
-#pragma unroll
-    for (int b = 3, n = N/8; n > 1; ++b, n /= 2) {
-        const uint32_t sel = 0x03020100 | (((uint32_t) idx >> (b - 2)) & 0x04040404);   // bit b of each index
-#pragma unroll
-        for (int k = 0; k < n/2; ++k) {
-            v[k] = __builtin_amdgcn_perm(v[2*k + 1], v[2*k], sel);
-        }
-    }
-    return (int) v[0];
-#else
-    const uint32_t u = idx;
-    return (int) ((uint32_t) (uint8_t) table[u & 0xff] | ((uint32_t) (uint8_t) table[(u >> 8) & 0xff] << 8) |
-        ((uint32_t) (uint8_t) table[(u >> 16) & 0xff] << 16) | ((uint32_t) (uint8_t) table[u >> 24] << 24));
-#endif // defined(GGML_USE_HIP)
-}
-
-// a + b per byte, modulo 256 (no carry into the next byte), for b's bytes below 0x80
-static __device__ __forceinline__ int ggml_cuda_add_bytes(const int a, const int b) {
-    return ((a & 0x7f7f7f7f) + b) ^ (a & 0x80808080);
-}
-
 // IQ4_K, IQ5_K, IQ6_K: as IQ3_K, a thread per block of 32 weights (ib32), its 8 ints of int8 values in natural order and
 // the scales of its two blocks of 16 (the q8_0_16 layout). Their shifted grids (a bit of 'extra' per block of 16) are the
 // base grid + 4, + 2 and + 1 exactly (iq4k_values, iq5nl_values, iq6nl_values: every entry), added per byte to the
@@ -2051,6 +2093,69 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         x_df[i*sram_stride             + threadIdx.x % 8] = d * (ls - 32);
 #else
         x_df[i*(MMQ_TILE_NE_K/4) + i/4 + threadIdx.x % 8] = d * (ls - 32);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+}
+
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_kf4(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_KF4, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+    constexpr int threads_per_row = MMQ_ITER_K / (4 * 2);
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        // two blocks of 128 an iteration of MMQ_ITER_K values
+        const block_kf4 * bxi = (const block_kf4 *) x + kbx0 + i*stride + kqsx/(QK_KF4/8);
+        const int2 v = get_int_from_table_16(get_int_b2(bxi->qs, kqsx % (QK_KF4/8)), kvalues_kf4);
+        const int k0 = 8 * (kqsx / 4) + kqsx % 4;
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_qs[i*sram_stride + k0 + 0] = v.x;
+        x_qs[i*sram_stride + k0 + 4] = v.y;
+#else
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + 0] = v.x;
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + 4] = v.y;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+
+    constexpr int rows_per_warp = warp_size / 8;
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / (MMQ_TILE_NE_K/4);
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_kf4 * bxi = (const block_kf4 *) x + kbx0 + i*stride + (threadIdx.x % 8)/4;
+
+        const float d = __half2float(bxi->d)*KF4_I8_SCALE;
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_df[i*sram_stride             + threadIdx.x % 8] = d;
+#else
+        x_df[i*(MMQ_TILE_NE_K/4) + i/4 + threadIdx.x % 8] = d;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
 }

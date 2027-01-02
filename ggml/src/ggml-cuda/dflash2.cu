@@ -50,19 +50,6 @@ __global__ void df2_copy_f32_kernel(const float * __restrict__ src, float * __re
     }
 }
 
-__global__ void df2_gather_rows_kernel(const uint8_t * __restrict__ src, int64_t row_bytes, const int32_t * __restrict__ ids, int64_t n,
-                                       uint8_t * __restrict__ dst) {
-    const int64_t r = blockIdx.x;
-    if (r >= n) {
-        return;
-    }
-    const uint8_t * s = src + (int64_t) ids[r] * row_bytes;
-    uint8_t * d = dst + r * row_bytes;
-    for (int64_t i = threadIdx.x; i < row_bytes; i += blockDim.x) {
-        d[i] = s[i];
-    }
-}
-
 bool mapped(size_t bytes, void ** h, void ** d) {
     if (cudaHostAlloc(h, bytes, cudaHostAllocMapped) != cudaSuccess) {
         return false;
@@ -340,9 +327,10 @@ struct ggml_cuda_dflash2 {
         return cudaDeviceSynchronize() == cudaSuccess;
     }
 
-    // the target's head (Q8_0 rows on the device) restricted to the draft vocabulary `ids` (target token ids), tiled for df2_gemm;
+    // the target's head restricted to the draft vocabulary `ids` (target token ids): its n Q8_0 rows, in the host's memory, tiled for
+    // df2_gemm (not the target's tensor itself: its bytes on the device may be another layout, GGML_CUDA_HEAD_PRUNE);
     // the mask token's embedding row (host, N floats)
-    bool bind(const void * head_w, int64_t row_bytes, const int32_t * ids, int64_t n, const float * mask_embd, std::string & err) {
+    bool bind(const void * head_rows, int64_t row_bytes, const int32_t * ids, int64_t n, const float * mask_embd, std::string & err) {
         cudaSetDevice(device);
         if (row_bytes != (int64_t) N / 32 * 34) { err = "dflash2: the target's head is not Q8_0 rows of the drafter's width"; return false; }
         if (n % 16 != 0 || (n + kDf2TopBlocks - 1) / kDf2TopBlocks > 4096) { err = "dflash2: the draft vocabulary's size does not suit the head"; return false; }
@@ -355,11 +343,11 @@ struct ggml_cuda_dflash2 {
             return false;
         }
         cudaMemcpy(dvocab, ids, (size_t) n * 4, cudaMemcpyHostToDevice);
-        df2_gather_rows_kernel<<<(unsigned) n, 256>>>((const uint8_t *) head_w, row_bytes, dvocab, n, rows);
+        cudaMemcpy(rows, head_rows, (size_t) n * row_bytes, cudaMemcpyHostToDevice);
         df2_q8_tile(rows, dhead, dhead + (uint64_t) n * N, N, n * N / 32, nullptr);
         const bool ok = cudaDeviceSynchronize() == cudaSuccess;
         cudaFree(rows);
-        if (!ok) { err = "dflash2: the draft head's gather failed"; return false; }
+        if (!ok) { err = "dflash2: the draft head's copy failed"; return false; }
         vram += (uint64_t) n * row_bytes + (uint64_t) n * 4;
         if (cudaMalloc((void **) &logits, (size_t) kDrafts * (size_t) n * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
         vram += (uint64_t) kDrafts * (uint64_t) n * 4;
@@ -525,12 +513,12 @@ struct ggml_cuda_dflash2 {
 
 // ---- C API (ggml_backend_reg_get_proc_address: "ggml_backend_cuda_dflash2_*")
 
-ggml_cuda_dflash2 * ggml_backend_cuda_dflash2_init(int device, const char * pack, const void * head_w, int64_t head_row_bytes,
+ggml_cuda_dflash2 * ggml_backend_cuda_dflash2_init(int device, const char * pack, const void * head_rows, int64_t head_row_bytes,
                                                    const int32_t * vocab, int64_t n_vocab, const float * mask_embd, int causal, char * err, size_t err_len) {
     auto * d = new ggml_cuda_dflash2();
     d->causal = causal != 0;
     std::string e;
-    if (!d->load(pack, device, e) || !d->bind(head_w, head_row_bytes, vocab, n_vocab, mask_embd, e)) {
+    if (!d->load(pack, device, e) || !d->bind(head_rows, head_row_bytes, vocab, n_vocab, mask_embd, e)) {
         if (err && err_len) {
             std::snprintf(err, err_len, "%s", e.c_str());
         }

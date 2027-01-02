@@ -127,6 +127,7 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
+    void set_output_rows_min(int32_t n) { output_rows_min = n; }                            // llama_set_output_rows_min
     uint32_t reserve_outputs(int32_t n_outputs) { return output_reserve(n_outputs); }   // llama_output_reserve
     void set_nextn_rows_cb(llama_nextn_rows_cb cb, void * user);
     bool set_mtp_h_rows(const ggml_tensor * rows, int64_t n_rows, ggml_backend_t backend, const float * row_first);
@@ -286,6 +287,7 @@ private:
     // Make sure enough space is available for outputs.
     // Returns max number of outputs for which space was reserved.
     uint32_t output_reserve(int32_t n_outputs);
+    int32_t  output_rows_min = 0;   // the output buffer holds at least so many rows (llama_set_output_rows_min)
 
     void output_reorder();
 
@@ -531,6 +533,10 @@ private:
 
     bool sched_need_reserve = true;
     bool sched_measure_only = false; // sched_reserve splits the graphs (kernel needs recorded) and allocates nothing
+    // DFlash: the most tokens of a draft block (the outputs asked for at creation; 0: not known). Longer batches are the target's features
+    // only, another and much smaller graph (graph_reserve)
+    uint32_t n_block_max  = 0;
+    bool     reserve_embd = false;   // graph_reserve: a batch of features instead of tokens
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
@@ -561,7 +567,8 @@ private:
     // with their split and allocation (ggml_backend_sched_plan_*): a change of shape replays the graph of the new
     // shape instead of building, splitting and allocating it again; most recently used first
     std::vector<std::pair<uint64_t, llm_graph_result_ptr>> gf_res_small;
-    llm_graph_result * get_gf_res_small(const llama_ubatch & ubatch);
+    llm_graph_result * get_gf_res_small(const llama_ubatch & ubatch, const llama_memory_context_i * mctx);
+    uint32_t small_rows_max = 0;   // the longest step that took a small graph
     void reset_graph_results();
 
     // host buffer for the model output (logits and embeddings)
@@ -597,6 +604,8 @@ private:
 
     ggml_backend_buffer_ptr capture_buf;   // llama_state_seq_capture: pinned, kept from a capture to the next
     size_t capture_size = 0;
+    std::vector<ggml_backend_event_ptr> capture_events;   // the end of the capture's copies, one per device (else synchronize)
+    bool capture_has_events = false;
 
     bool has_evaluated_once = false;
 

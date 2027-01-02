@@ -59,6 +59,7 @@ struct rms_norm_mul_rope_args {
     bool is_neox; mrope_sections sections; int mrope; float fwht_scale;
     block_q8_0 * dst_q8;
     int n_rows, n_channels, n_samples;   // the grid
+    int mul_rows;                        // rows of mul, all dimensions
 };
 
 // one row of the fused kernel by a block of block_size threads; shared memory: (32 + 256) floats

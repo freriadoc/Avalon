@@ -7,7 +7,7 @@
 
 struct ggml_cuda_dflash2;
 
-ggml_cuda_dflash2 * ggml_backend_cuda_dflash2_init(int device, const char * pack, const void * head_w, int64_t head_row_bytes,
+ggml_cuda_dflash2 * ggml_backend_cuda_dflash2_init(int device, const char * pack, const void * head_rows, int64_t head_row_bytes,
                                                    const int32_t * vocab, int64_t n_vocab, const float * mask_embd, int causal, char * err, size_t err_len);
 void    ggml_backend_cuda_dflash2_free(ggml_cuda_dflash2 * d);
 int     ggml_backend_cuda_dflash2_taps(const ggml_cuda_dflash2 * d, int32_t * layers, int max);

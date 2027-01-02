@@ -473,6 +473,10 @@ static void ggml_compute_forward_dup_bytes(
     }
 }
 
+// the largest block of a quantized type (QK_K)
+#define GGML_DUP_FROM_Q_MAX_BLCK 256
+
+// quantized to F32, or to F16 through a block of F32 (a q5_0 / q5_1 KV cache read by a QSA selection, #58)
 static void ggml_compute_forward_dup_from_q(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -488,6 +492,7 @@ static void ggml_compute_forward_dup_from_q(
     size_t qk = ggml_blck_size(type);
     const int64_t nr = ggml_nelements(src1) / qk;
 
+    GGML_ASSERT(qk <= GGML_DUP_FROM_Q_MAX_BLCK);
     // destination must be contiguous in the first dimension
     GGML_ASSERT(nb10 == ggml_type_size(dst->type));
     // must either have first dimension large enough to hold a row, or fully contiguous
@@ -517,6 +522,13 @@ static void ggml_compute_forward_dup_from_q(
         const int64_t i11 = (i - i13*ne10*ne11*ne12 - i12*ne10*ne11) / ne10;
         const int64_t i10 = i - i13*ne10*ne11*ne12 - i12*ne10*ne11 - i11*ne10;
         const int64_t dst_offset = i10*nb10 + i11*nb11 + i12*nb12 + i13*nb13;
+
+        if (dst->type == GGML_TYPE_F16) {
+            float row[GGML_DUP_FROM_Q_MAX_BLCK];
+            dequantize_row_q((const void *) ((char *) src0->data + x_offset), row, qk);
+            ggml_cpu_fp32_to_fp16(row, (ggml_fp16_t *) ((char *) dst->data + dst_offset), qk);
+            continue;
+        }
 
         dequantize_row_q(
                 (const void *) ((char *) src0->data + x_offset),
@@ -565,7 +577,7 @@ void ggml_compute_forward_dup(
             } break;
         default:
             {
-                if (ggml_is_quantized(src0->type) && dst->type == GGML_TYPE_F32) {
+                if (ggml_is_quantized(src0->type) && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16)) {
                     ggml_compute_forward_dup_from_q(params, dst);
                     break;
                 }
@@ -5590,6 +5602,7 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_IQ4_K:
         case GGML_TYPE_IQ5_K:
         case GGML_TYPE_IQ6_K:
+        case GGML_TYPE_KF4:
         case GGML_TYPE_IQ2_S:
             {
                 ggml_compute_forward_get_rows_q(params, dst);

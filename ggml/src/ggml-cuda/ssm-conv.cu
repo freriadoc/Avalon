@@ -647,3 +647,102 @@ void ggml_cuda_op_ssm_conv_cached(ggml_backend_cuda_context & ctx, const float *
     ggml_cuda_mk_direct(ctx.mk, ctx.stream());
     ssm_conv_cached_f32<4, GGML_CUDA_SSM_CONV_CACHED_MAX_T><<<grid, threads, 0, ctx.stream()>>>(a);
 }
+
+
+// The per-layer embedding of a few tokens in two kernels (the shape of QEngine's k_ple_gate and k_ple_conv, bpx03, MIT,
+// licenses/LICENSE-qengine), in place of 25 launches of the separate nodes.
+// First: a block a (stream, token): the norms of the key and the query, their product, its gate, and the norm of the gated value
+static __device__ __forceinline__ float ple_block_sum(float v, float * sh) {   // 256 threads
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xffffffff, v, o, 32);
+    }
+    if ((threadIdx.x & 31) == 0) {
+        sh[threadIdx.x >> 5] = v;
+    }
+    __syncthreads();
+    v = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v += sh[i];
+    }
+    __syncthreads();
+    return v;
+}
+static __global__ void __launch_bounds__(256) k_ple_dec_gate(const ggml_cuda_ple_args a) {
+    __shared__ float sh[8];
+    const int i = blockIdx.x, t = blockIdx.y, E = a.E;
+    const size_t o = ((size_t) t*a.hc + i)*E;
+    const float * k = a.key + o, * r = a.hidden + o, * wk = a.w_key + (size_t) i*E, * wq = a.w_query + (size_t) i*E, * v = a.value + (size_t) t*E;
+    float sk = 0.0f, sq = 0.0f, dot = 0.0f, sv = 0.0f;
+    for (int d = threadIdx.x; d < E; d += 256) {
+        const float x = k[d], y = r[d], z = v[d];
+        sk += x*x; sq += y*y; sv += z*z;
+        dot += (x*wk[d])*(y*wq[d]);
+    }
+    sk = ple_block_sum(sk, sh); sq = ple_block_sum(sq, sh); sv = ple_block_sum(sv, sh); dot = ple_block_sum(dot, sh);
+    if (threadIdx.x == 0) {
+        const float s = dot*rsqrtf(sk/E + a.eps)*rsqrtf(sq/E + a.eps)*a.score_scale;
+        const float m = sqrtf(fmaxf(fabsf(s), a.clamp_min));
+        const float g = 1.0f/(1.0f + expf(-(s > 0.0f ? m : s < 0.0f ? -m : 0.0f)));
+        a.sc[2*((size_t) t*a.hc + i)]     = g;
+        a.sc[2*((size_t) t*a.hc + i) + 1] = g*rsqrtf(g*g*sv/E + a.eps);
+    }
+}
+// Second: a thread a channel: its window (the state, then the normed gated values), the dilated convolution, the output, and the
+// window's tail in every rollback slot. Every read of hidden precedes the write of its place
+static constexpr int PLE_DEC_HIST = 9;
+template <int TM>   // tokens at most
+static __global__ void __launch_bounds__(256) k_ple_dec_conv(const ggml_cuda_ple_args a) {
+    const int c = blockIdx.x*256 + threadIdx.x, E = a.E, T = a.T, h = c / E, e = c - h*E;
+    if (c >= a.hc*E) {
+        return;
+    }
+    float x[PLE_DEC_HIST + TM], v[TM], w[4];
+#pragma unroll
+    for (int j = 0; j < PLE_DEC_HIST; ++j) {
+        x[j] = a.state[(size_t) c*PLE_DEC_HIST + j];
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const size_t o = (size_t) c*4 + k;
+        w[k] = a.conv_type == GGML_TYPE_BF16 ? __uint_as_float((uint32_t) ((const uint16_t *) a.conv_w)[o] << 16) :
+               a.conv_type == GGML_TYPE_F16  ? __half2float(((const __half *) a.conv_w)[o]) : ((const float *) a.conv_w)[o];
+    }
+    const float wn = a.w_conv[c];
+#pragma unroll
+    for (int t = 0; t < TM; ++t) {
+        v[t] = t < T ? a.value[(size_t) t*E + e] : 0.0f;
+        x[PLE_DEC_HIST + t] = t < T ? v[t]*a.sc[2*((size_t) t*a.hc + h) + 1]*wn : 0.0f;
+    }
+#pragma unroll
+    for (int t = 0; t < TM; ++t) {
+        if (t < T) {
+            const float y = w[0]*x[t] + w[1]*x[t + 3] + w[2]*x[t + 6] + w[3]*x[t + 9];
+            const size_t o = ((size_t) t*a.hc + h)*E + e;
+            a.out[o] = a.hidden[o] + (v[t]*a.sc[2*((size_t) t*a.hc + h)] + y/(1.0f + expf(-y)));
+        }
+    }
+    for (int s = 0; s < a.n_slots; ++s) {
+        const int c0 = a.slot_col[s];   // 0 .. T
+        float * d = a.slot[s] + (size_t) c*PLE_DEC_HIST;
+#pragma unroll
+        for (int j = 0; j < PLE_DEC_HIST; ++j) {
+            d[j] = x[c0 + j];
+        }
+    }
+}
+
+void ggml_cuda_ple_gate(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_args & a) {
+    k_ple_dec_gate<<<dim3(a.hc, a.T), 256, 0, ctx.stream()>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+}
+void ggml_cuda_ple_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_args & a) {
+    GGML_ASSERT(a.kern == 4 && a.dil == 3 && a.T <= 16);
+    if (a.T <= 8) {
+        k_ple_dec_conv<8><<<(a.hc*a.E + 255)/256, 256, 0, ctx.stream()>>>(a);
+    } else {
+        k_ple_dec_conv<16><<<(a.hc*a.E + 255)/256, 256, 0, ctx.stream()>>>(a);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}

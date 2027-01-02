@@ -1029,11 +1029,16 @@ bool ggml_cuda_qattn_rdna2_applies(const int cc, const ggml_tensor * dst) {
         Q->ne[3] == 1 && Q->nb[0] == sizeof(float) && mask->ne[0] % 32 == 0 && mask->ne[2] == Q->ne[1];
 }
 
-// ggml_moe_cache.qsa_list: every device takes a list per query of these shapes (closed when there is no device)
+bool ggml_cuda_qsa_pairs_on(int cc);
+
+// ggml_moe_cache.qsa_list: every device takes a list per query of these shapes (closed when there is no device): RDNA2's kernel, or
+// k_qsa_pairs (NVIDIA, a q8_0 K and V, 8 heads a KV head)
 bool ggml_cuda_qsa_list(const int type_k, const int type_v, const int d_head, const int n_head_q, const int n_head_kv) {
     const ggml_cuda_device_info & info = ggml_cuda_info();
     for (int i = 0; i < info.device_count; i++) {
-        if (!qattn_rdna2_shapes(info.devices[i].cc, GGML_TYPE_F32, (ggml_type) type_k, (ggml_type) type_v, d_head, d_head, d_head, n_head_q, n_head_kv)) {
+        const bool pairs = ggml_cuda_qsa_pairs_on(info.devices[i].cc) && type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0 && d_head == 256 &&
+            n_head_kv > 0 && n_head_q == 8*n_head_kv;
+        if (!pairs && !qattn_rdna2_shapes(info.devices[i].cc, GGML_TYPE_F32, (ggml_type) type_k, (ggml_type) type_v, d_head, d_head, d_head, n_head_q, n_head_kv)) {
             return false;
         }
     }
@@ -1452,6 +1457,9 @@ static bool qattn_i8_arch(const int cc) {
 
 // whether the int8 kernel takes this attention: a list per query (ggml_qsa_select_tiles of 1), a q8_0 K and a q4_0 V
 // of 256 values a head, up to 16 heads a KV head, rows the asynchronous copies can take 16 bytes at a time
+// K and V in q8_0, 8 heads a KV head: the queries by pairs (k_qsa_pairs, qsa-decode.cu), GGML_CUDA_QSA_PAIRS=0: off
+void ggml_cuda_qsa_pairs(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+
 bool ggml_cuda_qattn_i8_applies(const int cc, const ggml_tensor * dst) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -1464,11 +1472,13 @@ bool ggml_cuda_qattn_i8_applies(const int cc, const ggml_tensor * dst) {
     float max_bias = 0.0f, logit_softcap = 0.0f;
     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
-    return max_bias == 0.0f && logit_softcap == 0.0f &&
-        K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0 && Q->type == GGML_TYPE_F32 &&
+    const bool ok = max_bias == 0.0f && logit_softcap == 0.0f &&
+        K->type == GGML_TYPE_Q8_0 && Q->type == GGML_TYPE_F32 && (V->type == GGML_TYPE_Q4_0 ||
+            (V->type == GGML_TYPE_Q8_0 && K->ne[2] > 0 && Q->ne[2] == 8*K->ne[2] && ggml_cuda_qsa_pairs_on(cc))) &&
         Q->ne[0] == 256 && K->ne[0] == 256 && V->ne[0] == 256 && Q->ne[3] == 1 && K->ne[2] > 0 &&
         Q->ne[2] % K->ne[2] == 0 && Q->ne[2] / K->ne[2] <= 16 && Q->nb[0] == sizeof(float) &&
         K->nb[1] % 16 == 0 && K->nb[2] % 16 == 0 && V->nb[1] % 16 == 0 && V->nb[2] % 16 == 0 && mask->ne[0] % 32 == 0;
+    return ok;
 }
 
 void ggml_cuda_qattn_i8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1480,6 +1490,10 @@ void ggml_cuda_qattn_i8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // every kernel here, k_qattn_rdna2 too although it copies the rows byte by byte and needs no alignment: the KV
     // cache's buffers are aligned, an unaligned view of them would be a caller's error on any device
     GGML_ASSERT((uintptr_t) K->data % 16 == 0 && (uintptr_t) V->data % 16 == 0);
+    if (V->type == GGML_TYPE_Q8_0) {
+        ggml_cuda_qsa_pairs(ctx, dst);
+        return;
+    }
 
     qattn_args a;
     a.Q         = (const char *) Q->data;

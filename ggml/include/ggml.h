@@ -437,7 +437,9 @@ extern "C" {
         GGML_TYPE_IQ5_K   = 46, // ik_llama.cpp's IQ5_K (140 there) (176 B / 256)
         GGML_TYPE_IQ6_K   = 47, // ik_llama.cpp's IQ6_K (141 there) (212 B / 256)
         GGML_TYPE_Q4_G    = 48, // 4-bit, one fp32 scale and one fp32 min per 256 (Q4_K with all sub-scales 1 and equal mins, 136 B / 256)
-        GGML_TYPE_COUNT   = 49,
+        GGML_TYPE_KV4     = 49, // Muse Glimmer's trained 4-bit K/V rows: 128 values = 80 B, groups of 32 with an fp16 scale and offset (ggml-quants.h)
+        GGML_TYPE_KF4     = 50, // QEngine's "kf" expert format: 128 values = 66 B, an fp16 scale and 4-bit codes into 16 fixed levels (ggml-common.h)
+        GGML_TYPE_COUNT   = 51,
     };
 
     // [TAG_GGML_PREC]
@@ -594,6 +596,7 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_QSA_SELECT,
         GGML_OP_QSA_DECODE,
+        GGML_OP_WIN_ATTN,
 
         GGML_OP_UNARY,
 
@@ -613,6 +616,7 @@ extern "C" {
         GGML_OP_SSM_CONV_DIL,
         GGML_OP_PLE_MIX,
         GGML_OP_DFLASH_CONV,
+        GGML_OP_DRAW,
 
         GGML_OP_COUNT,
     };
@@ -684,6 +688,9 @@ extern "C" {
                                        //    as an input (set by the backend's graph_optimize, see ggml-backend-impl.h)
         GGML_TENSOR_FLAG_HALF    = 512, // ...is written by its backend at half its precision, in the first half of its bytes: its
                                         //    buffer type allocates that half only (set by the backend's graph_optimize)
+        GGML_TENSOR_FLAG_KV4_TILES = 1024, // ...is the K and V cache of a layer (GGML_TYPE_KV4, [256, 2 x cells]: the K rows of every cell, then the V rows) laid on its
+                                           // device as QEngine's T4 tiles: the K and V keys of 64 cells and a K/V head together in 10,240 B. Its backend alone knows
+                                           // the layout: reads and writes through the backend and its ops on views of it take a row's bytes where they lie
         GGML_TENSOR_FLAG_ELIDED  = 64, // ...is never written by its backend, which computes its readers from its sources
                                        //    (set by the backend's graph_optimize): its buffer type allocates a stub
     };
@@ -2849,6 +2856,96 @@ extern "C" {
     //   meta         I32 [4]  first position (or < 0 for order mode), complete pools (as ggml_qsa_pool_layout's)
     //   k, v         [head_dim, n_head_kv, n_cells] (F16, Q8_0, Q4_0)
     // result: F32 [head_dim, n_head, 1, n_t] (flash attention's layout)
+    // The sliding-window attention of a few consecutive tokens of one sequence in one launch, on the raw products of the
+    // layer: the RMS norms of Q and K (no weight: q_scale is Q's), RoPE, the K and V rows written to the KV cache, the
+    // scores over the last 2048 positions, sigmoid(gate) x the output. A backend keeps the window's keys in a form of its
+    // own (CUDA: INT8 tiles after QEngine's k_winzero, win-attn.cu), filled from the cache's rows whenever something else
+    // wrote them: src[8], an input I32 {first position, n, cell of each}, set by the caller before each pass (n = 0: nothing
+    // to take). No CPU implementation: built only for a backend that supports it.
+    //   q, gate      F32 [n_head * 128, n_t]      k, v   F32 [n_head_kv * 128, n_t]
+    //   pos          I32 [2 n_t + 3], an input: each token's position, each token's parent among them (-1: none; a token
+    //                sees the cache, its ancestors and itself, at its parent's position + 1), then the private copy of
+    //                branches that the pass takes back first {copy, tile, tiles} (0: none)
+    //   cells        I64 [n_t]: the rows of kv_k, kv_v the tokens are stored in
+    //   kv_k, kv_v   F16, rows of n_head_kv * 128
+    // result: F32 [n_head * 128, n_t]
+    GGML_API struct ggml_tensor * ggml_win_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * pos,
+            struct ggml_tensor  * kv_k,
+            struct ggml_tensor  * kv_v,
+            struct ggml_tensor  * cells,
+            int32_t               layer,       // its number among the window layers
+            float                 q_scale,
+            float                 freq_base);
+
+    // GGML_OP_WIN_ATTN, mode 1: Muse Glimmer's full-attention layers for a pass of a few tokens of the one sequence, in one launch
+    // (after QEngine's k_attention): the norms of Q and K, the K and V rows stored as GGML_TYPE_KV4, the scores over every cell in
+    // use, P x V, sigmoid(gate) x the output. Nothing in the graph depends on how many cells are in use: the backend reads it,
+    // the tokens' cells and what each token sees of the last cells from `step`.
+    //   step         I32 [3 + 5 n_t], an input: n_t, the cells in use (all below the last one hold a key), the first tile of 64
+    //                cells with a cell that not every token sees (the pass's own, an empty one); each token's cell; then for each
+    //                token and the two tiles from that one on, the 64 cells it sees (two I32, low bits first)
+    //   kv_k, kv_v   GGML_TYPE_KV4, the layer's whole cache: rows of n_head_kv * 128; on a card, the two halves of one tensor in tiles (GGML_TENSOR_FLAG_KV4_TILES)
+    // More than 32 tokens (a prompt's chain): step is I32 [GGML_GLOB_ATTN_STEP_WORDS(n_t)]: the number of records, then records of
+    // GGML_GLOB_ATTN_RECORD words, each a step of at most 16 consecutive rows of the pass as above at fixed places (n, cells in use, first
+    // tile; 16 cells; 16 x 4 words of what a row sees), run one after the other: the rows of the records before count as cells in use.
+    // result: F32 [n_head * 128, n_t]
+    // q and gate NULL, for more than 32 tokens: the K and V rows are stored, nothing else (the last layer of a prompt's batch without outputs); result: F32 [1]
+#define GGML_GLOB_ATTN_RECORD 83
+#define GGML_GLOB_ATTN_STEP_WORDS(n) ((n) <= 32 ? 3 + 5*(n) : 1 + (((n) + 15)/16 + 129)*GGML_GLOB_ATTN_RECORD)
+    GGML_API struct ggml_tensor * ggml_glob_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * step,
+            struct ggml_tensor  * kv_k,
+            struct ggml_tensor  * kv_v,
+            int32_t               layer,       // its number among the full-attention layers
+            float                 q_scale);
+
+    // GGML_OP_WIN_ATTN, mode 2: the attention of a drafter's block (DFlash2: rows that all see one another and the window of context rows before
+    // them, whose K and V are in the cache, normed and turned). q, k, v: the products' rows, F32 [heads x 128, n]; qn, kn: the weights of the
+    // norms of Q and K [128]; step: I32, a message to the backend (llama_kv_cache::da_ok); kv_k, kv_v: the layer's cache rows, F16.
+    // The result: F32 [q heads x 128, n]
+    GGML_API struct ggml_tensor * ggml_draft_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * qn,
+            struct ggml_tensor  * step,
+            struct ggml_tensor  * kv_k,
+            struct ggml_tensor  * kv_v,
+            struct ggml_tensor  * kn,
+            int32_t               layer,
+            float                 q_scale,
+            float                 freq_base);
+
+    // GGML_OP_DRAW: the token of every row of logits (F32 [n_vocab, n], contiguous): the k best, of those top-p, then min-p, the temperature, and
+    // the draw u (F32, one a row, in [0, 1)). The result, 4-byte words: tokens [n] | candidates [k, n] | logits [k, n] | probabilities [k, n],
+    // which ggml_draw_part views (part 0 to 3 of a row; I32, I32, F32, F32). Built for a backend that supports it only
+    GGML_API struct ggml_tensor * ggml_draw(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * logits,
+            struct ggml_tensor  * u,
+            int32_t               k,
+            float                 top_p,
+            float                 min_p,
+            float                 temp);
+
+    GGML_API struct ggml_tensor * ggml_draw_part(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * draw,
+            int32_t               part,
+            int64_t               row);
+
     GGML_API struct ggml_tensor * ggml_qsa_decode(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,

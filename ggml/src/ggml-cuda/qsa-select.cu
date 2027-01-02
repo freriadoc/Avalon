@@ -86,7 +86,7 @@ static __global__ void k_qsa_pool_layout(const int32_t * __restrict__ cell_pos, 
 // ggml_qsa_select_tiles. The lists: a block per tile, the tile's chosen cells marked in a bitmap of the context in
 // shared memory (32 KiB at 256k cells), then read in cell order (a scan of the words' counts) into the sorted list.
 static constexpr int qsa_tiles_threads = 512;
-static constexpr int qsa_tiles_max_kv  = 480 << 10;   // the bitmap: 60 KiB, under the 64 KiB of a block with the scan's
+static constexpr int qsa_tiles_max_kv  = 480 << 10;   // the bitmap: 60 KiB, under the 64 KiB of a block with the scan's; more cells: several rounds
 
 template <bool by_pos>
 static __global__ void k_qsa_tile_rows(const int32_t * __restrict__ sel, const float * __restrict__ top_score,
@@ -96,68 +96,72 @@ static __global__ void k_qsa_tile_rows(const int32_t * __restrict__ sel, const f
     __shared__ int32_t warp_sums[qsa_tiles_threads / 32];
     __shared__ int32_t base;
     const int64_t tile = blockIdx.x;
-    const int n_words = (int) ((n_kv + 31) / 32);
-    for (int w = threadIdx.x; w < n_words; w += blockDim.x) {
-        bits[w] = 0;
-    }
     if (threadIdx.x == 0) {
         base = 0;
     }
     __syncthreads();
     const int64_t t0 = tile*ncols;
     const int64_t t1 = min(n_t, t0 + ncols);
-    for (int64_t t = t0; t < t1; t++) {
-        for (int64_t j = threadIdx.x; j < n_sel; j += blockDim.x) {
-            const int32_t c = sel[t*s_sel + j];
-            if (c >= 0 && c < n_kv && (j >= n_top*kpool || top_score[t*s_score + j/kpool] != -INFINITY)) {
-                atomicOr(&bits[c >> 5], 1u << (c & 31));
-            }
-        }
-    }
-    __syncthreads();
     int32_t * l = lists + n_list*tile;
-    // the words in order, a chunk of blockDim.x at a time: the count before each word from a block scan
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    for (int w0 = 0; w0 < n_words; w0 += blockDim.x) {
-        const int w = w0 + threadIdx.x;
-        const uint32_t word = w < n_words ? bits[w] : 0u;
-        const int cnt = __popc(word);
-        int incl = cnt;
+    for (int32_t lo = 0; lo < n_kv; lo += qsa_tiles_max_kv) {   // one round up to qsa_tiles_max_kv cells
+        const int32_t hi = (int32_t) min(n_kv, (int64_t) lo + qsa_tiles_max_kv);
+        const int n_words = (hi - lo + 31) / 32;
+        for (int w = threadIdx.x; w < n_words; w += blockDim.x) {
+            bits[w] = 0;
+        }
+        __syncthreads();
+        for (int64_t t = t0; t < t1; t++) {
+            for (int64_t j = threadIdx.x; j < n_sel; j += blockDim.x) {
+                const int32_t c = sel[t*s_sel + j];
+                if (c >= lo && c < hi && (j >= n_top*kpool || top_score[t*s_score + j/kpool] != -INFINITY)) {
+                    atomicOr(&bits[(c - lo) >> 5], 1u << ((c - lo) & 31));
+                }
+            }
+        }
+        __syncthreads();
+        // the words in order, a chunk of blockDim.x at a time: the count before each word from a block scan
+        const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+        for (int w0 = 0; w0 < n_words; w0 += blockDim.x) {
+            const int w = w0 + threadIdx.x;
+            const uint32_t word = w < n_words ? bits[w] : 0u;
+            const int cnt = __popc(word);
+            int incl = cnt;
 #pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const int v = __shfl_up_sync(0xFFFFFFFF, incl, o, 32);
-            if (lane >= o) {
-                incl += v;
+            for (int o = 1; o < 32; o <<= 1) {
+                const int v = __shfl_up_sync(0xFFFFFFFF, incl, o, 32);
+                if (lane >= o) {
+                    incl += v;
+                }
             }
-        }
-        if (lane == 31) {
-            warp_sums[warp] = incl;
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            int acc = 0;
-            for (int k = 0; k < (int) (blockDim.x / 32); k++) {
-                const int v = warp_sums[k];
-                warp_sums[k] = acc;
-                acc += v;
+            if (lane == 31) {
+                warp_sums[warp] = incl;
             }
-        }
-        __syncthreads();
-        int pos = base + warp_sums[warp] + incl - cnt;
-        uint32_t rest = word;
-        while (rest) {
-            const int b = __ffs(rest) - 1;
-            rest &= rest - 1;
-            if (pos < n_list) {
-                l[pos] = w*32 + b;
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                int acc = 0;
+                for (int k = 0; k < (int) (blockDim.x / 32); k++) {
+                    const int v = warp_sums[k];
+                    warp_sums[k] = acc;
+                    acc += v;
+                }
             }
-            pos++;
+            __syncthreads();
+            int pos = base + warp_sums[warp] + incl - cnt;
+            uint32_t rest = word;
+            while (rest) {
+                const int b = __ffs(rest) - 1;
+                rest &= rest - 1;
+                if (pos < n_list) {
+                    l[pos] = lo + w*32 + b;
+                }
+                pos++;
+            }
+            __syncthreads();
+            if (threadIdx.x == blockDim.x - 1) {
+                base += warp_sums[warp] + incl;
+            }
+            __syncthreads();
         }
-        __syncthreads();
-        if (threadIdx.x == blockDim.x - 1) {
-            base += warp_sums[warp] + incl;
-        }
-        __syncthreads();
     }
     const int32_t count = min((int64_t) base, n_list);
     const int32_t pad = ~(count > 0 ? l[count - 1] : 0);
@@ -220,62 +224,68 @@ static __global__ void k_qsa_query_rows(const int32_t * __restrict__ sel, const 
     extern __shared__ uint32_t bits[];
     __shared__ int32_t warp_sums[qsa_tiles_threads / 32 + 1];
     const int64_t t = blockIdx.x;
-    const int n_words = (int) ((n_kv + 31) / 32);
-    const int per     = (n_words + (int) blockDim.x - 1) / (int) blockDim.x;   // words a thread, in a run
-    const int w0      = threadIdx.x*per;
-    for (int w = w0; w < min(n_words, w0 + per); w++) {
-        bits[w] = 0;
-    }
-    __syncthreads();
-    for (int64_t j = threadIdx.x; j < n_sel; j += blockDim.x) {
-        const int32_t c = sel[t*s_sel + j];
-        if (c >= 0 && c < n_kv && (j >= n_top*kpool || top_score[t*s_score + j/kpool] != -INFINITY)) {
-            atomicOr(&bits[c >> 5], 1u << (c & 31));
-        }
-    }
-    __syncthreads();
-    int cnt = 0;
-    for (int w = w0; w < min(n_words, w0 + per); w++) {
-        cnt += __popc(bits[w]);
-    }
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    int incl = cnt;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-        const int v = __shfl_up_sync(0xFFFFFFFF, incl, o, 32);
-        if (lane >= o) {
-            incl += v;
-        }
-    }
-    if (lane == 31) {
-        warp_sums[warp] = incl;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        int acc = 0;
-        for (int k = 0; k < (int) (blockDim.x / 32); k++) {
-            const int v = warp_sums[k];
-            warp_sums[k] = acc;
-            acc += v;
-        }
-        warp_sums[blockDim.x / 32] = acc;
-    }
-    __syncthreads();
     int32_t * l = lists + n_list*t;
-    int pos = warp_sums[warp] + incl - cnt;
-    for (int w = w0; w < min(n_words, w0 + per); w++) {
-        uint32_t rest = bits[w];
-        while (rest) {
-            const int b = __ffs(rest) - 1;
-            rest &= rest - 1;
-            if (pos < n_list) {
-                l[pos] = w*32 + b;
-            }
-            pos++;
+    int base = 0;   // the cells listed by the rounds before
+    for (int32_t lo = 0; lo < n_kv; lo += qsa_tiles_max_kv) {   // one round up to qsa_tiles_max_kv cells
+        const int32_t hi = (int32_t) min(n_kv, (int64_t) lo + qsa_tiles_max_kv);
+        const int n_words = (hi - lo + 31) / 32;
+        const int per     = (n_words + (int) blockDim.x - 1) / (int) blockDim.x;   // words a thread, in a run
+        const int w0      = threadIdx.x*per;
+        for (int w = w0; w < min(n_words, w0 + per); w++) {
+            bits[w] = 0;
         }
+        __syncthreads();
+        for (int64_t j = threadIdx.x; j < n_sel; j += blockDim.x) {
+            const int32_t c = sel[t*s_sel + j];
+            if (c >= lo && c < hi && (j >= n_top*kpool || top_score[t*s_score + j/kpool] != -INFINITY)) {
+                atomicOr(&bits[(c - lo) >> 5], 1u << ((c - lo) & 31));
+            }
+        }
+        __syncthreads();
+        int cnt = 0;
+        for (int w = w0; w < min(n_words, w0 + per); w++) {
+            cnt += __popc(bits[w]);
+        }
+        const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+        int incl = cnt;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int v = __shfl_up_sync(0xFFFFFFFF, incl, o, 32);
+            if (lane >= o) {
+                incl += v;
+            }
+        }
+        if (lane == 31) {
+            warp_sums[warp] = incl;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int acc = 0;
+            for (int k = 0; k < (int) (blockDim.x / 32); k++) {
+                const int v = warp_sums[k];
+                warp_sums[k] = acc;
+                acc += v;
+            }
+            warp_sums[blockDim.x / 32] = acc;
+        }
+        __syncthreads();
+        int pos = base + warp_sums[warp] + incl - cnt;
+        for (int w = w0; w < min(n_words, w0 + per); w++) {
+            uint32_t rest = bits[w];
+            while (rest) {
+                const int b = __ffs(rest) - 1;
+                rest &= rest - 1;
+                if (pos < n_list) {
+                    l[pos] = lo + w*32 + b;
+                }
+                pos++;
+            }
+        }
+        __syncthreads();
+        base += warp_sums[blockDim.x / 32];
+        __syncthreads();
     }
-    __syncthreads();
-    const int32_t count = (int32_t) min((int64_t) warp_sums[blockDim.x / 32], n_list);
+    const int32_t count = (int32_t) min((int64_t) base, n_list);
     const int32_t pad = ~(count > 0 ? l[count - 1] : 0);
     for (int64_t i = count + threadIdx.x; i < n_list; i += blockDim.x) {
         l[i] = pad;
@@ -374,8 +384,7 @@ static void qsa_select_tiles(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const int64_t s_mask  = by_pos ? 0 : vis->nb[1] / sizeof(half);
     cudaStream_t stream = ctx.stream();
     if (mode == GGML_QSA_SELECT_TILE_ROWS) {
-        GGML_ASSERT(n_kv <= qsa_tiles_max_kv);
-        const size_t smem = ((n_kv + 31) / 32) * sizeof(uint32_t);
+        const size_t smem = ((std::min<int64_t>(n_kv, qsa_tiles_max_kv) + 31) / 32) * sizeof(uint32_t);
         static bool smem_raised = false;
         if (!smem_raised) {
             CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void *>(k_qsa_tile_rows<false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (qsa_tiles_max_kv/32)*sizeof(uint32_t)));

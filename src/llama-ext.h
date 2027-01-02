@@ -85,6 +85,10 @@ struct llama_device_memory_data {
 // TODO: convert to C-style data structure
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
 
+// the token the backend sampled for output i, if it left neither logits nor probabilities of it (LLAMA_TOKEN_NULL otherwise). Does not synchronize:
+// for many outputs of a pass already waited for (llama_get_sampled_token_ith waits for every backend at each call, ~1 us)
+LLAMA_API llama_token llama_get_sampled_token_only_ith(struct llama_context * ctx, int32_t i);
+
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
@@ -134,6 +138,10 @@ LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value
 // so far, so that a decode needing no more never reallocates it (freeing pinned host memory makes
 // the HIP runtime synchronize every stream of the device). Returns the outputs reserved, 0 on failure.
 LLAMA_API int32_t llama_output_reserve(struct llama_context * ctx, int32_t n_outputs);
+
+// the output buffer made for n_rows rows at least from its next growth on: it grew at the first step of each larger length,
+// in the middle of an answer (pinned memory freed, taken and cleared: ~300 ms)
+LLAMA_API void llama_set_output_rows_min(struct llama_context * ctx, int32_t n_rows);
 
 // The reservation of the compute graphs that a setting asked for since the last one (a backend sampler, the nextn
 // outputs), made now instead of at the next decode (a server: when it is loaded, not in its first request)
@@ -209,6 +217,17 @@ enum llama_decision_order {
 };
 // The embeddings output has one value per entry: row i is the score of option i
 LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch, int32_t idx, enum llama_decision_order order);
+
+// A batch whose entries form a tree (several continuations of one sequence verified at once): entry idx follows the entry
+// `parent` (an index in the batch, smaller than idx; -1: it follows the memory) at the position after it, and sees the
+// memory, its ancestors and itself. One sequence, and the whole batch in one ubatch.
+// After the decode, llama_memory_seq_keep_rows() keeps one path: the memory then holds one token a position again.
+LLAMA_API bool llama_batch_ext_set_parent(struct llama_batch_ext * batch, int32_t idx, int32_t parent);
+// whether the memory can hold a tree's branches (not a recurrent one: its states follow one another)
+LLAMA_API bool llama_memory_can_tree(llama_memory_t mem);
+// removes from the sequence the entries of the last batch, a tree, except those in rows (batch indices); no data moves
+// returns false if the last batch was no tree
+LLAMA_API bool llama_memory_seq_keep_rows(llama_memory_t mem, llama_seq_id seq_id, const int32_t * rows, int32_t n_rows);
 
 // mirrors:
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);

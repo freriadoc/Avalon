@@ -128,6 +128,16 @@ void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
     kv_swa ->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
+bool llama_kv_cache_iswa::can_tree() const {
+    return kv_base->can_tree() && kv_swa->can_tree();
+}
+
+bool llama_kv_cache_iswa::seq_keep_rows(llama_seq_id seq_id, const int32_t * rows, int32_t n_rows) {
+    const bool base = kv_base->seq_keep_rows(seq_id, rows, n_rows);
+    const bool swa  = kv_swa ->seq_keep_rows(seq_id, rows, n_rows);
+    return base && swa;
+}
+
 void llama_kv_cache_iswa::seq_keep(llama_seq_id seq_id) {
     kv_base->seq_keep(seq_id);
     kv_swa ->seq_keep(seq_id);

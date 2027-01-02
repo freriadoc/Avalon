@@ -36,6 +36,7 @@ struct llama_dflash_feat_src {
     int64_t  row_base = 0;            // src row of batch row 0
     int64_t  row0     = 0;            // batch row of the ubatch whose inputs are being set
     ggml_backend_t backend_dst = nullptr;
+    bool     reserve  = false;        // graph_reserve: the graph of features on the device, before any is known
 };
 
 struct llama_cparams {
@@ -121,6 +122,7 @@ struct llama_cparams {
 
     llama_mtp_h_src * mtp_h_src = nullptr; // the context's own, stable across the copies of these parameters
     llama_dflash_feat_src * dflash_src = nullptr; // the context's own too (llama_set_dflash_feat_from)
+    bool reserving = false;       // graph_reserve builds the graph: no batch to look at
 
     // a stage of a prefill pipeline over several devices: layers [stage_il0, stage_il1) only. A stage before the last
     // writes its layers' output (qwen4exp: the hc-wide residual) into stage_out; a stage after the first reads its input
