@@ -7,6 +7,7 @@
 #include <map>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -99,13 +100,16 @@ bool llama_adapter_cvec::apply(
         size_t len,
         int32_t n_embd,
         int32_t il_start,
-        int32_t il_end) {
+        int32_t il_end,
+        int32_t mode) {
     const auto & hparams = model.hparams;
 
     if (data == nullptr) {
         // disable the current control vector (but leave allocated for later)
         layer_start = -1;
         layer_end   = -1;
+        mode_       = LLAMA_CVEC_MODE_ADD;
+        norms.clear();
         return true;
     }
 
@@ -122,13 +126,38 @@ bool llama_adapter_cvec::apply(
 
     layer_start = il_start;
     layer_end   = il_end;
+    mode_       = mode;
+
+    norms.assign(hparams.n_layer(), 0.0f);
+
+    std::vector<float> tmp(n_embd);
 
     for (size_t il = 1; il < hparams.n_layer(); il++) {
         assert(tensors[il] != nullptr);
 
         const size_t off = n_embd * (il - 1); // buffer doesn't have data for layer 0, since it's never present
         if (off + n_embd <= len) {
-            ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
+            if (mode == LLAMA_CVEC_MODE_PROJECT) {
+                // store the unit direction; |d| goes to norms for the graph side
+                const float * d = data + off;
+
+                float sq = 0.0f;
+                for (int32_t i = 0; i < n_embd; i++) {
+                    sq += d[i] * d[i];
+                }
+                const float nrm = sqrtf(sq);
+                norms[il] = nrm;
+
+                if (nrm > 0.0f) {
+                    const float inv = 1.0f / nrm;
+                    for (int32_t i = 0; i < n_embd; i++) {
+                        tmp[i] = d[i] * inv;
+                    }
+                    ggml_backend_tensor_set(tensors[il], tmp.data(), 0, n_embd * ggml_element_size(tensors[il]));
+                }
+            } else {
+                ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
+            }
         }
     }
 
