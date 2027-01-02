@@ -10891,6 +10891,25 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     }
 };
 
+// every cell gets the same weight and V has a mean of 1: the running sum grows with the number of cells, an FP16
+// accumulator stops growing at 2048 (the CPU sums in FP32 when V is quantized)
+struct test_flash_attn_ext_uniform : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",uniform=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "q"), 0.0f, 0.0f);
+        init_tensor_uniform(ggml_get_tensor(ctx, "v"), 0.5f, 1.5f);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<uint8_t> zeros(ggml_nbytes(m));
+        ggml_backend_tensor_set(m, zeros.data(), 0, zeros.size());
+    }
+};
+
 // GGML_OP_CROSS_ENTROPY_LOSS
 struct test_cross_entropy_loss : public test_case {
     const ggml_type type;
@@ -14706,6 +14725,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 10.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_BF16, GGML_TYPE_BF16));
+
+    // FLASH_ATTN_EXT: uniform attention, few and many cells per block
+    for (int64_t kv : { 1024, 65536 }) {
+        for (int64_t nb : { 16, 1024 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_uniform(128, 128, 2, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+        }
+    }
+    for (int64_t nb : { 16, 1024 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_uniform(256, 256, 2, {8, 1}, 8192, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+    }
 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {30000, 1, 1, 1}));
